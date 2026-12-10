@@ -3,7 +3,7 @@
 - 規格準拠：ISO/IEC/IEEE 29148-2018
 - 要求記述記法：EARS（Easy Approach to Requirements Syntax）5 定型
 - 対象リポジトリ：`https://github.com/ideo-plus/worksteal`
-- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
+- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`, `https://github.com/ideo-plus/worksteal/issues/9`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
 - 対象フェーズ：段 0（設計・要求確定）
 
 ---
@@ -42,6 +42,7 @@
 | Functional Core | I/O、ロック、内部可変性、`unsafe`、浮動小数点を持たない純粋 Rust ドメイン層（`worksteal-domain`）。Charon / Aeneas を介して Lean 4 で定理証明する。 |
 | Imperative Shell | ネットワーク、CLI、SQLite WAL、外部プロセス呼び出しなどの副作用を担う実行層（`worksteal-runtime`、`worksteal-cli`）。 |
 | リポジトリプール（`RepoPool`） | リポジトリ単位で隔離されたワーカープール、スティーリング範囲、スロット上限、および許可モデルの境界。 |
+| タスク（`Task` / ULID・`TaskKey`） | サロゲートキーとして ULID（Shell・SQLite・CLI・ログの外部表現は 26 文字 Crockford Base32、Functional Core 内部表現は 128 bit 純粋整数構造体 `TaskKey { hi: u64, lo: u64 }`）で一意管理される作業単位。重複なし昇順の `linked_issues`（0 件以上）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持する。 |
 | ローカル deque（`LocalDeque`） | 各ワーカーが固有に保持するタスクキュー。自身が作成した PR がマージキューへ入るまでの追撃修正、レビュー対応、派生子タスクを保持する。 |
 | グローバル優先キュー（`GlobalPriorityQueue`） | リポジトリプール内で共有する 4 段階優先度付きタスクキュー。 |
 | 複合ハートビート | ワーカー自己報告に依存せず、Orca 状態、作業ツリー内プロセス、`heavy-queue` 実行有無、および最終活動時刻を組み合わせて生存とリース延長を判定する仕組み。 |
@@ -163,16 +164,16 @@ flowchart LR
 - **性質区分**：不変条件
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q3
-- **受け入れシナリオ**：`SC-001`, `SC-003`
-- **要求文**：GitHub の Issue、ラベル、sub-issue、`blocked by` 関係、Open PR、および Merge Queue 状態を取得したとき、システムはこれらを一次真実として `RepoPool` へ同期し、未完了の `blocked by` 依存が 1 件以上残るタスクを `Blocked` 状態に保ち、依存がすべて完了するまで割当対象外としなければならない。
+- **受け入れシナリオ**：`SC-001`, `SC-003`, `SC-038`
+- **要求文**：GitHub の Issue、ラベル、sub-issue、`blocked by` 関係、Open PR、および Merge Queue 状態を取得したとき、システムはこれらを一次真実として `RepoPool` へ同期し、通常の単独 Issue は ULID サロゲートキー（Core 表現 `TaskKey { hi: u64, lo: u64 }`）と 1 要素の `linked_issues = [n]` を持つタスクとして扱い、未完了の外部 `blocked by` 依存（`blocked_by_issues`）が 1 件以上残るタスクを `Blocked` 状態に保ち、依存がすべて完了するまで割当対象外としなければならない。
 
 #### REQ-WS-009：ローカル明示操作のハイブリッド合成
 - **EARS 区分**：Event-driven
 - **性質区分**：安全性
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q3
-- **受け入れシナリオ**：`SC-030`
-- **要求文**：担当中将またはオーナーから `worksteal enqueue`（ローカル投入）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外はタスクの主状態（`InMergeQueue`・`Escalated` 等）を破壊しない直交フラグ（`excluded_locally` / `excluded_by_label`）として保持して解除時に元状態へ復帰させ、上書きされた優先度を即時反映しなければならない。
+- **受け入れシナリオ**：`SC-030`, `SC-037`
+- **要求文**：担当中将またはオーナーから `worksteal enqueue`（複数 Issue を 1 タスクへ束ねる投入例 `worksteal enqueue --repo <repo> --issues 101,102 [--parent-issue 100]`、および Issue 紐付けなしのローカル投入を含む）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外はタスクの主状態（`InMergeQueue`・`Escalated` 等）を破壊しない直交フラグ（`excluded_locally` / `excluded_by_label`）として保持して解除時に元状態へ復帰させ、上書きされた優先度を即時反映しなければならない。
 
 ### 4.4 PR / Merge Queue 二段観測と冪等収束（Q4）
 
@@ -191,7 +192,7 @@ flowchart LR
 - **性質区分**：不変条件
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q5
-- **受け入れシナリオ**：`SC-001`, `SC-004`
+- **受け入れシナリオ**：`SC-001`, `SC-004`, `SC-039`
 - **要求文**：システムは各ワーカーに固有の `LocalDeque`（自身が作成した PR がマージキューに入るまでの追撃修正・レビュー対応・派生子タスクを保持）と、リポジトリ内で共有する `GlobalPriorityQueue` を備え、滞留時間が `stale_pr_threshold_sec`（既定 3600 秒）を超過した未解決 PR を `StalePrRecovery` へ昇格させつつ、空きワーカーに対しては `GlobalPriorityQueue` の最高優先度 `MergeQueueRecovery` を最優先し、それ以外の通常選択では自身の `LocalDeque`、次いで `GlobalPriorityQueue` の「① マージキュー脱落リカバリ（`MergeQueueRecovery`）→ ② 1 時間超滞留 PR・CI/レビュー回収（`StalePrRecovery`）→ ③ バグ修正（`BugFirst`）→ ④ 通常タスク（`Normal`）」の厳格な優先順でタスクを選択しなければならない。
 
 #### REQ-WS-012：マージキュー投入時点での担当ワーカー解放
@@ -321,8 +322,8 @@ flowchart LR
 - **性質区分**：安全性
 - **検証手段**：MBT, AST リンタ
 - **根拠要件**：Q10
-- **受け入れシナリオ**：`SC-019`, `SC-021`
-- **要求文**：システムは台帳維持、複合ハートビート、自動割当、マージキュー投入解放、脱落スティーリング、および枠・WIP・`bug-first`・依存関係の強制を決定論的ロジックのみで完結させ、要件分解、設計承認、および `Escalated` 事案の原因判断はすべて担当中将へ原因サマリ（タスク ID、履歴、`epoch`、差分状態、失敗理由）付きで委譲しなければならない。
+- **受け入れシナリオ**：`SC-019`, `SC-021`, `SC-043`
+- **要求文**：システムは台帳維持、複合ハートビート、自動割当、マージキュー投入解放、脱落スティーリング、および枠・WIP・`bug-first`・依存関係の強制を決定論的ロジックのみで完結させ、要件分解、設計承認、`Escalated` 事案の原因判断、および PR マージ後の Issue 閉じ漏れ対応はすべて担当中将へ原因サマリ（タスク ID、履歴、`epoch`、差分状態、失敗理由、または未クローズ Issue 一覧）付きで委譲しなければならない。
 
 ### 4.11 YAML 設定スキーマ検証と再読込（Q12）
 
@@ -342,6 +343,40 @@ flowchart LR
 - **受け入れシナリオ**：`SC-025`, `SC-036`
 - **要求文**：もし稼働中の設定再読込（`worksteal reload` または `SIGHUP`）において新しい `worksteal.yaml` がスキーマ検証、変更不可フィールド制約、または現行 `Busy` ワーカー数を下回る `max_workers` 縮小禁止などの不変条件検査に失敗した場合、システムは新設定を一切適用せず現行の有効設定を原子的に維持し、検証失敗アラートを記録およびメトリクス計上しなければならない。
 
+### 4.12 1 タスク対複数 Issue・1 タスク対 1 PR の集約規則（オーナー追記仕様 / Issue #9）
+
+#### REQ-WS-034：ULID サロゲートキー（`TaskKey { hi: u64, lo: u64 }`）による 1 タスク対複数 Issue・1 タスク対 0..1 PR 表現と排他性
+- **EARS 区分**：Ubiquitous
+- **性質区分**：不変条件
+- **検証手段**：Lean 4, Quint, MBT
+- **根拠要件**：Q3, オーナー追記仕様（Issue #9）
+- **受け入れシナリオ**：`SC-037`, `SC-040`, `SC-041`
+- **要求文**：システムは全タスクのサロゲートキーに ULID（Imperative Shell・SQLite・CLI・ログの外部表現は 26 文字 Crockford Base32・128 bit 範囲厳格検証＋PBT、Functional Core 内部表現は 128 bit 純粋整数構造体 `TaskKey { hi: u64, lo: u64 }`）を用いて一意管理し、既存 `TaskKey` との重複登録を `DuplicateTaskKey` で拒否し、各タスクに重複なし昇順正規化済みの `linked_issues`（0 件以上。親なし複数 Issue まとめ・親付き sub-issue まとめ・通常 GitHub 自動同期の単独 Issue［1 要素 `linked_issues = [n]`］・既存 PR 起点リカバリ・Issue 紐付けなしローカルタスクの全パターンをダミー親 Issue なしで統一表現）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持しなければならず、異なるアクティブ（未完了）タスク間での同一 `IssueNumber` の重複帰属および同一 `PrNumber` の重複紐付けを拒否しなければならない。
+
+#### REQ-WS-035：複数 Issue タスクの `blocked by` 全件解決およびタスク内自己依存の内部解決
+- **EARS 区分**：State-driven
+- **性質区分**：不変条件
+- **検証手段**：Lean 4, Quint, MBT
+- **根拠要件**：Q3, オーナー追記仕様（Issue #9）
+- **受け入れシナリオ**：`SC-038`
+- **要求文**：複数 Issue が紐づくタスクの `linked_issues` 内に未解決の外部 `blocked by` 依存（GitHub 上で未 `CLOSED` かつ同一タスクの `linked_issues` 外にある Issue）が 1 件以上残存している間、システムは当該タスクを `Blocked` 状態に保って着手不可とし、同一タスクの `linked_issues` 内に包含される依存 Issue は自己依存・内部解決として `blocked_by_issues` に残さず、すべての外部依存が `CLOSED` になったときにのみ `Queued` へ遷移可能としなければならない。
+
+#### REQ-WS-036：複数 Issue タスクの最高優先度継承
+- **EARS 区分**：Event-driven
+- **性質区分**：安全性
+- **検証手段**：Quint, MBT
+- **根拠要件**：Q3, Q5, オーナー追記仕様（Issue #9）
+- **受け入れシナリオ**：`SC-039`
+- **要求文**：複数 Issue が紐づくタスクを同期または投入したとき、システムは `linked_issues` 内の全 Issue のラベル・属性から最も高いベース優先度（例：1 件でも `bug_first_labels` 対象 Issue が含まれれば `BugFirst`）をタスクのベース優先度として継承し、ローカル優先度上書き（`override_priority`）が存在する場合は上書きを優先し、`MergeQueueRecovery` または `StalePrRecovery` が存在する場合は上位 Tier を優先しなければならない。
+
+#### REQ-WS-037：PR マージ後の `linked_issues` 全件 `CLOSED` 照合と閉じ漏れ通知
+- **EARS 区分**：Event-driven
+- **性質区分**：結果整合
+- **検証手段**：Quint, MBT
+- **根拠要件**：Q4, Q10, オーナー追記仕様（Issue #9）
+- **受け入れシナリオ**：`SC-042`, `SC-043`
+- **要求文**：タスクに対応する PR がマージされたことを観測したとき、システムはリコンシリエーションで `linked_issues` 全件が GitHub 上で `CLOSED` になったことを照合し、全件 `CLOSED`（または `linked_issues` が空）であればタスクを `Completed` へ遷移させ、猶予時間（`issue_close_verify_grace_sec`）経過後も 1 件以上が未クローズのまま残る場合は `AwaitingIssueClose` を維持しつつ閉じ漏れとして担当中将へ未クローズ Issue 一覧付きの警告・通知（`NotifyLieutenant`）を発行し、閉じ漏れを黙殺してはならない。
+
 ---
 
 ## 5. 外部インターフェース要求
@@ -353,9 +388,9 @@ flowchart LR
 | Orca CLI | 出力→入力 | ローカルプロセス実行（`orca`） | ワーカー状態照会、起動・再開・中断通知。タイムアウトおよび終了コード検証を必須とする。 |
 | Git / Worktree | 出力→入力 | ローカルプロセス実行（`git`） | リモート PR ブランチ取得、child worktree 作成、未 push / 未コミット差分検査。元 worktree 破壊や force push を禁止。 |
 | ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`heavy-queue status` | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
-| 担当中将通知 | 出力 | Orca メール／ボット通知経路 | `Escalated` 遷移時に原因サマリを送信。秘密情報を含めない。 |
+| 担当中将通知 | 出力 | Orca メール／ボット通知経路 | `Escalated` 遷移時および PR マージ後の Issue 閉じ漏れ検知時に原因サマリまたは未クローズ Issue 一覧を送信。秘密情報を含めない。 |
 | Prometheus メトリクス | 出力 | HTTP `GET /metrics`（既定 `127.0.0.1`、任意の有効 IP 指定可） | 読み取り専用。`vega-nas` 等からの直接収集に対応。資格情報や作業差分本文を露出しない。 |
-| 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 永続化、クラッシュ復元。 |
+| 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 単調永続化、正規化 26 文字 ULID 主キー、アクティブ Issue / PR 一意制約、クラッシュ復元。 |
 
 ---
 
@@ -367,7 +402,7 @@ flowchart LR
 - **検証手段**：Lean 4, AST リンタ
 - **根拠要件**：Q11
 - **受け入れシナリオ**：`SC-033`
-- **要求文**：システムの中核ドメインクレート `worksteal-domain` は I/O、ロック、内部可変性、`unsafe`、および浮動小数点を完全に排除し、Charon / Aeneas による Lean 4 抽出と定理証明において、5 定理（二重割当 0、枠上限厳守、旧 `epoch` 拒否、未解決依存不着手、上限超過時 `Escalated`）を `sorry 0`・標準 3 公理（`propext`, `Classical.choice`, `Quot.sound`）のみ・生成物ドリフト 0・`lake build` 警告 0 で証明しなければならない。
+- **要求文**：システムの中核ドメインクレート `worksteal-domain` は I/O、ロック、内部可変性、`unsafe`、および浮動小数点を完全に排除し、Charon / Aeneas による Lean 4 抽出と定理証明において、7 定理（二重割当 0、枠上限厳守、旧 `epoch` 拒否、未解決依存不着手、上限超過時 `Escalated`、Issue 排他性、PR 一意性）を `sorry 0`・標準 3 公理（`propext`, `Classical.choice`, `Quot.sound`）のみ・生成物ドリフト 0・`lake build` 警告 0 で証明しなければならない。
 
 #### REQ-WS-028：clean-room Quint 仕様と空虚仕様防止 4 条件
 - **EARS 区分**：Ubiquitous
@@ -399,7 +434,7 @@ flowchart LR
 - **検証手段**：MBT
 - **根拠要件**：Q1, Q7, Q11
 - **受け入れシナリオ**：`SC-035`
-- **要求文**：システムは SQLite WAL モードの単一ライター構成を用いてタスク状態、リース、ローカル上書き、および単調増加 `FencingEpoch` を原子的に永続化し、デーモンの異常終了および `launchd` による再起動後も直前の `FencingEpoch` を巻き戻さず、整合した状態からリコンシリエーションを再開しなければならない。
+- **要求文**：システムは SQLite WAL モードの単一ライター構成を用いてタスク状態（正規化 26 文字 ULID 主キー）、`task_issues` 紐付け、リース、ローカル上書き、および単調増加 `FencingEpoch` を原子的に永続化し、デーモンの異常終了および `launchd` による再起動後も直前の `FencingEpoch` を巻き戻さず、整合した状態からリコンシリエーションを再開しなければならない。
 
 ---
 
@@ -420,7 +455,7 @@ flowchart LR
 | 検証層 | 対象範囲 | 主な検証対象性質 | 適用ツール・手段 |
 | --- | --- | --- | --- |
 | 仕様検証（形式モデル） | 並行イベント、リース失効、Webhook 遅延・重複・順序逆転、複数集約横断遷移 | 安全性、結果整合（実行可能タスクの消失 0） | Quint (`quint run`/`test`), Apalache, TLC, Veil → Lean 4 |
-| 実装検証（Functional Core） | `worksteal-domain` の純粋状態遷移・判定器・Domain Primitive | 不変条件、5 定理（二重割当 0、枠上限厳守、旧 `epoch` 拒否、未解決依存不着手、上限超過時 `Escalated`） | Charon, Aeneas → Lean 4（`sorry 0`、標準 3 公理） |
+| 実装検証（Functional Core） | `worksteal-domain` の純粋状態遷移・判定器・Domain Primitive | 不変条件、7 定理（二重割当 0、枠上限厳守、旧 `epoch` 拒否、未解決依存不着手、上限超過時 `Escalated`、Issue 排他性、PR 一意性） | Charon, Aeneas → Lean 4（`sorry 0`、標準 3 公理） |
 | 実装検証（Imperative Shell） | `worksteal-runtime`、`worksteal-cli`、永続ストア、外部境界アダプタ | 仕様との 1:1 一致、クラッシュ復元、不正入力耐性、構造規約 | Quint ITF MBT リプレイ、PBT（`proptest` 等）、`worksteal-lint`（`syn` AST リンタ） |
 
 ### 8.2 空虚仕様防止 4 条件および結果整合の公正性前提
@@ -434,7 +469,7 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 
 また、`REQ-WS-028` の結果整合（「実行可能タスクの消失 0」）は TLC 上で以下の時相述語および弱公正性前提（Weak Fairness）の下で検査する。
 
-- **形式述語**：すべての実行可能タスク `t` について、`[] (Executable(t) => <> (Assigned(t) \/ Completed(t) \/ Escalated(t) \/ Excluded(t)))` が成り立つこと（ここで `Executable(t)` は `t` が `Queued` であり、すべての `blocked_by` 依存が `Completed`、かつ除外フラグがともに `false` であることを指す）。
+- **形式述語**：すべての実行可能タスク `t` について、`[] (Executable(t) => <> (Assigned(t) \/ Completed(t) \/ Escalated(t) \/ Excluded(t)))` が成り立つこと（ここで `Executable(t)` は `t` が `Queued` であり、`blocked_by_issues` が空、かつ除外フラグがともに `false` であることを指す）。
 - **TLC 公正性前提**：(1) スケジューラ評価（`schedule_and_steal`）、定期 GraphQL リコンシリエーション、および時刻進行（`tick`）に対して弱公正性を仮定する、(2) デーモンおよび対象リポジトリが一時停止状態（`paused`）に永続滞留しないこと、およびグローバルホスト資源が上限超過状態に永続滞留せず有限時間で回復することを仮定する。
 
 ### 8.3 形式検証の限界と信頼計算基盤（TCB）
@@ -446,19 +481,20 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 
 ---
 
-## 9. Q1〜Q12 完全トレーサビリティ表
+## 9. Q1〜Q12＋オーナー追記仕様 完全トレーサビリティ表
 
 | 確定要件 | 要件要約 | SRS 要求 ID | Gherkin シナリオ ID | 検証層 | 設計・スキーマ参照先 |
 | --- | --- | --- | --- | --- | --- |
 | Q1 | `launchd` 常駐＋CLI、`--dry-run`、即時 `pause`/`resume`、非破壊操作 | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q2 | 複数リポジトリプール分離＋グローバルホスト資源上限 | `REQ-WS-005`, `REQ-WS-006`, `REQ-WS-007` | `SC-002`, `SC-028`, `SC-029`, `SC-036` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q3 | GitHub 一次真実同期（DAG `blocked by`）＋ローカル明示操作ハイブリッド | `REQ-WS-008`, `REQ-WS-009` | `SC-001`, `SC-003`, `SC-030` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
-| Q4 | ローカル Webhook＋定期 GraphQL ポーリングの同一冪等遷移関数集約 | `REQ-WS-010` | `SC-031`, `SC-032` | Quint, MBT, PBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q5 | ForkJoinPool 2 層キュー、マージキュー投入解放、脱落・停止スティーリング | `REQ-WS-011`, `REQ-WS-012`, `REQ-WS-013`, `REQ-WS-014` | `SC-001`, `SC-004`, `SC-005`, `SC-006`, `SC-011` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
+| Q3 | GitHub 一次真実同期（DAG `blocked by`）＋ローカル明示操作ハイブリッド | `REQ-WS-008`, `REQ-WS-009`, `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036` | `SC-001`, `SC-003`, `SC-030`, `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
+| Q4 | ローカル Webhook＋定期 GraphQL ポーリングの同一冪等遷移関数集約＋マージ後照合 | `REQ-WS-010`, `REQ-WS-037` | `SC-031`, `SC-032`, `SC-042`, `SC-043` | Quint, MBT, PBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| Q5 | ForkJoinPool 2 層キュー、マージキュー投入解放、脱落・停止スティーリング、優先度継承 | `REQ-WS-011`, `REQ-WS-012`, `REQ-WS-013`, `REQ-WS-014`, `REQ-WS-036` | `SC-001`, `SC-004`, `SC-005`, `SC-006`, `SC-011`, `SC-039` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q6 | 複合ハートビート、429/異常終了 fast-fail、15 分＋猶予 2 分リース失効 | `REQ-WS-015`, `REQ-WS-016`, `REQ-WS-017` | `SC-007`, `SC-008`, `SC-009`, `SC-010`, `SC-011` | Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q7 | 単調増加 `epoch` 発行・旧 `epoch` 拒否・旧ワーカー中断通知の二段守り | `REQ-WS-018`, `REQ-WS-019`, `REQ-WS-020`, `REQ-WS-033` | `SC-012`, `SC-013`, `SC-014`, `SC-035` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q8 | 作業ツリー引き継ぎ 3 分岐と未 push 差分の黙殺・消失禁止 | `REQ-WS-021`, `REQ-WS-022`, `REQ-WS-023` | `SC-006`, `SC-015`, `SC-016`, `SC-017`, `SC-018` | Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q9 | ポイズンピル 3 回上限＋バックオフ、許可範囲限定と禁止操作 5 領域 `Escalated` | `REQ-WS-004`, `REQ-WS-024`, `REQ-WS-025` | `SC-019`, `SC-020`, `SC-021` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q10 | 定常の決定論的フロー制御と担当中将（LLM）の判断・例外対応の責務分離 | `REQ-WS-026` | `SC-019`, `SC-021` | MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
-| Q11 | 形式検証 2 層分離（Lean 4 / Quint / MBT / PBT / AST リンタ / Prometheus） | `REQ-WS-027`, `REQ-WS-028`, `REQ-WS-029`, `REQ-WS-030`, `REQ-WS-033` | `SC-032`, `SC-033`, `SC-034`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| Q10 | 定常の決定論的フロー制御と担当中将（LLM）の判断・例外・閉じ漏れ対応の責務分離 | `REQ-WS-026`, `REQ-WS-037` | `SC-019`, `SC-021`, `SC-042`, `SC-043` | Quint, MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
+| Q11 | 形式検証 2 層分離（Lean 4 7 定理 / Quint / MBT / PBT / AST リンタ / Prometheus） | `REQ-WS-027`, `REQ-WS-028`, `REQ-WS-029`, `REQ-WS-030`, `REQ-WS-033` | `SC-032`, `SC-033`, `SC-034`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q12 | `worksteal.yaml` 宣言的記述、起動時 Fail-First 検証、再読込原子維持、PBT | `REQ-WS-031`, `REQ-WS-032` | `SC-022`, `SC-023`, `SC-024`, `SC-025`, `SC-036` | PBT, MBT | [config-schema.md](../design/config-schema.md) |
+| オーナー追記仕様（Issue #9） | ULID サロゲートキー（`TaskKey { hi, lo }`）、1 タスク対複数 Issue・0..1 PR、Issue 排他性・PR 一意性、依存全件解決、最高優先度継承、マージ後全件 `CLOSED` 照合 | `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036`, `REQ-WS-037` | `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041`, `SC-042`, `SC-043` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |

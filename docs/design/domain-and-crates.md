@@ -1,7 +1,7 @@
 # ドメインモデルおよびクレート境界設計：`worksteal`
 
 - 対象リポジトリ：`https://github.com/ideo-plus/worksteal`
-- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
+- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`, `https://github.com/ideo-plus/worksteal/issues/9`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
 - 上流要求正本：[docs/spec/srs.md](../spec/srs.md)
 - 設定スキーマ仕様：[docs/design/config-schema.md](config-schema.md)
 
@@ -28,9 +28,9 @@ flowchart TB
 
 | クレート | 役割 | 依存許可 | 検証手段 |
 | --- | --- | --- | --- |
-| `worksteal-domain` | 整数キー・Domain Primitive、集約（`RepoPool` 粒度）、状態機械、スケジューリング・スティーリング・ハートビート・フェンシング・権限境界の純粋判定器 | `core` / `alloc`（非 I/O・非 `String` サブセットのみ） | Charon / Aeneas → Lean 4（5 定理、`sorry 0`）、単体テスト、`worksteal-lint` |
-| `worksteal-runtime` | 単一イベントループ、`worksteal.yaml` ローダ・境界検証（`owner/repo`・`WorkerId`・禁止モデル判定・文字列⇔整数キーインターン変換）、SQLite WAL 永続化（Transactional Outbox 含む）、ポートトレイトおよび外部アダプタ群 | `worksteal-domain`、非同期ランタイム、SQLite、HTTP/YAML パーサ | Quint ITF 1:1 MBT、PBT（YAML / Webhook / GraphQL JSON）、`worksteal-lint` |
-| `worksteal-cli` | `launchd` デーモン起動、管理サブコマンド（`enqueue` / `exclude` / `unexclude` / `reprioritize` / `pause` / `resume` / `reload` / `status`）、ワーカー・フック向けフェンシングサブコマンド（`verify-epoch` / `report-complete` / `report-status`）、`--dry-run` 出力 | `worksteal-runtime`、`worksteal-domain`、CLI 引数パーサ | 結合テスト、MBT、`worksteal-lint` |
+| `worksteal-domain` | 整数キー・Domain Primitive、集約（`RepoPool` 粒度）、状態機械、スケジューリング・スティーリング・ハートビート・フェンシング・権限境界の純粋判定器 | `core` / `alloc`（非 I/O・非 `String` サブセットのみ） | Charon / Aeneas → Lean 4（7 定理、`sorry 0`）、単体テスト、`worksteal-lint` |
+| `worksteal-runtime` | 単一イベントループ、`worksteal.yaml` ローダ・境界検証（`owner/repo`・`WorkerId`・ULID 生成および 26 文字 Crockford Base32 ⇔ `TaskKey { hi, lo }` 双方向変換・禁止モデル判定・文字列⇔整数キーインターン変換）、SQLite WAL 永続化（Transactional Outbox 含む）、ポートトレイトおよび外部アダプタ群 | `worksteal-domain`、非同期ランタイム、SQLite、HTTP/YAML パーサ | Quint ITF 1:1 MBT、PBT（YAML / Webhook / GraphQL JSON / ULID 境界）、`worksteal-lint` |
+| `worksteal-cli` | `launchd` デーモン起動、管理サブコマンド（`enqueue`［複数 Issue 束ね投入 `--issues 101,102 [--parent-issue 100]` 対応］ / `exclude` / `unexclude` / `reprioritize` / `complete-task` / `recover-task` / `pause` / `resume` / `reload` / `status`）、ワーカー・フック向けフェンシングサブコマンド（`verify-epoch` / `report-complete` / `report-status`）、`--dry-run` 出力 | `worksteal-runtime`、`worksteal-domain`、CLI 引数パーサ | 結合テスト、MBT、`worksteal-lint` |
 | `worksteal-lint` | `syn` クレートを用いた独自 AST リンタ。Functional Core 制約（Aeneas 適合制約を含む）およびリポジトリ設計規約を CI で機械強制する | `syn`、`walkdir` 等の解析用クレートのみ | リンタ自身の正負テスト（違反コードを確実に検出） |
 
 ---
@@ -42,11 +42,11 @@ flowchart TB
 `worksteal-domain` は Charon で LLBC へ抽出し、Aeneas で Lean 4 の純粋関数へ自動翻訳する対象である（`REQ-WS-027`）。したがって以下の制約をクレート全体で厳守し、`worksteal-lint` で機械強制する。
 
 1. **I/O および環境依存の完全禁止**：`std::io`、`std::fs`、`std::net`、`std::process`、`std::env`、`std::time::SystemTime` / `Instant` の使用を禁止する。時刻はすべて呼び出し元から `TimestampSecs` 値として渡す。
-2. **文字列型および文字列操作の完全禁止**：`alloc::string::String`、`str`、`to_ascii_lowercase`、`contains`、`split` 等の文字列処理は Charon / Aeneas の標準 3 公理翻訳を破綻させるため、`worksteal-domain` 内での使用を全面禁止する。識別子は不透明整数キー（`RepoKey(u32)`、`WorkerKey(u32)`、`TaskKey(u64)`）のみを扱い、`owner/repo` 形式検証・`WorkerId` ASCII 検証・`ModelName` 禁止モデル判定および文字列⇔整数キーの双方向インターン変換は Imperative Shell（`worksteal-runtime` の境界パーサ＋PBT）が担う。
+2. **文字列型および文字列操作の完全禁止**：`alloc::string::String`、`str`、`to_ascii_lowercase`、`contains`、`split` 等の文字列処理は Charon / Aeneas の標準 3 公理翻訳を破綻させるため、`worksteal-domain` 内での使用を全面禁止する。識別子は不透明整数キーおよび純粋整数構造体・ラッパ（`RepoKey(u32)`、`WorkerKey(u32)`、`TaskKey { hi: u64, lo: u64 }`［ULID 128 bit 表現］、`IssueNumber(u64)`、`PrNumber(u64)`）のみを扱い、`owner/repo` 形式検証・`WorkerId` ASCII 検証・ULID（26 文字 Crockford Base32・先頭文字 `'0'..='7'` の 128 bit 範囲）生成／厳格検証・`ModelName` 禁止モデル判定および文字列⇔整数キーの双方向変換は Imperative Shell（`worksteal-runtime` の境界パーサ＋PBT）が担う。
 3. **ロック・同期プリミティブおよび内部可変性の完全禁止**：`Cell`、`RefCell`、`UnsafeCell`、`Mutex`、`RwLock`、`Atomic*`、`Rc`、`Arc` を禁止する。状態更新は排他可変参照 `&mut self` で記述し、Aeneas の借用翻訳に委ねる。
 4. **`unsafe` の完全禁止**：クレート先頭に `#![forbid(unsafe_code)]` を置き、FFI や生ポインタを一切使わない。
 5. **浮動小数点の完全禁止**：`f32` / `f64` を禁止する。`kern.num_files` 使用率などの比率は千分率 `Permille`（`u16`, `0..=1000`）で表現する。
-6. **静的ディスパッチ・明示的インデックスループ・単一 `&mut RepoPool` 粒度**：`dyn Trait`、高階クロージャ、および `Iterator` コンビネータ（`.iter().any()` 等）を禁止し、明示的インデックス `while` ループと補助補題で Lean 4 証明できる形状へ固定する。Lean 4 証明対象の遷移関数は単一 `&mut RepoPool` を受け取るフラットな粒度へ分割し、`RetryPolicy` や `HeartbeatPolicy` は各 `Task` に複製せずリポジトリ単位の不変参照として渡す。
+6. **静的ディスパッチ・明示的インデックスループ・単一 `&mut RepoPool` 粒度**：`dyn Trait`、高階クロージャ、`Iterator` コンビネータ（`.iter().any()` 等）、および内部で `unsafe` やクロージャを用いる高水準スライス操作（`slice::sort`、`sort_unstable`、`Vec::dedup`、`slice::binary_search`、`slice::contains` 等）を禁止する。集合操作は不変スライスに対する明示的インデックス `while` ループの小粒ヘルパ関数（`normalize_issue_list`［挿入ソート＋隣接重複除去］、`has_common_issue`［2 ポインタ走査］、`filter_internal_blockers`、`all_issues_closed`）へ分離し、`pool.tasks.push(...)` などの配列変更より前の読み取り専用フェーズで全排他性検査を完了させることで Aeneas の借用翻訳と Lean 4 補題分割を簡潔に保つ。Lean 4 証明対象の遷移関数は単一 `&mut RepoPool` を受け取るフラットな粒度へ分割し、`RetryPolicy` や `HeartbeatPolicy` は各 `Task` に複製せずリポジトリ単位の不変参照として渡す。
 7. **チェック付き整数算術**：`FencingEpoch` 加算、バックオフ時刻計算、スロット計数はすべて `checked_add` / `checked_sub` / `saturating_add` を用い、算術オーバーフローによるパニックや巻き戻しを不可能にする。
 8. **純粋データによる入出力（Command / Event / Effect）**：外部からの入力は `DomainCommand`、状態変化の事実は `DomainEvent`、実行すべき副作用の要求は `DomainEffect` として純粋データで返す。
 
@@ -57,7 +57,9 @@ flowchart TB
 | 型名 | 内部表現 | 不変条件・生成時検証 | 対応要求 |
 | --- | --- | --- | --- |
 | `RepoKey` | `u32` | 不透明リポジトリ整数キー（`>= 1`、`worksteal-runtime` のインターン表が発行） | `REQ-WS-005` |
-| `TaskKey` | `enum { GitHubIssue(u64), GitHubPr(u64), LocalTask(u64) }` | 各番号は `>= 1` | `REQ-WS-008`, `REQ-WS-009` |
+| `TaskKey` | `struct { hi: u64, lo: u64 }` | ULID（128 bit）の純粋整数表現（上位 64 bit・下位 64 bit）。`(hi, lo)` の辞書順比較が ULID 時系列順と完全一致。Shell 表現は 26 文字 Crockford Base32。既存重複時は `Err(DomainError::DuplicateTaskKey)` | `REQ-WS-008`, `REQ-WS-009`, `REQ-WS-033`, `REQ-WS-034` |
+| `IssueNumber` | `u64` | GitHub Issue 番号の単純整数ラッパ（`>= 1`） | `REQ-WS-008`, `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036`, `REQ-WS-037` |
+| `PrNumber` | `u64` | GitHub PR 番号の単純整数ラッパ（`>= 1`） | `REQ-WS-012`, `REQ-WS-034`, `REQ-WS-037` |
 | `WorkerKey` | `u32` | 不透明ワーカー整数キー（`>= 1`、`worksteal-runtime` のインターン表が発行） | `REQ-WS-005` |
 | `FencingEpoch` | `u64` | `>= 1`。`checked_next()` で単調増加し、`u64::MAX` 到達時はエラー | `REQ-WS-018`, `REQ-WS-019` |
 | `MaxWorkers` | `u16` | `1..=64` の有界正整数 | `REQ-WS-006` |
@@ -68,11 +70,12 @@ flowchart TB
 | `AttemptCount` | `u8` | `0..=u8::MAX`。加算は `saturating_add(1)` で飽和し、上限超過時は安全側 `Escalated` へ倒す | `REQ-WS-024` |
 | `PriorityTier` | `enum { MergeQueueRecovery = 0, StalePrRecovery = 1, BugFirst = 2, Normal = 3 }` | 数値が小さいほど高優先（厳格全順序） | `REQ-WS-011` |
 | `RestrictedAction` | `enum { ForcePush, BranchProtectionChange, DesignApproval, CiWorkflowChangeApproval, ExternalRepoOperation }` | 禁止操作 5 領域の網羅列挙（`ForcePush` は履歴破壊を伴うブランチ削除を包含） | `REQ-WS-004`, `REQ-WS-025` |
-| `WorktreeState` | `enum { HasExistingPr { pr_number: u64 }, NoPrWithPushedBranch, NoPrWithUnpushedLocalDiff, NoPrClean }` | 作業ツリー引き継ぎ 3 分岐＋クリーン状態の網羅列挙 | `REQ-WS-021`〜`REQ-WS-023` |
+| `WorktreeState` | `enum { HasExistingPr { pr_number: PrNumber }, NoPrWithPushedBranch, NoPrWithUnpushedLocalDiff, NoPrClean }` | 作業ツリー引き継ぎ 3 分岐＋クリーン状態の網羅列挙 | `REQ-WS-021`〜`REQ-WS-023` |
 | `WorktreePolicy` | `enum { HandoverOrEscalate, EscalateOnly }` | 未 push 差分残存時のポリシー | `REQ-WS-023` |
 | `OrcaWorkerStatus` | `enum { Working, Idle, Completed, Errored, QuotaPaused }` | Orca 側状態の網羅列挙 | `REQ-WS-015`, `REQ-WS-016` |
 
 #### Imperative Shell（`worksteal-runtime`）境界の文字列検証型とインターン変換
+- `TaskUlid`（26 文字・Crockford Base32 文字集合・先頭文字 `'0'..='7'` の 128 bit 範囲を厳格検証＋PBT、`Clock`＋単調乱数生成器で生成した正規化大文字 ULID 文字列 ⇔ `TaskKey { hi: u64, lo: u64 }`）
 - `RepoId`（`owner/repo` 形式検証）⇔ `RepoKey(u32)`
 - `WorkerId`（1〜128 文字 ASCII 識別子検証）⇔ `WorkerKey(u32)`
 - `ModelName`（リポジトリ設定の `forbidden_models` パターン［任意・既定 `[]`］と `allowed_models` が大文字小文字無視グロブ照合で交差する場合に `Err(ConfigError::ForbiddenModel)` で拒否する汎用検証。特定モデル名のハードコードは行わない）
@@ -93,10 +96,15 @@ flowchart TB
   - `global_queue: GlobalPriorityQueue`
   - `tasks: Vec<Task>`
   - `paused: bool`
-- **`Task`**：
-  - `key: TaskKey`、`state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
+- **`Task`**（1 タスク対複数 Issue・1 タスク対 0..1 PR の統一エンティティ）：
+  - `key: TaskKey`（ULID 128 bit の純粋整数構造体 `TaskKey { hi: u64, lo: u64 }`。Shell・SQLite・CLI・ログの外部表現は 26 文字 Crockford Base32 ULID）
+  - `linked_issues: Vec<IssueNumber>`（重複なし・昇順正規化済みの紐づく Issue 集合。親なし複数 Issue まとめ・親付き sub-issue まとめ・単独 Issue［通常 GitHub 自動同期時は 1 要素 `linked_issues = [n]`］・既存 PR 起点リカバリ・Issue 紐付けなしローカルタスクの全パターンをダミー親 Issue なしで統一表現する）
+  - `parent_issue: Option<IssueNumber>`（親 Issue がある場合の任意参照。必須にしない）
+  - `pr_number: Option<PrNumber>`（1 タスク＝0..1 PR）
+  - `blocked_by_issues: Vec<IssueNumber>`（`linked_issues` 内の各 Issue が持つ未解決の `blocked by` 依存 Issue 集合。重複なし・昇順正規化済み。同一タスクの `linked_issues` 内に包含される Issue は自己依存・内部解決として扱い、`blocked_by_issues` に残さない）
+  - `state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
   - `excluded_locally: bool`、`excluded_by_label: bool`（直交する一時除外フラグ。主状態 `state` を破壊しない）
-  - `blocked_by: Vec<TaskKey>`、`pr_number: Option<u64>`、`pr_updated_at: Option<TimestampSecs>`
+  - `pr_updated_at: Option<TimestampSecs>`、`pr_merged_at: Option<TimestampSecs>`（ローカル `Clock` 基準の観測時刻 `now` を記録）、`unclosed_issue_notified: bool`（PR マージ後の `linked_issues` クローズ照合と閉じ漏れ通知済み追跡）
   - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`
 - **`WorkerSlot`**：
   - `worker_key: WorkerKey`、`state: WorkerSlotState`、`current_task: Option<TaskKey>`、`local_deque: LocalDeque`
@@ -113,33 +121,46 @@ flowchart TB
 3. **PR の `InMergeQueue` 投入時**：担当ワーカーのリースを解放して `Idle` とする。`LocalDeque` に残る未着手の派生子タスクはそのまま次タスク候補として保持するか、同一 `RepoPool` 内の別 `Idle` ワーカーがいる場合は `GlobalPriorityQueue` へ昇格して並列処理可能にする。
 4. **`Faulted` 発生時**：担当中タスクおよび `LocalDeque` に残る全タスクを当該ワーカーから切り離し、`GlobalPriorityQueue` へ移管して同一 `RepoPool` 内の空きワーカーによるスティーリング対象とする。
 
+#### 複数 Issue 集約規則（`REQ-WS-034`〜`REQ-WS-037`）
+1. **4 パターン統一表現と正規化**：`Task` は ULID サロゲートキー（Shell は 26 文字 Crockford Base32、Core は `TaskKey { hi: u64, lo: u64 }`）を持ち、`linked_issues: Vec<IssueNumber>`（重複除去・昇順ソート済み）と任意の `parent_issue: Option<IssueNumber>` で、(a) 親なし複数 Issue まとめ、(b) 親付き sub-issue まとめ、(c) 単独 Issue（通常 GitHub 自動同期時は `linked_issues = [n]`）、(d) 既存 PR 起点リカバリ（`pr_number = Some(p)`、`linked_issues` は PR に紐づく Issue 集合または空）をダミー親 Issue なしで統一表現する。`worksteal enqueue --repo <repo> --issues 101,102 [--parent-issue 100]` による複数 Issue の束ね投入と、Issue 指定なしのローカルタスク投入（`linked_issues = []`）の双方を同一構造で扱う。
+2. **依存解決（`blocked_by_issues`）**：`linked_issues` 内すべての Issue が持つ `blocked by` 依存を集約し、同一タスクの `linked_issues` 内に包含される Issue は自己依存・内部解決として除外する。外部の未解決依存（GitHub 上で未 `CLOSED`）が 1 件でも残る間は `blocked_by_issues` が非空となり、タスクは `Blocked` を維持して着手不可とする。全件が `CLOSED`（またはタスク内包含）になったときにのみ `Queued` へ遷移可能となる。
+3. **優先度継承**：タスクのベース優先度 `priority` は `linked_issues` 内の全 Issue のラベル・属性から最高優先度（例：1 件でも `bug_first_labels` 対象 Issue が含まれれば `BugFirst`）を継承する。ローカル優先度上書き（`override_priority`）が存在する場合は上書きを優先し、`MergeQueueRecovery` または `StalePrRecovery` が発生した場合は上位 Tier を優先する。
+4. **PR マージ後クローズ照合**：PR マージ観測時またはワーカー完了報告時に `linked_issues` が空または全件 `CLOSED` であれば即座に `Completed` へ遷移する。1 件以上が未クローズであれば `TaskState::AwaitingIssueClose` へ遷移してローカル `Clock` 基準の観測時刻 `now` を `pr_merged_at = Some(now)` に記録し、リコンシリエーションで全件 `CLOSED` を確認した時点で `Completed` とする。`now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` 経過後も 1 件以上が未クローズのまま残る場合は閉じ漏れとして担当中将へ未クローズ Issue 一覧付きの `NotifyLieutenant` を発行し、`unclosed_issue_notified = true` を記録して閉じ漏れ黙殺と重複通知の双方を防ぐ。
+
 #### `TaskState` 状態遷移表
 
 `excluded_locally || excluded_by_label` が `true` の間、タスクは新規割当・スティーリングの対象外となるが、`TaskState` 自体は破壊されず、除外解除時に元の `TaskState` のまま自動復帰する。
 
 | 現在状態 | トリガ / イベント | ガード条件 | 遷移先状態 | 主な `DomainEffect` |
 | --- | --- | --- | --- | --- |
-| `Blocked` | `GitHubObservation` 同期 | 全 `blocked_by` が `pool.tasks` 内に存在し `Completed` | `Queued` | なし |
-| `Queued` | `GitHubObservation` 同期 | 未完了（または未登録）の `blocked_by` が 1 件以上追加された | `Blocked` | なし |
+| `Blocked` | `GitHubObservation` 同期 | `blocked_by_issues` が空（全外部依存が `CLOSED`、タスク内包含は除外済み） | `Queued` | なし |
+| `Queued` | `GitHubObservation` 同期 | 未解決の外部 `blocked_by_issues` が 1 件以上追加された | `Blocked` | なし |
 | `Queued` | 滞留 PR 定期チェック | 関連 PR の無活動時間が `stale_pr_threshold_sec` 超過 | `Queued`（`StalePrRecovery` へ昇格） | なし |
-| `Queued` | スケジューリング評価 | 空き枠あり（`Busy < max_workers`）・`!paused`・非除外・ホスト資源余裕あり・全 `blocked_by` 完了 | `Assigned` | `SpawnWorker` または `ResumeWorker`（新 `epoch`） |
+| `Queued` | スケジューリング評価 | 空き枠あり（`Busy < max_workers`）・`!paused`・非除外・ホスト資源余裕あり・`blocked_by_issues.is_empty()` | `Assigned` | `SpawnWorker` または `ResumeWorker`（新 `epoch`） |
 | `Assigned` | PR の Merge Queue 投入観測（`GitHubObservation`） | 観測 `pr_number` が対象タスクの `pr_number` と一致し、最新観測順序に反しないこと（`FencingEpoch` は GitHub イベント非保持のため不要） | `InMergeQueue` | リース解放（`WorkerSlot` → `Idle`） |
-| `Assigned` | ワーカー完了報告受信 | `verify_fencing` 合格（`active_lease == Some(l)` かつ `l.epoch == reported_epoch`） | `Completed` | リース解放（`WorkerSlot` → `Idle`）、`attempts = 0` リセット |
+| `Assigned` | ワーカー完了報告受信 | `verify_fencing` 合格（`active_lease == Some(l)` かつ `l.epoch == reported_epoch`）かつ未クローズ `linked_issues` なし（`closed_issues` で全件確認） | `Completed` | リース解放（`WorkerSlot` → `Idle`）、`attempts = 0` リセット |
+| `Assigned` | ワーカー完了報告受信 | `verify_fencing` 合格 かつ 未クローズの `linked_issues` が 1 件以上残存 | `AwaitingIssueClose` | リース解放（`WorkerSlot` → `Idle`）、`pr_merged_at = Some(now)`、`unclosed_issue_notified = false` |
+| `Assigned` | PR マージ直接観測（`GitHubObservation`） | 観測 `pr_number` 一致、`linked_issues` 空または全件 `CLOSED` | `Completed` | リース解放（`WorkerSlot` → `Idle`）、`attempts = 0` リセット |
+| `Assigned` | PR マージ直接観測（`GitHubObservation`） | 観測 `pr_number` 一致、未クローズの `linked_issues` が 1 件以上残存 | `AwaitingIssueClose` | リース解放（`WorkerSlot` → `Idle`）、`pr_merged_at = Some(now)`、`unclosed_issue_notified = false` |
 | `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown` | `InterruptWorker`（旧ワーカー）、バックオフ設定（`backoff_secs[attempts - 1]`） |
 | `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) >= retry_policy.limit` | `Escalated` | `InterruptWorker`、`NotifyLieutenant` |
 | `Assigned` | 禁止操作 5 領域要求 / 引き継ぎ不能未 push 差分 | 無条件 | `Escalated` | `NotifyLieutenant`（原因サマリ） |
-| `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致 | `Completed` | `attempts = 0` リセット |
+| `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致、`linked_issues` 空または全件 `CLOSED` | `Completed` | `attempts = 0` リセット |
+| `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致、未クローズの `linked_issues` が 1 件以上残存 | `AwaitingIssueClose` | `pr_merged_at = Some(now)`、`unclosed_issue_notified = false` |
 | `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown`（解除後 `Queued`・`MergeQueueRecovery`） | バックオフ設定（即時再試行設定時は `Queued`） |
 | `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts.saturating_add(1) >= retry_policy.limit` | `Escalated` | `NotifyLieutenant` |
-| `Cooldown` | 時刻進行（`tick_cooldown`: `now >= next_retry_at`） | 全 `blocked_by` 完了 / 未完了 | `Queued` / `Blocked` | なし |
-| `Escalated` | 担当中将による手動復帰指示 | なし | `Queued` / `Blocked` | `attempts = 0` リセット |
+| `AwaitingIssueClose` | `GitHubObservation` / `verify_merged_issue_closures` | `linked_issues` 全件が GitHub 上で `CLOSED` | `Completed` | `attempts = 0` リセット、`unclosed_issue_notified = false` |
+| `AwaitingIssueClose` | `GitHubObservation` / `verify_merged_issue_closures` | 1 件以上未クローズかつ `now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` かつ `!unclosed_issue_notified` | `AwaitingIssueClose`（`unclosed_issue_notified = true`） | `NotifyLieutenant`（閉じ漏れ警告：未クローズ Issue 一覧・`TaskKey`・`PrNumber`） |
+| `AwaitingIssueClose` | 担当中将による手動完了指示（`complete_awaiting_task_manually`） | なし | `Completed` | `attempts = 0` リセット、`unclosed_issue_notified = false` |
+| `Cooldown` | 時刻進行（`tick_cooldown`: `now >= next_retry_at`） | `blocked_by_issues.is_empty()` / 非空 | `Queued` / `Blocked` | なし |
+| `Escalated` | 担当中将による手動復帰指示（`recover_escalated_task`） | なし | `Queued` / `Blocked` | `attempts = 0` リセット |
 
 #### `WorkerSlotState` 状態遷移表
 
 | 現在状態 | トリガ | 遷移先状態 | 備考 |
 | --- | --- | --- | --- |
 | `Idle` | タスク割当 / スティーリング確定 | `Busy` | `Lease`（`effective_activity_at = now`）と新 `FencingEpoch` を付与 |
-| `Busy` | PR の Merge Queue 投入または完了報告（`verify_fencing` 合格） | `Idle` | `Lease` を解放し次タスク着手可能 |
+| `Busy` | PR の Merge Queue 投入、PR マージ直接観測、または完了報告（`verify_fencing` 合格） | `Idle` | `Lease` を解放し次タスク着手可能 |
 | `Busy` | 複合ハートビート失効・fast-fail（429 / `QuotaPaused` / `Errored`）・または外部プロセスなしの `Idle`/`Completed` 放置確認後 | `Faulted` | 進行中タスク＋`LocalDeque` 残タスクを `GlobalPriorityQueue` へ解放 |
 | `Busy` | `pause` 指示（稼働中タスク完了待ち） | `Draining` | 新規割当停止 |
 | `Faulted` | 健全性回復・再登録 | `Idle` | クリア後に再利用可能 |
@@ -161,8 +182,13 @@ pub enum ObservationSource {
 
 pub struct GitHubObservation {
     pub source: ObservationSource,
-    pub task_key: TaskKey,
-    pub pr_number: Option<u64>,
+    pub task_key: Option<TaskKey>,
+    pub linked_issues: Vec<IssueNumber>,
+    pub parent_issue: Option<IssueNumber>,
+    pub base_priority: Option<PriorityTier>,
+    pub blocked_by_issues: Vec<IssueNumber>,
+    pub closed_issues: Vec<IssueNumber>,
+    pub pr_number: Option<PrNumber>,
     pub fetch_started_at: TimestampSecs,
     pub github_updated_at: TimestampSecs,
     pub delivery_id_hash: Option<u64>,
@@ -170,6 +196,9 @@ pub struct GitHubObservation {
 }
 ```
 
+- **複数 Issue タスクの `worksteal-runtime` 集約契約**：
+  - (a) 既存アクティブタスクに属する Issue / PR の観測は、`worksteal-runtime` が SQLite の `task_issues` / `tasks.pr_number` を引いて `task_key: Some(k)` を解決して渡す（`task_key: None` は新規タスク候補のみとし、既存アクティブ Issue と衝突する場合は `Err(DomainError::IssueAlreadyOwned)` で拒否する）。
+  - (b) 複数 Issue タスクの `blocked_by_issues`・`base_priority`・`closed_issues` は、定期 GraphQL ポーリング時にタスク単位で全 `linked_issues` 分を集約して `GitHubObservation` を構築する。単一 Issue の Webhook 到着時は部分データで `linked_issues` 全体を上書きせず、対象 `task_key` の即時 GraphQL リコンシリエーションをトリガして全 Issue 集約スナップショットを投入する。
 - **古い GraphQL スナップショットの無視**：`source == GraphQlPoll` かつ `fetch_started_at < task.last_webhook_observed_at` の観測は古いスナップショットとして無害に破棄し、Webhook による最新遷移の巻き戻しを防ぐ。
 - **同一秒内の状態順位付け**：`github_updated_at` が同一秒で衝突した場合は進行方向の順位（`Open < InMergeQueue < Merged`）で単調適用し、逆行イベントを無視する（脱落イベントは明示的な `Ejected` 種別として処理）。
 - **`webhook_dedup` TTL 後の遅延再送**：SQLite の `webhook_dedup` テーブルは `storage.webhook_dedup_ttl_sec`（既定 86400 秒）で刈り込むが、TTL 経過後に遅延再送されたイベントも上記 `github_updated_at` および状態順位比較により `apply_github_observation` が冪等に吸収する。
@@ -194,29 +223,46 @@ Lean 4 証明対象の遷移関数は単一 `&mut RepoPool` 粒度で定義し�
 ```rust
 pub fn apply_github_observation(
     pool: &mut RepoPool,
+    new_task_key: TaskKey,
     obs: GitHubObservation,
     retry_policy: &RetryPolicy,
+    issue_close_verify_grace_sec: DurationSecs,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn on_merge_queue_entered(
     pool: &mut RepoPool,
-    pr_number: u64,
+    pr_number: PrNumber,
     obs_time: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn on_merge_queue_merged(
     pool: &mut RepoPool,
-    pr_number: u64,
-    obs_time: TimestampSecs,
+    pr_number: PrNumber,
+    closed_issues: &[IssueNumber],
+    now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn on_merge_queue_ejected(
     pool: &mut RepoPool,
-    pr_number: u64,
+    pr_number: PrNumber,
     reason: EjectionReason,
     retry_policy: &RetryPolicy,
     now: TimestampSecs,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn verify_merged_issue_closures(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    closed_issues: &[IssueNumber],
+    issue_close_verify_grace_sec: DurationSecs,
+    now: TimestampSecs,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn link_pr_to_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    pr_number: PrNumber,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn evaluate_heartbeat(
@@ -257,6 +303,7 @@ pub fn verify_fencing_and_complete(
     pool: &mut RepoPool,
     task_key: TaskKey,
     reported_epoch: FencingEpoch,
+    closed_issues: &[IssueNumber],
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
@@ -267,10 +314,23 @@ pub fn verify_fencing_and_update_status(
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
-pub fn enqueue_local_task(
+pub fn enqueue_task(
+    pool: &mut RepoPool,
+    new_task_key: TaskKey,
+    linked_issues: Vec<IssueNumber>,
+    parent_issue: Option<IssueNumber>,
+    blocked_by_issues: Vec<IssueNumber>,
+    priority: PriorityTier,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn complete_awaiting_task_manually(
     pool: &mut RepoPool,
     task_key: TaskKey,
-    priority: PriorityTier,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn recover_escalated_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn exclude_task(
@@ -308,32 +368,42 @@ pub fn check_action_authority(
 ```
 
 - `verify_fencing` は完了報告・状態更新・push 入口の 3 経路で共通利用され、`active_lease == None` または `epoch` 不一致であれば必ず `Err(DomainError::StaleEpoch)` を返す（`REQ-WS-019`）。
+- **`TaskKey` 重複拒否規則（ULID 方式）**：`enqueue_task` および `apply_github_observation`（`obs.task_key == None` の新規タスク作成時）は、Shell が生成した ULID 由来の `new_task_key: TaskKey` を受け取り、`pool.tasks` 内に同一 `TaskKey` が既に存在する場合は状態 `RepoPool` を一切変更せず `Err(DomainError::DuplicateTaskKey)` で拒否する（中央シーケンスカウンタなしで `WellFormed(pool)` 条件 1 を帰納保存する）。
+- **Issue 排他性拒否規則**：`enqueue_task` および `apply_github_observation` による新規タスク登録・同期において、対象の `linked_issues` に既存の別アクティブ（`state != TaskState::Completed`）タスクが保持する `IssueNumber` と重複する要素が 1 件でも含まれる場合、状態 `RepoPool` を一切変更せず `Err(DomainError::IssueAlreadyOwned)` を返して安全に拒否する（`REQ-WS-034`）。
+- **PR 一意性拒否規則**：`link_pr_to_task` および `apply_github_observation` による PR 紐付けにおいて、指定された `PrNumber` が既存の別アクティブ（`state != TaskState::Completed`）タスクの `pr_number` と重複する場合、状態 `RepoPool` を一切変更せず `Err(DomainError::PrAlreadyLinked)` を返して安全に拒否する（`REQ-WS-034`）。
+- **`enqueue_task` の初期依存取得と `pr_merged_at` 時刻基準**：`worksteal-runtime` は `enqueue_task` 呼び出し前に GitHub から対象 `linked_issues` の初期 `blocked_by_issues` を取得して渡す（取得不能時は安全側で投入を拒否するか、初回同期完了まで `Blocked` とする）。また `pr_merged_at` にはローカル `Clock` 基準の観測時刻 `now` を記録し、猶予経過判定は `now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` で行う。
+- **Aeneas 適合集合ヘルパ分離**：`normalize_issue_list`（挿入ソート＋隣接重複除去）、`has_common_issue`（2 ポインタ走査）、`filter_internal_blockers`、`all_issues_closed` は不変スライス上の明示的インデックス `while` ループで実装し、`pool.tasks.push(...)` より前の読み取り専用フェーズで `DuplicateTaskKey`・`IssueAlreadyOwned`・`PrAlreadyLinked` の全排他性検査を完了させる。
 - `set_pool_paused` および `SchedulerState::set_global_paused` は即時 `pause`/`resume` を純粋状態へ反映する（`REQ-WS-003`）。
 
 ---
 
 ## 3. 形式検証および Lean 4 定理証明設計
 
-### 3.1 帰納不変条件 `WellFormed` と Lean 4 証明対象 5 定理
+### 3.1 帰納不変条件 `WellFormed` と Lean 4 証明対象 7 定理
 
 `worksteal-domain` から Charon / Aeneas で抽出した Lean 4 関数に対し、まず構造的整合条件 `WellFormed(pool)` を定義し、初期状態で成立かつ全遷移関数が `WellFormed(pool)` を保存することを帰納証明の土台に据える（`REQ-WS-027`）。
 
 #### `WellFormed(pool)` の構成条件
-1. `pool.tasks` 内の `TaskKey` は重複しない、`pool.slots` 内の `WorkerKey` は重複しない。
+1. `pool.tasks` 内の全 `TaskKey` は互いに重複しない（新規タスク生成関数 `enqueue_task`・`apply_github_observation` が先頭の読み取り専用フェーズで `DuplicateTaskKey` を拒否するため、中央採番カウンタなしで帰納的に保存される）、`pool.slots` 内の `WorkerKey` は重複しない。
 2. `pool.slots.len() <= pool.max_workers`。
 3. 任意のタスク `t` について、`t.state == TaskState::Assigned` であることと `t.active_lease.is_some()` であることは同値である。
 4. `Task.active_lease` と `WorkerSlot.current_task` は全単射である（あるタスク `t` が `active_lease = Some(l)` を持つことと、`l.worker_key` のスロットが `Busy` かつ `current_task == Some(t.key)` であることは同値）。
 5. すべての有効な `Lease.epoch` は互いに異なり、`next_epoch` より厳密に小さい。
+6. 任意のタスク `t` について、`t.linked_issues` は重複なし昇順であり、`t.blocked_by_issues` は `t.linked_issues` と交わらない（同一タスク内包含の自己依存なし）。
+7. **Issue 排他性**：任意の 2 つの異なるアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` 間で、`t1.linked_issues` と `t2.linked_issues` は交わらない（共通の `IssueNumber` を持たない）。
+8. **PR 一意性**：任意の 2 つの異なるアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` 間で、`t1.pr_number == Some(p)` かつ `t2.pr_number == Some(p)` となる重複が存在しない（1 タスク 0..1 PR）。
 
-#### 証明対象 5 定理
+#### 証明対象 7 定理
 
 | 定理名 | 数学的主張（`WellFormed(pool)` 前提） | 対応要求 |
 | --- | --- | --- |
 | `no_double_assignment` | 任意の到達可能状態において、同一の `TaskKey` を `current_task` または有効な `Lease` として保持する `Busy` ワーカーは高々 1 つである（二重割当 0）。 | `REQ-WS-014` |
 | `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。 | `REQ-WS-005`, `REQ-WS-006` |
 | `stale_epoch_rejected` | `task.active_lease != Some(l) || l.epoch != reported_epoch` である任意の完了報告・状態更新・push 検証（`verify_fencing*`）は必ず `Err(DomainError::StaleEpoch)` を返し、状態 `RepoPool` を一切変更しない。 | `REQ-WS-018`, `REQ-WS-019` |
-| `blocked_task_never_assigned` | `task.blocked_by` に「`pool.tasks` 内に存在しない（未登録＝安全側で未完了扱い）」または「`state != TaskState::Completed`」の依存タスクが 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008` |
+| `blocked_task_never_assigned` | `task.blocked_by_issues` に未解決の外部 `blocked by` 依存 Issue（GitHub 上で未 `CLOSED` かつ `task.linked_issues` 外）が 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008`, `REQ-WS-035` |
 | `poison_pill_escalates` | `task.retry.attempts.saturating_add(1) >= retry_policy.limit` に到達した失敗遷移の後、当該タスクの状態は必ず `TaskState::Escalated` となり `NotifyLieutenant` 副作用が生成される。 | `REQ-WS-024` |
+| `issue_disjointness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` の `t1.linked_issues` と `t2.linked_issues` は共通の `IssueNumber` を持たず、衝突する登録・`enqueue_task`・同期は必ず `Err(DomainError::IssueAlreadyOwned)` を返して状態を変更しない。 | `REQ-WS-034` |
+| `pr_uniqueness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` が同一の `PrNumber` を保持することはなく、衝突する PR 紐付け・同期は必ず `Err(DomainError::PrAlreadyLinked)` を返して状態を変更しない。 | `REQ-WS-034` |
 
 ### 3.2 CI ゼロゲート（Lean 4 / Aeneas）
 
@@ -353,7 +423,7 @@ CI では以下の 4 指標すべてが **0** であることを必須ゲート�
 verification/
   quint/                 # Quint 仕様 (.qnt)、ミュータント、Gherkin 対応 quint test
   lean-veil/             # 仕様側 Lean（Veil 専用 lean-toolchain・lakefile）
-  lean-aeneas/           # 実装側 Lean（Aeneas 専用 lean-toolchain・lakefile・5 定理証明）
+  lean-aeneas/           # 実装側 Lean（Aeneas 専用 lean-toolchain・lakefile・7 定理証明）
 ```
 
 ---
@@ -386,20 +456,22 @@ verification/
 
 | テーブル名 | 主キー / 制約 | 保持内容 |
 | --- | --- | --- |
-| `scheduler_meta` | `id = 1 CHECK (id = 1)` | `next_epoch INTEGER NOT NULL`（単調増加カウンタ）、`global_paused INTEGER NOT NULL`、`config_hash TEXT NOT NULL` |
+| `scheduler_meta` | `id = 1 CHECK (id = 1)` | `next_epoch INTEGER NOT NULL`（単調増加カウンタ、`<= i64::MAX` 境界チェック対象）、`global_paused INTEGER NOT NULL`、`config_hash TEXT NOT NULL` |
 | `repo_state` | `repo_id TEXT PRIMARY KEY` | `repo_key INTEGER NOT NULL UNIQUE`、`paused INTEGER NOT NULL`、`last_sync_at INTEGER` |
-| `tasks` | `(repo_id, task_id) PRIMARY KEY` | `state TEXT`、`priority_tier INTEGER`、`override_priority INTEGER`、`excluded_locally INTEGER`、`excluded_by_label INTEGER`、`pr_number INTEGER`、`blocked_by_json TEXT`、`attempts INTEGER`、`next_retry_at INTEGER`、`last_webhook_observed_at INTEGER`、`last_github_updated_at INTEGER` |
-| `leases` | `(repo_id, task_id) PRIMARY KEY`, `UNIQUE (repo_id, worker_id)` | `worker_id TEXT NOT NULL`、`epoch INTEGER NOT NULL UNIQUE`、`worktree_path TEXT`、`effective_activity_at INTEGER`、`grace_deadline INTEGER` |
-| `local_deques` | `(repo_id, worker_id, seq) PRIMARY KEY` | `task_id TEXT NOT NULL`、`enqueued_at INTEGER NOT NULL` |
-| `pending_effects` | `effect_id INTEGER PRIMARY KEY AUTOINCREMENT`, `idempotency_key TEXT NOT NULL UNIQUE` | `repo_id TEXT`、`task_id TEXT`、`epoch INTEGER`、`effect_type TEXT`、`payload_json TEXT`、`status TEXT`（`pending` / `dispatched`）、`created_at INTEGER`（Transactional Outbox） |
+| `tasks` | `(repo_id, task_key) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, 部分一意インデックス `UNIQUE (repo_id, pr_number) WHERE pr_number IS NOT NULL AND state != 'Completed'` | `task_key TEXT NOT NULL`（正規化済み大文字 26 文字 ULID）、`parent_issue INTEGER`、`state TEXT NOT NULL`、`priority_tier INTEGER NOT NULL`、`override_priority INTEGER`、`excluded_locally INTEGER NOT NULL`、`excluded_by_label INTEGER NOT NULL`、`pr_number INTEGER`、`pr_updated_at INTEGER`、`pr_merged_at INTEGER`、`unclosed_issue_notified INTEGER NOT NULL DEFAULT 0`、`blocked_by_issues_json TEXT NOT NULL`、`attempts INTEGER NOT NULL`、`next_retry_at INTEGER`、`last_webhook_observed_at INTEGER`、`last_github_updated_at INTEGER` |
+| `task_issues` | `(repo_id, task_key, issue_number) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, `CHECK (is_active IN (0, 1))`, `FOREIGN KEY (repo_id, task_key) REFERENCES tasks(repo_id, task_key)`, 部分一意インデックス `UNIQUE (repo_id, issue_number) WHERE is_active = 1` | `task_key TEXT NOT NULL`（正規化大文字 26 文字 ULID）、`is_active INTEGER NOT NULL`（`tasks.state != 'Completed'` の間 `1`、`'Completed'` 遷移時は `AFTER UPDATE OF state ON tasks` トリガおよび単一トランザクション更新関数により `0` へ原子同期し、アクティブタスク間の `issue_number` 重複帰属を DB 制約でも防止） |
+| `leases` | `(repo_id, task_key) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, `UNIQUE (repo_id, worker_id)` | `task_key TEXT NOT NULL`、`worker_id TEXT NOT NULL`、`epoch INTEGER NOT NULL UNIQUE`、`worktree_path TEXT`、`effective_activity_at INTEGER`、`grace_deadline INTEGER` |
+| `local_deques` | `(repo_id, worker_id, seq) PRIMARY KEY`, `CHECK (length(task_key) = 26)` | `task_key TEXT NOT NULL`、`enqueued_at INTEGER NOT NULL` |
+| `pending_effects` | `effect_id INTEGER PRIMARY KEY AUTOINCREMENT`, `idempotency_key TEXT NOT NULL UNIQUE`, `CHECK (task_key IS NULL OR length(task_key) = 26)` | `repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`effect_type TEXT`、`payload_json TEXT`、`status TEXT`（`pending` / `dispatched`）、`created_at INTEGER`（Transactional Outbox） |
 | `webhook_dedup` | `delivery_id TEXT PRIMARY KEY` | `received_at INTEGER NOT NULL`、`payload_hash TEXT NOT NULL`（`storage.webhook_dedup_ttl_sec` 経過で刈り込み） |
-| `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT` | `occurred_at INTEGER`、`repo_id TEXT`、`task_id TEXT`、`epoch INTEGER`、`event_type TEXT`、`summary TEXT` |
+| `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `CHECK (task_key IS NULL OR length(task_key) = 26)` | `occurred_at INTEGER`、`repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`event_type TEXT`、`summary TEXT` |
 
 #### トランザクション境界・Transactional Outbox・クラッシュ復元
-- 状態遷移、リース更新、`next_epoch` 加算、`audit_events` 追記、および `pending_effects`（Transactional Outbox）への未実行 `DomainEffect` 挿入は、必ず単一の SQLite トランザクション内で原子コミットする。
+- 状態遷移、`task_issues` の登録および `is_active` 更新（`AFTER UPDATE OF state ON tasks` トリガ＋単一トランザクション更新関数＋MBT 整合検査）、リース更新、`next_epoch` 加算、`audit_events` 追記、および `pending_effects`（Transactional Outbox）への未実行 `DomainEffect` 挿入は、必ず単一の SQLite トランザクション内で原子コミットする。
 - 通常運転時はコミット直後に Outbox ディスパッチャが `pending_effects`（`status = 'pending'`）を冪等キー付きで外部アダプタへ実行し、完了後に `status = 'dispatched'` へ更新する（`--dry-run` 時はトランザクション自体を書かず判定結果のみ出力）。
 - デーモンがコミット直後にクラッシュして再起動した場合、起動時に `scheduler_meta.next_epoch` を巻き戻さず復元するとともに、`pending_effects` に残存する未完了エントリ（`InterruptWorker`、`SpawnWorker`、`NotifyLieutenant` 等）を冪等キー付きで再ディスパッチし、副作用の永久消失を防止する。
-- `leases` の更新・完了報告は `WHERE repo_id = ? AND task_id = ? AND epoch = ?` の条件付き更新とし、一致行 0 件の場合は `StaleEpoch` として拒否する。さらに `UNIQUE (repo_id, worker_id)` により 1 ワーカーへの二重割当を DB 制約でも防御する。
+- `leases` の更新・完了報告は `WHERE repo_id = ? AND task_key = ? AND epoch = ?` の条件付き更新とし、一致行 0 件の場合は `StaleEpoch` として拒否する。さらに `UNIQUE (repo_id, worker_id)`、アクティブ `task_issues` 部分一意インデックス、およびアクティブ `tasks.pr_number` 部分一意インデックスにより、1 ワーカーへの二重割当・Issue 二重帰属・PR 二重紐付けを DB 制約でも多重防御する。
+- **整数境界規約**：`FencingEpoch(u64)` を SQLite `INTEGER`（符号付き 64 bit `i64`）へ永続化する際、永続層境界で `<= i64::MAX` の範囲検査を強制し符号反転を防止する。`TaskKey { hi: u64, lo: u64 }` は正規化大文字 26 文字 ULID（`TEXT`）として保存するため 64 bit 符号付き整数制約の影響を受けない。
 
 ### 4.3 `syn` AST リンタ（`worksteal-lint`）検査ルール
 
@@ -413,7 +485,7 @@ verification/
 | `WS-LINT-006` | 全クレート | 許可コメントなき `#[allow(...)]` による lint 抑制、および本番コードでの `unwrap()` / `expect()` / `todo!()` の禁止（テストコードを除く） |
 | `WS-LINT-007` | `worksteal-runtime` | `git push --force` / `-f` 等の破壊的コマンド引数の埋め込み禁止 |
 | `WS-LINT-008` | 全クレート | 1 公開ドメイン型につき 1 ファイル規約（肥大ファイル抑止） |
-| `WS-LINT-009` | `worksteal-domain` | `String` / `str` 文字列型および `Iterator` コンビネータ（`.iter().any()` / `.map()` / `.filter()` 等）の使用禁止（Aeneas 適合のため明示的インデックスループのみ許可） |
+| `WS-LINT-009` | `worksteal-domain` | `String` / `str` 文字列型、`Iterator` コンビネータ（`.iter().any()` / `.map()` / `.filter()` 等）、および高水準スライス操作（`slice::sort` / `sort_unstable` / `Vec::dedup` / `slice::binary_search` / `slice::contains` 等）の使用禁止（Aeneas 適合のため明示的インデックス `while` ループのみ許可） |
 
 ### 4.4 MBT・PBT 検証境界設計
 
@@ -424,3 +496,4 @@ verification/
   - **YAML 設定 PBT**：構文破損、アンカー爆弾、未知キー、型不一致、負数／ゼロ、禁止モデル混入、重複リポジトリ／重複 `orca_repo_id`／重複 `local_clone_path` に対してパニックせず確実に検証エラーを返すこと（詳細は [config-schema.md](config-schema.md) 第 4 章）。
   - **生 Webhook ペイロード PBT**：不正署名、巨大ボディ、欠損フィールド、重複・順序逆転イベント列に対してパニックせず冪等収束すること。
   - **GitHub GraphQL JSON PBT**：null 混入、空ページ、異常な DAG 循環参照（`A blocked by B` かつ `B blocked by A`）に対してパニックせず安全に `Blocked` / `Escalated` へ収束すること。
+  - **ULID 境界 PBT**：26 文字以外の長さ、Crockford Base32 以外の禁止文字（`I`, `L`, `O`, `U` 等）、先頭文字 `'8'` 以上による 128 bit 範囲超過に対してパニックせず厳格に拒否し、正当な ULID については文字列 ⇔ `TaskKey { hi, lo }` の往復変換および時系列辞書順の完全保存を検証すること。

@@ -69,3 +69,60 @@ Feature: スケジューリング・DAG依存解決・マージキュー解放�
       Then PR #160 が PriorityTier=MergeQueueRecovery で GlobalPriorityQueue へ投入される
       And "worker-2" が Issue #62 より優先して PR #160 をスティールする
       And "worker-1" の元 worktree には一切触れず "worker-2" 用に新規 child worktree でリモート PR ブランチがチェックアウトされる
+
+  Rule: ULID サロゲートキーによる 1 タスク対複数 Issue・1 タスク対 1 PR の集約規則と排他性を守る
+
+    @SC-037 @REQ-WS-009 @REQ-WS-034
+    Scenario: 複数 Issue を 1 タスクへ束ねて投入し単一の ULID タスクキーと 1 本の PR で処理する
+      Given GitHub に依存なしの Issue #201, #202, #203 が登録されている
+      When 担当中将が worksteal enqueue --repo ideo-plus/worksteal --issues 202,201 --parent-issue 200 を実行する
+      And worksteal が通常の GitHub 自動同期で単独 Issue #203 を取り込む
+      Then Issue #201, #202 はダミー親 Issue を作らず 1 つの 26 文字 ULID タスクキーと昇順正規化済みの linked_issues [201, 202] および任意参照 parent_issue=200 を持つ単一タスクとして登録される
+      And 単独 Issue #203 は別の 26 文字 ULID タスクキーと 1 要素の linked_issues [203] を持つタスクとして登録される
+      And 複数 Issue を束ねたタスクに対してワーカーが作成・紐付けする PR は最大 1 本である
+
+    @SC-038 @REQ-WS-008 @REQ-WS-035
+    Scenario: 複数 Issue タスクではタスク内包含の blocked by を内部解決とし外部依存全件が CLOSED になるまで Blocked を維持する
+      Given Issue #211 と Issue #212 を束ねた 1 タスクが登録されている
+      And Issue #212 は同一タスク内の Issue #211 と外部の未完了 Issue #210 の双方に blocked by で依存している
+      And 空きワーカー "worker-1" が存在する
+      When worksteal が GitHub 同期とスケジューリング評価を実行する
+      Then 同一タスク内の Issue #211 への依存は内部解決として除外されるが外部 Issue #210 が未解決のためタスクは Blocked 状態を維持し割り当てられない
+      When GitHub 上で外部 Issue #210 が CLOSED になり worksteal が同期を実行する
+      Then 未解決の外部 blocked by 依存が 0 件となりタスクは Queued 状態へ遷移して "worker-1" へ割当可能になる
+
+    @SC-039 @REQ-WS-011 @REQ-WS-036
+    Scenario: 複数 Issue タスクは linked_issues 内の最高優先度を継承しローカル上書きおよび上位リカバリ Tier と整合する
+      Given 通常ラベルの Issue #221 と bug ラベル付きの Issue #222 を束ねた 1 タスク T1 と、通常ラベルの単独 Issue #223 のタスク T2 が実行可能状態で存在する
+      When worksteal が優先度集約とスケジューリング選択を実行する
+      Then T1 は linked_issues 内の最高優先度 BugFirst を継承し Normal の T2 より先に選択される
+      When T1 にローカル優先度上書き Normal が設定される一方で T1 の PR がマージキューから脱落する
+      Then ベース優先度よりローカル上書きが優先されるが、マージキュー脱落時はさらに上位の MergeQueueRecovery が優先適用される
+
+    @SC-040 @REQ-WS-034
+    Scenario: 既存アクティブタスクに帰属済みの Issue を含む新規タスク投入を Issue 排他性違反として拒否する
+      Given Issue #231 と Issue #232 を保持する未完了のアクティブタスクが既に登録されている
+      When 担当中将が重複する Issue #232 を含む worksteal enqueue --repo ideo-plus/worksteal --issues 232,233 を実行する
+      Then Issue 排他性違反として投入が拒否され、既存アクティブタスクおよびプール状態は一切変更されない
+
+    @SC-041 @REQ-WS-034
+    Scenario: 既存アクティブタスクに紐づく PR 番号の重複紐付けを PR 一意性違反として拒否する
+      Given アクティブタスク T1 に PR #340 が既に紐付いている
+      When 別のアクティブタスク T2 に対して同一の PR #340 を紐付ける操作または同期が到着する
+      Then PR 一意性違反として紐付けが拒否され、T1 および T2 の状態は一切変更されない
+
+    @SC-042 @REQ-WS-037
+    Scenario: PR マージ後のリコンシリエーションで linked_issues 全件が CLOSED であることを確認して完了にする
+      Given Issue #251 と Issue #252 を束ねたタスク T1 の PR #350 が InMergeQueue 状態である
+      When GitHub 上で PR #350 がマージされ、リコンシリエーションで Issue #251 と Issue #252 の双方が CLOSED であることを確認する
+      Then タスク T1 の状態が Completed へ遷移する
+      And 担当中将への閉じ漏れ警告通知は発行されない
+
+    @SC-043 @REQ-WS-026 @REQ-WS-037
+    Scenario: PR マージ後に linked_issues の一部が未クローズのまま残る場合は閉じ漏れとして担当中将へ警告通知する
+      Given Issue #261 と Issue #262 を束ねたタスク T1 の PR #360 が InMergeQueue 状態であり、issue_close_verify_grace_sec は 120 秒である
+      When GitHub 上で PR #360 がマージされたが、120 秒経過後のリコンシリエーションでも Issue #261 は CLOSED で Issue #262 が未クローズのままである
+      Then タスク T1 は Completed へ遷移せず AwaitingIssueClose 状態を維持する
+      And 担当中将へ未クローズの Issue #262 を明示した閉じ漏れ警告通知が 1 回発行され、閉じ漏れが黙殺されない
+      When その後 GitHub 上で Issue #262 が CLOSED になりリコンシリエーションが実行される
+      Then タスク T1 の状態が Completed へ遷移する
