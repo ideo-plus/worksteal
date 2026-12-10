@@ -9,6 +9,8 @@
 - ドメインモデル・クレート境界・形式検証設計：[docs/design/domain-and-crates.md](docs/design/domain-and-crates.md)
 - YAML 設定スキーマ仕様：[docs/design/config-schema.md](docs/design/config-schema.md)
 - 文書・仕様整合チェッカ：[scripts/check_docs_consistency.py](scripts/check_docs_consistency.py)
+- ローカル統一検証スクリプト：[scripts/check_pr.sh](scripts/check_pr.sh)
+- 独立 AST リンタ：`tools/syn-check`（純粋判定器：`tools/syn-check/judge`）
 
 ## 1. プロジェクト概要と順方向検証パイプライン
 
@@ -26,7 +28,8 @@
 - **親子 Issue は Sub-issues API**：親子関係を持つ Issue は本文リンクだけにせず、GitHub Sub-issues API で親 Issue の sub-issue として登録する。
 - **後方互換コード 0 行**：未リリース段階のため、旧仕様や過渡期のための互換レイヤ・フォールバック分岐を残さない。
 - **一時物のコミット禁止**：移行メモ、作業日誌、一時レビューログ、実験用スクラッチファイルをリポジトリに残さない。
-- **決定論的検査の先行確認**：文書・仕様を変更した場合は `python3 scripts/check_docs_consistency.py` の通過を確認してから push する。
+- **決定論的検査の先行確認**：文書・仕様を変更した場合は `python3 scripts/check_docs_consistency.py`、Rust コード・リンタ・CI を変更した場合は `bash scripts/check_pr.sh` の通過を確認してから push する。
+- **`syn-check` 抑制コメント禁止**：`crates/` 配下に `// syn-check: ...` 等の抑制コメントを書かない（`scripts/check_pr.sh` および CI の `syn-check` ジョブで 1 件でもあれば即失敗する）。違反は構造側を修正して解消する。
 
 ## 3. 仕様汚染防止と空虚仕様防止 4 条件
 

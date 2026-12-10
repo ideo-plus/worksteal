@@ -112,6 +112,107 @@ jobs:
             esac
           done
 
+  rust-check:
+    name: Rust Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run per-crate clippy
+        run: |
+          set -euo pipefail
+          for crate in worksteal-domain worksteal-runtime worksteal-cli; do
+            cargo clippy --locked -p "${crate}" --all-targets -- -D warnings
+          done
+
+      - name: Run workspace tests with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace --locked
+
+  syn-check:
+    name: syn-check AST Linter
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Forbid syn-check suppression comments
+        run: |
+          if git grep -n -I -i -E '(//[/!]?|/\*[*!]?)[[:space:]]*syn-check:|^[[:space:]]*(\*[[:space:]]*)?syn-check:' -- 'crates/*.rs' 'crates/**/*.rs'; then
+            echo "::error::syn-check suppression comments are strictly forbidden."
+            exit 1
+          fi
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache syn-check Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/syn-check -> target
+
+      - name: Check syn-check formatting
+        run: cargo fmt --all --manifest-path tools/syn-check/Cargo.toml -- --check
+
+      - name: Run syn-check clippy
+        run: cargo clippy --workspace --all-targets --locked --manifest-path tools/syn-check/Cargo.toml -- -D warnings
+
+      - name: Run syn-check and judge tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --quiet --locked --workspace --manifest-path tools/syn-check/Cargo.toml
+
+      - name: Run syn-check against crates/
+        run: cargo run --quiet --release --locked --manifest-path tools/syn-check/Cargo.toml -- --format json crates
+
+  aislop-check:
+    name: AISLOP Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Verify aislop bootstrap copy and pin
+        uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v12
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run aislop checker self-tests
+        run: npm run test:aislop
+
+      - name: Run aislop scan gate
+        run: npm run check:aislop
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
@@ -119,15 +220,28 @@ jobs:
     needs:
       - docs-and-spec-check
       - quint-check
+      - rust-check
+      - syn-check
+      - aislop-check
     steps:
       - name: Verify all required CI jobs succeeded
         env:
           DOCS_RESULT: ${{ needs.docs-and-spec-check.result }}
           QUINT_RESULT: ${{ needs.quint-check.result }}
+          RUST_RESULT: ${{ needs.rust-check.result }}
+          SYN_RESULT: ${{ needs.syn-check.result }}
+          AISLOP_RESULT: ${{ needs.aislop-check.result }}
         run: |
           echo "docs-and-spec-check: ${DOCS_RESULT}"
           echo "quint-check: ${QUINT_RESULT}"
-          if [ "${DOCS_RESULT}" != "success" ] || [ "${QUINT_RESULT}" != "success" ]; then
+          echo "rust-check: ${RUST_RESULT}"
+          echo "syn-check: ${SYN_RESULT}"
+          echo "aislop-check: ${AISLOP_RESULT}"
+          if [ "${DOCS_RESULT}" != "success" ] || \
+             [ "${QUINT_RESULT}" != "success" ] || \
+             [ "${RUST_RESULT}" != "success" ] || \
+             [ "${SYN_RESULT}" != "success" ] || \
+             [ "${AISLOP_RESULT}" != "success" ]; then
             echo "::error::One or more required CI jobs did not succeed."
             exit 1
           fi

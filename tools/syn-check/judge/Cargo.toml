@@ -1,0 +1,8 @@
+[package]
+name = "syn-check-judge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure integer/enum rule judge for syn-check, structured for Charon/Aeneas extraction to Lean 4."
+
+[dependencies]
