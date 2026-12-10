@@ -5,6 +5,8 @@ import WorkstealDomainProofs.Spec.PrConflict
 import WorkstealDomainProofs.Spec.Outcome
 import WorkstealDomainProofs.Spec.PSpec
 import WorkstealDomainProofs.Spec.Eq
+import WorkstealDomainProofs.Spec.IssueSet
+import WorkstealDomainProofs.Spec.Normalize
 import WorkstealDomainProofs.Invariant.WellFormed
 import WorkstealDomainProofs.Invariant.Core
 import WorkstealDomainProofs.Preservation.CoreUpdate
