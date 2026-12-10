@@ -1,1 +1,8 @@
+import WorkstealDomainProofs.Basic
 import WorkstealDomainProofs.FencingEpoch
+import WorkstealDomainProofs.Spec.Queries
+import WorkstealDomainProofs.Invariant.WellFormed
+import WorkstealDomainProofs.Theorems.NoDoubleAssignment
+import WorkstealDomainProofs.Theorems.WorkerCap
+import WorkstealDomainProofs.Theorems.StaleEpoch
+import WorkstealDomainProofs.Theorems.BlockedTask

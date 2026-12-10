@@ -28,6 +28,14 @@ def proofPrefixes : List Name := [`WorkstealDomainProofs, `SynCheckJudgeProofs]
 
 /-- 存在を必須とする定理。 -/
 def requiredTheorems : List Name := [
+  `WorkstealDomainProofs.no_double_assignment,
+  `WorkstealDomainProofs.no_double_lease,
+  `WorkstealDomainProofs.repo_worker_cap_preserved,
+  `WorkstealDomainProofs.reload_rejects_shrink_below_busy,
+  `WorkstealDomainProofs.stale_epoch_rejected,
+  `WorkstealDomainProofs.stale_epoch_rejected_complete,
+  `WorkstealDomainProofs.stale_epoch_rejected_update,
+  `WorkstealDomainProofs.blocked_task_never_assigned,
   `SynCheckJudgeProofs.Complexity.judge_complexity_spec,
   `SynCheckJudgeProofs.Complexity.judge_complexity_ok_iff,
   `SynCheckJudgeProofs.Complexity.judge_complexity_monotone_metrics,
