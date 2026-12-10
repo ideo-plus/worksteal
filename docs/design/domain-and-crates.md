@@ -85,7 +85,7 @@ flowchart TB
 #### 主要集約とエンティティ
 
 - **`SchedulerState`**（ルート集約：マルチリポジトリ調停）：
-  - `pools: Vec<RepoPool>`（`RepoKey` 一意）
+  - `pools: Vec<RepoPool>`（`RepoKey` 一意。`WorkerKey` はプールをまたいで一意）
   - `host_budget: GlobalHostBudget`
   - `global_paused: bool`
   - `next_epoch: FencingEpoch`
@@ -351,6 +351,13 @@ pub fn reprioritize_task(
     priority: PriorityTier,
 ) -> Result<TransitionOutcome, DomainError>;
 
+impl SchedulerState {
+    /// `RepoKey` 重複 → プール間の `WorkerKey` 重複 → 有効リースの epoch の順に検査し、状態を変える前に拒否する。
+    pub fn add_pool(&mut self, pool: RepoPool) -> Result<(), DomainError>;
+    /// 未登録リポジトリ → プール間の `WorkerKey` 重複 → プール内の検査の順に検査してから登録する。
+    pub fn register_worker(&mut self, target_repo: RepoKey, target_worker: WorkerKey) -> Result<(), DomainError>;
+}
+
 pub fn set_pool_paused(
     pool: &mut RepoPool,
     paused: bool,
@@ -374,6 +381,7 @@ pub fn check_action_authority(
 - **`enqueue_task` の初期依存取得と `pr_merged_at` 時刻基準**：`worksteal-runtime` は `enqueue_task` 呼び出し前に GitHub から対象 `linked_issues` の初期 `blocked_by_issues` を取得して渡す（取得不能時は安全側で投入を拒否するか、初回同期完了まで `Blocked` とする）。また `pr_merged_at` にはローカル `Clock` 基準の観測時刻 `now` を記録し、猶予経過判定は `now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` で行う。
 - **Aeneas 適合集合ヘルパ分離**：`normalize_issue_list`（挿入ソート＋隣接重複除去）、`has_common_issue`（2 ポインタ走査）、`filter_internal_blockers`、`all_issues_closed` は不変スライス上の明示的インデックス `while` ループで実装し、`pool.tasks.push(...)` より前の読み取り専用フェーズで `DuplicateTaskKey`・`IssueAlreadyOwned`・`PrAlreadyLinked` の全排他性検査を完了させる。
 - `set_pool_paused` および `SchedulerState::set_global_paused` は即時 `pause`/`resume` を純粋状態へ反映する（`REQ-WS-003`）。
+- **`WorkerKey` のプール間一意性**：`SchedulerState::add_pool` は、取り込むプールのワーカーが既存のプールに登録済みなら `Err(DomainError::DuplicateWorkerKey)` で拒否する（検査順は `DuplicateRepoKey` → `DuplicateWorkerKey` → `StaleEpoch`）。`SchedulerState::register_worker` は、未登録の `RepoKey` を `Err(DomainError::RepoNotFound)`、いずれかのプールに登録済みの `WorkerKey` を `Err(DomainError::DuplicateWorkerKey)` で拒否してから、`RepoPool::register_worker`（容量と自プール内の重複を検査）へ委ねる。Shell は `SchedulerState` が管理するプールへのワーカー登録をこの関数で行い、`RepoPool::register_worker` を直接呼ばない（定理 2 の越境割当なし、`REQ-WS-005`・`REQ-WS-006`）。Quint 仕様ではワーカーの所属リポジトリが `workerRepo` で固定され、プール間の重複が構成上起きないため、`SchedulerState::register_worker` に対応する action は置かない。
 
 ---
 
@@ -399,7 +407,7 @@ pub fn check_action_authority(
 | 定理名 | 数学的主張（`WellFormed(pool, next_epoch)` 前提） | 対応要求 |
 | --- | --- | --- |
 | `no_double_assignment` | 任意の到達可能状態において、同一の `TaskKey` を `current_task` または有効な `Lease` として保持する `Busy` ワーカーは高々 1 つである（二重割当 0）。 | `REQ-WS-014` |
-| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。越境割当なしは、単一 `RepoPool` の遷移が自プールのスロットにしか割り当てないことに加え、`SchedulerState` 層でプールをまたぐ `WorkerKey` の一意性を要する（段 2c-3：#22 で扱う）。 | `REQ-WS-005`, `REQ-WS-006` |
+| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。越境割当なしは、単一 `RepoPool` の遷移が自プールのスロットにしか割り当てないことに加え、`SchedulerState` 層でプールをまたぐ `WorkerKey` の一意性（`add_pool`・`SchedulerState::register_worker` の `DuplicateWorkerKey` 拒否）で成り立つ（Lean 名 `no_cross_repo_assignment_reachable`）。 | `REQ-WS-005`, `REQ-WS-006` |
 | `stale_epoch_rejected` | `task.active_lease != Some(l) || l.epoch != reported_epoch` である任意の完了報告・状態更新・push 検証（`verify_fencing*`）は必ず `Err(DomainError::StaleEpoch)` を返し、状態 `RepoPool` を一切変更しない。 | `REQ-WS-018`, `REQ-WS-019` |
 | `blocked_task_never_assigned` | `task.blocked_by_issues` に未解決の外部 `blocked by` 依存 Issue（GitHub 上で未 `CLOSED` かつ `task.linked_issues` 外）が 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008`, `REQ-WS-035` |
 | `poison_pill_escalated` | `task.retry.attempts.saturating_add(1) >= retry_policy.limit` に到達した失敗遷移の後、当該タスクの状態は必ず `TaskState::Escalated` となり `NotifyLieutenant` 副作用が生成される。 | `REQ-WS-024` |
@@ -411,7 +419,9 @@ pub fn check_action_authority(
 - **保存と拒否で正当性の強さが異なる。** 遷移による `WellFormed` の保存は「遷移が `ok` で返ったならば」の部分正当性で示す。遷移は `global_queue`・`local_deque`・タスク列へ `Vec.push` し、その長さの上界は `WellFormed` の外にあるためである。拒否（`stale_epoch_rejected`、`IssueAlreadyOwned`・`PrAlreadyLinked` の拒否）は全正当性で示し、「必ず `Err` を返し、プールを変更しない」までを主張する。拒否はプールへの `push` より前に決まり、途中の `Task::new`・正規化は失敗しないためである。
 - **既存タスクへの観測の無視 3 分岐。** `apply_github_observation` で既存タスクへの観測が古い（`is_stale_observation`）、対象タスクが `Completed`、観測の状態が適用できない（`is_lifecycle_inapplicable`）のいずれかなら、`Err` ではなく `Ok(ObservationIgnored)` を返してプールを変更しない。既存タスクへの観測の拒否定理は、この無視（Lean 名 `IgnoredOutcome`）を結論に含む。
 - **観測での検査の優先順位。** 観測（新規作成・既存タスク）では、Issue 衝突の検査が PR 衝突の検査より先に走る。PR が衝突する観測の拒否定理は「`Err(IssueAlreadyOwned)` または `Err(PrAlreadyLinked)`」の選言を結論とし、Issue 衝突がないと仮定すると、新規作成では必ず `Err(PrAlreadyLinked)` を返し、既存タスクでは `Err(PrAlreadyLinked)` か、古い観測・`Completed`・適用不能のときの `Ok(ObservationIgnored)` を返す（`pr_uniqueness_rejects_observation_new_exact` / `_existing_exact`）。`link_pr_to_task` は常に `Err(PrAlreadyLinked)` で拒否する。
-- **#21 と #22 の分担。** #21 は、公開 27 遷移のうち複合 3 遷移を除く 24 遷移での `WellFormed` 保存（`wellFormed_basicStep`）、定理 6 の 24 遷移での保存と拒否側（投入・観測）、定理 4 の遷移形と割当経路、定理 7 の保存・受理側・拒否側（紐付け・観測）を証明した。#22 は、複合 3 遷移（`apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat`）での保存、到達可能性（`Reachable → WellFormed`）による「任意の到達可能状態」の主張、定理 2 の越境割当なし、定理 5 のハートビート経路を扱う。「公開 27 遷移」は、Shell が 27 遷移以外で `RepoPool` のフィールドを直接書き換えない前提での数え方であり、#22 で `Reachable` を定義するときに前提として明記する。
+- **#21 と #22 の分担。** #21 は、公開 27 遷移のうち複合 3 遷移を除く 24 遷移での `WellFormed` 保存（`wellFormed_basicStep`）、定理 6 の 24 遷移での保存と拒否側（投入・観測）、定理 4 の遷移形と割当経路、定理 7 の保存・受理側・拒否側（紐付け・観測）を証明した。#22 は、複合 3 遷移（`apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat`）での保存、公開 27 遷移の成功ステップ `Step` と到達可能性 `Reachable` による「任意の到達可能状態」の主張（`reachable_wellFormed` と定理 1・2 (i)・4・6・7 の `*_reachable`）、定理 2 (ii) の越境割当なし（`SchedulerState` 層）、定理 5 のハートビート経路と公開入口を証明した。
+- **到達可能性の前提。** `Reachable` は、`RepoPool::new` から公開 27 遷移の成功ステップだけで到達できる状態である。Shell が 27 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えないことを前提とする（強制は段 3 の境界検査で扱う）。`next_epoch` は全プールで共有されるため、ほかのプールの割当で `next_epoch` が進むこと（`bump`）も到達可能性に含め、`WellFormed` が `next_epoch` の増加で保たれることを示した（`wellFormed_mono_epoch`）。`SchedulerState` 層の到達可能性 `SchedReachable` は、`add_pool`（取り込むプールの `WellFormed` を境界の前提とする）・`set_global_paused`・`register_worker` と、プール単位の `Step` の持ち上げ（新しい `WorkerKey` を持ち込まない歩みに限る）からなる。
+- **定理 5 の形。** Merge Queue 脱落の失敗遷移 `apply_ejection_to_task` と公開入口 `on_merge_queue_ejected` は全正当性で示した。ハートビート側の失敗遷移 `fault_worker_and_release` は上限判定の前に deque を `global_queue` へ移す（`push`）ため、全正当性は `global_queue` と担当スロットの deque の長さの和が `Usize.max` 未満という容量仮定の下で示し、仮定なしでは「`ok` で返ったならば」の部分正当性で示した。公開入口 `evaluate_heartbeat`（担当タスクのリースが失効した場合）と `apply_github_observation`（既存の `InMergeQueue` のタスクへの `Ejected` 観測で、タスクが `InMergeQueue` を離れた場合）も部分正当性で示した。いずれも上限に達していれば `Escalated` となり、`NotifyLieutenant` が生成される。
 
 ### 3.2 CI ゼロゲート（Lean 4 / Aeneas）
 
