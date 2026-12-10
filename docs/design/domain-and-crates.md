@@ -76,8 +76,10 @@ flowchart TB
 
 #### Imperative Shell（`worksteal-runtime`）境界の文字列検証型とインターン変換
 - `TaskUlid`（26 文字・Crockford Base32 文字集合・先頭文字 `'0'..='7'` の 128 bit 範囲を厳格検証＋PBT、`Clock`＋単調乱数生成器で生成した正規化大文字 ULID 文字列 ⇔ `TaskKey { hi: u64, lo: u64 }`）
+- `MonotonicUlidGenerator`（上位 48 bit をミリ秒時刻、下位 80 bit を `getrandom` 由来の乱数とし、時刻が前回以下なら乱数部に 1 を足して厳密に増加させる。乱数部の桁あふれは `MonotonicOverflow` で Fail-First。再起動時は既存の最大 `TaskKey` から再開する。`ulid` クレートは使わない）
 - `RepoId`（`owner/repo` 形式検証）⇔ `RepoKey(u32)`
-- `WorkerId`（1〜128 文字 ASCII 識別子検証）⇔ `WorkerKey(u32)`
+- `WorkerId`（1〜128 バイトの表示可能 ASCII 識別子検証）⇔ `WorkerKey(u32)`
+- `KeyInternTable`（`RepoId ⇔ RepoKey`・`WorkerId ⇔ WorkerKey` の双方向表。新しいキーは既存最大 + 1 で発行し、`WorkerKey` はプールをまたいで一意。`CoreGateway` が所有する）
 - `ModelName`（リポジトリ設定の `forbidden_models` パターン［任意・既定 `[]`］と `allowed_models` が大文字小文字無視グロブ照合で交差する場合に `CFG_FORBIDDEN_MODEL` で拒否する汎用検証。特定モデル名のハードコードは行わない）
 
 ### 2.3 集約・エンティティ・状態機械
@@ -502,24 +504,43 @@ verification/
 
 #### テーブル概要
 
+スキーマの正本は `crates/worksteal-runtime/src/storage/schema_ddl.rs` の `SCHEMA_DDL` である。全表を `STRICT` で作り、起動時に初期化する（未リリースのためマイグレーションは持たない）。
+
 | テーブル名 | 主キー / 制約 | 保持内容 |
 | --- | --- | --- |
-| `scheduler_meta` | `id = 1 CHECK (id = 1)` | `next_epoch INTEGER NOT NULL`（単調増加カウンタ、`<= i64::MAX` 境界チェック対象）、`global_paused INTEGER NOT NULL`、`config_hash TEXT NOT NULL` |
-| `repo_state` | `repo_id TEXT PRIMARY KEY` | `repo_key INTEGER NOT NULL UNIQUE`、`paused INTEGER NOT NULL`、`last_sync_at INTEGER` |
-| `tasks` | `(repo_id, task_key) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, 部分一意インデックス `UNIQUE (repo_id, pr_number) WHERE pr_number IS NOT NULL AND state != 'Completed'` | `task_key TEXT NOT NULL`（正規化済み大文字 26 文字 ULID）、`parent_issue INTEGER`、`state TEXT NOT NULL`、`priority_tier INTEGER NOT NULL`、`override_priority INTEGER`、`excluded_locally INTEGER NOT NULL`、`excluded_by_label INTEGER NOT NULL`、`pr_number INTEGER`、`pr_updated_at INTEGER`、`pr_merged_at INTEGER`、`unclosed_issue_notified INTEGER NOT NULL DEFAULT 0`、`blocked_by_issues_json TEXT NOT NULL`、`attempts INTEGER NOT NULL`、`next_retry_at INTEGER`、`last_webhook_observed_at INTEGER`、`last_github_updated_at INTEGER` |
-| `task_issues` | `(repo_id, task_key, issue_number) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, `CHECK (is_active IN (0, 1))`, `FOREIGN KEY (repo_id, task_key) REFERENCES tasks(repo_id, task_key)`, 部分一意インデックス `UNIQUE (repo_id, issue_number) WHERE is_active = 1` | `task_key TEXT NOT NULL`（正規化大文字 26 文字 ULID）、`is_active INTEGER NOT NULL`（`tasks.state != 'Completed'` の間 `1`、`'Completed'` 遷移時は `AFTER UPDATE OF state ON tasks` トリガおよび単一トランザクション更新関数により `0` へ原子同期し、アクティブタスク間の `issue_number` 重複帰属を DB 制約でも防止） |
-| `leases` | `(repo_id, task_key) PRIMARY KEY`, `CHECK (length(task_key) = 26)`, `UNIQUE (repo_id, worker_id)` | `task_key TEXT NOT NULL`、`worker_id TEXT NOT NULL`、`epoch INTEGER NOT NULL UNIQUE`、`worktree_path TEXT`、`effective_activity_at INTEGER`、`grace_deadline INTEGER` |
-| `local_deques` | `(repo_id, worker_id, seq) PRIMARY KEY`, `CHECK (length(task_key) = 26)` | `task_key TEXT NOT NULL`、`enqueued_at INTEGER NOT NULL` |
-| `pending_effects` | `effect_id INTEGER PRIMARY KEY AUTOINCREMENT`, `idempotency_key TEXT NOT NULL UNIQUE`, `CHECK (task_key IS NULL OR length(task_key) = 26)` | `repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`effect_type TEXT`、`payload_json TEXT`、`status TEXT`（`pending` / `dispatched`）、`created_at INTEGER`（Transactional Outbox） |
+| `scheduler_meta` | `id = 1 CHECK (id = 1)`、トリガ `scheduler_meta_epoch_monotonic`（`next_epoch` の後退を `ABORT`） | `next_epoch INTEGER NOT NULL CHECK (>= 1)`（単調増加カウンタ、`<= i64::MAX` 境界チェック対象）、`global_paused INTEGER NOT NULL`、`config_hash TEXT NOT NULL`、`commit_seq INTEGER NOT NULL`（確定済みステップ数。`PreparedStep` の楽観的並行制御に使う） |
+| `repo_state` | `repo_id TEXT PRIMARY KEY`、`repo_key INTEGER NOT NULL UNIQUE` | `max_workers INTEGER NOT NULL CHECK (BETWEEN 1 AND 64)`、`paused INTEGER NOT NULL`、`last_sync_at INTEGER` |
+| `worker_slots` | `(repo_id, worker_id) PRIMARY KEY`、`worker_key INTEGER NOT NULL UNIQUE`（プール横断で一意）、`UNIQUE (repo_id, slot_order)` | `slot_order INTEGER`（`RepoPool.slots` の順）、`state TEXT`（`Idle` / `Busy` / `Draining` / `Faulted`）、`current_task TEXT` |
+| `tasks` | `(repo_id, task_key) PRIMARY KEY`、`CHECK (length(task_key) = 26 AND task_key GLOB '[0-7]*')`、`UNIQUE (repo_id, task_order)`、部分一意インデックス `tasks_active_pr`（`UNIQUE (repo_id, pr_number) WHERE pr_number IS NOT NULL AND state != 'Completed'`） | `task_order INTEGER`（`RepoPool.tasks` の順）、`parent_issue INTEGER`、`state TEXT NOT NULL`、`priority_tier INTEGER NOT NULL`、`override_priority INTEGER`、`excluded_locally INTEGER NOT NULL`、`excluded_by_label INTEGER NOT NULL`、`pr_number INTEGER`、`pr_updated_at INTEGER`、`pr_merged_at INTEGER`、`unclosed_issue_notified INTEGER NOT NULL DEFAULT 0`、`attempts INTEGER NOT NULL`、`next_retry_at INTEGER`、`last_webhook_observed_at INTEGER`、`last_github_updated_at INTEGER`、`last_observed_github_state TEXT`（`Ejected(reason)` は `Ejected:<reason>`） |
+| `task_issues` | `(repo_id, task_key, issue_number) PRIMARY KEY`、`FOREIGN KEY (repo_id, task_key) REFERENCES tasks ON DELETE CASCADE`、部分一意インデックス `task_issues_active`（`UNIQUE (repo_id, issue_number) WHERE is_active = 1`）、トリガ `tasks_sync_issue_activity`・`task_issues_activity_consistent`・`task_issues_activity_consistent_on_update` | `is_active INTEGER NOT NULL`（`tasks.state != 'Completed'` と常に一致。`AFTER UPDATE OF state ON tasks` トリガで同期し、挿入時・更新時に不一致なら `ABORT`。アクティブタスク間の `issue_number` 重複帰属を DB 制約でも防止） |
+| `task_blockers` | `(repo_id, task_key, issue_number) PRIMARY KEY`、`FOREIGN KEY ... ON DELETE CASCADE` | `blocked_by_issues` の正規化表（重複なし昇順を主キーで保証し、JSON 解析失敗という失敗様式を持たない） |
+| `leases` | `(repo_id, task_key) PRIMARY KEY`、`UNIQUE (repo_id, worker_id)`、`epoch INTEGER NOT NULL UNIQUE`、トリガ `leases_epoch_below_next`・`leases_epoch_below_next_on_update`（`epoch >= scheduler_meta.next_epoch` を `ABORT`） | `worker_id TEXT NOT NULL`（`worker_slots` への外部キー）、`effective_activity_at INTEGER NOT NULL`、`grace_deadline INTEGER`、`worktree_path TEXT`（ドメイン外の列。同じタスク・同じ世代のリースの書き直しでは引き継ぐ） |
+| `local_deques` | `(repo_id, worker_id, seq) PRIMARY KEY`、`UNIQUE (repo_id, task_key)`（全スロット横断で重複なし） | `task_key TEXT NOT NULL` |
+| `global_queue_entries` | `(repo_id, seq) PRIMARY KEY`、`UNIQUE (repo_id, task_key)` | 同じ tier の中の投入順を保つ `GlobalPriorityQueue.entries` |
+| `worker_dispatches` | `(repo_id, worker_id, epoch) PRIMARY KEY` | Orca の `dispatch_id`・`request_id`・`started_at`（外部起動の冪等化） |
+| `handover_plans` | `(repo_id, task_key) PRIMARY KEY` | 作業ツリー検査の結果（`worktree_state`・`safe4`・`decision` など、Core 外の Shell 状態） |
+| `outbox_entries` | `effect_id INTEGER PRIMARY KEY AUTOINCREMENT`、`idempotency_key TEXT NOT NULL UNIQUE`、`UNIQUE (commit_seq, effect_index)`、部分インデックス `outbox_entries_pending` | `repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`effect_type TEXT`（`SpawnWorker` / `ResumeWorker` / `InterruptWorker` / `NotifyLieutenant`）、`payload_json TEXT`（ワーカーは外部 ID へ解決済み）、`status TEXT`（`pending` / `dispatched` / `superseded` / `dead`）、`attempt_count`・`next_attempt_at`・`last_error_code`、`created_at INTEGER`（Transactional Outbox） |
 | `webhook_dedup` | `delivery_id TEXT PRIMARY KEY` | `received_at INTEGER NOT NULL`、`payload_hash TEXT NOT NULL`（`storage.webhook_dedup_ttl_sec` 経過で刈り込み） |
-| `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT`, `CHECK (task_key IS NULL OR length(task_key) = 26)` | `occurred_at INTEGER`、`repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`event_type TEXT`、`summary TEXT` |
+| `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT`、`CHECK (task_key IS NULL OR length(task_key) = 26)` | `commit_seq INTEGER`、`occurred_at INTEGER`、`repo_id TEXT`、`task_key TEXT`、`epoch INTEGER`、`event_type TEXT`、`summary TEXT`（秘密値・差分本文を含めない） |
+
+接続ごとに `journal_mode = WAL`（戻り値が `wal` でなければ起動を止める）、`synchronous = FULL`、`foreign_keys = ON`、`busy_timeout`、`trusted_schema = OFF` を設定する。DB は `PRAGMA application_id = 0x57535431`（`'WST1'`）と `PRAGMA user_version = 1` で識別し、既存 DB は `sqlite_schema` の定義を `SCHEMA_DDL` から作った定義と比べる。どちらかが違えば `STORE_SCHEMA_MISMATCH` などで終了コード 3 の Fail-First 停止とする。
+
+#### `CoreGateway` と copy-apply-swap
+
+- `SchedulerState` を所有できるのは `crates/worksteal-runtime/src/core_gateway.rs` の `CoreGateway` だけである。外へは `&SchedulerState` しか渡さず、遷移は `GatewayCommand`（キー・スカラー・観測値だけを運び、集約の値は運ばない）で指示する。
+- 1 ステップは `CoreGateway::prepare`（触るプールを複製して遷移を適用し、遷移後のプール・`next_epoch`・イベント・効果・キー対応表を持つ `PreparedStep` を返す。`self` は変えない）→ `SqliteStore::commit`（1 トランザクションで永続化）→ `CoreGateway::commit`（成功時だけメモリを差し替える）の順に進める。永続化が失敗すれば `PreparedStep` を捨てるだけで、メモリ状態は 1 ビットも変わらない。
+- `PreparedStep` は準備時点の `commit_seq` を持つ。`SqliteStore::commit` は `UPDATE scheduler_meta ... WHERE commit_seq = <基点>` で、`CoreGateway::commit` は自身の `commit_seq` との比較で、古い基点のステップを拒否する（`StaleStep`）。
+- `RepoId ⇔ RepoKey`・`WorkerId ⇔ WorkerKey` の `KeyInternTable` は `CoreGateway` が持ち、遷移後に存在するプールとスロットの対応だけを残す（永続化の正本は `repo_state.repo_key` と `worker_slots.worker_key`）。
+- 起動時の `CoreGateway::hydrate` は、`SqliteStore::load` が返す行の DTO（`HydrationInput`。ドメインの集約は組まない）から `SchedulerState::new(host_budget, 永続化済みの next_epoch)` を作り、プールごとに `add_pool` を通す。`DuplicateRepoKey` → `DuplicateWorkerKey` → `StaleEpoch` → `PoolNotWellFormed` のいずれかで拒否されたら、Shell 側でどの整合条件が破れたかを列挙した診断を付けて終了コード 3 で停止する（自動修復はしない）。`host_budget` は永続化しない揮発値なので、呼び出し側が安全側の値で初期化する。
 
 #### トランザクション境界・Transactional Outbox・クラッシュ復元
-- 状態遷移、`task_issues` の登録および `is_active` 更新（`AFTER UPDATE OF state ON tasks` トリガ＋単一トランザクション更新関数＋MBT 整合検査）、リース更新、`next_epoch` 加算、`audit_events` 追記、および `pending_effects`（Transactional Outbox）への未実行 `DomainEffect` 挿入は、必ず単一の SQLite トランザクション内で原子コミットする。
-- 通常運転時はコミット直後に Outbox ディスパッチャが `pending_effects`（`status = 'pending'`）を冪等キー付きで外部アダプタへ実行し、完了後に `status = 'dispatched'` へ更新する（`--dry-run` 時はトランザクション自体を書かず判定結果のみ出力）。
-- デーモンがコミット直後にクラッシュして再起動した場合、起動時に `scheduler_meta.next_epoch` を巻き戻さず復元するとともに、`pending_effects` に残存する未完了エントリ（`InterruptWorker`、`SpawnWorker`、`NotifyLieutenant` 等）を冪等キー付きで再ディスパッチし、副作用の永久消失を防止する。
-- `leases` の更新・完了報告は `WHERE repo_id = ? AND task_key = ? AND epoch = ?` の条件付き更新とし、一致行 0 件の場合は `StaleEpoch` として拒否する。さらに `UNIQUE (repo_id, worker_id)`、アクティブ `task_issues` 部分一意インデックス、およびアクティブ `tasks.pr_number` 部分一意インデックスにより、1 ワーカーへの二重割当・Issue 二重帰属・PR 二重紐付けを DB 制約でも多重防御する。
-- **整数境界規約**：`FencingEpoch(u64)` を SQLite `INTEGER`（符号付き 64 bit `i64`）へ永続化する際、永続層境界で `<= i64::MAX` の範囲検査を強制し符号反転を防止する。`TaskKey { hi: u64, lo: u64 }` は正規化大文字 26 文字 ULID（`TEXT`）として保存するため 64 bit 符号付き整数制約の影響を受けない。
+- 状態遷移、`task_issues` の登録および `is_active` 更新、リース更新、`next_epoch` 加算、`audit_events` 追記、および `outbox_entries`（Transactional Outbox）への未実行 `DomainEffect` 挿入は、必ず単一の SQLite トランザクション（`BEGIN IMMEDIATE`）内で原子コミットする。
+- 書き込みの順序：まず `scheduler_meta`（`next_epoch`・`global_paused`・`commit_seq + 1`）を更新し、新しいリースの世代が旧 `next_epoch` と等しくても `leases_epoch_below_next` を通るようにする。次に触ったプールの行を子から親へ削除し、親から子へ入れ直す（`seq`・`task_order`・`slot_order` の UNIQUE は文ごとに検査されるため、行単位の更新では詰め直しで一時衝突する）。
+- `outbox_entries` の冪等キー：`SpawnWorker` / `ResumeWorker` は `spawn:{repo_id}:{task_ulid}:{epoch}`、`InterruptWorker` は `interrupt:{repo_id}:{task_ulid}:{stale_epoch}`、`NotifyLieutenant` は `notify:{repo_id}:{task_ulid}:{reason}:{commit_seq}:{effect_index}`。
+- 通常運転時はコミット直後に Outbox ディスパッチャが `outbox_entries`（`status = 'pending'`）を冪等キー付きで外部アダプタへ実行し、完了後に `status = 'dispatched'` へ更新する（`--dry-run` 時はトランザクション自体を書かず判定結果のみ出力）。
+- デーモンがコミット直後にクラッシュして再起動した場合、起動時に `scheduler_meta.next_epoch` を巻き戻さず復元するとともに、`outbox_entries` に残存する未完了エントリ（`InterruptWorker`、`SpawnWorker`、`NotifyLieutenant` 等）を冪等キー付きで再ディスパッチし、副作用の永久消失を防止する。
+- `UNIQUE (repo_id, worker_id)`、`leases.epoch` の UNIQUE、アクティブ `task_issues` 部分一意インデックス、アクティブ `tasks.pr_number` 部分一意インデックス、`next_epoch` 単調トリガ、リース世代トリガ、および `worker_slots.worker_key` の UNIQUE により、1 ワーカーへの二重割当・Issue 二重帰属・PR 二重紐付け・世代の後退・プール横断のワーカー重複を DB 制約でも多重防御する。
+- **整数境界規約**：`FencingEpoch(u64)`・時刻・Issue / PR 番号を SQLite `INTEGER`（符号付き 64 bit `i64`）へ永続化する際、永続層境界で `<= i64::MAX` の範囲検査を強制し符号反転を防止する（読み戻しの負値は破損として拒否する）。`TaskKey { hi: u64, lo: u64 }` は正規化大文字 26 文字 ULID（`TEXT`）として保存するため 64 bit 符号付き整数制約の影響を受けない。
 
 ### 4.3 `syn` AST リンタ（`worksteal-lint`）検査ルール
 
@@ -534,6 +555,9 @@ verification/
 | `WS-LINT-007` | `worksteal-runtime` | `git push --force` / `-f` 等の破壊的コマンド引数の埋め込み禁止 |
 | `WS-LINT-008` | 全クレート | 1 公開ドメイン型につき 1 ファイル規約（肥大ファイル抑止） |
 | `WS-LINT-009` | `worksteal-domain` | `String` / `str` 文字列型、`Iterator` コンビネータ（`.iter().any()` / `.map()` / `.filter()` 等）、および高水準スライス操作（`slice::sort` / `sort_unstable` / `Vec::dedup` / `slice::binary_search` / `slice::contains` 等）の使用禁止（Aeneas 適合のため明示的インデックス `while` ループのみ許可） |
+| `WS-LINT-010` | `worksteal-runtime` / `worksteal-cli`（非テストコード） | `core_state_confinement`：許可パス（`crates/worksteal-runtime/src/core_gateway.rs` と `core_gateway/` 配下）の外では、(a) ドメインの公開遷移関数 26 本の `use`（前置・改名を問わない）・2 セグメント以上のパス式、`use worksteal_domain::*`、`worksteal_domain` 自体の改名（`as`・`{self as …}`・`extern crate … as`）、(b) 固有名メソッド 7 本（`register_worker`・`recover_faulted_worker`・`enqueue_local_task`・`add_pool`・`set_global_paused`・`set_host_budget`・`remove_pool`）のメソッド呼び出しと UFCS、(c) 集約 8 型（`SchedulerState`・`RepoPool`・`Task`・`WorkerSlot`・`GlobalPriorityQueue`・`LocalDeque`・`Lease`・`RetryTracker`）への `&mut`、(d) 同 8 型の構造体リテラルと `::new` を禁止する。許可パスの中でも、(a') 遷移名の `pub use` / `pub(crate) use` による再公開と、集約型への公開 `type` 別名を禁止する。一般的な名前（`push_unique` など）は Shell 自前の型を誤検出するので名前では禁止せず、(c)(d) で守る |
+
+`WS-LINT-010` の名前集合は `tools/syn-check/src/rules/core_confinement.rs` の公開定数で、規則とずれ検査（`tools/syn-check/tests/core_confinement_drift_tests.rs`）が同じ定数を読む。ずれ検査は `crates/worksteal-domain/src/lib.rs` の `pub use` と積を取ったうえで、第 1 引数が `&mut RepoPool` / `&mut SchedulerState` の公開自由関数、および `impl RepoPool` / `impl SchedulerState` の `&mut self` 公開メソッドの集合が定数と完全に一致することを確かめる（非公開モジュール `pool_queries` の補助関数は積で除く）。判定は名前集合への所属だけなので、Lean 証明とドリフトゲートの対象である `tools/syn-check/judge` には置かない。
 
 ### 4.4 MBT・PBT 検証境界設計
 
