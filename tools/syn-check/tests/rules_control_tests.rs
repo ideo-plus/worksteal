@@ -389,3 +389,100 @@ pub fn too_complex(x: u32) -> u32 {
 "#;
   assert!(has_rule("crates/worksteal-domain/src/too_complex.rs", complex, "complexity"));
 }
+
+const WS010: &str = "WS-LINT-010";
+
+fn ws010_count(path: &str, src: &str) -> usize {
+  let report = check_source(path, src);
+  assert!(report.parse_failures.is_empty(), "unexpected parse failures: {:?}", report.parse_failures);
+  report.violations.iter().filter(|v| v.rule == WS010).count()
+}
+
+/// `WS-LINT-010` の (a)〜(d) をすべて含む本体。許可パス・試験コードでは検出されないことの確認にも使う。
+const WS010_BODY: &str = r#"use worksteal_domain::enqueue_task;
+use worksteal_domain::{self as wd};
+use worksteal_domain::*;
+use crate::core_gateway::schedule_next;
+
+fn calls(p: &mut RepoPool, state: &mut SchedulerState, s: SchedulerState) {
+  worksteal_domain::schedule_next(&mut p);
+  wd::steal_task(p);
+  state.add_pool(pool);
+  SchedulerState::register_worker(&mut s, r, w);
+  let x: &mut Task = make();
+  let built = RepoPool { repo_key, max_workers };
+  let task = Task::new(key);
+}
+"#;
+
+#[test]
+fn ws_lint_010_a_detects_import_rename_glob_full_path_and_reexport_route() {
+  let path = "crates/worksteal-runtime/src/foo.rs";
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::enqueue_task;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::{self as wd};\nfn f() { wd::steal_task(p); }\n"), 2);
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::*;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { worksteal_domain::schedule_next(&mut p); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nuse crate::core_gateway::schedule_next;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain as wd;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::steal_task as st;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nextern crate worksteal_domain as wd;\n"), 1);
+}
+
+#[test]
+fn ws_lint_010_b_detects_method_call_and_ufcs_in_cli() {
+  let path = "crates/worksteal-cli/src/bar.rs";
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { state.add_pool(pool); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { SchedulerState::register_worker(&mut s, r, w); }\n"), 1);
+}
+
+#[test]
+fn ws_lint_010_c_detects_mut_reference_to_aggregate() {
+  let path = "crates/worksteal-cli/src/bar.rs";
+  assert_eq!(ws010_count(path, "//! M.\nfn f(p: &mut RepoPool) {}\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let x: &mut Task = make(); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nstruct S<'a> { lease: &'a mut worksteal_domain::Lease }\n"), 1);
+}
+
+#[test]
+fn ws_lint_010_d_detects_struct_literal_and_constructor() {
+  let path = "crates/worksteal-cli/src/bar.rs";
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let p = RepoPool { repo_key, max_workers }; }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let t = Task::new(key); }\n"), 1);
+}
+
+#[test]
+fn ws_lint_010_ignores_shell_owned_same_names_and_generic_methods() {
+  let src = r#"//! Shell helpers.
+fn enqueue_task() {}
+
+fn run(queue: &mut ShellQueue) {
+  enqueue_task();
+  queue.push_unique(key);
+  queue.remove_key(key);
+  queue.drain_all();
+}
+"#;
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/foo.rs", src), 0);
+}
+
+#[test]
+fn ws_lint_010_allows_gateway_paths_but_rejects_leaks_from_them() {
+  let body = format!("//! Gateway.\n{WS010_BODY}");
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", &body), 0);
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway/hydrate.rs", &body), 0);
+
+  let leaks = "//! Gateway.\npub use worksteal_domain::schedule_next;\npub(crate) use worksteal_domain::add_pool;\npub type Pool = worksteal_domain::RepoPool;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", leaks), 3);
+  let private = "//! Gateway.\nuse worksteal_domain::schedule_next;\ntype Pool = worksteal_domain::RepoPool;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", private), 0);
+}
+
+#[test]
+fn ws_lint_010_skips_test_code_and_domain() {
+  let in_cfg_test = format!("//! M.\n#[cfg(test)]\nmod tests {{\n{WS010_BODY}}}\n");
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/foo.rs", &in_cfg_test), 0);
+  let body = format!("//! M.\n{WS010_BODY}");
+  assert_eq!(ws010_count("crates/worksteal-runtime/tests/x.rs", &body), 0);
+  assert_eq!(ws010_count("crates/worksteal-domain/src/x.rs", &body), 0);
+  assert!(ws010_count("crates/worksteal-runtime/src/foo.rs", &body) >= 13);
+}
