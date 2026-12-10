@@ -17,7 +17,7 @@ Orca マルチエージェント開発基盤および GitHub Merge Queue 上で�
 SRS / EARS (docs/spec/srs.md)
   -> Gherkin 受け入れシナリオ (features/*.feature)
     -> clean-room Quint 形式仕様 (Apalache / TLC / Veil -> Lean 4)
-      -> Functional Core (worksteal-domain: 純粋 Rust -> Charon / Aeneas -> Lean 4 5 定理)
+      -> Functional Core (worksteal-domain: 純粋 Rust -> Charon / Aeneas -> Lean 4 7 定理)
       -> Imperative Shell (worksteal-runtime / worksteal-cli: ITF 1:1 MBT / 境界 PBT / syn AST リンタ)
 ```
 
@@ -27,7 +27,7 @@ SRS / EARS (docs/spec/srs.md)
 | --- | --- |
 | [docs/spec/srs.md](docs/spec/srs.md) | ソフトウェア要求仕様書（ISO/IEC/IEEE 29148-2018 / EARS 5 定型） |
 | [features/](features/) | Gherkin 受け入れシナリオ（`@SC-*` / `@REQ-WS-*` 双方向追跡） |
-| [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) | ドメインモデル・クレート境界・Lean 4 5 定理・MBT/PBT・AST リンタ設計 |
+| [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) | ドメインモデル・クレート境界・Lean 4 7 定理・MBT/PBT・AST リンタ設計 |
 | [docs/design/config-schema.md](docs/design/config-schema.md) | `worksteal.yaml` 設定スキーマ仕様・起動時／再読込エラー仕様・PBT クラス |
 | [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | 文書・仕様・Gherkin・YAML・Markdown リンクの決定論的整合チェッカ |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応） |

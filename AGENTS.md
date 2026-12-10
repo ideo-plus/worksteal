@@ -16,7 +16,7 @@
 
 1. **要求・受け入れ仕様**：SRS（EARS 5 定型）と Gherkin シナリオを一次正本として確定する。
 2. **形式仕様（clean-room Quint）**：実装を参照せず、SRS と Gherkin のみから並行状態遷移モデル（`.qnt`）を構築・検査する。
-3. **Functional Core（`worksteal-domain`）**：I/O・ロック・内部可変性・`unsafe`・浮動小数点・文字列型を排除した純粋 Rust で実装し、Charon / Aeneas を介して Lean 4 で 5 定理を証明する。
+3. **Functional Core（`worksteal-domain`）**：I/O・ロック・内部可変性・`unsafe`・浮動小数点・文字列型を排除した純粋 Rust で実装し、Charon / Aeneas を介して Lean 4 で 7 定理を証明する。
 4. **Imperative Shell（`worksteal-runtime` / `worksteal-cli` / `worksteal-lint`）**：Quint ITF 1:1 MBT リプレイ、境界 PBT、および `syn` AST リンタで検証する。
 
 ## 2. Issue・PR 規約
