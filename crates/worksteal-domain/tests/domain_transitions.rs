@@ -1311,6 +1311,21 @@ fn ejected_observation_at_retry_limit_escalates_and_notifies_with_task_pr() {
 }
 
 #[test]
+fn ejected_observation_without_payload_pr_uses_task_pr_and_escalates() {
+  let k = TaskKey::new(52, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5201, 5201);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  on_merge_queue_entered(&mut pool, pr(5201), ts(50)).expect("enter");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  let ejected = observation(Some(k), vec![], vec![], None, 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  let out =
+    apply_github_observation(&mut pool, TaskKey::new(52, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(5201)));
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5201))));
+}
+
+#[test]
 fn coderabbit_ignored_ejection_does_not_block_later_queue_entry_and_ejection() {
   let k = TaskKey::new(40, 1);
   let (mut pool, next_ep) = single_worker_pool_with_pr_task(k, 4001, 4001);

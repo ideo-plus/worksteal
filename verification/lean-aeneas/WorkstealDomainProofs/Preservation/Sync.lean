@@ -6,7 +6,8 @@ import WorkstealDomainProofs.Preservation.Enqueue
 /-! GitHub 観測の適用（`apply_github_observation`）の保存。
 
 既存タスクへの観測は、メタデータ更新（`linked_issues`・依存・PR・優先度）→ 依存同期 → 観測状態の適用 → 依存同期の
-順に進む。メタデータ更新と依存同期は、位置 `i` のタスクだけを書き換える。そこで、元のプール `p` に対して
+順に進む。メタデータ更新と依存同期は、タスク列の中では位置 `i` のタスクだけを書き換える（一方で `global_queue` や
+各スロットの `local_deque` は更新されうる。これらは `WellFormed` の核に入らない）。そこで、元のプール `p` に対して
 「位置 `i` を `y` に置き換えても `WellFormed` が保たれる」条件 `TaskOk p i y` を不変条件にして、更新を 1 段ずつ追う。
 Issue と PR の衝突検査は元のプールで行われ、位置 `i` 以外のタスクは途中で変わらないので、検査結果をそのまま使える。 -/
 
@@ -423,6 +424,58 @@ theorem wf_apply_observed_state {p p1 : repo_pool.RepoPool} {e : fencing_epoch.F
       obtain ⟨-, rfl, -⟩ := hx
       exact h
 
+/-- 衝突検査を通過した後の既存タスクへの観測の後半（メタデータ更新 → 依存同期 → 主状態の適用 → 依存同期）。
+抽出コード `apply_observation_to_existing` の 4 分岐に共通する部分を、そのまま書き写したもの。 -/
+def obsTail (pool : repo_pool.RepoPool) (task_idx : Usize) (obs : github_observation.GitHubObservation)
+    (norm_linked : alloc.vec.Vec issue_number.IssueNumber) (rp : retry_policy.RetryPolicy)
+    (g : duration_secs.DurationSecs) (now : timestamp_secs.TimestampSecs) :
+    Result ((core.result.Result transition_outcome.TransitionOutcome domain_error.DomainError) ×
+      repo_pool.RepoPool) := do
+  let outcome ← transition_outcome.TransitionOutcome.empty
+  let (pool1, outcome1) ← merge_queue.update_existing_task_metadata pool task_idx obs norm_linked outcome
+  let (pool2, outcome2) ← merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
+  let (r, pool3, outcome3) ← merge_queue.apply_observed_state pool2 task_idx obs rp g now outcome2
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let (pool4, outcome4) ← merge_queue.sync_task_blocked_state pool3 task_idx obs outcome3
+    ok (core.result.Result.Ok outcome4, pool4)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ← core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      transition_outcome.TransitionOutcome (core.convert.FromSame domain_error.DomainError) residual
+    ok (r1, pool3)
+
+/-- 観測の後半の保存：`Continue` なら最後の依存同期の後、`Break` なら主状態の適用の後のプールが `WellFormed`。 -/
+theorem wf_obs_tail {p p' : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch} {i : Usize}
+    {obs : github_observation.GitHubObservation} {nl : alloc.vec.Vec issue_number.IssueNumber} {rp g now r}
+    (h : WellFormed p e)
+    (hnlf : nl.val ≠ [] → SortedNodup (issuesN nl) ∧ ∀ k (hk : k < p.tasks.val.length), k ≠ i.val →
+      isActive p.tasks.val[k].state = true → (issuesN p.tasks.val[k].linked_issues).Disjoint (issuesN nl))
+    (hprf : ∀ n, obs.pr_number = some n → ∀ k (hk : k < p.tasks.val.length), k ≠ i.val →
+      isActive p.tasks.val[k].state = true → p.tasks.val[k].pr_number ≠ some n)
+    (hx : obsTail p i obs nl rp g now = ok (r, p')) : WellFormed p' e := by
+  unfold obsTail at hx
+  pstep hx as out0 hout0
+  pstep hx as ⟨p1, o1⟩ h1
+  have w1 := wf_update_existing_task_metadata h hnlf hprf h1
+  pstep hx as ⟨p2, o2⟩ h2
+  have w2 := wf_sync_task_blocked_state w1 h2
+  pstep hx as ⟨r3, p3, o3⟩ h3
+  have w3 := wf_apply_observed_state w2 h3
+  pstep hx as cf hcf
+  cases cf with
+  | Continue v =>
+    simp only at hx
+    pstep hx as ⟨p4, o4⟩ h4
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    rw [← hx.2]
+    exact wf_sync_task_blocked_state w3 h4
+  | Break v =>
+    simp only at hx
+    pfinish hx
+    rw [← hx.2]
+    exact w3
+
 set_option maxHeartbeats 1000000 in
 theorem wf_apply_observation_to_existing {p p' : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch} {i : Usize}
     {obs : github_observation.GitHubObservation} {rp g now r} (h : WellFormed p e)
@@ -460,26 +513,7 @@ theorem wf_apply_observation_to_existing {p p' : repo_pool.RepoPool} {e : fencin
       have hprf : ∀ n, obs.pr_number = some n → ∀ k (hk : k < p.tasks.val.length), k ≠ i.val →
           isActive p.tasks.val[k].state = true → p.tasks.val[k].pr_number ≠ some n := by
         intro n hn; rw [hpn] at hn; cases hn
-      pstep hx as out0 hout0
-      pstep hx as ⟨p1, o1⟩ h1
-      have w1 := wf_update_existing_task_metadata h hnlf hprf h1
-      pstep hx as ⟨p2, o2⟩ h2
-      have w2 := wf_sync_task_blocked_state w1 h2
-      pstep hx as ⟨r3, p3, o3⟩ h3
-      have w3 := wf_apply_observed_state w2 h3
-      pstep hx as cf hcf
-      cases cf with
-      | Continue v =>
-        simp only at hx
-        pstep hx as ⟨p4, o4⟩ h4
-        simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        rw [← hx.2]
-        exact wf_sync_task_blocked_state w3 h4
-      | Break v =>
-        simp only at hx
-        pfinish hx
-        rw [← hx.2]
-        exact w3
+      exact wf_obs_tail h hnlf hprf hx
     · rename_i pr hpn
       pstep hx as b5 hb5
       split at hx
@@ -493,26 +527,7 @@ theorem wf_apply_observation_to_existing {p p' : repo_pool.RepoPool} {e : fencin
         rw [hpn, Option.some.injEq] at hn
         subst hn
         exact pr_conflict_false_ne hb5 k hk (by simpa using fun e => hki e.symm) ha
-      pstep hx as out0 hout0
-      pstep hx as ⟨p1, o1⟩ h1
-      have w1 := wf_update_existing_task_metadata h hnlf hprf h1
-      pstep hx as ⟨p2, o2⟩ h2
-      have w2 := wf_sync_task_blocked_state w1 h2
-      pstep hx as ⟨r3, p3, o3⟩ h3
-      have w3 := wf_apply_observed_state w2 h3
-      pstep hx as cf hcf
-      cases cf with
-      | Continue v =>
-        simp only at hx
-        pstep hx as ⟨p4, o4⟩ h4
-        simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        rw [← hx.2]
-        exact wf_sync_task_blocked_state w3 h4
-      | Break v =>
-        simp only at hx
-        pfinish hx
-        rw [← hx.2]
-        exact w3
+      exact wf_obs_tail h hnlf hprf hx
   · rename_i hne
     have hne' := vec_is_empty_false hb4 hne
     pstep hx as b5 hb5
@@ -531,26 +546,7 @@ theorem wf_apply_observation_to_existing {p p' : repo_pool.RepoPool} {e : fencin
       have hprf : ∀ n, obs.pr_number = some n → ∀ k (hk : k < p.tasks.val.length), k ≠ i.val →
           isActive p.tasks.val[k].state = true → p.tasks.val[k].pr_number ≠ some n := by
         intro n hn; rw [hpn] at hn; cases hn
-      pstep hx as out0 hout0
-      pstep hx as ⟨p1, o1⟩ h1
-      have w1 := wf_update_existing_task_metadata h hnlf hprf h1
-      pstep hx as ⟨p2, o2⟩ h2
-      have w2 := wf_sync_task_blocked_state w1 h2
-      pstep hx as ⟨r3, p3, o3⟩ h3
-      have w3 := wf_apply_observed_state w2 h3
-      pstep hx as cf hcf
-      cases cf with
-      | Continue v =>
-        simp only at hx
-        pstep hx as ⟨p4, o4⟩ h4
-        simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        rw [← hx.2]
-        exact wf_sync_task_blocked_state w3 h4
-      | Break v =>
-        simp only at hx
-        pfinish hx
-        rw [← hx.2]
-        exact w3
+      exact wf_obs_tail h hnlf hprf hx
     · rename_i pr hpn
       pstep hx as b6 hb6
       split at hx
@@ -564,26 +560,7 @@ theorem wf_apply_observation_to_existing {p p' : repo_pool.RepoPool} {e : fencin
         rw [hpn, Option.some.injEq] at hn
         subst hn
         exact pr_conflict_false_ne hb6 k hk (by simpa using fun e => hki e.symm) ha
-      pstep hx as out0 hout0
-      pstep hx as ⟨p1, o1⟩ h1
-      have w1 := wf_update_existing_task_metadata h hnlf hprf h1
-      pstep hx as ⟨p2, o2⟩ h2
-      have w2 := wf_sync_task_blocked_state w1 h2
-      pstep hx as ⟨r3, p3, o3⟩ h3
-      have w3 := wf_apply_observed_state w2 h3
-      pstep hx as cf hcf
-      cases cf with
-      | Continue v =>
-        simp only at hx
-        pstep hx as ⟨p4, o4⟩ h4
-        simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        rw [← hx.2]
-        exact wf_sync_task_blocked_state w3 h4
-      | Break v =>
-        simp only at hx
-        pfinish hx
-        rw [← hx.2]
-        exact w3
+      exact wf_obs_tail h hnlf hprf hx
 
 /-- 観測による新規作成：`Task::new` の結果に PR と観測時刻を載せて末尾に追加する。 -/
 theorem wf_observation_push {p : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch} (h : WellFormed p e)

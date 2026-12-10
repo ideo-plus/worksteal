@@ -16,7 +16,11 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs
 
-/-- 公開 27 遷移の成功ステップ（`ok` で返った遷移だけを数える）。 -/
+/-- 公開 27 遷移の成功ステップ（`ok` で返った遷移だけを数える）。
+
+`ok` は抽出モデルの外側の `ok`（パニックや容量超過による `fail` でないこと）を指し、Rust の `Ok` とは区別する。
+外側の `ok` の中身が Rust のドメインエラーである場合（例：`schedule_and_steal` が `EpochOverflow` で元の状態・割当なしを
+返す場合）も、返された状態への歩みとして含める。保存証明はこれらの場合も網羅する。 -/
 inductive Step : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo_pool.RepoPool →
     fencing_epoch.FencingEpoch → Prop
   | basic {p e p' e'} : BasicStep p e p' e' → Step p e p' e'

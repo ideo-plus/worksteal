@@ -1,7 +1,8 @@
 import WorkstealDomainProofs.Preservation.Reach
 
 /-! スロットのワーカーキーの枠条件：`RepoPool::register_worker` 以外の公開 26 遷移は、プールのワーカーキーの列を
-変えない（`apply_max_workers_reload` だけは部分列に縮める）。`SchedulerState` 層で、プール単位の歩みが新しい
+変えない（`apply_max_workers_reload` は順序を保つとは限らないが、再読込後に残るワーカーキーはすべて再読込前から
+存在していたもの）。`SchedulerState` 層で、プール単位の歩みが新しい
 `WorkerKey` を持ち込まないこと（`poolStep_noNewWorkers`）の根拠になる。 -/
 
 open Aeneas Aeneas.Std Result
@@ -530,7 +531,8 @@ theorem enqueue_local_task_kf {p p' : repo_pool.RepoPool} {w k r}
     | (pmut hx)
     | (pstep hx as x hx'))
 
-/-- `max_workers` の再読込は、元のスロットの部分列だけを残し、リポジトリキーを変えない。 -/
+/-- `max_workers` の再読込の後に残るワーカーキーは、すべて再読込前から存在していたもの（順序が保たれるとは限らない。
+稼働スロットを先に、非稼働スロットを後に並べ直す）。リポジトリキーは変えない。 -/
 theorem apply_max_workers_reload_keys {p p' : repo_pool.RepoPool} {m r}
     (hx : decision.apply_max_workers_reload p m = ok (r, p')) :
     (∀ w ∈ wks p', w ∈ wks p) ∧ p'.repo_key = p.repo_key := by
@@ -961,7 +963,11 @@ theorem apply_github_observation_kf {p p' : repo_pool.RepoPool} {k obs rp g now 
 /-- プール単位の歩みが新しい `WorkerKey` を持ち込まない。 -/
 def NoNewWorkers (p p' : repo_pool.RepoPool) : Prop := ∀ w ∈ wks p', w ∈ wks p
 
-/-- 公開 27 遷移から `RepoPool::register_worker` だけを除いた 26 遷移の成功ステップ（関数の同一性で分ける）。 -/
+/-- 公開 27 遷移から `RepoPool::register_worker` だけを除いた 26 遷移の成功ステップ（関数の同一性で分ける）。
+
+「成功」は抽出モデルの外側の `ok`（パニックや容量超過による `fail` でないこと）を指し、Rust の `Ok` とは区別する。
+外側の `ok` の中身が Rust のドメインエラーである場合（例：`schedule_and_steal` が `EpochOverflow` で元の状態・割当なしを
+返す場合）も、返された状態への歩みとしてこの関係に含める。保存証明はこれらの場合も網羅する。 -/
 inductive PoolStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo_pool.RepoPool →
     fencing_epoch.FencingEpoch → Prop
   | enqueue_task {p p' e k l par b pri r} :

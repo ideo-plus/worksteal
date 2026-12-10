@@ -19,6 +19,14 @@ abbrev Keeps (p : repo_pool.RepoPool) (i : Nat) (hi : i < p.tasks.val.length) (y
 theorem keeps_self (p : repo_pool.RepoPool) (i : Nat) (hi : i < p.tasks.val.length) :
     Keeps p i hi p.tasks.val[i] := ⟨rfl, rfl, rfl⟩
 
+/-- `Keeps` に加えて、観測が PR を持たなければ PR も元の位置 `i` のタスクと同じ。 -/
+abbrev KeepsPr (obs : github_observation.GitHubObservation) (p : repo_pool.RepoPool) (i : Nat)
+    (hi : i < p.tasks.val.length) (y : task.Task) : Prop :=
+  Keeps p i hi y ∧ (obs.pr_number = none → y.pr_number = p.tasks.val[i].pr_number)
+
+theorem keepsPr_self (obs : github_observation.GitHubObservation) (p : repo_pool.RepoPool) (i : Nat)
+    (hi : i < p.tasks.val.length) : KeepsPr obs p i hi p.tasks.val[i] := ⟨keeps_self p i hi, fun _ => rfl⟩
+
 theorem promote_tasks_eq (p : repo_pool.RepoPool) (i : Usize) {p'}
     (hx : pool_queries.promote_local_recovery_to_global p i = ok p') : p'.tasks = p.tasks := by
   unfold pool_queries.promote_local_recovery_to_global at hx
@@ -39,24 +47,24 @@ theorem promote_tasks_eq (p : repo_pool.RepoPool) (i : Usize) {p'}
       · simp only [ok_eq_ok_iff] at hx; subst hx; exact hc
     · simp only [ok_eq_ok_iff] at hx; subst hx; rfl
 
-/-- メタデータ更新は、位置 `i` のタスクの主状態・試行回数・キーを変えない。 -/
+/-- メタデータ更新は、位置 `i` のタスクの主状態・試行回数・キーを変えない。観測が PR を持たなければ PR も変えない。 -/
 theorem update_existing_task_metadata_keeps {p p1 : repo_pool.RepoPool} {i : Usize}
     {obs : github_observation.GitHubObservation} {nl : alloc.vec.Vec issue_number.IssueNumber} {out out1}
     (hx : merge_queue.update_existing_task_metadata p i obs nl out = ok (p1, out1)) :
-    ∃ hi : i.val < p.tasks.val.length, ∃ y, p1.tasks = p.tasks.set i y ∧ Keeps p i.val hi y := by
+    ∃ hi : i.val < p.tasks.val.length, ∃ y, p1.tasks = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
   unfold merge_queue.update_existing_task_metadata at hx
   pidx hx as hi
   refine ⟨hi, ?_⟩
   pstep hx as b hb
   pstep hx as v hv
-  obtain ⟨y0, rfl, hy0⟩ : ∃ y, v = p.tasks.set i y ∧ Keeps p i.val hi y := by
+  obtain ⟨y0, rfl, hy0⟩ : ∃ y, v = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
     split at hv
     · pall hv
       subst hv
-      exact ⟨_, rfl, keeps_self p i.val hi⟩
+      exact ⟨_, rfl, keepsPr_self obs p i.val hi⟩
     · simp only [ok_eq_ok_iff] at hv
       subst hv
-      exact ⟨_, (vec_set_self _ _ hi).symm, keeps_self p i.val hi⟩
+      exact ⟨_, (vec_set_self _ _ hi).symm, keepsPr_self obs p i.val hi⟩
   pmut hx
   pstep hx as t2 ht2
   unfold merge_queue.record_observation_order at ht2
@@ -64,7 +72,7 @@ theorem update_existing_task_metadata_keeps {p p1 : repo_pool.RepoPool} {i : Usi
   subst ht2
   pstep hx as b1 hb1
   pstep hx as v1 hv1
-  obtain ⟨y1, rfl, hy1⟩ : ∃ y, v1 = p.tasks.set i y ∧ Keeps p i.val hi y := by
+  obtain ⟨y1, rfl, hy1⟩ : ∃ y, v1 = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
     split at hv1
     · simp only [ok_eq_ok_iff] at hv1
       subst hv1
@@ -77,7 +85,7 @@ theorem update_existing_task_metadata_keeps {p p1 : repo_pool.RepoPool} {i : Usi
       subst hv1
       exact ⟨_, rfl, hy0⟩
   pstep hx as v2 hv2
-  obtain ⟨y2, rfl, hy2⟩ : ∃ y, v2 = p.tasks.set i y ∧ Keeps p i.val hi y := by
+  obtain ⟨y2, rfl, hy2⟩ : ∃ y, v2 = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
     split at hv2
     · pmut hv2
       simp only [ok_eq_ok_iff] at hv2
@@ -87,15 +95,17 @@ theorem update_existing_task_metadata_keeps {p p1 : repo_pool.RepoPool} {i : Usi
       subst hv2
       exact ⟨_, rfl, hy1⟩
   pstep hx as ⟨v3, o1⟩ hv3
-  obtain ⟨y3, rfl, hy3⟩ : ∃ y, v3 = p.tasks.set i y ∧ Keeps p i.val hi y := by
+  obtain ⟨y3, rfl, hy3⟩ : ∃ y, v3 = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
     split at hv3
     · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hv3
       obtain ⟨rfl, -⟩ := hv3
       exact ⟨_, rfl, hy2⟩
-    · pidx hv3 as hi3
+    · rename_i pr0 hpr0
+      have hsome : obs.pr_number ≠ none := by rw [hpr0]; exact Option.some_ne_none pr0
+      pidx hv3 as hi3
       pstep hv3 as b3 hb3
       pstep hv3 as ⟨v4, o2⟩ hv4
-      obtain ⟨y4, rfl, hy4⟩ : ∃ y, v4 = p.tasks.set i y ∧ Keeps p i.val hi y := by
+      obtain ⟨y4, rfl, hy4⟩ : ∃ y, v4 = p.tasks.set i y ∧ KeepsPr obs p i.val hi y := by
         split at hv4
         · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hv4
           obtain ⟨rfl, -⟩ := hv4
@@ -104,7 +114,7 @@ theorem update_existing_task_metadata_keeps {p p1 : repo_pool.RepoPool} {i : Usi
           pstep hv4 as o3 ho3
           simp only [ok_eq_ok_iff, Prod.mk.injEq] at hv4
           obtain ⟨rfl, -⟩ := hv4
-          exact ⟨_, rfl, hy2⟩
+          exact ⟨_, rfl, hy2.1, fun hn => absurd hn hsome⟩
       pmut hv3
       simp only [ok_eq_ok_iff, Prod.mk.injEq] at hv3
       obtain ⟨rfl, -⟩ := hv3
@@ -208,6 +218,33 @@ theorem apply_observed_state_ejected {p p3 : repo_pool.RepoPool} {i : Usize}
     obtain ⟨rfl, rfl, -⟩ := hx
     exact ⟨rfl, Or.inl rfl⟩
 
+/-- `Ejected` 観測の主状態の適用は、タスクが `InMergeQueue` で PR を持てば、必ずその PR で
+`apply_ejection_to_task` を適用する（無視しない）。 -/
+theorem apply_observed_state_ejected_fires {p p3 : repo_pool.RepoPool} {i : Usize}
+    {obs : github_observation.GitHubObservation} {reason} (hobs : obs.observed_state = .Ejected reason)
+    (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .InMergeQueue) {pr}
+    (hpr : p.tasks.val[i.val].pr_number = some pr)
+    {rp g now out r out3} (hx : merge_queue.apply_observed_state p i obs rp g now out = ok (r, p3, out3)) :
+    merge_queue.apply_ejection_to_task p i pr reason rp now out = ok (p3, out3) := by
+  unfold merge_queue.apply_observed_state at hx
+  pidx hx as hi0
+  simp only [hobs] at hx
+  pstep hx as b hb
+  rw [taskState_eq_eq, ok_eq_ok_iff, hst] at hb
+  subst hb
+  simp only [decide_true, ↓reduceIte] at hx
+  split at hx
+  · rename_i hnone
+    rw [hpr] at hnone
+    cases hnone
+  · rename_i pr' hpr'
+    rw [hpr, Option.some.injEq] at hpr'
+    subst hpr'
+    pstep hx as ⟨q1, o1⟩ hq1
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    obtain ⟨-, rfl, rfl⟩ := hx
+    exact hq1
+
 /-- 脱落の失敗遷移（部分正当性）：上限到達なら `Escalated` と `NotifyLieutenant`。 -/
 theorem apply_ejection_escalated_ok {p p1 : repo_pool.RepoPool} {i : Usize} {pr reason}
     {rp : retry_policy.RetryPolicy} {now out out1} (hi : i.val < p.tasks.val.length)
@@ -267,7 +304,7 @@ theorem observation_tail_concl {p p1 p2 p3 p4 : repo_pool.RepoPool} {i : Usize}
         ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[i.val].retry.attempts.val + 1) ∧
           domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[i.val].key (some pr) (.PoisonPill a)
             (alloc.vec.Vec.new _) ∈ o4.effects.val := by
-  obtain ⟨hi0, y1, hp1, k1s, k1r, k1k⟩ := update_existing_task_metadata_keeps h1
+  obtain ⟨hi0, y1, hp1, ⟨k1s, k1r, k1k⟩, -⟩ := update_existing_task_metadata_keeps h1
   have hi1 : i.val < p1.tasks.val.length := by rw [hp1]; simpa [alloc.vec.Vec.set_val_eq] using hi
   have e1 : p1.tasks.val[i.val] = y1 := by simp [hp1, alloc.vec.Vec.set_val_eq]
   obtain ⟨⟨y2, hp2, ⟨k2s, k2r, k2k⟩, -⟩, -⟩ :=
@@ -346,5 +383,115 @@ theorem poison_pill_escalated_observation {p p' : repo_pool.RepoPool} {k ek : ta
            simp [core.result.Result.Insts.CoreOpsTry.branch] at hcf)
       | (split at hx)
       | (pstep hx as xx hxx))
+
+/-- 既存タスクへの観測の後半で、事前状態の条件だけから脱落の適用を導く：`InMergeQueue` で PR を持つタスクへの
+PR なしの `Ejected` 観測は、タスクが保存している PR で `apply_ejection_to_task` に到達し、上限到達なら
+`Escalated` と、その PR を載せた `NotifyLieutenant` になる。 -/
+theorem observation_tail_fires {p p1 p2 p3 p4 : repo_pool.RepoPool} {i : Usize}
+    {obs : github_observation.GitHubObservation} {reason} (hobs : obs.observed_state = .Ejected reason)
+    {nl out0 o1 o2 o3 o4 r3} {rp : retry_policy.RetryPolicy} {g now} {pr} (hi : i.val < p.tasks.val.length)
+    (hst : p.tasks.val[i.val].state = .InMergeQueue) (hpr : p.tasks.val[i.val].pr_number = some pr)
+    (hopr : obs.pr_number = none)
+    (hlim : rp.limit.val ≤ min 255 (p.tasks.val[i.val].retry.attempts.val + 1))
+    (h1 : merge_queue.update_existing_task_metadata p i obs nl out0 = ok (p1, o1))
+    (h2 : merge_queue.sync_task_blocked_state p1 i obs o1 = ok (p2, o2))
+    (h3 : merge_queue.apply_observed_state p2 i obs rp g now o2 = ok (r3, p3, o3))
+    (h4 : merge_queue.sync_task_blocked_state p3 i obs o3 = ok (p4, o4)) :
+    ∃ h : i.val < p4.tasks.val.length, p4.tasks.val[i.val].state = .Escalated ∧
+      p4.tasks.val[i.val].pr_number = some pr ∧
+        ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[i.val].retry.attempts.val + 1) ∧
+          domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[i.val].key (some pr) (.PoisonPill a)
+            (alloc.vec.Vec.new _) ∈ o4.effects.val := by
+  obtain ⟨hi0, y1, hp1, ⟨k1s, k1r, k1k⟩, k1p⟩ := update_existing_task_metadata_keeps h1
+  have hi1 : i.val < p1.tasks.val.length := by rw [hp1]; simpa [alloc.vec.Vec.set_val_eq] using hi
+  have e1 : p1.tasks.val[i.val] = y1 := by simp [hp1, alloc.vec.Vec.set_val_eq]
+  obtain ⟨⟨y2, hp2, ⟨k2s, k2r, k2k⟩, k2p⟩, -⟩ :=
+    sync_task_blocked_state_keeps h2 hi1 (Or.inl (by rw [e1, k1s, hst]))
+  have hi2 : i.val < p2.tasks.val.length := by rw [hp2]; simpa [alloc.vec.Vec.set_val_eq] using hi1
+  have e2 : p2.tasks.val[i.val] = y2 := by simp [hp2, alloc.vec.Vec.set_val_eq]
+  have s2 : p2.tasks.val[i.val].state = .InMergeQueue := by rw [e2, k2s, e1, k1s, hst]
+  have r2 : p2.tasks.val[i.val].retry = p.tasks.val[i.val].retry := by rw [e2, k2r, e1, k1r]
+  have kk2 : p2.tasks.val[i.val].key = p.tasks.val[i.val].key := by rw [e2, k2k, e1, k1k]
+  have pr2 : p2.tasks.val[i.val].pr_number = some pr := by rw [e2, k2p, e1, k1p hopr, hpr]
+  have hej := apply_observed_state_ejected_fires hobs hi2 s2 pr2 h3
+  have hlim2 : rp.limit.val ≤ min 255 (p2.tasks.val[i.val].retry.attempts.val + 1) := by rw [r2]; exact hlim
+  obtain ⟨hpr3, ⟨hi3, s3⟩, a, ha, hmem⟩ := apply_ejection_escalated_ok hi2 hlim2 hej
+  obtain ⟨⟨y4, hp4, ⟨k4s, -, -⟩, k4p⟩, heff⟩ := sync_task_blocked_state_keeps h4 hi3 (Or.inr s3)
+  have hi4 : i.val < p4.tasks.val.length := by rw [hp4]; simpa [alloc.vec.Vec.set_val_eq] using hi3
+  have e4 : p4.tasks.val[i.val] = y4 := by simp [hp4, alloc.vec.Vec.set_val_eq]
+  refine ⟨hi4, by rw [e4, k4s, s3], by rw [e4, k4p, hpr3 hi3, pr2], a, by rw [ha, r2], ?_⟩
+  rw [heff, ← kk2]
+  exact hmem
+
+set_option maxHeartbeats 4000000 in
+/-- 定理 5 の補（公開入口 `apply_github_observation`、部分正当性）：観測後の状態変化を仮定せず、事前状態の
+条件から脱落の適用を導く。`InMergeQueue` で PR を持つタスクへの、古くない（`is_stale_observation` が偽）・
+Issue なし・PR なしの `Ejected` 観測は、タスクが保存している PR で脱落を適用する。失敗加算後の試行回数が上限に
+達していれば、観測は `Ok` を返し、タスクは `Escalated` となり、その PR を載せた `NotifyLieutenant` が生成される。
+状態変化を既に知っている呼び出し側向けには `poison_pill_escalated_observation` を残す。 -/
+theorem poison_pill_escalated_observation_fresh {p p' : repo_pool.RepoPool} {k ek : task_key.TaskKey}
+    {obs : github_observation.GitHubObservation} {reason} {rp : retry_policy.RetryPolicy} {g now r} {j : Nat}
+    {pr} (hkey : obs.task_key = some ek) (hj : findKey p.tasks.val ek = some j) (hjl : j < p.tasks.val.length)
+    (hobs : obs.observed_state = .Ejected reason) (hst : p.tasks.val[j].state = .InMergeQueue)
+    (hpr : p.tasks.val[j].pr_number = some pr) (hopr : obs.pr_number = none)
+    (hlink : obs.linked_issues.val = [])
+    (hfresh : merge_queue.is_stale_observation p.tasks.val[j] obs = ok false)
+    (hlim : rp.limit.val ≤ min 255 (p.tasks.val[j].retry.attempts.val + 1))
+    (hx : merge_queue.apply_github_observation p k obs rp g now = ok (r, p')) :
+    ∃ o, r = .Ok o ∧ ∃ h : j < p'.tasks.val.length, p'.tasks.val[j].state = .Escalated ∧
+      p'.tasks.val[j].pr_number = some pr ∧
+        ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[j].retry.attempts.val + 1) ∧
+          domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[j].key (some pr) (.PoisonPill a)
+            (alloc.vec.Vec.new _) ∈ o.effects.val := by
+  unfold merge_queue.apply_github_observation at hx
+  simp only [hkey] at hx
+  pstep hx as o ho
+  have ho' := spec_of_eq_ok (find_task_index_spec p ek) ho
+  rw [hj] at ho'
+  cases o with
+  | none => simp at ho'
+  | some idx =>
+    simp only [Option.map_some, Option.some.injEq] at ho'
+    subst ho'
+    simp only at hx
+    unfold merge_queue.apply_observation_to_existing at hx
+    pidx hx as hi
+    pstep hx as b0 hb0
+    rw [hfresh, ok_eq_ok_iff] at hb0
+    subst hb0
+    simp only [Bool.false_eq_true, ↓reduceIte] at hx
+    pstep hx as b1 hb1
+    rw [taskState_eq_eq, ok_eq_ok_iff, hst] at hb1
+    subst hb1
+    simp only [reduceCtorEq, decide_false, Bool.false_eq_true, ↓reduceIte] at hx
+    pstep hx as b2 hb2
+    simp only [merge_queue.is_lifecycle_inapplicable, hobs, hst, taskState_ne_eq, ne_eq, not_true_eq_false,
+      decide_false, ok_eq_ok_iff] at hb2
+    subst hb2
+    simp only [Bool.false_eq_true, ↓reduceIte] at hx
+    simp only [alloc.vec.Vec.is_empty, bind_ok] at hx
+    pstep hx as nl hnl
+    have hlen : obs.linked_issues.length = 0 := by simp [alloc.vec.Vec.length, hlink]
+    have hl : nl.length = 0 := by
+      simp only [hlen, decide_true, ↓reduceIte, ok_eq_ok_iff] at hnl
+      subst hnl
+      rfl
+    simp only [hl, decide_true, ↓reduceIte, hopr] at hx
+    pstep hx as out0 hout0
+    pstep hx as ⟨p1, o1⟩ h1
+    pstep hx as ⟨p2, o2⟩ h2
+    pstep hx as ⟨r3, p3, o3⟩ h3
+    have hr3 := (apply_observed_state_ejected hobs h3).1
+    pstep hx as cf hcf
+    cases cf with
+    | Continue v =>
+      simp only at hx
+      pstep hx as ⟨p4, o4⟩ h4
+      simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+      obtain ⟨rfl, rfl⟩ := hx
+      exact ⟨o4, rfl, observation_tail_fires hobs hjl hst hpr hopr hlim h1 h2 h3 h4⟩
+    | Break v =>
+      subst hr3
+      simp [core.result.Result.Insts.CoreOpsTry.branch] at hcf
 
 end WorkstealDomainProofs
