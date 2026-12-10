@@ -40,6 +40,12 @@ impl Fixture {
     connection
   }
 
+  /// DB を開き直して（スキーマ一致の検査を通して）復元した状態。
+  pub fn reopened(&self) -> CoreGateway {
+    let store = SqliteStore::open(&self.path(), 5_000, "test-config").expect("reopen store");
+    CoreGateway::hydrate(store.load().expect("load"), self.gateway.scheduler().host_budget).expect("hydrate")
+  }
+
   /// DB から復元した状態（揮発値の `host_budget` は現在の値を渡す）。
   pub fn reloaded(&self) -> CoreGateway {
     CoreGateway::hydrate(self.store.load().expect("load"), self.gateway.scheduler().host_budget).expect("hydrate")

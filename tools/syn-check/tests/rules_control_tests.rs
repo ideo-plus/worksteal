@@ -473,6 +473,8 @@ fn ws_lint_010_allows_gateway_paths_but_rejects_leaks_from_them() {
 
   let leaks = "//! Gateway.\npub use worksteal_domain::schedule_next;\npub(crate) use worksteal_domain::add_pool;\npub type Pool = worksteal_domain::RepoPool;\n";
   assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", leaks), 3);
+  let glob_leak = "//! Gateway.\npub(crate) use worksteal_domain::*;\npub use worksteal_domain as wd;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway/x.rs", glob_leak), 2);
   let private = "//! Gateway.\nuse worksteal_domain::schedule_next;\ntype Pool = worksteal_domain::RepoPool;\n";
   assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", private), 0);
 }

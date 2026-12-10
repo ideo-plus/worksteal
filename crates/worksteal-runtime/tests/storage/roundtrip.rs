@@ -53,6 +53,7 @@ struct Coverage {
   global_paused: bool,
   readded: bool,
   leased: bool,
+  effect_types: Vec<String>,
 }
 
 fn retry_policy() -> RetryPolicy {
@@ -276,6 +277,15 @@ fn run_walk(seed: u64, steps: usize, coverage: &mut Coverage) {
     let reloaded = fixture.reloaded();
     assert_eq!(reloaded, fixture.gateway, "seed {seed} step {step}: hydrate(load(save(s))) != s after {command:?}");
   }
+  assert_eq!(fixture.reopened(), fixture.gateway, "seed {seed}: state differs after reopening the database");
+  let db = fixture.raw();
+  let mut statement = db.prepare("SELECT DISTINCT effect_type FROM outbox_entries").expect("outbox query");
+  for effect_type in statement.query_map([], |row| row.get::<_, String>(0)).expect("outbox rows") {
+    let effect_type = effect_type.expect("effect type");
+    if !coverage.effect_types.contains(&effect_type) {
+      coverage.effect_types.push(effect_type);
+    }
+  }
 }
 
 proptest! {
@@ -313,4 +323,7 @@ fn round_trip_walk_reaches_every_state_shape() {
   assert!(coverage.multi_pool, "never more than one pool");
   assert!(coverage.global_paused, "never globally paused");
   assert!(coverage.readded, "never re-added a removed pool");
+  for effect_type in ["SpawnWorker", "ResumeWorker", "InterruptWorker", "NotifyLieutenant"] {
+    assert!(coverage.effect_types.iter().any(|t| t == effect_type), "outbox never stored {effect_type}");
+  }
 }

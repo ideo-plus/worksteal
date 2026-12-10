@@ -2,7 +2,7 @@
 
 use worksteal_domain::{DomainError, IssueNumber, PriorityTier, TaskKey, TimestampSecs};
 use worksteal_runtime::{
-  CoreGateway, GatewayCommand, GatewayError, HydrateError, StoreError, TaskCommand, TaskUlid, TickCommand,
+  CoreGateway, GatewayCommand, GatewayError, HydrateError, SqliteStore, StoreError, TaskCommand, TaskUlid, TickCommand,
 };
 
 use crate::support::{Fixture, add_pool, budget, register, repo};
@@ -131,4 +131,35 @@ fn assignment_writes_outbox_and_audit_rows_in_the_same_commit() {
     })
     .expect("audit");
   assert_eq!(audits, 1);
+}
+
+#[test]
+fn reopened_database_passes_schema_check_and_restores_state() {
+  let mut fixture = seeded();
+  assert!(fixture.apply(schedule(), 70));
+  let expected = fixture.gateway.clone();
+  let path = fixture.path();
+  drop(fixture.store);
+  let store = SqliteStore::open(&path, 1_000, "other-config").expect("reopen");
+  assert_eq!(CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate"), expected);
+}
+
+#[test]
+fn values_beyond_sqlite_integer_are_rejected_before_any_write() {
+  let mut fixture = seeded();
+  let before = (fixture.gateway.clone(), fixture.store.load().expect("load"));
+  let beyond = TimestampSecs::new(i64::MAX as u64 + 1);
+  let step = fixture.gateway.prepare(schedule(), beyond).expect("prepare");
+  assert!(matches!(fixture.store.commit(&step), Err(StoreError::OutOfRange { .. })));
+  assert_eq!((fixture.gateway.clone(), fixture.store.load().expect("load")), before);
+}
+
+#[test]
+fn corrupt_value_that_passes_check_is_rejected_on_load_with_exit_code_3() {
+  let fixture = seeded();
+  // 26 文字なので `CHECK (length(current_task) = 26)` は通るが、`I` は Crockford Base32 にない。
+  fixture.raw().execute("UPDATE worker_slots SET current_task = 'IIIIIIIIIIIIIIIIIIIIIIIIII'", []).expect("corrupt");
+  let error = fixture.store.load().expect_err("corrupt ULID");
+  assert!(matches!(error, StoreError::Corrupt { column: "worker_slots.current_task", .. }), "{error:?}");
+  assert_eq!(error.exit_code(), 3);
 }

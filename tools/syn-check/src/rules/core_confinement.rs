@@ -110,6 +110,9 @@ impl ConfinementVisitor<'_> {
         for name in transition_names_in_use(&item.tree) {
           self.report(line, format!("`core_gateway` から遷移 `{name}` を再公開できません（`WS-LINT-010 (a')`）"));
         }
+        if let Some(form) = domain_crate_escape(&item.tree, &[]) {
+          self.report(line, format!("`core_gateway` から `{form}` を再公開できません（`WS-LINT-010 (a')`）"));
+        }
       }
       return;
     }
