@@ -1631,3 +1631,41 @@ fn well_formed_is_preserved_by_random_public_transitions() {
   }
   assert!(seen_draining, "random walk never paused a leased slot");
 }
+
+#[test]
+fn merge_queue_blockers_return_when_internalized_issue_becomes_external_again() {
+  // `InMergeQueue` 中に依存 Issue が一度 `linked_issues` に取り込まれ、後の観測で外れた場合、外部依存として
+  // `blocked_by_issues` に戻り、脱落・`Cooldown` 解除後も `Blocked` に留まる。
+  let mut pool = RepoPool::new(repo(23), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(52, 1);
+  enqueue_task(&mut pool, k, vec![issue(5201)], None, vec![issue(5202)], PriorityTier::Normal).expect("enq");
+  link_pr_to_task(&mut pool, k, pr(5210)).expect("link");
+  on_merge_queue_entered(&mut pool, pr(5210), ts(100)).expect("entered");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+
+  let absorbed = observation(
+    Some(k),
+    vec![issue(5201), issue(5202)],
+    vec![issue(5202)],
+    Some(pr(5210)),
+    200,
+    ObservedGitHubState::Open,
+  );
+  apply_github_observation(&mut pool, TaskKey::new(52, 9), absorbed, &retry, dur(120), ts(200)).expect("absorbed");
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![]);
+  assert_well_formed(&pool, epoch(1));
+
+  let released =
+    observation(Some(k), vec![issue(5201)], vec![issue(5202)], Some(pr(5210)), 300, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(52, 9), released, &retry, dur(120), ts(300)).expect("released");
+  assert_eq!(pool.tasks[0].linked_issues, vec![issue(5201)]);
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![issue(5202)]);
+  assert_well_formed(&pool, epoch(1));
+
+  on_merge_queue_ejected(&mut pool, pr(5210), EjectionReason::CiFailed, &retry, ts(400)).expect("ejected");
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+  tick_cooldown(&mut pool, ts(10_000));
+  assert_eq!(pool.tasks[0].state, TaskState::Blocked);
+  assert_well_formed(&pool, epoch(1));
+}

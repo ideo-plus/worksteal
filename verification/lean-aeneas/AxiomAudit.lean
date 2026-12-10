@@ -30,6 +30,9 @@ def proofModulePrefixes : List Name := [`WorkstealDomainProofs, `SynCheckJudgePr
 
 /-- 存在を必須とする定理。 -/
 def requiredTheorems : List Name := [
+  `WorkstealDomainProofs.FencingEpoch.fencing_epoch_new_zero_rejected,
+  `WorkstealDomainProofs.FencingEpoch.fencing_epoch_new_positive,
+  `WorkstealDomainProofs.FencingEpoch.fencing_epoch_checked_next_monotonic,
   `WorkstealDomainProofs.no_double_assignment,
   `WorkstealDomainProofs.no_double_lease,
   `WorkstealDomainProofs.repo_worker_cap_preserved,
@@ -130,7 +133,13 @@ elab "#audit_model_axioms" : command => do
 elab "#audit_proof_axioms" : command => do
   let env ← getEnv
   for n in requiredTheorems do
-    unless env.contains n do
+    match env.find? n with
+    | some (.thmInfo _) => pure ()
+    | some _ =>
+      -- 同名の `def` などへの置き換えで必須定理の検査をすり抜けないよう、定理宣言であることを要求する。
+      logError m!"[proofs] 必須定理 {n} が定理（theorem）として宣言されていません。"
+      continue
+    | none =>
       logError m!"[proofs] 必須定理 {n} が存在しません。"
       continue
     let axs ← liftCoreM (Lean.collectAxioms n)

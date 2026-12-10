@@ -54,13 +54,29 @@ LEAN_PATHS=(
   crates/worksteal-domain tools/syn-check/judge verification/lean-aeneas
   Cargo.toml Cargo.lock tools/syn-check/Cargo.toml tools/syn-check/Cargo.lock .github/workflows/ci.yml
 )
+# 戻り値：0 = 検証が必要、1 = 不要。Git の検査自体が失敗した場合は、変更なしと見なさずスクリプトを終了する。
 lean_relevant_changes() {
-  local base
-  base="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+  local base diff_rc status_out
   # 基点を特定できない場合は安全側で検証を必須にする。
-  [ -z "${base}" ] && return 0
-  [ -n "$(git diff --name-only "${base}" -- "${LEAN_PATHS[@]}")" ] && return 0
-  [ -n "$(git status --porcelain -- "${LEAN_PATHS[@]}")" ] && return 0
+  base="$(git merge-base HEAD origin/main 2>/dev/null)" || return 0
+  [ -n "${base}" ] || return 0
+  # コミット済みの差分と作業ツリー（未コミットの変更）を、終了コードで判定する（0 = 差分なし、1 = 差分あり）。
+  diff_rc=0
+  git diff --quiet "${base}" -- "${LEAN_PATHS[@]}" || diff_rc=$?
+  case "${diff_rc}" in
+    0) ;;
+    1) return 0 ;;
+    *)
+      echo "ERROR: git diff failed (exit ${diff_rc}) while detecting Lean-relevant changes." >&2
+      exit 1
+      ;;
+  esac
+  # 未追跡ファイルは Git の表示設定（status.showUntrackedFiles）に関係なく検出する。
+  if ! status_out="$(git status --porcelain --untracked-files=all -- "${LEAN_PATHS[@]}")"; then
+    echo "ERROR: git status failed while detecting Lean-relevant changes." >&2
+    exit 1
+  fi
+  [ -n "${status_out}" ] && return 0
   return 1
 }
 

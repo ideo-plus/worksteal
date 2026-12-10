@@ -245,13 +245,21 @@ jobs:
           if [ -z "${base}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
             emit true "base commit unavailable"
           fi
-          if git diff --name-only --no-renames "${base}" HEAD -- \
+          # パイプ（grep -q の早期終了）を使わず、git diff --quiet の終了コードで判定する
+          # （0 = 差分なし、1 = 差分あり、それ以外 = 検出エラー）。
+          diff_rc=0
+          git diff --quiet --no-renames "${base}" HEAD -- \
             crates/worksteal-domain tools/syn-check/judge verification/lean-aeneas \
             Cargo.toml Cargo.lock tools/syn-check/Cargo.toml tools/syn-check/Cargo.lock \
-            .github/workflows/ci.yml | grep -q .; then
-            emit true "diff against ${base}"
-          fi
-          emit false "no diff against ${base}"
+            .github/workflows/ci.yml || diff_rc=$?
+          case "${diff_rc}" in
+            0) emit false "no diff against ${base}" ;;
+            1) emit true "diff against ${base}" ;;
+            *)
+              echo "::error::git diff failed (exit ${diff_rc}) while detecting Lean-relevant changes."
+              exit 1
+              ;;
+          esac
 
   lean-aeneas:
     name: Lean 4 Aeneas Zero Gates
@@ -265,6 +273,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Record job start time
+        run: echo "LEAN_JOB_STARTED_AT=$(date +%s)" >> "${GITHUB_ENV}"
 
       - name: Read pinned Aeneas version
         id: pins
@@ -372,6 +383,22 @@ jobs:
           AENEAS_DIR: ${{ steps.pins.outputs.aeneas_dir }}
           LEAN_NUM_THREADS: "4"
         run: bash verification/lean-aeneas/scripts/verify.sh
+
+      - name: Report duration against the 48-minute budget (80% of the 60-minute timeout)
+        if: always()
+        env:
+          BUDGET_SECONDS: "2880"
+        run: |
+          set -euo pipefail
+          elapsed=$(( $(date +%s) - LEAN_JOB_STARTED_AT ))
+          minutes=$(( elapsed / 60 ))
+          seconds=$(( elapsed % 60 ))
+          status="within budget"
+          if [ "${elapsed}" -gt "${BUDGET_SECONDS}" ]; then
+            status="over budget"
+            echo "::warning::lean-aeneas took ${minutes}m${seconds}s, over the 48-minute budget (80% of timeout-minutes: 60). Split modules or improve caching."
+          fi
+          echo "lean-aeneas duration: ${minutes}m${seconds}s (${status}, budget 48m)" | tee -a "${GITHUB_STEP_SUMMARY}"
 
   lean-verify-gate:
     name: Lean Verify Gate

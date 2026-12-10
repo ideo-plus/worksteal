@@ -76,7 +76,7 @@ check_drift() {
   local model="$1"
   echo "==> [Drift Check] Comparing freshly extracted ${model}.lean against the committed (HEAD) copy"
   local committed="${OUT_DIR}/${model}.committed.lean"
-  git -C "${REPO_ROOT}" show "HEAD:verification/lean-aeneas/${model}.lean" > "${committed}"
+  git -C "${REPO_ROOT}" show "${CHECK_COMMIT}:verification/lean-aeneas/${model}.lean" > "${committed}"
   diff -u "${committed}" "${OUT_DIR}/${model}.lean"
   # assume-unchanged 等で git diff が隠す編集も検出できるよう、作業ツリーのモデルをバイト単位で HEAD と比較する。
   # FIFO 等の非通常ファイルで cmp が待ち続けないよう、先に種別を検査する。
@@ -104,6 +104,13 @@ install_model() {
   echo "Updated ${LEAN_DIR}/${model}.lean"
 }
 
+# ドリフト検査は、抽出前に一度だけ解決したコミットに対して全モデルを比較する（途中でコミットが進んでも、
+# 異なるコミットのモデルどうしを組み合わせて合格にしない）。
+CHECK_COMMIT=""
+if [ "${1:-}" = "--check" ]; then
+  CHECK_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify "HEAD^{commit}")"
+fi
+
 for target in "${TARGETS[@]}"; do
   extract_one "${target%%:*}" "${target##*:}"
 done
@@ -115,3 +122,11 @@ for target in "${TARGETS[@]}"; do
     install_model "${target##*:}"
   fi
 done
+
+if [ "${1:-}" = "--check" ]; then
+  if [ "$(git -C "${REPO_ROOT}" rev-parse --verify "HEAD^{commit}")" != "${CHECK_COMMIT}" ]; then
+    echo "ERROR: HEAD moved during the drift check (was ${CHECK_COMMIT}); rerun the check." >&2
+    exit 1
+  fi
+  echo "Drift check compared every model against commit ${CHECK_COMMIT}."
+fi

@@ -67,15 +67,20 @@ PROOF_FILES=(
   "${LEAN_DIR}/AxiomAudit.lean"
 )
 # 手書き証明ファイルだけを対象にする（Aeneas の生成物 WorkstealDomain.lean / SynCheckJudge.lean は対象外）。
-FORBIDDEN_LEAN_RE='\b(sorry|admit|native_decide)\b'
-FORBIDDEN_LEAN_RE+='|^[[:space:]]*(@\[[^]]*\][[:space:]]*)?((private|protected|noncomputable|unsafe|partial)[[:space:]]+)*(axiom|opaque)\b'
-FORBIDDEN_LEAN_RE+='|@\[(implemented_by|extern)|debug\.skipKernelTC'
-FORBIDDEN_LEAN_RE+='|set_option[[:space:]]+warningAsError[[:space:]]+false'
-FORBIDDEN_LEAN_RE+='|set_option[[:space:]]+linter\.[^[:space:]]+[[:space:]]+false'
-if grep -rnE "${FORBIDDEN_LEAN_RE}" "${PROOF_FILES[@]}"; then
-  echo "ERROR: sorry/admit, an axiom/opaque declaration, a linter suppression or another trust-escaping construct found in Lean 4 proof files." >&2
-  exit 1
-fi
+# コメントと文字列を除いて照合し、検査不能（パスなし・読めない）は 0 件と見なさず失敗させる。
+FORBIDDEN_RC=0
+python3 -I "${LEAN_DIR}/scripts/check_forbidden.py" "${PROOF_FILES[@]}" || FORBIDDEN_RC=$?
+case "${FORBIDDEN_RC}" in
+  0) ;;
+  1)
+    echo "ERROR: sorry/admit, an axiom/opaque declaration, a linter suppression or another trust-escaping construct found in Lean 4 proof files." >&2
+    exit 1
+    ;;
+  *)
+    echo "ERROR: the forbidden-construct scan could not inspect the Lean 4 proof files (exit ${FORBIDDEN_RC})." >&2
+    exit 1
+    ;;
+esac
 echo "sorry/admit check passed: 0 occurrences."
 
 echo "==> [5/5] Standard 3 axioms only (#print axioms via Lean.collectAxioms on every required theorem)"

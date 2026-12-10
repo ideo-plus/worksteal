@@ -42,8 +42,8 @@
 1. **生成物ドリフト = 0**：`scripts/extract.sh --check` により、2 クレートの再抽出結果とコミット済みモデルの差分が 0。
 2. **`lake build` 警告 = 0**：全ライブラリで `warningAsError := true` の下、警告 0・エラー 0 で通過。
 3. **推移的な未解釈公理参照 = 0**：`AxiomAudit.lean` が、証明ディレクトリ配下の全ファイルが監査対象に import されていることを確かめたうえで、抽出モデル（モジュールごとに起点数の下限あり）の `.Insts.` 以外の全定義から依存を推移的にたどり、Aeneas が生成した `axiom` を含む標準 3 公理以外へ到達しないことを検査する。
-4. **`sorry` / `admit` = 0**：手書き証明ファイルに `sorry` / `admit` と信頼を逃がす構文（`native_decide`、修飾子付きを含む `axiom` / `opaque` 宣言、`set_option linter.* false` など）が 0 件。
-5. **標準 3 公理のみ**：証明モジュールで定義された全定数（`private` を含む）の依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合で、必須定理がすべて存在し、`Lean.collectAxioms`（`#print axioms` と同じ走査）でも同じ結果になる。
+4. **`sorry` / `admit` = 0**：手書き証明ファイルに `sorry` / `admit` と信頼を逃がす構文（`native_decide`、修飾子や同じ行の前置きに関係なく `axiom` / `opaque` 宣言、`set_option linter.* false` など）が 0 件。`scripts/check_forbidden.py` がコメントと文字列リテラルを除いて照合し、ファイルを読めない場合は 0 件と見なさず失敗する。
+5. **標準 3 公理のみ**：証明モジュールで定義された全定数（`private` を含む）を、`AxiomAudit` 独自の推移的走査で検査し、依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合であることを確かめる。これとは別に、必須定理（`requiredTheorems` に列挙）だけは、定理（`theorem`）として宣言されていることと、`Lean.collectAxioms`（`#print axioms` と同じ走査）でも標準 3 公理のみであることを個別に検査する。補助補題など必須定理以外の定数は独自走査だけで検査し、2 つの走査結果の突き合わせは行わない。
 
 ## 実行方法
 
@@ -57,4 +57,10 @@ heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/extract.sh
 heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/verify.sh
 ```
 
-`scripts/check_pr.sh` は、`origin/main` との差分が抽出入力または Lean 証明に及ぶ場合に限り `verify.sh` を実行する。
+`scripts/check_pr.sh` の [9/9] は、次のいずれかに当てはまる場合に `verify.sh` を実行する（Aeneas・Charon・elan などの Lean ツールが必要になる）。どれにも当てはまらない場合だけスキップする。
+
+- `origin/main` とのマージベースを求められない場合（安全側で実行する）。
+- マージベースからの差分（コミット済み・未コミットを問わない）が監視対象パスに及ぶ場合。
+- 監視対象パスに未追跡ファイルがある場合（Git の `status.showUntrackedFiles` 設定に関係なく検出する）。
+
+監視対象パスは `crates/worksteal-domain`、`tools/syn-check/judge`、`verification/lean-aeneas`、`Cargo.toml`、`Cargo.lock`、`tools/syn-check/Cargo.toml`、`tools/syn-check/Cargo.lock`、`.github/workflows/ci.yml` である。Git の検査そのものが失敗した場合は、変更なしと見なさずに `check_pr.sh` を失敗させる。

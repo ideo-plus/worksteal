@@ -410,15 +410,19 @@ fn sync_task_blocked_state(
   obs: &GitHubObservation,
   outcome: &mut TransitionOutcome,
 ) {
-  if matches!(
-    pool.tasks[task_idx].state,
-    TaskState::Assigned | TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed
-  ) {
+  // `Assigned` は観測で依存を増やさない（担当中の作業を守る）。`Completed` は依存を持ち越さない。
+  if matches!(pool.tasks[task_idx].state, TaskState::Assigned | TaskState::Completed) {
     return;
   }
   let task_key = pool.tasks[task_idx].key;
   let next_blocked = filter_internal_blockers(&pool.tasks[task_idx].linked_issues, &obs.blocked_by_issues);
   pool.tasks[task_idx].blocked_by_issues = next_blocked;
+  // `InMergeQueue` / `AwaitingIssueClose` は主状態を変えず、依存だけを観測のスナップショットへ更新する。
+  // 取り込み済みの Issue が `linked_issues` から外れたときに外部依存として戻すためで、脱落後の `Cooldown` 解除で
+  // 未解決依存を持つタスクを誤って `Queued` にしない。
+  if matches!(pool.tasks[task_idx].state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose) {
+    return;
+  }
   if pool.tasks[task_idx].state == TaskState::Blocked && pool.tasks[task_idx].blocked_by_issues.is_empty() {
     pool.tasks[task_idx].state = TaskState::Queued;
     requeue_runnable_task(pool, task_idx);

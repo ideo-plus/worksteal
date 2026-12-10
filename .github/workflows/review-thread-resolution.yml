@@ -31,8 +31,10 @@ permissions:
 concurrency:
   # イベント種別ごとに系列を分け、実行中の実行は取り消さない（待機中の古い実行は新しい実行に置き換わる）。
   # ジョブは数秒の GraphQL 照会だけなので、実行中の取り消しで得るものは小さく、`CANCELLED` が必須チェックを詰まらせる損失のほうが大きい。
-  # 実行が並走して古い照会結果が後から確定しうるため、スレッド解決後は
-  # `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` を 1 回流して最新状態で再評価する。
+  # 実行が並走して古い照会結果が後から確定しうる。スレッド解決後に PR 上の失敗したチェックを更新するには、
+  # 現在の PR head SHA で失敗した実行を `gh run rerun <run_id>` で再実行する（再実行は元のコミットと ref を保つ）。
+  # `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` は既定ブランチ上で動き、PR のチェックは
+  # 更新しないため、独立した手動検証にだけ使う（AGENTS.md の RTR 運用と同じ）。
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
   cancel-in-progress: false
 
