@@ -48,9 +48,9 @@
 
 ## 5. Review Thread Resolution（RTR）運用
 
-- PR の必須チェックとして [.github/workflows/review-thread-resolution.yml](.github/workflows/review-thread-resolution.yml) が未解決・非陳腐化レビュースレッド 0 件を検査する。
-- 指摘対応の順序は **直す → 検査 → push → スレッドへ根拠・修正内容を返信して解決 → `review-thread-resolution.yml` を手動再実行** とする。
-- スレッドの解決操作だけでは GitHub Actions の再評価イベントが発火しないため、解決後は必ず `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` を実行する。
+- PR の必須チェックとして [.github/workflows/review-thread-resolution.yml](.github/workflows/review-thread-resolution.yml) が未解決・非陳腐化レビュースレッド 0 件を検査する（`merge_group` にも対応）。
+- 指摘対応の順序は **直す → 検査 → push → スレッドへ根拠・修正内容を返信して解決 → RTR チェックを再評価** とする。
+- スレッドの解決操作だけでは GitHub Actions の再評価イベントが発火しない。PR 上の失敗した必須チェックを最新 head SHA で更新するには失敗した `pull_request` 実行を `gh run rerun <run_id>` で再実行し、独立した手動検証が必要な場合は `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` を実行する。
 - ボットのコメントを削除して関門を回避しない。
 
 ## 6. 秘密情報非露出と Fail-First

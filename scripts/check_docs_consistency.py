@@ -2,13 +2,15 @@
 """Deterministic documentation and specification consistency checker for worksteal.
 
 Checks:
-1. Bidirectional consistency and contiguous numbering between REQ-WS-* definitions
-   in docs/spec/srs.md and @REQ-WS-* / @SC-* tags in features/*.feature.
-2. Gherkin syntax, indentation, keyword structure, Examples/data table column counts,
-   and absence of forbidden internal implementation terms in features/*.feature.
-3. Valid YAML syntax (via yaml.safe_load) for all ```yaml fenced blocks in
-   docs/design/config-schema.md.
-4. No broken relative links across all Markdown files in the repository.
+1. Bidirectional consistency and contiguous 1-based numbering between REQ-WS-*
+   definitions in docs/spec/srs.md and @REQ-WS-* / @SC-* tags in features/*.feature.
+2. Gherkin syntax, indentation, keyword structure, Background scoping, Doc Strings,
+   Examples/data table column counts (with escaped pipe handling), and absence of
+   forbidden internal implementation terms in features/*.feature.
+3. Valid YAML syntax (via yaml.safe_load) for all top-level ```yaml/```yml fenced
+   blocks in docs/design/config-schema.md.
+4. No broken relative inline or reference-style links across all Markdown files
+   in the repository.
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ REQ_TAG_RE = re.compile(r"^REQ-WS-(\d+)$")
 SC_TAG_RE = re.compile(r"^SC-(\d+)$")
 PLACEHOLDER_RE = re.compile(r"<([^<>\s]+)>")
 
+FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
 FORBIDDEN_GHERKIN_TERMS = (
     "Functional Core",
     "Imperative Shell",
@@ -44,7 +48,9 @@ FORBIDDEN_GHERKIN_RE = re.compile(
 STEP_KEYWORDS = ("Given ", "When ", "Then ", "And ", "But ", "* ")
 SKIP_DIRS = {".git", "target", "node_modules", ".venv", "__pycache__"}
 
-MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+MD_INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(.+)$")
+MD_REF_LINK_RE = re.compile(r"!?\[([^\]]+)\]\[([^\]]*)\]")
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
 EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -60,12 +66,32 @@ def check_contiguous(prefix: str, nums: set[int], location: str, errors: list[st
     if not nums:
         errors.append(f"{location}: no {prefix}-* IDs found")
         return
-    max_num = max(nums)
-    expected = set(range(1, max_num + 1))
-    missing = sorted(expected - nums)
-    if missing:
-        missing_fmt = ", ".join(f"{prefix}-{n:03d}" for n in missing)
-        errors.append(f"{location}: non-contiguous {prefix}-* IDs; missing: {missing_fmt}")
+
+    invalid = sorted(n for n in nums if n <= 0)
+    if invalid:
+        invalid_fmt = ", ".join(f"{prefix}-{n:03d}" for n in invalid)
+        errors.append(f"{location}: {prefix}-* IDs must start at 1; invalid: {invalid_fmt}")
+
+    positives = sorted(n for n in nums if n > 0)
+    if not positives:
+        return
+
+    missing_ranges: list[str] = []
+    expected_next = 1
+    for n in positives:
+        if n > expected_next:
+            start = expected_next
+            end = n - 1
+            if start == end:
+                missing_ranges.append(f"{prefix}-{start:03d}")
+            else:
+                missing_ranges.append(f"{prefix}-{start:03d}..{prefix}-{end:03d}")
+        expected_next = n + 1
+
+    if missing_ranges:
+        errors.append(
+            f"{location}: non-contiguous {prefix}-* IDs; missing: {', '.join(missing_ranges)}"
+        )
 
 
 def parse_srs(srs_path: Path, root: Path, errors: list[str]) -> tuple[dict[str, set[str]], set[int]]:
@@ -81,6 +107,9 @@ def parse_srs(srs_path: Path, root: Path, errors: list[str]) -> tuple[dict[str, 
     current_req: str | None = None
     current_req_line = 0
     found_sc_line = False
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     def finalize_current() -> None:
         if current_req is not None and not found_sc_line:
@@ -89,6 +118,19 @@ def parse_srs(srs_path: Path, root: Path, errors: list[str]) -> tuple[dict[str, 
             )
 
     for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not in_fence:
+            fm = FENCE_OPEN_RE.match(stripped)
+            if fm:
+                in_fence = True
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                continue
+        else:
+            if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+                in_fence = False
+            continue
+
         header_match = REQ_HEADER_RE.match(line)
         if header_match:
             finalize_current()
@@ -127,9 +169,36 @@ def parse_srs(srs_path: Path, root: Path, errors: list[str]) -> tuple[dict[str, 
 
 
 def split_table_row(stripped: str) -> list[str] | None:
-    if not (stripped.startswith("|") and stripped.endswith("|") and len(stripped) >= 2):
+    if not stripped.startswith("|") or len(stripped) < 2:
         return None
-    cells = [cell.strip() for cell in stripped[1:-1].split("|")]
+
+    cells: list[str] = []
+    current: list[str] = []
+    i = 1
+    n = len(stripped)
+    closed = False
+
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\" and i + 1 < n:
+            next_ch = stripped[i + 1]
+            if next_ch in ("|", "\\", "n"):
+                current.append(ch)
+                current.append(next_ch)
+                i += 2
+                continue
+        if ch == "|":
+            cells.append("".join(current).strip())
+            current = []
+            if i == n - 1:
+                closed = True
+            i += 1
+            continue
+        current.append(ch)
+        i += 1
+
+    if not closed or current:
+        return None
     return cells
 
 
@@ -157,9 +226,16 @@ def parse_and_check_features(
         feature_indent: int | None = None
         rule_indent: int | None = None
         scenario_indent: int | None = None
-        in_block: str | None = None  # "feature_desc", "rule_desc", "background", "scenario", "outline", "examples"
+        in_block: str | None = None
         block_has_step = False
-        pending_tags: list[tuple[int, int, str]] = []  # (lineno, indent, tag)
+        pending_tags: list[tuple[int, int, str]] = []
+
+        scope_has_background = False
+        scope_has_scenario = False
+
+        in_docstring = False
+        docstring_delim = ""
+        docstring_start_line = 0
 
         outline_placeholders: set[str] = set()
         outline_has_examples = False
@@ -199,9 +275,6 @@ def parse_and_check_features(
             outline_has_examples = False
 
         for lineno, raw_line in enumerate(lines, start=1):
-            if "\t" in raw_line:
-                errors.append(f"{rel}:{lineno}: tab character in indentation is not allowed")
-
             forbidden_match = FORBIDDEN_GHERKIN_RE.search(raw_line)
             if forbidden_match:
                 errors.append(
@@ -209,12 +282,41 @@ def parse_and_check_features(
                 )
 
             stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
+
+            # Inside a Doc String block
+            if in_docstring:
+                if stripped == docstring_delim:
+                    in_docstring = False
+                    docstring_delim = ""
+                elif in_block == "outline":
+                    outline_placeholders.update(PLACEHOLDER_RE.findall(raw_line))
+                continue
+
+            if "\t" in raw_line:
+                errors.append(f"{rel}:{lineno}: tab character in indentation is not allowed")
+
+            # Blank line ends any active table; comment lines preserve table state
+            if not stripped:
                 active_table_cols = None
                 active_table_indent = None
                 continue
+            if stripped.startswith("#"):
+                continue
 
             indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+            # Doc String opening (""" or ```)
+            if stripped.startswith('"""') or stripped.startswith("```"):
+                delim = stripped[:3]
+                if in_block in ("background", "scenario", "outline") and block_has_step:
+                    active_table_cols = None
+                    active_table_indent = None
+                    in_docstring = True
+                    docstring_delim = delim
+                    docstring_start_line = lineno
+                else:
+                    errors.append(f"{rel}:{lineno}: Doc String must follow a step")
+                continue
 
             # Tag line
             if stripped.startswith("@"):
@@ -255,6 +357,9 @@ def parse_and_check_features(
                             )
                         examples_rows += 1
                 elif in_block in ("background", "scenario", "outline") and block_has_step:
+                    if in_block == "outline":
+                        for cell in cells:
+                            outline_placeholders.update(PLACEHOLDER_RE.findall(cell))
                     if active_table_cols is None:
                         active_table_cols = len(cells)
                         active_table_indent = indent
@@ -285,6 +390,8 @@ def parse_and_check_features(
                         errors.append(f"{rel}:{tline}: tag indent ({tindent}) does not match Feature ({indent})")
                 pending_tags = []
                 feature_indent = indent
+                scope_has_background = False
+                scope_has_scenario = False
                 in_block = "feature_desc"
                 continue
 
@@ -303,6 +410,8 @@ def parse_and_check_features(
                 pending_tags = []
                 rule_indent = indent
                 scenario_indent = None
+                scope_has_background = False
+                scope_has_scenario = False
                 in_block = "rule_desc"
                 block_has_step = False
                 continue
@@ -313,9 +422,14 @@ def parse_and_check_features(
                 parent_indent = rule_indent if rule_indent is not None else feature_indent
                 if indent <= parent_indent:
                     errors.append(f"{rel}:{lineno}: Background must be indented deeper than parent block")
+                if scope_has_background:
+                    errors.append(f"{rel}:{lineno}: duplicate Background in the same Feature/Rule scope")
+                if scope_has_scenario:
+                    errors.append(f"{rel}:{lineno}: Background must appear before any Scenario in its scope")
                 if pending_tags:
                     errors.append(f"{rel}:{lineno}: Background cannot have tags")
                     pending_tags = []
+                scope_has_background = True
                 scenario_indent = indent
                 in_block = "background"
                 block_has_step = False
@@ -324,6 +438,7 @@ def parse_and_check_features(
             # Scenario: / Scenario Outline:
             if stripped.startswith("Scenario:") or stripped.startswith("Scenario Outline:"):
                 close_outline()
+                scope_has_scenario = True
                 is_outline = stripped.startswith("Scenario Outline:")
                 parent_indent = rule_indent if rule_indent is not None else feature_indent
                 if indent <= parent_indent:
@@ -435,6 +550,8 @@ def parse_and_check_features(
 
             errors.append(f"{rel}:{lineno}: unexpected Gherkin syntax: '{stripped}'")
 
+        if in_docstring:
+            errors.append(f"{rel}:{docstring_start_line}: unclosed Doc String")
         if pending_tags:
             errors.append(f"{rel}:{pending_tags[0][0]}: trailing tag(s) at end of file")
         close_outline()
@@ -452,12 +569,10 @@ def check_bidirectional_traceability(
     srs_reqs = set(srs_req_to_scs.keys())
     feature_reqs = set(feature_req_to_scs.keys())
 
-    missing_in_features = sorted(srs_reqs - feature_reqs)
-    for req_id in missing_in_features:
+    for req_id in sorted(srs_reqs - feature_reqs):
         errors.append(f"traceability: {req_id} defined in docs/spec/srs.md is not tagged in any .feature file")
 
-    unknown_in_features = sorted(feature_reqs - srs_reqs)
-    for req_id in unknown_in_features:
+    for req_id in sorted(feature_reqs - srs_reqs):
         errors.append(f"traceability: @{req_id} in features/*.feature is not defined in docs/spec/srs.md")
 
     srs_all_scs: set[str] = set()
@@ -494,7 +609,8 @@ def check_config_schema_yaml(config_schema_path: Path, root: Path, errors: list[
         return 0
 
     lines = config_schema_path.read_text(encoding="utf-8").splitlines()
-    in_yaml = False
+    in_fence = False
+    is_yaml_fence = False
     fence_char = ""
     fence_len = 0
     block_start = 0
@@ -503,30 +619,34 @@ def check_config_schema_yaml(config_schema_path: Path, root: Path, errors: list[
 
     for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if not in_yaml:
-            m = re.match(r"^(`{3,}|~{3,})\s*(yaml|yml)\s*$", stripped, re.IGNORECASE)
-            if m:
-                in_yaml = True
-                fence_char = m.group(1)[0]
-                fence_len = len(m.group(1))
+        if not in_fence:
+            fm = FENCE_OPEN_RE.match(stripped)
+            if fm:
+                in_fence = True
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                lang = fm.group(2).strip().split(None, 1)[0].lower() if fm.group(2).strip() else ""
+                is_yaml_fence = lang in ("yaml", "yml")
                 block_start = lineno
                 block_lines = []
         else:
             if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
-                yaml_count += 1
-                yaml_text = "\n".join(block_lines)
-                try:
-                    parsed = yaml.safe_load(yaml_text)
-                    if parsed is None:
-                        errors.append(f"{rel}:{block_start}: YAML code block parsed to empty/None")
-                except yaml.YAMLError as exc:
-                    errors.append(f"{rel}:{block_start}: invalid YAML block: {exc}")
-                in_yaml = False
+                if is_yaml_fence:
+                    yaml_count += 1
+                    yaml_text = "\n".join(block_lines)
+                    try:
+                        parsed = yaml.safe_load(yaml_text)
+                        if parsed is None:
+                            errors.append(f"{rel}:{block_start}: YAML code block parsed to empty/None")
+                    except yaml.YAMLError as exc:
+                        errors.append(f"{rel}:{block_start}: invalid YAML block: {exc}")
+                in_fence = False
+                is_yaml_fence = False
                 block_lines = []
-            else:
+            elif is_yaml_fence:
                 block_lines.append(line)
 
-    if in_yaml:
+    if in_fence and is_yaml_fence:
         errors.append(f"{rel}:{block_start}: unclosed YAML fenced code block")
 
     if yaml_count == 0:
@@ -547,9 +667,35 @@ def extract_link_target(raw_target: str) -> str:
     target = raw_target.strip()
     if target.startswith("<") and ">" in target:
         return target[1 : target.index(">")].strip()
-    # Strip optional title: path "title" or path 'title'
     parts = target.split(None, 1)
     return parts[0] if parts else ""
+
+
+def validate_relative_target(
+    target: str, md_path: Path, rel: str, lineno: int, root_resolved: Path, errors: list[str]
+) -> bool:
+    if not target or target.startswith("#") or EXTERNAL_SCHEME_RE.match(target):
+        return False
+
+    path_part = target.split("#", 1)[0].split("?", 1)[0]
+    path_part = unquote(path_part)
+    if not path_part:
+        return False
+
+    if path_part.startswith("/"):
+        resolved = (root_resolved / path_part.lstrip("/")).resolve()
+    else:
+        resolved = (md_path.parent / path_part).resolve()
+
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        errors.append(f"{rel}:{lineno}: relative link escapes repository root: '{target}'")
+        return True
+
+    if not resolved.exists():
+        errors.append(f"{rel}:{lineno}: broken relative link '{target}'")
+    return True
 
 
 def check_markdown_links(root: Path, errors: list[str]) -> int:
@@ -559,6 +705,10 @@ def check_markdown_links(root: Path, errors: list[str]) -> int:
     for md_path in iter_markdown_files(root):
         rel = rel_str(md_path, root)
         lines = md_path.read_text(encoding="utf-8").splitlines()
+
+        non_fence_lines: list[tuple[int, str]] = []
+        ref_defs: dict[str, tuple[int, str]] = {}
+
         in_fence = False
         fence_char = ""
         fence_len = 0
@@ -566,42 +716,47 @@ def check_markdown_links(root: Path, errors: list[str]) -> int:
         for lineno, line in enumerate(lines, start=1):
             stripped = line.strip()
             if not in_fence:
-                m = re.match(r"^(`{3,}|~{3,})", stripped)
-                if m:
+                fm = FENCE_OPEN_RE.match(stripped)
+                if fm:
                     in_fence = True
-                    fence_char = m.group(1)[0]
-                    fence_len = len(m.group(1))
+                    fence_char = fm.group(1)[0]
+                    fence_len = len(fm.group(1))
                     continue
             else:
                 if re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
                     in_fence = False
                 continue
 
+            ref_m = MD_REF_DEF_RE.match(line)
+            if ref_m:
+                label = ref_m.group(1).strip().lower()
+                target = extract_link_target(ref_m.group(2))
+                ref_defs.setdefault(label, (lineno, target))
+            else:
+                non_fence_lines.append((lineno, line))
+
+        checked_ref_labels: set[str] = set()
+
+        for lineno, line in non_fence_lines:
             scrubbed = INLINE_CODE_RE.sub("", line)
-            for match in MD_LINK_RE.finditer(scrubbed):
+            for match in MD_INLINE_LINK_RE.finditer(scrubbed):
                 target = extract_link_target(match.group(1))
-                if not target or target.startswith("#") or EXTERNAL_SCHEME_RE.match(target):
-                    continue
+                if validate_relative_target(target, md_path, rel, lineno, root_resolved, errors):
+                    checked_links += 1
 
-                path_part = target.split("#", 1)[0].split("?", 1)[0]
-                path_part = unquote(path_part)
-                if not path_part:
-                    continue
+            for match in MD_REF_LINK_RE.finditer(scrubbed):
+                label = (match.group(2) or match.group(1)).strip().lower()
+                if label in ref_defs:
+                    _, target = ref_defs[label]
+                    checked_ref_labels.add(label)
+                    if validate_relative_target(target, md_path, rel, lineno, root_resolved, errors):
+                        checked_links += 1
 
-                checked_links += 1
-                if path_part.startswith("/"):
-                    resolved = (root_resolved / path_part.lstrip("/")).resolve()
-                else:
-                    resolved = (md_path.parent / path_part).resolve()
-
-                try:
-                    resolved.relative_to(root_resolved)
-                except ValueError:
-                    errors.append(f"{rel}:{lineno}: relative link escapes repository root: '{target}'")
-                    continue
-
-                if not resolved.exists():
-                    errors.append(f"{rel}:{lineno}: broken relative link '{target}'")
+        # Also validate unused reference link definitions so dangling broken definitions are caught
+        for label, (def_lineno, target) in ref_defs.items():
+            if label not in checked_ref_labels:
+                if validate_relative_target(target, md_path, rel, def_lineno, root_resolved, errors):
+                    checked_links += 1
 
     return checked_links
 

@@ -2,9 +2,9 @@
 
 Orca マルチエージェント開発基盤および GitHub Merge Queue 上で稼働する、ワークスティーリング型タスクディスパッチャ兼ワーカープール調停システムです。
 
-Rust（Functional Core / Imperative Shell）で実装し、Quint + モデルベーステスト（MBT）・プロパティベーステスト（PBT）・Lean 4 定理証明・独自 AST リンタによる順方向形式検証パイプラインを採用しています。
+現在は **段 0（要求仕様・設計確定）および段 1b（CI・運用基盤整備）** の段階であり、Rust クレートおよび Quint / Lean 4 成果物は今後、順方向形式検証パイプラインに沿って段階的に実装・検証します。
 
-## 主な特徴
+## 設計上の主な特徴（計画）
 
 - **マルチリポジトリ分離とホスト資源保護**：1 デーモンで複数リポジトリの `RepoPool` を独立管理しつつ、ホスト横断の資源上限（`kern.num_files`、同時 Lean ビルド数、同時 Apalache 実行数）を強制します。
 - **2 層キューと決定論的スティーリング**：ワーカー固有の `LocalDeque` とリポジトリ共有の 4 段階優先キュー（`MergeQueueRecovery` → `StalePrRecovery` → `BugFirst` → `Normal`）を備え、Merge Queue 投入時点で担当ワーカーを即座に解放し、脱落 PR や停止ワーカーの残タスクを最優先で引き継ぎます。
@@ -36,6 +36,9 @@ SRS / EARS (docs/spec/srs.md)
 
 ## ローカル整合チェック
 
+Python 3 および PyYAML を導入した環境で実行します。
+
 ```sh
+python3 -m pip install pyyaml
 python3 scripts/check_docs_consistency.py
 ```
