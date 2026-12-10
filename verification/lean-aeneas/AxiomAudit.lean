@@ -40,6 +40,8 @@ def requiredTheorems : List Name := [
   `WorkstealDomainProofs.has_active_pr_conflict_spec,
   `WorkstealDomainProofs.find_task_index_spec,
   `WorkstealDomainProofs.saturating_increment_spec,
+  `WorkstealDomainProofs.poison_pill_escalated,
+  `WorkstealDomainProofs.wellFormed_new,
   `SynCheckJudgeProofs.Complexity.judge_complexity_spec,
   `SynCheckJudgeProofs.Complexity.judge_complexity_ok_iff,
   `SynCheckJudgeProofs.Complexity.judge_complexity_monotone_metrics,
@@ -106,12 +108,20 @@ def audit (label : String) (prefixes : List Name) (minRoots : Nat) : CommandElab
 /-- 推移的な未解釈公理参照 0 の検査（抽出モデル）。 -/
 elab "#audit_model_axioms" : command => audit "model" modelPrefixes 100
 
-/-- 証明の公理限定と必須定理の存在検査。 -/
+/-- 証明の公理限定と必須定理の存在検査。必須定理は Lean 自身の `collectAxioms`（`#print axioms` と同じ走査）でも
+検査し、独自の走査と突き合わせる。 -/
 elab "#audit_proof_axioms" : command => do
   let env ← getEnv
   for n in requiredTheorems do
     unless env.contains n do
       logError m!"[proofs] 必須定理 {n} が存在しません。"
+      continue
+    let axs ← liftCoreM (Lean.collectAxioms n)
+    let bad := axs.filter (fun a => !allowedAxioms.contains a)
+    if bad.isEmpty then
+      logInfo (s!"[print-axioms] {n} depends on axioms: {axs.toList}" : String)
+    else
+      logError m!"[print-axioms] {n} は非標準公理 {bad.toList} に依存しています。"
   audit "proofs" proofPrefixes requiredTheorems.length
 
 end AxiomAudit

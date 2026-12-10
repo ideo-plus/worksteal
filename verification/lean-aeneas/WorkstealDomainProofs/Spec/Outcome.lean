@@ -1,4 +1,5 @@
 import WorkstealDomainProofs.Basic
+import WorkstealDomainProofs.Spec.VecOps
 
 /-! 失敗加算・上限判定・遷移結果（`TransitionOutcome`）への追記の仕様。
 
@@ -49,5 +50,56 @@ theorem push_effect_spec (o : transition_outcome.TransitionOutcome) (e : domain_
       o'.effects.val = o.effects.val ++ [e] ∧ o'.events = o.events ⦄ := by
   unfold transition_outcome.TransitionOutcome.push_effect
   step*
+
+set_option maxHeartbeats 800000 in
+/-- 定理 5 `poison_pill_escalated`（Merge Queue 脱落）：失敗加算後の試行回数が上限に達すると、タスクは `Escalated`
+となり、`NotifyLieutenant` が生成される。`on_merge_queue_ejected` と `apply_github_observation` の `Ejected`
+観測が共有する失敗遷移 `apply_ejection_to_task` について示す。 -/
+theorem poison_pill_escalated (pool : repo_pool.RepoPool) (ti : Std.Usize) (pr : pr_number.PrNumber)
+    (reason : ejection_reason.EjectionReason) (rp : retry_policy.RetryPolicy)
+    (now : timestamp_secs.TimestampSecs) (out : transition_outcome.TransitionOutcome)
+    (hti : ti.val < pool.tasks.val.length)
+    (hlim : rp.limit.val ≤ min 255 (pool.tasks.val[ti.val].retry.attempts.val + 1))
+    (hev : out.events.val.length + 3 ≤ Usize.max) (hef : out.effects.val.length + 1 ≤ Usize.max) :
+    merge_queue.apply_ejection_to_task pool ti pr reason rp now out ⦃ p' out' =>
+      (∃ h : ti.val < p'.tasks.val.length, p'.tasks.val[ti.val].state = .Escalated) ∧
+      ∃ a, domain_effect.DomainEffect.NotifyLieutenant pool.tasks.val[ti.val].key (some pr)
+        (.PoisonPill a) (alloc.vec.Vec.new _) ∈ out'.effects.val ⦄ := by
+  unfold merge_queue.apply_ejection_to_task
+  step as ⟨t, ht⟩
+  step as ⟨t1, back, ht1, hback⟩
+  subst hback
+  step as ⟨t2, ht2⟩
+  step as ⟨attempts, hattempts⟩
+  step as ⟨t3, back1, ht3, hback1⟩
+  subst hback1
+  step as ⟨t4, back2, ht4, hback2⟩
+  subst hback2
+  simp only [alloc.vec.Vec.set_val_eq, List.getElem_set_self] at ht2 ht3 ht4
+  subst ht ht1 ht2 ht3 ht4
+  step as ⟨o1, ho1, ho1'⟩
+  step as ⟨rl, hrl⟩
+  step as ⟨b, hb⟩
+  have hbt : b = true := by
+    subst hrl
+    rw [hb, decide_eq_true_eq]
+    simp only at hattempts
+    omega
+  simp only [hbt, ↓reduceIte]
+  step as ⟨t5, back3, ht5, hback3⟩
+  subst hback3
+  step as ⟨t6, back4, ht6, hback4⟩
+  subst hback4
+  have hl1 : o1.events.val.length + 2 ≤ Usize.max := by rw [ho1]; simp; omega
+  step as ⟨o2, ho2, ho2'⟩
+  have hl2 : o2.events.val.length + 1 ≤ Usize.max := by rw [ho2]; simp; omega
+  step as ⟨o3, ho3, ho3'⟩
+  have hl3 : o3.effects.val.length + 1 ≤ Usize.max := by rw [ho3', ho2', ho1']; exact hef
+  step as ⟨o4, ho4, ho4'⟩
+  simp only [alloc.vec.Vec.set_val_eq, List.getElem_set_self] at ht5 ht6
+  subst ht5 ht6
+  refine ⟨⟨by simp [alloc.vec.Vec.set_val_eq, hti], by simp [alloc.vec.Vec.set_val_eq]⟩, attempts, ?_⟩
+  rw [ho4]
+  simp
 
 end WorkstealDomainProofs

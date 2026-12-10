@@ -66,6 +66,11 @@ if grep -rnE '\b(sorry|admit|native_decide)\b|^[[:space:]]*(axiom|opaque)[[:spac
 fi
 echo "sorry/admit check passed: 0 occurrences."
 
-echo "==> [5/5] Proof namespace axiom audit summary (#print axioms equivalent)"
+echo "==> [5/5] Standard 3 axioms only (#print axioms via Lean.collectAxioms on every required theorem)"
+if ! echo "${AUDIT_OUT}" | grep -q '\[print-axioms\]'; then
+  echo "ERROR: AxiomAudit did not report any collectAxioms result for the required theorems." >&2
+  exit 1
+fi
+echo "${AUDIT_OUT}" | grep '\[print-axioms\]'
 echo "${AUDIT_OUT}" | grep "\[proofs\]"
 echo "lean-aeneas verification: ALL 5 ZERO GATES PASSED."

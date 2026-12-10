@@ -25,14 +25,15 @@
 
 | 定理 | 状態 | Lean 名 |
 | --- | --- | --- |
-| 1 `no_double_assignment` | `WellFormed` からの状態の性質として証明済み | `no_double_assignment`、`no_double_lease` |
-| 2 `repo_worker_cap_preserved` | `busy_count` の仕様、`WellFormed` 下の上限、稼働数未満への縮小の拒否を証明済み | `repo_worker_cap_preserved`、`reload_rejects_shrink_below_busy` |
-| 3 `stale_epoch_rejected` | `verify_fencing` と 2 つの `&mut` 入口について証明済み（プール不変を含む） | `stale_epoch_rejected`、`stale_epoch_rejected_complete`、`stale_epoch_rejected_update` |
-| 4 `blocked_task_never_assigned` | `WellFormed` からの状態の性質として証明済み | `blocked_task_never_assigned` |
-| 5 `poison_pill_escalated` | 部品（失敗加算・上限判定・結果追記の仕様）まで。本体は未完 | `Spec/Outcome.lean` |
+| 1 `no_double_assignment` | `WellFormed` を仮定した状態の性質として証明 | `no_double_assignment`、`no_double_lease` |
+| 2 `repo_worker_cap_preserved` | `busy_count` の仕様と稼働数未満への縮小の拒否は無条件、上限は `WellFormed` を仮定して証明 | `repo_worker_cap_preserved`、`reload_rejects_shrink_below_busy` |
+| 3 `stale_epoch_rejected` | `verify_fencing` と 2 つの `&mut` 入口について無条件に証明（プール不変を含む） | `stale_epoch_rejected`、`stale_epoch_rejected_complete`、`stale_epoch_rejected_update` |
+| 4 `blocked_task_never_assigned` | `WellFormed` を仮定した状態の性質として証明（遷移側は未着手） | `blocked_task_never_assigned` |
+| 5 `poison_pill_escalated` | Merge Queue 脱落の失敗遷移 `apply_ejection_to_task` について証明。ハートビート側の `fault_worker_and_release` は未着手 | `poison_pill_escalated` |
 | 6 `issue_disjointness_preserved` | 未着手（`normalize_issue_list` と `has_common_issue` の仕様が前提） | — |
-| 7 `pr_uniqueness_preserved` | `link_pr_to_task` の拒否側（プール不変を含む）を証明済み | `pr_uniqueness_rejects_link` |
-| `WellFormed` の遷移保存（到達可能性） | 未着手 | — |
+| 7 `pr_uniqueness_preserved` | `link_pr_to_task` の拒否側を無条件に証明（プール不変を含む）。観測経路は未着手 | `pr_uniqueness_rejects_link` |
+| `WellFormed` の初期状態 | `RepoPool::new` が `WellFormed` を満たすことを証明 | `wellFormed_new` |
+| `WellFormed` の遷移保存（到達可能性） | 未着手。定理 1・2・4 の「任意の到達可能状態」はこの保存証明の完了が前提 | — |
 
 `tools/syn-check/judge` の判定器証明（`SynCheckJudgeProofs/`）は 4 モジュールとも完了している。
 

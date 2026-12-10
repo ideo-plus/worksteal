@@ -89,3 +89,15 @@ theorem filter_length_le_one_of_nodup {α β : Type _} (l : List α) (f : α →
       exact ih'
 
 end WorkstealDomainProofs
+
+namespace WorkstealDomainProofs
+
+/-- 初期状態：`RepoPool::new` が返すプールは、任意の `next_epoch` について `WellFormed` を満たす
+（`WellFormed` が充足可能であることの証拠）。 -/
+theorem wellFormed_new (rk : repo_key.RepoKey) (mw : max_workers.MaxWorkers) (e : fencing_epoch.FencingEpoch) :
+    repo_pool.RepoPool.new rk mw ⦃ p => WellFormed p e ⦄ := by
+  unfold repo_pool.RepoPool.new global_priority_queue.GlobalPriorityQueue.new
+  simp only [bind_ok, WP.spec_ok]
+  constructor <;> simp [alloc.vec.Vec.new]
+
+end WorkstealDomainProofs

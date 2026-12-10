@@ -336,7 +336,7 @@ jobs:
       - name: Cache Lake build outputs (lean-aeneas)
         uses: actions/cache@v4
         with:
-          path: verification/lean-aeneas/.lake
+          path: verification/lean-aeneas/.lake/build
           key: lean-aeneas-lake-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lean-toolchain', 'verification/lean-aeneas/lake-manifest.json', 'verification/lean-aeneas/**/*.lean') }}
           restore-keys: |
             lean-aeneas-lake-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lean-toolchain', 'verification/lean-aeneas/lake-manifest.json') }}-

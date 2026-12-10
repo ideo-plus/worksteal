@@ -7,10 +7,6 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs
 
--- 生成コードの分岐数が場合ごとに異なるため、`<;>` で残余ゴールを一括処理する。
-set_option linter.unnecessarySeqFocus false
-set_option linter.unusedTactic false
-set_option linter.unreachableTactic false
 
 @[step]
 theorem is_active_spec (t : task.Task) : task.Task.is_active t ⦃ b => b = isActive t.state ⦄ := by
@@ -31,6 +27,10 @@ def prConflictFrom (pr : pr_number.PrNumber) (ign : Option Nat) : List task.Task
   | t :: ts, j =>
     (decide (ign ≠ some j) && isActive t.state && decide (t.pr_number = some pr)) || prConflictFrom pr ign ts (j + 1)
 
+-- 生成コードの分岐数が場合ごとに異なるため、`<;>` で残余ゴールを一括処理する（この定理に限り様式リンタを外す）。
+set_option linter.unnecessarySeqFocus false in
+set_option linter.unusedTactic false in
+set_option linter.unreachableTactic false in
 theorem has_active_pr_conflict_loop_spec (pool : repo_pool.RepoPool) (pr : pr_number.PrNumber)
     (ign : Option Std.Usize) (i : Std.Usize) :
     pool_queries.has_active_pr_conflict_loop pool pr ign i ⦃ b =>
