@@ -82,12 +82,18 @@ impl RepositorySettings {
   }
 
   fn assemble(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, identity: Identity) -> Option<Self> {
-    let max_workers = repo.integer(ctx, "max_workers", IntSpec { min: 1, max: 64, default: None });
+    let max_workers = repo
+      .integer(ctx, "max_workers", IntSpec { min: 1, max: 64, default: None })
+      .and_then(|raw| MaxWorkers::new(u16::try_from(raw).ok()?).ok());
     let models = read_models(ctx, repo);
     let heartbeat = read_heartbeat(ctx, repo);
     let retry = read_retry(ctx, repo);
-    let stale = repo.integer(ctx, "stale_pr_threshold_sec", IntSpec { min: 300, max: 86_400, default: Some(3600) });
-    let grace = repo.integer(ctx, "issue_close_verify_grace_sec", IntSpec { min: 0, max: 3600, default: Some(120) });
+    let stale = repo
+      .integer(ctx, "stale_pr_threshold_sec", IntSpec { min: 300, max: 86_400, default: Some(3600) })
+      .map(DurationSecs::new);
+    let grace = repo
+      .integer(ctx, "issue_close_verify_grace_sec", IntSpec { min: 0, max: 3600, default: Some(120) })
+      .map(DurationSecs::new);
     let worktree = WorktreeSettings::read(ctx, repo);
     let priority = PrioritySettings::read(ctx, repo);
     let escalation = EscalationSettings::read(ctx, repo, identity.lieutenant_bot.as_deref());
@@ -97,14 +103,14 @@ impl RepositorySettings {
       orca_repo_id: identity.orca_repo_id?,
       local_clone_path: identity.local_clone_path?,
       lieutenant_bot: identity.lieutenant_bot?,
-      max_workers: MaxWorkers::new(u16::try_from(max_workers?).ok()?).ok()?,
+      max_workers: max_workers?,
       allowed_agents,
       allowed_models,
       forbidden_models,
       heartbeat: heartbeat?,
       retry: retry?,
-      stale_pr_threshold_sec: DurationSecs::new(stale?),
-      issue_close_verify_grace_sec: DurationSecs::new(grace?),
+      stale_pr_threshold_sec: stale?,
+      issue_close_verify_grace_sec: grace?,
       worktree: worktree?,
       priority: priority?,
       escalation: escalation?,
