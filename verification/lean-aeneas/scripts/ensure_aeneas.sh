@@ -7,7 +7,7 @@ LINK_PATH="${LEAN_DIR}/.aeneas"
 
 # 実行ファイル（aeneas / charon）と Lean バックエンドが同一インストールに揃っていることを検証する。
 is_complete_install() {
-  [ -f "$1/aeneas" ] && [ -x "$1/aeneas" ] && [ -f "$1/charon" ] && [ -x "$1/charon" ] && [ -d "$1/backends/lean" ]
+  [ -f "$1/aeneas" ] && [ -x "$1/aeneas" ] && [ -f "$1/charon" ] && [ -x "$1/charon" ] && [ -f "$1/backends/lean/lakefile.lean" ] && [ -r "$1/backends/lean/lakefile.lean" ]
 }
 
 resolve_aeneas_dir() {

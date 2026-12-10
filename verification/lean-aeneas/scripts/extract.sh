@@ -31,9 +31,16 @@ export PATH="${AENEAS_ROOT}:${PATH}"
 CHARON_BIN="${AENEAS_ROOT}/charon"
 AENEAS_BIN="${AENEAS_ROOT}/aeneas"
 
-OUT_DIR="${LEAN_DIR}/.extract"
-rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}"
+# 実行ごとに専用の出力ディレクトリを使い、並行実行が互いの入力を削除しないようにする。
+OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/worksteal-aeneas-extract.XXXXXX")"
+TMP_MODEL=""
+cleanup() {
+  rm -rf "${OUT_DIR}"
+  if [ -n "${TMP_MODEL}" ]; then
+    rm -f "${TMP_MODEL}"
+  fi
+}
+trap cleanup EXIT
 
 echo "==> [Charon] Extracting LLBC from crates/worksteal-domain"
 (
@@ -62,20 +69,24 @@ if [ "${1:-}" = "--check" ]; then
   git -C "${REPO_ROOT}" show "HEAD:verification/lean-aeneas/WorkstealDomain.lean" > "${COMMITTED}"
   diff -u "${COMMITTED}" "${OUT_DIR}/WorkstealDomain.lean"
   # assume-unchanged 等で git diff が隠す編集も検出できるよう、作業ツリーのモデルをバイト単位で HEAD と比較する。
+  # FIFO 等の非通常ファイルで cmp が待ち続けないよう、先に種別を検査する。
+  if [ ! -f "${LEAN_DIR}/WorkstealDomain.lean" ] || [ -L "${LEAN_DIR}/WorkstealDomain.lean" ]; then
+    echo "ERROR: ${LEAN_DIR}/WorkstealDomain.lean must be a regular file." >&2
+    exit 1
+  fi
   if ! cmp -s "${COMMITTED}" "${LEAN_DIR}/WorkstealDomain.lean"; then
     echo "ERROR: working-tree WorkstealDomain.lean differs from HEAD; commit the regenerated model before verifying." >&2
     exit 1
   fi
   echo "Drift check passed: 0 differences."
 else
-  if [ -d "${LEAN_DIR}/WorkstealDomain.lean" ] || [ -L "${LEAN_DIR}/WorkstealDomain.lean" ]; then
+  if [ -e "${LEAN_DIR}/WorkstealDomain.lean" ] && { [ ! -f "${LEAN_DIR}/WorkstealDomain.lean" ] || [ -L "${LEAN_DIR}/WorkstealDomain.lean" ]; }; then
     echo "ERROR: ${LEAN_DIR}/WorkstealDomain.lean must be a regular file." >&2
     exit 1
   fi
   TMP_MODEL="$(mktemp "${LEAN_DIR}/.WorkstealDomain.lean.XXXXXX")"
-  trap 'rm -f "${TMP_MODEL}"' EXIT
   cp "${OUT_DIR}/WorkstealDomain.lean" "${TMP_MODEL}"
   mv -f "${TMP_MODEL}" "${LEAN_DIR}/WorkstealDomain.lean"
-  trap - EXIT
+  TMP_MODEL=""
   echo "Updated ${LEAN_DIR}/WorkstealDomain.lean"
 fi

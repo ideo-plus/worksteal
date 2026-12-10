@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::issue_set::{all_issues_closed, collect_unclosed_issues};
 use crate::pool_queries::{
-  find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key, is_in_any_local_deque,
-  option_pr_eq, remove_from_all_local_deques,
+  find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key, option_pr_eq,
+  promote_local_recovery_to_global,
 };
 use crate::{
   DomainEffect, DomainError, DomainEvent, DurationSecs, EscalationReason, IssueNumber, PrNumber, PriorityTier,
@@ -59,11 +59,8 @@ pub fn link_pr_to_task(
     if pool.tasks[task_idx].state == TaskState::AwaitingIssueClose {
       return Err(DomainError::InvalidStateTransition);
     }
-    // 別 PR への付け替え時は旧 PR 固有の観測メタデータを持ち越さず（新 PR の観測・滞留判定を旧 PR の時刻で歪めない）、
-    // 旧 PR を記録して遅延到着した旧 PR の観測を破棄する。
-    if pool.tasks[task_idx].pr_number.is_some() {
-      pool.tasks[task_idx].replaced_pr_number = pool.tasks[task_idx].pr_number;
-    }
+    // 別 PR への付け替え時は旧 PR 固有の観測メタデータを持ち越さない（新 PR の観測・滞留判定を旧 PR の時刻で歪めない）。
+    // 付け替え後に遅延到着した旧 PR の観測は、現 PR と異なる PR の観測として `apply_github_observation` が破棄する。
     pool.tasks[task_idx].pr_number = Some(pr_number);
     pool.tasks[task_idx].pr_updated_at = None;
     pool.tasks[task_idx].last_github_updated_at = None;
@@ -122,13 +119,7 @@ pub fn reprioritize_task(
   };
   pool.tasks[task_idx].override_priority = Some(priority);
   let effective = pool.tasks[task_idx].effective_priority();
-  // `MergeQueueRecovery` へ昇格したローカル在籍タスクはグローバルキューで最優先選択されるよう移管する（`REQ-WS-013`）。
-  if effective == PriorityTier::MergeQueueRecovery && is_in_any_local_deque(pool, task_key) {
-    remove_from_all_local_deques(pool, task_key);
-    if pool.tasks[task_idx].state == TaskState::Queued {
-      pool.global_queue.push_unique(task_key);
-    }
-  }
+  promote_local_recovery_to_global(pool, task_idx);
   let mut outcome = TransitionOutcome::empty();
   outcome.push_event(DomainEvent::TaskPriorityUpdated { task_key, priority: effective });
   Ok(outcome)

@@ -1267,3 +1267,91 @@ fn coderabbit_ignored_direct_queue_entry_after_merge_keeps_watermark() {
   apply_github_observation(&mut pool, TaskKey::new(44, 9), closed, &retry, dur(120), ts(110)).expect("closed");
   assert_eq!(pool.tasks[0].state, TaskState::Completed);
 }
+
+#[test]
+fn coderabbit_observations_for_other_prs_never_replace_the_linked_pr() {
+  let mut pool = RepoPool::new(repo(17), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(45, 1);
+  enqueue_task(&mut pool, k, vec![issue(4501)], None, vec![], PriorityTier::Normal).expect("enq");
+  link_pr_to_task(&mut pool, k, pr(10)).expect("p10");
+  link_pr_to_task(&mut pool, k, pr(11)).expect("p11");
+  link_pr_to_task(&mut pool, k, pr(12)).expect("p12");
+  let old = observation(Some(k), vec![], vec![], Some(pr(10)), 50, ObservedGitHubState::Open);
+  let out = apply_github_observation(&mut pool, TaskKey::new(45, 9), old, &retry, dur(120), ts(60)).expect("old pr");
+  assert_eq!(out.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(12)));
+
+  let merged = observation(Some(k), vec![], vec![], Some(pr(12)), 100, ObservedGitHubState::Merged);
+  apply_github_observation(&mut pool, TaskKey::new(45, 9), merged, &retry, dur(120), ts(100)).expect("merged");
+  assert_eq!(pool.tasks[0].state, TaskState::AwaitingIssueClose);
+  let other = observation(Some(k), vec![issue(4501)], vec![], Some(pr(13)), 200, ObservedGitHubState::Open);
+  let out2 = apply_github_observation(&mut pool, TaskKey::new(45, 9), other, &retry, dur(120), ts(200)).expect("p13");
+  assert_eq!(out2.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(12)));
+  let mut closed = observation(Some(k), vec![], vec![], Some(pr(12)), 300, ObservedGitHubState::Merged);
+  closed.closed_issues = vec![issue(4501)];
+  apply_github_observation(&mut pool, TaskKey::new(45, 9), closed, &retry, dur(120), ts(300)).expect("closed");
+  assert_eq!(pool.tasks[0].state, TaskState::Completed);
+}
+
+#[test]
+fn coderabbit_direct_queue_entry_replay_after_ejection_keeps_replacement_lease() {
+  let k = TaskKey::new(46, 1);
+  let (mut pool, mut next_ep) = single_worker_pool_with_pr_task(k, 4601, 4601);
+  let retry = default_retry_policy();
+  on_merge_queue_entered(&mut pool, pr(4601), ts(100)).expect("enter");
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(4601)), 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  apply_github_observation(&mut pool, TaskKey::new(46, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  tick_cooldown(&mut pool, ts(1000));
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("reassign");
+  let lease = pool.tasks[0].active_lease;
+  let out = on_merge_queue_entered(&mut pool, pr(4601), ts(100)).expect("replay");
+  assert_eq!(out.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool.tasks[0].active_lease, lease);
+  on_merge_queue_entered(&mut pool, pr(4601), ts(1100)).expect("newer entry");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn coderabbit_ignored_ejection_does_not_advance_watermark() {
+  let mut pool = RepoPool::new(repo(18), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(47, 1);
+  enqueue_task(&mut pool, k, vec![issue(4701)], None, vec![], PriorityTier::Normal).expect("enq");
+  let open = observation(Some(k), vec![], vec![], Some(pr(4701)), 100, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(47, 9), open, &retry, dur(120), ts(100)).expect("open");
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(4701)), 120, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  apply_github_observation(&mut pool, TaskKey::new(47, 9), ejected, &retry, dur(120), ts(120)).expect("ignored");
+  let in_mq = observation(Some(k), vec![], vec![], Some(pr(4701)), 110, ObservedGitHubState::InMergeQueue);
+  apply_github_observation(&mut pool, TaskKey::new(47, 9), in_mq, &retry, dur(120), ts(125)).expect("entry");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+}
+
+#[test]
+fn coderabbit_merge_and_observed_recovery_priority_leave_local_deque() {
+  let mut pool = RepoPool::new(repo(19), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let retry = default_retry_policy();
+  let k_a = TaskKey::new(48, 1);
+  let k_b = TaskKey::new(48, 2);
+  enqueue_task(&mut pool, k_a, vec![issue(4801)], None, vec![], PriorityTier::Normal).expect("a");
+  enqueue_task(&mut pool, k_b, vec![issue(4802)], None, vec![], PriorityTier::Normal).expect("b");
+  pool.enqueue_local_task(worker(1), k_a).expect("a local");
+  pool.enqueue_local_task(worker(1), k_b).expect("b local");
+
+  let mut recovery = observation(Some(k_b), vec![], vec![], None, 100, ObservedGitHubState::Open);
+  recovery.base_priority = Some(PriorityTier::MergeQueueRecovery);
+  apply_github_observation(&mut pool, TaskKey::new(48, 9), recovery, &retry, dur(120), ts(100)).expect("prio");
+  assert_eq!(pool.slots[0].local_deque.entries, vec![k_a]);
+  assert!(pool.global_queue.entries.contains(&k_b));
+
+  let mut merged = observation(Some(k_a), vec![], vec![], Some(pr(4801)), 100, ObservedGitHubState::Merged);
+  merged.closed_issues = vec![issue(4801)];
+  apply_github_observation(&mut pool, TaskKey::new(48, 9), merged, &retry, dur(120), ts(100)).expect("merged");
+  assert_eq!(pool.tasks[0].state, TaskState::Completed);
+  assert!(pool.slots[0].local_deque.entries.is_empty());
+}

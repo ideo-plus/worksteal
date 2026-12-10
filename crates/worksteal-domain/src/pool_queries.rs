@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::issue_set::has_common_issue;
-use crate::{IssueNumber, PrNumber, PriorityTier, RepoPool, TaskKey, WorkerKey, WorkerSlotState};
+use crate::{IssueNumber, PrNumber, PriorityTier, RepoPool, TaskKey, TaskState, WorkerKey, WorkerSlotState};
 
 /// `TaskKey` に対応するタスクのインデックスを検索する。
 pub fn find_task_index(pool: &RepoPool, target_task: TaskKey) -> Option<usize> {
@@ -112,6 +112,21 @@ pub fn remove_from_all_local_deques(pool: &mut RepoPool, target_task: TaskKey) {
   while i < pool.slots.len() {
     pool.slots[i].local_deque.remove_key(target_task);
     i += 1;
+  }
+}
+
+/// 実効優先度が `MergeQueueRecovery` のローカル在籍タスクを `LocalDeque` から外し、`Queued` ならグローバルキューへ
+/// 移管する（`REQ-WS-013`：リカバリタスクはグローバルキュー上で最優先選択される）。
+pub fn promote_local_recovery_to_global(pool: &mut RepoPool, task_idx: usize) {
+  let task_key = pool.tasks[task_idx].key;
+  if pool.tasks[task_idx].effective_priority() != PriorityTier::MergeQueueRecovery
+    || !is_in_any_local_deque(pool, task_key)
+  {
+    return;
+  }
+  remove_from_all_local_deques(pool, task_key);
+  if pool.tasks[task_idx].state == TaskState::Queued {
+    pool.global_queue.push_unique(task_key);
   }
 }
 
