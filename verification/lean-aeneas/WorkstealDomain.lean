@@ -6779,7 +6779,7 @@ def pool_queries.promote_local_recovery_to_global
     else ok pool
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 356:0-401:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 356:0-405:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6829,7 +6829,17 @@ def merge_queue.update_existing_task_metadata
       let (t3, index_mut_back1) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v2 task_idx
-      ok (index_mut_back1 { t3 with linked_issues := norm_linked })
+      let v3 := index_mut_back1 { t3 with linked_issues := norm_linked }
+      let t4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
+          v3 task_idx
+      let s := alloc.vec.Vec.deref t4.linked_issues
+      let s1 := alloc.vec.Vec.deref t4.blocked_by_issues
+      let pruned ← issue_set.filter_internal_blockers s s1
+      let (t5, index_mut_back2) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          task.Task) v3 task_idx
+      ok (index_mut_back2 { t5 with blocked_by_issues := pruned })
   let b2 := core.option.Option.is_some obs.parent_issue
   let v2 ←
     if b2
@@ -6940,7 +6950,7 @@ def pool_queries.requeue_runnable_task
       ok { pool1 with global_queue := gpq }
 
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 403:0-427:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 407:0-431:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7151,7 +7161,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 429:0-464:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 433:0-468:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7381,7 +7391,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 467:0-525:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 471:0-529:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)

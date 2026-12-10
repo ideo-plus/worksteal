@@ -378,6 +378,10 @@ fn update_existing_task_metadata(
 
   if !norm_linked.is_empty() {
     pool.tasks[task_idx].linked_issues = norm_linked;
+    // 主状態に関わらず、新たに `linked_issues` へ取り込まれた依存を自己依存として `blocked_by_issues` から除く
+    // （`sync_task_blocked_state` が早期復帰する `InMergeQueue` 等でも `WellFormed` 条件 6 を保つ）。
+    let pruned = filter_internal_blockers(&pool.tasks[task_idx].linked_issues, &pool.tasks[task_idx].blocked_by_issues);
+    pool.tasks[task_idx].blocked_by_issues = pruned;
   }
   if obs.parent_issue.is_some() {
     pool.tasks[task_idx].parent_issue = obs.parent_issue;

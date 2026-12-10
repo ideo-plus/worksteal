@@ -1405,3 +1405,24 @@ fn coderabbit_ignored_keyed_queue_entry_after_merge_keeps_watermark() {
   apply_github_observation(&mut pool, TaskKey::new(50, 9), closed, &retry, dur(120), ts(110)).expect("closed");
   assert_eq!(pool.tasks[0].state, TaskState::Completed);
 }
+
+#[test]
+fn wf6_relinked_issue_drops_internalized_blocker_in_merge_queue() {
+  // `Blocked` のまま `InMergeQueue` に入ったタスクへ、既存の依存 Issue を `linked_issues` に取り込む観測が届いても、
+  // 取り込まれた Issue を `blocked_by_issues` に自己依存として残さない（`WellFormed` 条件 6）。
+  let mut pool = RepoPool::new(repo(22), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(51, 1);
+  enqueue_task(&mut pool, k, vec![issue(5101)], None, vec![issue(5105)], PriorityTier::Normal).expect("enq");
+  assert_eq!(pool.tasks[0].state, TaskState::Blocked);
+  link_pr_to_task(&mut pool, k, pr(5110)).expect("link");
+  on_merge_queue_entered(&mut pool, pr(5110), ts(100)).expect("entered");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+
+  let relinked =
+    observation(Some(k), vec![issue(5101), issue(5105)], vec![], Some(pr(5110)), 200, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(51, 9), relinked, &retry, dur(120), ts(200)).expect("relinked");
+  assert_eq!(pool.tasks[0].linked_issues, vec![issue(5101), issue(5105)]);
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![]);
+  assert_well_formed(&pool, epoch(1));
+}
