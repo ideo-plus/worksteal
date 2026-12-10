@@ -30,19 +30,29 @@
 | 3 `stale_epoch_rejected` | `verify_fencing` と 2 つの `&mut` 入口について無条件に証明（プール不変を含む） | `stale_epoch_rejected`、`stale_epoch_rejected_complete`、`stale_epoch_rejected_update` |
 | 4 `blocked_task_never_assigned` | 状態の性質（`WellFormed` を仮定）に加え、基本 24 遷移の後も成り立つこと、割当（`schedule_next` / `steal_task`）が `Assigned` にしたタスクは遷移前から未解決依存を持たないことを証明。複合 3 遷移は #22 | `blocked_task_never_assigned`、`blocked_task_never_assigned_step`、`schedule_next_assigns_only_unblocked`、`steal_task_assigns_only_unblocked` |
 | 5 `poison_pill_escalated` | Merge Queue 脱落の失敗遷移 `apply_ejection_to_task` について、新しい試行回数を含めて証明。公開入口からの接続とハートビート側の `fault_worker_and_release` は #22 | `poison_pill_escalated` |
-| 6 `issue_disjointness_preserved` | 基本 24 遷移での保存と、拒否側（新規投入・GitHub 観測の新規作成・既存タスク）を証明。拒否側は「成功した結果は `IssueAlreadyOwned`（既存タスクでは無視も含む）で、プールは不変」の形（下記の部分正当性）。`normalize_issue_list`（挿入ソートと重複除去）・`has_common_issue`・`filter_internal_blockers` の仕様が前提。複合 3 遷移での保存は #22 | `issue_disjointness_preserved`、`issue_disjointness_rejects_enqueue`、`issue_disjointness_rejects_observation_new`、`issue_disjointness_rejects_observation_existing` |
-| 7 `pr_uniqueness_preserved` | `link_pr_to_task` の拒否側を無条件に証明（プール不変を含む）。受理側と基本 24 遷移での保存、GitHub 観測（新規作成・既存タスク）の拒否側も証明（観測の拒否側は部分正当性で、先に走る Issue 検査による `IssueAlreadyOwned` を含む）。複合 3 遷移での保存は #22 | `pr_uniqueness_rejects_link`、`pr_uniqueness_preserved`、`pr_uniqueness_accepts_link`、`pr_uniqueness_rejects_observation_new`、`pr_uniqueness_rejects_observation_existing` |
+| 6 `issue_disjointness_preserved` | 基本 24 遷移での保存（部分正当性）と、拒否側（新規投入・GitHub 観測の新規作成・既存タスク）を証明。拒否側は全正当性で、衝突があれば必ず `Err IssueAlreadyOwned`（既存タスクでは古い観測・Completed・適用不能のときの無視 `IgnoredOutcome` を含む）を返し、プールを変更しない。`normalize_issue_list`（挿入ソートと重複除去）・`has_common_issue`・`filter_internal_blockers`・`Task::new` の仕様（成功時の値と失敗しないこと）が前提。複合 3 遷移での保存は #22 | `issue_disjointness_preserved`、`issue_disjointness_rejects_enqueue`、`issue_disjointness_rejects_observation_new`、`issue_disjointness_rejects_observation_existing` |
+| 7 `pr_uniqueness_preserved` | `link_pr_to_task` の拒否側（全正当性、プール不変を含む）、受理側と基本 24 遷移での保存（部分正当性）、GitHub 観測（新規作成・既存タスク）の拒否側（全正当性）を証明。観測の拒否側は、先に走る Issue 検査により結論が「`Err IssueAlreadyOwned` または `Err PrAlreadyLinked`」（既存タスクでは無視を含む）の選言になる。Issue 衝突がないと仮定した鋭い形（`*_exact`）では必ず `Err PrAlreadyLinked`（既存タスクでは無視を含む）を返す。複合 3 遷移での保存は #22 | `pr_uniqueness_rejects_link`、`pr_uniqueness_preserved`、`pr_uniqueness_accepts_link`、`pr_uniqueness_rejects_observation_new`、`pr_uniqueness_rejects_observation_existing`、`pr_uniqueness_rejects_observation_new_exact`、`pr_uniqueness_rejects_observation_existing_exact` |
 | `WellFormed` の充足可能性 | `RepoPool::new` の初期状態と、`Assigned` タスク・有効リース・稼働スロットを持つ非空の具体例の両方で成り立つことを証明 | `wellFormed_new`、`wellFormed_witness` |
 | `WellFormed` の遷移保存（到達可能性） | 公開 27 遷移のうち基本 24 遷移（複合 3 遷移 `apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat` を除く全遷移）について、成功したステップ（`BasicStep`）が `WellFormed` を保存することを証明。複合 3 遷移と到達可能性（`Reachable → WellFormed`）は #22。定理 1・2・4 の「任意の到達可能状態」は #22 の完了が前提。Rust 側では同じ条件を `assert_well_formed` で検査し、公開遷移の無作為列（300 系列 × 120 歩）で反例がないことを確かめている | `wellFormed_basicStep`、`wf_<遷移名>`（24 本） |
 
-### 保存定理の形（部分正当性）
+### 定理の形（保存は部分正当性、拒否は全正当性）
 
-遷移の保存定理と、#21 で追加した拒否定理（新規投入 `enqueue_task` と GitHub 観測経路）は「遷移が `ok` で返ったならば」の形（部分正当性）で書く（段 2c-1 の `stale_epoch_rejected*`・`pr_uniqueness_rejects_link` などは全正当性のまま）。Aeneas の
-`spec`（`⦃ ⦄`）と `dspec` はどちらも失敗（`fail`）を許さない。`Vec.push` は長さが `Usize.max` に届くと失敗し、
-`global_queue`・`local_deque`・タスク列の長さは `WellFormed` の外にあるため、全正当性では長さの仮定が要り、
-#22 の到達可能性（`ok` で返ったステップの列）と噛み合わない。基盤は `Spec/PSpec.lean`（`bind_eq_ok` と
-`pstep` / `pmut` / `pidx` / `pfinish`）である。部分正当性の拒否定理は「成功した結果は拒否でプールは不変」を示し、
-失敗（`Vec.push` の長さ上限によるパニック）が起きないことまでは主張しない。
+- **保存定理は部分正当性。** 24 遷移の `WellFormed` 保存（`wf_<遷移名>`、`BasicStep`、`wellFormed_basicStep`）は
+  「遷移が `ok` で返ったならば」の形で書く。Aeneas の `spec`（`⦃ ⦄`）と `dspec` はどちらも失敗（`fail`）を許さない。
+  遷移は `global_queue`・`local_deque`・タスク列へ `Vec.push` し、その長さの上界は `WellFormed` の外にあるため、
+  全正当性には長さの仮定が要り、#22 の到達可能性（`ok` で返ったステップの列）と噛み合わない。
+- **拒否定理は全正当性。** 拒否定理（`stale_epoch_rejected*`・`pr_uniqueness_rejects_link`・`issue_disjointness_rejects_*`・
+  `pr_uniqueness_rejects_observation_*`）は、衝突などの条件の下で「必ず `Err ...` を返し、プールを変更しない」ことを
+  `⦃ r p' => ... ⦄` で示す。拒否はプールへの `push` より前に決まる。途中で通る `Task::new`・`normalize_issue_list`・
+  `filter_internal_blockers` の `push` は新しく作るベクタへのもので、長さが入力スライス以下なので失敗しない
+  （`Spec/Total.lean`）。
+- **命名規約。** `*_spec` は全正当性（`⦃ ⦄`）、`*_ok` は部分正当性（`= ok x` を仮定する）、`*_nofail` は失敗しないこと
+  （`⦃ _ => True ⦄`）を表す。`spec_of_nofail_ok` で `*_nofail` と `*_ok` から `*_spec` を合成する。`PSpec` という
+  コンビネータは置かず、`Spec/PSpec.lean` の `bind_eq_ok` と、`= ok` の仮定を剥がすマクロ（`pstep` / `pmut` /
+  `pidx` / `pfinish` / `pnorm`）で代える。
+- **前提（27 遷移以外でプールを書き換えない）。** `RepoPool` のフィールドは Rust 上すべて `pub` で、Shell が直接書き換えれば
+  `BasicStep` の外でプールが変わる。「公開 27 遷移」はこの前提の下での数え方であり、#22 で `Reachable` を定義するときに
+  前提として明記し、段 3 の境界検査（`worksteal-lint` など）で強制するかを決める。
 
 `WellFormed` が読むのはタスクとスロットの「核」（`Invariant/Core.lean` の `taskCore` / `slotCore`）と `max_workers`
 だけである。キュー・deque・優先度・除外フラグ・時刻だけを変える遷移は、核が変わらないこと（`wellFormed_congr`）で閉じる。

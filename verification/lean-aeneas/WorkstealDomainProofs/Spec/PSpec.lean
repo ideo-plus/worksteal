@@ -4,7 +4,11 @@ import WorkstealDomainProofs.Spec.VecOps
 
 Aeneas の `spec` / `dspec` はどちらも失敗（`fail`）を許さない。`Vec.push` は長さが `Usize.max` に届くと失敗し、
 `global_queue` などの長さは `WellFormed` の外にあるため、遷移の保存定理は「`ok` で返ったならば」の形で書く。
-成功した結果から中間値を取り出すため、`bind` の成功の逆算 `bind_eq_ok` をここで示す。 -/
+成功した結果から中間値を取り出すため、`bind` の成功の逆算 `bind_eq_ok` をここで示す。
+
+`PSpec` という名前のコンビネータは置かず、`bind_eq_ok` と、`= ok` の仮定を剥がすマクロ（`pstep` / `pmut` / `pidx` /
+`pfinish` / `pnorm`）で代える。命名規約：`*_spec` は全正当性（`⦃ ⦄`）、`*_ok` は部分正当性（`= ok x` を仮定する）、
+`*_nofail` は失敗しないこと（`⦃ _ => True ⦄`）。拒否定理は全正当性で書く（`Spec/Total.lean`）。 -/
 
 open Aeneas Aeneas.Std Result
 

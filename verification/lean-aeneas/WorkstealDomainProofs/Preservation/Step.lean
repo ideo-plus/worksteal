@@ -10,7 +10,10 @@ import WorkstealDomainProofs.Preservation.Enqueue
 /-! 基本遷移（公開 27 遷移のうち複合 3 遷移を除く 24 遷移）の成功ステップと、その `WellFormed` 保存。
 
 `next_epoch` を進めるのは `schedule_next` と `steal_task` だけである。複合 3 遷移（`apply_github_observation`・
-`schedule_and_steal`・`evaluate_heartbeat`）と到達可能性は #22 で扱う。 -/
+`schedule_and_steal`・`evaluate_heartbeat`）と到達可能性は #22 で扱う。
+
+前提：Shell は公開 27 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えない。「公開 27 遷移」は
+この前提の下での数え方であり、#22 の `Reachable` の定義で前提として明記し、段 3 の境界検査で強制するかを決める。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
