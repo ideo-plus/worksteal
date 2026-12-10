@@ -245,6 +245,6 @@ theorem is_stale_observation_nofail (t : task.Task) (o : github_observation.GitH
 theorem is_lifecycle_inapplicable_nofail (t : task.Task) (o : observed_github_state.ObservedGitHubState) :
     merge_queue.is_lifecycle_inapplicable t o ⦃ _ => True ⦄ := by
   unfold merge_queue.is_lifecycle_inapplicable
-  repeat' (first | split | simp [taskState_ne_eq, taskState_eq_eq])
+  repeat' (first | split | simp)
 
 end WorkstealDomainProofs

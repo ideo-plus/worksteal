@@ -65,6 +65,9 @@ pub fn link_pr_to_task(
     pool.tasks[task_idx].pr_updated_at = None;
     pool.tasks[task_idx].last_github_updated_at = None;
     pool.tasks[task_idx].last_observed_github_state = None;
+    // 旧 PR のマージ時刻と閉じ漏れ通知済みフラグを持ち越さない（新 PR のマージで猶予と通知をやり直す）。
+    pool.tasks[task_idx].pr_merged_at = None;
+    pool.tasks[task_idx].unclosed_issue_notified = false;
   }
 
   let mut outcome = TransitionOutcome::empty();

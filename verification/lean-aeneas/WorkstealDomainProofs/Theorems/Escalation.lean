@@ -1,6 +1,7 @@
 import WorkstealDomainProofs.Theorems.PoisonPill
 import WorkstealDomainProofs.Theorems.StaleEpoch
 import WorkstealDomainProofs.Theorems.Observation
+import WorkstealDomainProofs.Theorems.PoisonPillObservation
 
 /-! 外部要因による `Escalated`（`escalate_task`、`REQ-WS-025`・`REQ-WS-026`）と手動完了（`complete_escalated_task`）、
 および `Escalated` のタスクを GitHub 観測で動かさないこと（Quint の `noRestrictedAutoActionInv`）。
@@ -343,36 +344,186 @@ theorem restricted_action_escalated (p : repo_pool.RepoPool) (k : task_key.TaskK
     task_ops.escalate_task p k (.RestrictedAction a) ⦃ r p' => EscalatedConcl p k (.RestrictedAction a) r p' ⦄ :=
   escalate_task_accepts p k (.RestrictedAction a) hex hnt
 
-/-! ### `Escalated` は観測で動かない（全正当性） -/
+/-! ### `Escalated` は観測で動かない（部分正当性：主状態とリースなしを保つ） -/
 
-/-- 既存の `Escalated` のタスクへの Merge Queue 投入・マージ・脱落の観測は、必ず `Ok(ObservationIgnored)` を返し、
-プールを変えない（Quint の `noRestrictedAutoActionInv` の Lean 側の裏付け）。 -/
-theorem escalated_ignores_observation (pool : repo_pool.RepoPool) (k ek : task_key.TaskKey) (j : Nat)
-    (obs : github_observation.GitHubObservation) (rp g now)
-    (hkey : obs.task_key = some ek) (hj : findKey pool.tasks.val ek = some j)
-    (hesc : ∀ hjl : j < pool.tasks.val.length, pool.tasks.val[j].state = .Escalated)
-    (hobs : obs.observed_state = .InMergeQueue ∨ obs.observed_state = .Merged ∨
-      ∃ reason, obs.observed_state = .Ejected reason) :
-    merge_queue.apply_github_observation pool k obs rp g now ⦃ r p' => p' = pool ∧ IgnoredOutcome ek r ⦄ := by
-  obtain ⟨hjl, hjk⟩ := findKey_some hj
-  refine apply_github_observation_existing hkey hj (fun idx hidx => ?_)
-  subst hidx
-  have hst := hesc hjl
-  unfold merge_queue.apply_observation_to_existing
-  step as ⟨t, ht⟩
-  subst ht
-  step with is_stale_observation_nofail as ⟨b⟩
-  split
-  · exact WP.spec_mono (ignored_spec _ _)
-      (fun x hx => by obtain ⟨r, p'⟩ := x; simp only [WP.uncurry'_pair] at hx ⊢; exact ⟨hx.1, hjk ▸ hx.2⟩)
-  simp only [taskState_eq_eq, bind_ok, hst]
-  simp only [reduceCtorEq, decide_false, Bool.false_eq_true, ↓reduceIte]
-  have hin : merge_queue.is_lifecycle_inapplicable pool.tasks.val[idx.val] obs.observed_state = ok true := by
-    rcases hobs with h1 | h1 | ⟨reason, h1⟩ <;>
-      simp [merge_queue.is_lifecycle_inapplicable, h1, hst, taskState_eq_eq, taskState_ne_eq]
-  simp only [hin, bind_ok, ↓reduceIte]
-  exact WP.spec_mono (ignored_spec _ _)
-    (fun x hx => by obtain ⟨r, p'⟩ := x; simp only [WP.uncurry'_pair] at hx ⊢; exact ⟨hx.1, hjk ▸ hx.2⟩)
+theorem transition_task_to_merge_queue_escalated_ok {p q : repo_pool.RepoPool} {i : Usize} {obs out b o}
+    (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .Escalated)
+    (hx : merge_queue.transition_task_to_merge_queue p i obs out = ok (b, q, o)) : q = p := by
+  unfold merge_queue.transition_task_to_merge_queue at hx
+  pidx hx as hi0
+  pstep hx as ⟨prev, bb⟩ hpb
+  rw [hst] at hpb
+  simp only [ok_eq_ok_iff, Prod.mk.injEq] at hpb
+  obtain ⟨-, rfl⟩ := hpb
+  split at hx
+  · pfinish hx
+    exact hx.2.1.symm
+  · rename_i hne
+    exact absurd rfl hne
+
+theorem transition_task_to_merged_escalated_ok {p q : repo_pool.RepoPool} {i : Usize} {closed now out o}
+    (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .Escalated)
+    (hx : merge_queue.transition_task_to_merged p i closed now out = ok (q, o)) : q = p := by
+  unfold merge_queue.transition_task_to_merged at hx
+  pidx hx as hi0
+  pstep hx as ⟨prev, bb⟩ hpb
+  rw [hst] at hpb
+  simp only [ok_eq_ok_iff, Prod.mk.injEq] at hpb
+  obtain ⟨-, rfl⟩ := hpb
+  split at hx
+  · pfinish hx
+    exact hx.1.symm
+  · rename_i hne
+    exact absurd rfl hne
+
+/-- 主状態の適用（`apply_observed_state`）は、`Escalated` のタスクについてはプールを変えない。 -/
+theorem apply_observed_state_escalated {p p3 : repo_pool.RepoPool} {i : Usize}
+    {obs : github_observation.GitHubObservation} {rp g now out r out3}
+    (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .Escalated)
+    (hx : merge_queue.apply_observed_state p i obs rp g now out = ok (r, p3, out3)) : p3 = p := by
+  unfold merge_queue.apply_observed_state at hx
+  pidx hx as hi0
+  split at hx
+  · pstep hx as b hb
+    split at hx
+    · rename_i hbt
+      rw [taskState_eq_eq, ok_eq_ok_iff] at hb
+      subst hb
+      simp [hst] at hbt
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+      exact hx.2.1.symm
+  · pstep hx as ⟨b0, q1, o1⟩ hq1
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    obtain ⟨-, rfl, -⟩ := hx
+    exact transition_task_to_merge_queue_escalated_ok hi hst hq1
+  · pstep hx as b hb
+    split at hx
+    · rename_i hbt
+      rw [taskState_eq_eq, ok_eq_ok_iff] at hb
+      subst hb
+      simp [hst] at hbt
+    · pstep hx as ⟨q1, o1⟩ hq1
+      have hq := transition_task_to_merged_escalated_ok hi hst hq1
+      subst hq
+      pidx hx as hi1
+      pstep hx as b1 hb1
+      split at hx
+      · rename_i hbt
+        rw [taskState_eq_eq, ok_eq_ok_iff] at hb1
+        subst hb1
+        simp [hst] at hbt
+      · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+        exact hx.2.1.symm
+  · pstep hx as b hb
+    split at hx
+    · rename_i hbt
+      rw [taskState_eq_eq, ok_eq_ok_iff] at hb
+      subst hb
+      simp [hst] at hbt
+    · pfinish hx
+      exact hx.2.1.symm
+
+/-- 観測の後半（メタデータ・依存の同期と主状態の適用）は、`Escalated` のタスクの主状態を保つ。 -/
+theorem escalated_obs_tail {p p' : repo_pool.RepoPool} {i : Usize} {obs : github_observation.GitHubObservation}
+    {nl : alloc.vec.Vec issue_number.IssueNumber} {rp g now r}
+    (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .Escalated)
+    (hx : obsTail p i obs nl rp g now = ok (r, p')) :
+    ∃ h : i.val < p'.tasks.val.length, p'.tasks.val[i.val].state = .Escalated := by
+  unfold obsTail at hx
+  pstep hx as out0 hout0
+  pstep hx as ⟨p1, o1⟩ h1
+  obtain ⟨hi1, y1, hp1, ⟨hs1, -, -⟩, -⟩ := update_existing_task_metadata_keeps h1
+  have hl1 : i.val < p1.tasks.val.length := by rw [hp1]; simpa [alloc.vec.Vec.set_val_eq] using hi1
+  have hst1 : p1.tasks.val[i.val].state = .Escalated := by simp [hp1, alloc.vec.Vec.set_val_eq, hs1, hst]
+  pstep hx as ⟨p2, o2⟩ h2
+  obtain ⟨⟨y2, hp2, ⟨hs2, -, -⟩, -⟩, -⟩ := sync_task_blocked_state_keeps h2 hl1 (Or.inr hst1)
+  have hl2 : i.val < p2.tasks.val.length := by rw [hp2]; simpa [alloc.vec.Vec.set_val_eq] using hl1
+  have hst2 : p2.tasks.val[i.val].state = .Escalated := by simp [hp2, alloc.vec.Vec.set_val_eq, hs2, hst1]
+  pstep hx as ⟨r3, p3, o3⟩ h3
+  have hp3 := apply_observed_state_escalated hl2 hst2 h3
+  subst hp3
+  pstep hx as cf hcf
+  cases cf with
+  | Continue v =>
+    simp only at hx
+    pstep hx as ⟨p4, o4⟩ h4
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    rw [← hx.2]
+    obtain ⟨⟨y4, hp4, ⟨hs4, -, -⟩, -⟩, -⟩ := sync_task_blocked_state_keeps h4 hl2 (Or.inr hst2)
+    exact ⟨by rw [hp4]; simpa [alloc.vec.Vec.set_val_eq] using hl2, by simp [hp4, alloc.vec.Vec.set_val_eq, hs4, hst2]⟩
+  | Break v =>
+    simp only at hx
+    pfinish hx
+    rw [← hx.2]
+    exact ⟨hl2, hst2⟩
+
+set_option maxHeartbeats 1000000 in
+/-- 既存タスクへの観測は、`Escalated` のタスクの主状態を保つ（無視・拒否・メタデータ同期のいずれの経路でも）。 -/
+theorem escalated_obs_existing {p p' : repo_pool.RepoPool} {i : Usize} {obs : github_observation.GitHubObservation}
+    {rp g now r} (hi : i.val < p.tasks.val.length) (hst : p.tasks.val[i.val].state = .Escalated)
+    (hx : merge_queue.apply_observation_to_existing p i obs rp g now = ok (r, p')) :
+    ∃ h : i.val < p'.tasks.val.length, p'.tasks.val[i.val].state = .Escalated := by
+  unfold merge_queue.apply_observation_to_existing at hx
+  pidx hx as hi0
+  pstep hx as b hb
+  split at hx
+  · pfinish hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+  pstep hx as b1 hb1
+  split at hx
+  · pfinish hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+  pstep hx as b2 hb2
+  split at hx
+  · pfinish hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+  pstep hx as b3 hb3
+  pstep hx as nl hnl
+  pstep hx as b4 hb4
+  split at hx
+  · split at hx
+    · exact escalated_obs_tail hi hst hx
+    · pstep hx as b5 hb5
+      split at hx
+      · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+      · exact escalated_obs_tail hi hst hx
+  · pstep hx as b5 hb5
+    split at hx
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+    · split at hx
+      · exact escalated_obs_tail hi hst hx
+      · pstep hx as b6 hb6
+        split at hx
+        · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; obtain ⟨-, rfl⟩ := hx; exact ⟨hi, hst⟩
+        · exact escalated_obs_tail hi hst hx
+
+/-- `Escalated` は観測で動かない（`noRestrictedAutoActionInv` の Lean 側の裏付け）：既存の `Escalated` のタスクへの
+`apply_github_observation` は、観測の種別（`Open`・`InMergeQueue`・`Merged`・`Ejected`）によらず、`ok` で返ったならば
+そのタスクを `Escalated`・リースなしのまま保つ。メタデータと依存（`blocked_by_issues`）の同期は適用される。 -/
+theorem escalated_preserved_by_observation {p p' : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch}
+    (h : WellFormed p e) {k ek : task_key.TaskKey} {obs : github_observation.GitHubObservation} {rp g now r}
+    {j : Nat} (hkey : obs.task_key = some ek) (hj : findKey p.tasks.val ek = some j)
+    (hesc : ∀ hjl : j < p.tasks.val.length, p.tasks.val[j].state = .Escalated)
+    (hx : merge_queue.apply_github_observation p k obs rp g now = ok (r, p')) :
+    ∃ hj' : j < p'.tasks.val.length, p'.tasks.val[j].state = .Escalated ∧ p'.tasks.val[j].active_lease = none := by
+  have w := wf_apply_github_observation h hx
+  obtain ⟨hjl, -⟩ := findKey_some hj
+  unfold merge_queue.apply_github_observation at hx
+  simp only [hkey] at hx
+  pstep hx as o ho
+  have ho' := spec_of_eq_ok (find_task_index_spec p ek) ho
+  rw [hj] at ho'
+  cases o with
+  | none => simp at ho'
+  | some idx =>
+    simp only [Option.map_some, Option.some.injEq] at ho'
+    subst ho'
+    simp only at hx
+    obtain ⟨hj', hst'⟩ := escalated_obs_existing hjl (hesc hjl) hx
+    refine ⟨hj', hst', ?_⟩
+    cases hl : p'.tasks.val[idx.val].active_lease with
+    | none => rfl
+    | some l =>
+      have hA := (w.assigned_iff_lease _ (List.getElem_mem hj')).mpr (by simp [hl])
+      rw [hst'] at hA
+      cases hA
 
 /-! ### `complete_escalated_task` の受理（全正当性） -/
 

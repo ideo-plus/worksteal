@@ -465,8 +465,7 @@ theorem poison_pill_escalated_observation_fresh {p p' : repo_pool.RepoPool} {k e
     subst hb1
     simp only [reduceCtorEq, decide_false, Bool.false_eq_true, ↓reduceIte] at hx
     pstep hx as b2 hb2
-    simp only [merge_queue.is_lifecycle_inapplicable, hobs, hst, taskState_ne_eq, ne_eq, not_true_eq_false,
-      decide_false, ok_eq_ok_iff] at hb2
+    simp [merge_queue.is_lifecycle_inapplicable, hobs, hst] at hb2
     subst hb2
     simp only [Bool.false_eq_true, ↓reduceIte] at hx
     simp only [alloc.vec.Vec.is_empty, bind_ok] at hx

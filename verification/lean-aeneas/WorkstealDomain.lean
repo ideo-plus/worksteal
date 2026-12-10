@@ -6516,7 +6516,7 @@ def merge_queue.is_stale_observation
               else ok false
 
 /-- [worksteal_domain::merge_queue::is_lifecycle_inapplicable]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 286:0-298:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 291:0-299:1 -/
 def merge_queue.is_lifecycle_inapplicable
   (target : task.Task) (observed : observed_github_state.ObservedGitHubState) :
   Result Bool
@@ -6532,17 +6532,23 @@ def merge_queue.is_lifecycle_inapplicable
     | task_state.TaskState.AwaitingIssueClose => ok true
     | task_state.TaskState.Cooldown => ok false
     | task_state.TaskState.Completed => ok true
-    | task_state.TaskState.Escalated => ok true
-  | observed_github_state.ObservedGitHubState.Merged =>
-    task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq target.state
-      task_state.TaskState.Escalated
+    | task_state.TaskState.Escalated => ok false
+  | observed_github_state.ObservedGitHubState.Merged => ok false
   | observed_github_state.ObservedGitHubState.Ejected _ =>
-    core.cmp.PartialEq.ne.trait_default
-      task_state.TaskState.Insts.CoreCmpPartialEqTaskState target.state
-      task_state.TaskState.InMergeQueue
+    let b ←
+      match target.state with
+      | task_state.TaskState.Blocked => ok false
+      | task_state.TaskState.Queued => ok false
+      | task_state.TaskState.Assigned => ok false
+      | task_state.TaskState.InMergeQueue => ok true
+      | task_state.TaskState.AwaitingIssueClose => ok false
+      | task_state.TaskState.Cooldown => ok false
+      | task_state.TaskState.Completed => ok false
+      | task_state.TaskState.Escalated => ok true
+    ok (¬ b)
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 0:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 302:2-305:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 303:2-306:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -6563,7 +6569,7 @@ def merge_queue.append_outcome_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 1:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 307:2-310:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 308:2-311:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -6584,7 +6590,7 @@ def merge_queue.append_outcome_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 300:0-311:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 301:0-312:1 -/
 def merge_queue.append_outcome
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -6594,7 +6600,7 @@ def merge_queue.append_outcome
   merge_queue.append_outcome_loop1 dst1 v 0#usize
 
 /-- [worksteal_domain::task_ops::verify_merged_issue_closures]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 267:0-312:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 270:0-315:1
     Visibility: public -/
 def task_ops.verify_merged_issue_closures
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -6686,7 +6692,7 @@ def task_ops.verify_merged_issue_closures
         else ok (core.result.Result.Ok outcome, pool)
 
 /-- [worksteal_domain::merge_queue::apply_observed_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 313:0-357:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 314:0-358:1 -/
 def merge_queue.apply_observed_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6798,7 +6804,7 @@ def merge_queue.apply_observed_state
       ok (core.result.Result.Ok (), pool, outcome1)
 
 /-- [worksteal_domain::merge_queue::record_observation_order]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 360:0-363:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 361:0-364:1 -/
 def merge_queue.record_observation_order
   (target : task.Task) (obs : github_observation.GitHubObservation) :
   Result task.Task
@@ -6954,7 +6960,7 @@ def pool_queries.promote_local_recovery_to_global
     else ok pool
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 365:0-414:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 366:0-415:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7125,7 +7131,7 @@ def pool_queries.requeue_runnable_task
       ok { pool1 with global_queue := gpq }
 
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 416:0-444:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 417:0-445:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7351,7 +7357,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 446:0-481:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 447:0-482:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7581,7 +7587,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 484:0-542:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 485:0-543:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
@@ -12237,7 +12243,7 @@ def task_ops.enqueue_task
         { pool with global_queue := gpq, tasks := v })
 
 /-- [worksteal_domain::task_ops::link_pr_to_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 46:0-73:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 46:0-76:1
     Visibility: public -/
 def task_ops.link_pr_to_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -12298,16 +12304,25 @@ def task_ops.link_pr_to_task
           let (t4, index_mut_back3) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
               task.Task) v2 task_idx
+          let v3 :=
+            index_mut_back3 { t4 with last_observed_github_state := none }
+          let (t5, index_mut_back4) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              task.Task) v3 task_idx
+          let v4 := index_mut_back4 { t5 with pr_merged_at := none }
+          let (t6, index_mut_back5) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              task.Task) v4 task_idx
           let outcome ← transition_outcome.TransitionOutcome.empty
           let outcome1 ←
             transition_outcome.TransitionOutcome.push_event outcome
               (domain_event.DomainEvent.PrLinked task_key pr_number)
-          let v3 :=
-            index_mut_back3 { t4 with last_observed_github_state := none }
-          ok (core.result.Result.Ok outcome1, { pool with tasks := v3 })
+          let v5 :=
+            index_mut_back5 { t6 with unclosed_issue_notified := false }
+          ok (core.result.Result.Ok outcome1, { pool with tasks := v5 })
 
 /-- [worksteal_domain::task_ops::exclude_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 76:0-89:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 79:0-92:1
     Visibility: public -/
 def task_ops.exclude_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) (by_label : Bool) :
@@ -12344,7 +12359,7 @@ def task_ops.exclude_task
     ok (core.result.Result.Ok outcome1, { pool with tasks := v })
 
 /-- [worksteal_domain::task_ops::unexclude_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 92:0-109:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 95:0-112:1
     Visibility: public -/
 def task_ops.unexclude_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) (by_label : Bool) :
@@ -12381,7 +12396,7 @@ def task_ops.unexclude_task
     ok (core.result.Result.Ok outcome1, { pool with tasks := v })
 
 /-- [worksteal_domain::task_ops::reprioritize_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 112:0-126:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 115:0-129:1
     Visibility: public -/
 def task_ops.reprioritize_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -12412,7 +12427,7 @@ def task_ops.reprioritize_task
     ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::task_ops::set_pool_paused]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 132:2-139:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 135:2-142:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.set_pool_paused_loop
@@ -12479,7 +12494,7 @@ def task_ops.set_pool_paused_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::set_pool_paused]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 129:0-143:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 132:0-146:1
     Visibility: public -/
 def task_ops.set_pool_paused
   (pool : repo_pool.RepoPool) (paused : Bool) :
@@ -12493,7 +12508,7 @@ def task_ops.set_pool_paused
   ok (outcome1, { pool with slots := v, paused })
 
 /-- [worksteal_domain::task_ops::pause_repo]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 146:0-148:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 149:0-151:1
     Visibility: public -/
 def task_ops.pause_repo
   (pool : repo_pool.RepoPool) :
@@ -12502,7 +12517,7 @@ def task_ops.pause_repo
   task_ops.set_pool_paused pool true
 
 /-- [worksteal_domain::task_ops::resume_repo]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 151:0-153:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 154:0-156:1
     Visibility: public -/
 def task_ops.resume_repo
   (pool : repo_pool.RepoPool) :
@@ -12511,7 +12526,7 @@ def task_ops.resume_repo
   task_ops.set_pool_paused pool false
 
 /-- [worksteal_domain::task_ops::complete_awaiting_task_manually]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 156:0-177:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 159:0-180:1
     Visibility: public -/
 def task_ops.complete_awaiting_task_manually
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) :
@@ -12558,7 +12573,7 @@ def task_ops.complete_awaiting_task_manually
       ok (core.result.Result.Ok outcome1, { pool with tasks := v2 })
 
 /-- [worksteal_domain::task_ops::recover_escalated_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 180:0-199:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 183:0-202:1
     Visibility: public -/
 def task_ops.recover_escalated_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) :
@@ -12617,7 +12632,7 @@ def task_ops.recover_escalated_task
       ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::task_ops::escalate_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 207:0-243:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 210:0-246:1
     Visibility: public -/
 def task_ops.escalate_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -12708,7 +12723,7 @@ def task_ops.escalate_task
         { pool1 with global_queue := gpq, tasks := v1 })
 
 /-- [worksteal_domain::task_ops::complete_escalated_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 248:0-264:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 251:0-267:1
     Visibility: public -/
 def task_ops.complete_escalated_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) :
@@ -12760,7 +12775,7 @@ def task_ops.complete_escalated_task
       ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::task_ops::tick_cooldown]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 318:2-337:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 321:2-340:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.tick_cooldown_loop
@@ -12839,7 +12854,7 @@ def task_ops.tick_cooldown_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::tick_cooldown]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 315:0-339:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 318:0-342:1
     Visibility: public -/
 def task_ops.tick_cooldown
   (pool : repo_pool.RepoPool) (now : timestamp_secs.TimestampSecs) :
@@ -12859,7 +12874,7 @@ def task_ops.tick_cooldown
     })
 
 /-- [worksteal_domain::task_ops::promote_stale_prs]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 349:2-365:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 352:2-368:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.promote_stale_prs_loop
@@ -12937,7 +12952,7 @@ def task_ops.promote_stale_prs_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::promote_stale_prs]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 342:0-367:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 345:0-370:1
     Visibility: public -/
 def task_ops.promote_stale_prs
   (pool : repo_pool.RepoPool)

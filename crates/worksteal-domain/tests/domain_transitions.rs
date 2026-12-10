@@ -2041,16 +2041,21 @@ fn escalated_task_ignores_merge_queue_and_merge_observations() {
   );
   assert_eq!(pool, before);
 
-  for state in [
-    ObservedGitHubState::InMergeQueue,
-    ObservedGitHubState::Merged,
-    ObservedGitHubState::Ejected(EjectionReason::CiFailed),
+  // `InMergeQueue`・`Merged`・`Ejected` はメタデータだけを同期し、主状態・リース・スロット・キューは動かさない。
+  for (at, state) in [
+    (600, ObservedGitHubState::InMergeQueue),
+    (601, ObservedGitHubState::Merged),
+    (602, ObservedGitHubState::Ejected(EjectionReason::CiFailed)),
   ] {
-    let mut obs = observation(Some(k), vec![], vec![], Some(pr_no), 600, state);
+    let mut obs = observation(Some(k), vec![], vec![], Some(pr_no), at, state);
     obs.closed_issues = vec![issue(1)];
-    let out = apply_github_observation(&mut pool, TaskKey::new(99, 9), obs, &retry, dur(60), ts(600)).expect("obs");
-    assert_eq!(out.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
-    assert_eq!(pool, before);
+    let out = apply_github_observation(&mut pool, TaskKey::new(99, 9), obs, &retry, dur(60), ts(at)).expect("obs");
+    assert!(out.events.contains(&DomainEvent::ObservationIgnored { task_key: Some(k) }));
+    assert!(out.effects.is_empty());
+    assert_eq!(pool.tasks[idx].state, TaskState::Escalated);
+    assert_eq!(pool.tasks[idx].active_lease, None);
+    assert_eq!(pool.slots, before.slots);
+    assert_eq!(pool.global_queue, before.global_queue);
   }
 
   // `Open` は主状態を動かさずメタデータだけを更新する。
@@ -2105,7 +2110,7 @@ fn add_pool_rejects_ill_formed_pool_after_earlier_checks() {
   assert_eq!(sched.add_pool(broken.clone()), Err(DomainError::PoolNotWellFormed));
   assert!(sched.pools.is_empty());
 
-  // 既存の検査（`StaleEpoch` → `DuplicateWorkerKey` → `DuplicateRepoKey`）が先に判定される。
+  // 既存の検査（`DuplicateRepoKey` → `DuplicateWorkerKey` → `StaleEpoch`）が `PoolNotWellFormed` より先に判定される。
   let mut behind = SchedulerState::new(healthy_budget(), epoch(1));
   assert_eq!(behind.add_pool(broken.clone()), Err(DomainError::StaleEpoch));
   sched.add_pool(pool_with_worker(9, 1)).expect("other repo with worker 1");
@@ -2224,4 +2229,86 @@ fn complete_escalated_task_removes_task_from_local_deques() {
   assert!(!in_any_local_deque(&pool, k));
   assert!(!pool.global_queue.entries.contains(&k));
   assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn add_pool_checks_repo_key_then_worker_key_then_epoch() {
+  // 先頭 3 条件（`RepoKey` 重複・`WorkerKey` 重複・古い epoch）と `WellFormed` 違反をすべて同時に満たす候補で検査順を固定する。
+  let (pool, next_ep) = rich_pool();
+  let mut broken = pool.clone();
+  broken.tasks[3].linked_issues = vec![issue(5), issue(4)];
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(RepoPool::new(repo(60), MaxWorkers::new(1).expect("mw"))).expect("repo 60");
+  sched.add_pool(pool_with_worker(9, 1)).expect("worker 1 in another repo");
+  assert!(next_ep.get() > 1, "candidate holds leases not below the scheduler epoch");
+  assert_eq!(sched.add_pool(broken.clone()), Err(DomainError::DuplicateRepoKey));
+
+  let mut no_repo_dup = SchedulerState::new(healthy_budget(), epoch(1));
+  no_repo_dup.add_pool(pool_with_worker(9, 1)).expect("worker 1 in another repo");
+  assert_eq!(no_repo_dup.add_pool(broken.clone()), Err(DomainError::DuplicateWorkerKey));
+
+  let mut only_stale = SchedulerState::new(healthy_budget(), epoch(1));
+  assert_eq!(only_stale.add_pool(broken), Err(DomainError::StaleEpoch));
+}
+
+#[test]
+fn escalated_task_absorbs_new_blockers_from_merge_queue_observations_before_recovery() {
+  let retry = default_retry_policy();
+  for (state, blocker) in [(ObservedGitHubState::InMergeQueue, 6401), (ObservedGitHubState::Merged, 6402)] {
+    let mut pool = RepoPool::new(repo(64), MaxWorkers::new(1).expect("mw"));
+    pool.register_worker(worker(1)).expect("w1");
+    let next_ep = epoch(1);
+    let k = TaskKey::new(64, 1);
+    enqueue_task(&mut pool, k, vec![issue(6400)], None, vec![], PriorityTier::Normal).expect("enq");
+    link_pr_to_task(&mut pool, k, pr(6410)).expect("link");
+    escalate_task(&mut pool, k, ExternalEscalationCause::RestrictedAction(RestrictedAction::DesignApproval))
+      .expect("escalate");
+
+    let obs = observation(Some(k), vec![], vec![issue(blocker)], Some(pr(6410)), 700, state);
+    apply_github_observation(&mut pool, TaskKey::new(99, 9), obs, &retry, dur(60), ts(700)).expect("obs");
+    assert_eq!(pool.tasks[0].state, TaskState::Escalated, "{state:?} must not move an Escalated task");
+    assert_eq!(pool.tasks[0].active_lease, None);
+    assert_eq!(pool.tasks[0].blocked_by_issues, vec![issue(blocker)], "{state:?} must sync the new blocker");
+    assert_well_formed(&pool, next_ep);
+
+    recover_escalated_task(&mut pool, k).expect("recover");
+    assert_eq!(pool.tasks[0].state, TaskState::Blocked, "recovery must respect the blocker from {state:?}");
+    assert!(!pool.global_queue.entries.contains(&k));
+    assert_well_formed(&pool, next_ep);
+  }
+}
+
+#[test]
+fn relinking_after_escalation_restarts_merge_closure_tracking_for_the_new_pr() {
+  let mut pool = RepoPool::new(repo(65), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let next_ep = epoch(1);
+  let k = TaskKey::new(65, 1);
+  enqueue_task(&mut pool, k, vec![issue(6500)], None, vec![], PriorityTier::Normal).expect("enq");
+  link_pr_to_task(&mut pool, k, pr(6510)).expect("link A");
+  on_merge_queue_merged(&mut pool, pr(6510), &[], ts(100)).expect("A merged");
+  assert_eq!(pool.tasks[0].state, TaskState::AwaitingIssueClose);
+  let warned = verify_merged_issue_closures(&mut pool, k, &[], dur(60), ts(200)).expect("A grace");
+  assert_eq!(warned.effects.len(), 1);
+  assert!(pool.tasks[0].unclosed_issue_notified);
+
+  escalate_task(&mut pool, k, ExternalEscalationCause::UnpushedDiffUnsafe).expect("escalate");
+  link_pr_to_task(&mut pool, k, pr(6520)).expect("link B");
+  assert_eq!(pool.tasks[0].pr_merged_at, None);
+  assert!(!pool.tasks[0].unclosed_issue_notified);
+  recover_escalated_task(&mut pool, k).expect("recover");
+
+  on_merge_queue_merged(&mut pool, pr(6520), &[], ts(1000)).expect("B merged");
+  assert_eq!(pool.tasks[0].state, TaskState::AwaitingIssueClose);
+  assert_eq!(pool.tasks[0].pr_merged_at, Some(ts(1000)));
+  let early = verify_merged_issue_closures(&mut pool, k, &[], dur(60), ts(1030)).expect("B before grace");
+  assert!(early.effects.is_empty());
+  let late = verify_merged_issue_closures(&mut pool, k, &[], dur(60), ts(1060)).expect("B after grace");
+  assert_eq!(late.effects.len(), 1, "B must raise its own unclosed-issue warning");
+  assert_well_formed(&pool, next_ep);
+
+  // 同じ PR の再紐付けでは追跡状態を保つ（猶予と通知をやり直さない）。
+  link_pr_to_task(&mut pool, k, pr(6520)).expect("same PR");
+  assert_eq!(pool.tasks[0].pr_merged_at, Some(ts(1000)));
+  assert!(pool.tasks[0].unclosed_issue_notified);
 }

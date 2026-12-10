@@ -280,20 +280,21 @@ fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   }
 }
 
-/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済み・
-/// `Escalated` への `InMergeQueue`、`Escalated` への `Merged`）かを判定する。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
+/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue`・`Escalated` 以外への `Ejected`、投入済み・
+/// マージ済みへの `InMergeQueue`）かを判定する。
+///
+/// `Escalated` への `InMergeQueue`・`Merged`・`Ejected` はここでは破棄せず、メタデータと依存（`blocked_by_issues`）の
+/// 同期だけを適用する。主状態の遷移は `transition_task_to_merge_queue`・`transition_task_to_merged`・
+/// `apply_observed_state` が `Escalated` を無視することで抑止する（新しい外部依存を復帰前に取り込み、
+/// `recover_escalated_task` が未解決依存のあるタスクを `Queued` にしないため）。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
 /// 無視した観測が後続の正当な観測を古いものとして巻き添えで破棄しないようにする。
 fn is_lifecycle_inapplicable(target: &Task, observed: ObservedGitHubState) -> bool {
   match observed {
-    | ObservedGitHubState::Ejected(_) => target.state != TaskState::InMergeQueue,
+    | ObservedGitHubState::Ejected(_) => !matches!(target.state, TaskState::InMergeQueue | TaskState::Escalated),
     | ObservedGitHubState::InMergeQueue => {
-      matches!(
-        target.state,
-        TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed | TaskState::Escalated
-      )
+      matches!(target.state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed)
     },
-    | ObservedGitHubState::Merged => target.state == TaskState::Escalated,
-    | ObservedGitHubState::Open => false,
+    | ObservedGitHubState::Open | ObservedGitHubState::Merged => false,
   }
 }
 
