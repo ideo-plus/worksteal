@@ -1,0 +1,129 @@
+Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段観測と可観測性
+  worksteal は厳格な YAML スキーマ検証、dry-run、pause/resume、複数リポジトリ分離、
+  グローバルホスト資源上限、ハイブリッド投入、Webhook＋ポーリング冪等収束、メトリクス、および再起動復元を提供する。
+
+  Rule: worksteal.yaml の起動時 Fail-First 検証と再読込の原子的維持を行う
+
+    @SC-022 @REQ-WS-031
+    Scenario: 正常な worksteal.yaml でデーモンが起動に成功する
+      Given スキーマバージョン 1 に準拠し全必須項目と許可モデルが妥当な worksteal.yaml が用意されている
+      When worksteal デーモンを起動する
+      Then スキーマ検証および不変条件検証に合格しデーモンが正常起動する
+
+    @SC-023 @REQ-WS-031
+    Scenario Outline: 不正な worksteal.yaml では起動時に Fail-First で非ゼロ終了する
+      Given "<invalid_case>" を含む不正な worksteal.yaml が用意されている
+      When worksteal デーモンを起動する
+      Then デーモンはワーカー起動や外部接続を一切行わず非ゼロ終了コードで即座に終了する
+      And 違反フィールドパスと理由が標準エラーへ出力される
+
+      Examples:
+        | invalid_case                                            |
+        | 必須キー schema_version の欠落                          |
+        | repositories[0].max_workers に文字列を指定した型不正    |
+        | repositories[0].max_workers に 0 を指定した範囲外値     |
+        | global_limits.max_kern_num_files_ratio に 1.2 を指定    |
+        | 同一 owner/repo の重複リポジトリ定義                    |
+        | スキーマに存在しない未知キーの混入                      |
+
+    @SC-024 @REQ-WS-031
+    Scenario Outline: 禁止モデルを含む worksteal.yaml は起動時に拒否される
+      Given repositories[0].allowed_models に "<forbidden_model>" が含まれる worksteal.yaml が用意されている
+      When worksteal デーモンを起動する
+      Then 禁止モデル規則違反によりデーモンは非ゼロ終了コードで即座に終了する
+
+      Examples:
+        | forbidden_model          |
+        | gemini-4-neon-high       |
+        | gemini-4-neon-xhigh      |
+        | claude-opus-4-6-xhigh    |
+
+    @SC-025 @REQ-WS-032
+    Scenario: 設定再読込失敗時は現行の有効設定を原子的に維持する
+      Given 有効な worksteal.yaml（max_workers=2）でデーモンが稼働中である
+      When 不正なスキーマを含む worksteal.yaml に対して worksteal reload を実行する
+      Then 新設定は一切適用されず現行設定（max_workers=2）が維持される
+      And 再読込失敗アラートが記録され設定再読込失敗メトリクスが 1 加算される
+
+  Rule: dry-run・pause/resume・マルチリポジトリ分離・グローバル資源上限を守る
+
+    @SC-026 @REQ-WS-002
+    Scenario: --dry-run モードは判定結果のみを出力し副作用を一切実行しない
+      Given 実行可能な Issue #100 と空きワーカー "worker-1" が存在する
+      When worksteal を --dry-run オプション付きで実行する
+      Then SpawnWorker などの予定 DomainEffect 一覧が構造化出力される
+      And Orca ワーカー起動・Git 作業ツリー変更・GitHub 更新・SQLite 書き込みは一切発生しない
+
+    @SC-027 @REQ-WS-003
+    Scenario: 即時 pause で自動割当を停止し resume で整合状態のまま再開する
+      Given 実行可能な Issue #101 と空きワーカー "worker-1" が存在する
+      When 運用者が worksteal pause を実行する
+      Then 新規タスク割当・スティーリング・自動再開が即座に停止する
+      When 運用者が worksteal resume を実行する
+      Then 停止前のキュー状態を保持したまま "worker-1" への Issue #101 割当が再開される
+
+    @SC-028 @REQ-WS-005 @REQ-WS-006
+    Scenario: 複数リポジトリのワーカープール・スティーリング範囲・許可モデルを完全分離する
+      Given 1 デーモンが "ideo-plus/worksteal"（max_workers=2）と "j5ik2o/fraktor-rs"（max_workers=3）を同時管理している
+      And "ideo-plus/worksteal" のワーカー 2 台がすべて Busy で追加タスク Issue #110 が待機している
+      And "j5ik2o/fraktor-rs" には Idle ワーカーが 2 台存在する
+      When worksteal がスケジューリングおよびスティーリング評価を実行する
+      Then "j5ik2o/fraktor-rs" の Idle ワーカーは "ideo-plus/worksteal" の Issue #110 をスティールしない
+      And 各リポジトリは自身の max_workers と許可モデル制約を独立して適用する
+
+    @SC-029 @REQ-WS-007
+    Scenario Outline: グローバルホスト資源上限到達時は全リポジトリ横断で新規割当を抑止する
+      Given リポジトリ "ideo-plus/worksteal" と "j5ik2o/fraktor-rs" の双方に実行可能タスクと Idle ワーカーが存在する
+      When ホスト資源監視が "<resource_pressure>" を報告する
+      Then 全リポジトリ横断で新規タスク割当および新規ワーカー起動が抑止される
+      And 資源使用率が上限未満へ回復した後に割当が再開される
+
+      Examples:
+        | resource_pressure                                              |
+        | kern.num_files 使用率が 0.50 上限に到達（500 permille 以上）   |
+        | 同時 Lean ビルド数が max_concurrent_lean_builds 上限に到達     |
+        | 同時 Apalache 実行数が max_concurrent_apalache_runs 上限に到達 |
+
+  Rule: ハイブリッド投入・二段観測冪等収束・検証ゲート・可観測性・再起動復元を満たす
+
+    @SC-030 @REQ-WS-009
+    Scenario: ハイブリッド投入・一時除外・優先度上書きを GitHub 同期と整合させて反映する
+      Given GitHub 同期済みの通常タスク Issue #120 と Issue #121 が存在する
+      When 担当中将が worksteal enqueue でローカルタスク Local#1 を投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
+      Then Issue #120 は Excluded となり割り当てられない
+      And Issue #121 は上書き優先度 BugFirst で処理される
+      And Local#1 がキューへ統合され、直後の GitHub 定期ポーリングでもローカル上書きが消失しない
+
+    @SC-031 @REQ-WS-010
+    Scenario: Webhook の遅延・重複・順序逆転に対して冪等に同一最新状態へ収束する
+      Given PR #130 の状態遷移イベント E1（Open）と E2（InMergeQueue）が発生した
+      When ローカル Webhook 受信口へ E2、E2（重複）、E1（遅延・順序逆転）の順で到着する
+      Then 同一の冪等遷移関数が重複および古い世代の E1 を無害に吸収し、PR #130 は InMergeQueue のまま整合を保つ
+
+    @SC-032 @REQ-WS-010 @REQ-WS-029
+    Scenario: Webhook 欠損時に定期 GraphQL ポーリングでリコンシリエーション収束する
+      Given PR #131 が GitHub 上で Merge Queue から脱落したがローカル Webhook イベントが欠損した
+      When 定期 GraphQL ポーリングが PR #131 の最新状態を取得し同一冪等遷移関数へ入力する
+      Then PR #131 は MergeQueueRecovery として GlobalPriorityQueue へ投入され欠損が自動修復される
+
+    @SC-033 @REQ-WS-027 @REQ-WS-028 @REQ-WS-029
+    Scenario: 形式検証・MBT・PBT・AST リンタの必須ゲートがすべて満たされる
+      Given worksteal-domain が純粋 Rust 制約を満たし clean-room Quint 仕様が作成されている
+      When CI 検証ゲート（Lean 4、Apalache/TLC、空虚仕様防止 4 条件、ITF 1:1 MBT、PBT、worksteal-lint）を実行する
+      Then Lean 4 は 5 定理を sorry 0・標準 3 公理・ドリフト 0・警告 0 で通過する
+      And Quint はミュータント違反検出と全 action 到達を含む 4 条件を通過する
+      And Imperative Shell は MBT・PBT・AST リンタをすべて通過する
+
+    @SC-034 @REQ-WS-030
+    Scenario: Prometheus /metrics がループバック限定で秘密情報を露出せずメトリクスを出力する
+      Given metrics.enabled が true、metrics.bind_addr が "127.0.0.1" でデーモンが稼働中である
+      When ローカルから GET /metrics を取得する
+      Then プール別稼働ワーカー数・キュー長・スティーリング回数・旧 epoch 拒否回数・Escalated 件数・再読込失敗回数が Prometheus 形式で返る
+      And 応答およびログに GitHub トークンや Webhook シークレットの値は一切含まれない
+
+    @SC-035 @REQ-WS-033
+    Scenario: デーモン再起動後に SQLite WAL から状態と単調増加 epoch が巻き戻らず復元される
+      Given デーモンが Issue #140 を epoch=12 で割当中に異常終了し launchd により再起動された
+      When デーモンが SQLite WAL ストアから状態を復元し次の割当を実行する
+      Then 復元後の next_epoch は 13 以上であり過去の epoch=12 以下が再発行されない
+      And 旧 epoch=12 以前からの遅延完了報告は再起動後も拒否される
