@@ -1,0 +1,96 @@
+//! `SqliteStore` の失敗理由。
+
+use core::fmt;
+
+/// 永続化層の失敗。`exit_code` が 3 のものは起動時に Fail-First で停止する。
+#[derive(Debug)]
+pub enum StoreError {
+  /// SQLite が返したエラー（制約・トリガ違反を含む）。
+  Sqlite(rusqlite::Error),
+  /// DB ファイルの親ディレクトリを作れなかった。
+  Io(std::io::Error),
+  /// `journal_mode=WAL` が有効にならなかった。
+  WalUnavailable {
+    /// SQLite が返した `journal_mode`。
+    mode: String,
+  },
+  /// `application_id`・`user_version` が `worksteal` のものではない。
+  ForeignDatabase {
+    /// 読んだ `application_id`。
+    application_id: i64,
+    /// 読んだ `user_version`。
+    user_version: i64,
+  },
+  /// スキーマが `SCHEMA_DDL` と一致しない（`STORE_SCHEMA_MISMATCH`）。
+  SchemaMismatch,
+  /// 列の値がドメインの値域外（破損）。
+  Corrupt {
+    /// 表と列。
+    column: &'static str,
+    /// 読んだ値。
+    value: String,
+  },
+  /// 書き込む値が SQLite の `INTEGER`（`i64`）に収まらない。
+  OutOfRange {
+    /// 列。
+    column: &'static str,
+  },
+  /// ドメインのキーに対応する外部識別子が見つからない。
+  UnknownKey {
+    /// キーの種類と値。
+    key: String,
+  },
+  /// `PreparedStep` の基点が DB のコミット済みステップ数と一致しない（別の書き込みが先に入った）。
+  StaleStep {
+    /// `PreparedStep` の基点。
+    expected: u64,
+  },
+  /// Outbox のペイロードを JSON にできなかった。
+  Payload(serde_json::Error),
+}
+
+impl StoreError {
+  /// プロセスの終了コード（起動を止める破損・不一致は 3、その他は 1）。
+  pub const fn exit_code(&self) -> u8 {
+    match self {
+      | Self::ForeignDatabase { .. } | Self::SchemaMismatch | Self::Corrupt { .. } | Self::WalUnavailable { .. } => 3,
+      | _ => 1,
+    }
+  }
+}
+
+impl fmt::Display for StoreError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      | Self::Sqlite(e) => write!(f, "sqlite: {e}"),
+      | Self::Io(e) => write!(f, "io: {e}"),
+      | Self::WalUnavailable { mode } => write!(f, "journal_mode=WAL is unavailable (got `{mode}`)"),
+      | Self::ForeignDatabase { application_id, user_version } => {
+        write!(f, "not a worksteal database (application_id={application_id:#x}, user_version={user_version})")
+      },
+      | Self::SchemaMismatch => f.write_str("STORE_SCHEMA_MISMATCH: schema differs from the expected DDL"),
+      | Self::Corrupt { column, value } => write!(f, "corrupt value `{value}` in `{column}`"),
+      | Self::OutOfRange { column } => write!(f, "value for `{column}` exceeds SQLite INTEGER range"),
+      | Self::UnknownKey { key } => write!(f, "no external id is interned for {key}"),
+      | Self::StaleStep { expected } => write!(f, "prepared step is based on commit {expected}, which is not current"),
+      | Self::Payload(e) => write!(f, "outbox payload: {e}"),
+    }
+  }
+}
+
+impl std::error::Error for StoreError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      | Self::Sqlite(e) => Some(e),
+      | Self::Io(e) => Some(e),
+      | Self::Payload(e) => Some(e),
+      | _ => None,
+    }
+  }
+}
+
+impl From<rusqlite::Error> for StoreError {
+  fn from(error: rusqlite::Error) -> Self {
+    Self::Sqlite(error)
+  }
+}

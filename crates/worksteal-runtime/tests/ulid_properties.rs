@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 use worksteal_domain::TaskKey;
-use worksteal_runtime::{EntropySource, MonotonicUlidGenerator, TaskUlid, UlidError};
+use worksteal_runtime::{EntropySource, MonotonicUlidGenerator, SqliteStore, TaskUlid, UlidError};
 
 const ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -144,4 +144,43 @@ fn p8_random_overflow_and_timestamp_range_fail_first_without_advancing() {
   let later = generator.next(6).expect("next millisecond");
   assert!(first < later);
   assert_eq!(generator.next(1 << 48), Err(UlidError::TimestampOutOfRange));
+}
+
+/// P9：`tasks.task_key` に TEXT で保存して読み戻すと同じ値になり、DB 側の `CHECK` を通る。
+/// 128 bit を超える文字列（先頭 `8` 以上）と長さ違いは `CHECK` が拒否する。
+#[test]
+fn p9_sqlite_text_round_trip_passes_check_constraints() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let path = dir.path().join("ulid.db");
+  drop(SqliteStore::open(&path, 1_000, "h").expect("schema"));
+  let db = rusqlite::Connection::open(&path).expect("raw connection");
+  db.execute("INSERT INTO repo_state (repo_id, repo_key, max_workers, paused) VALUES ('o/r', 1, 1, 0)", [])
+    .expect("repo");
+  let insert = |key: &str, order: i64| {
+    db.execute(
+      "INSERT INTO tasks (repo_id, task_key, task_order, state, priority_tier, excluded_locally, excluded_by_label,
+         attempts) VALUES ('o/r', ?1, ?2, 'Queued', 3, 0, 0, 0)",
+      rusqlite::params![key, order],
+    )
+  };
+  let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(256));
+  let order = std::cell::Cell::new(0_i64);
+  runner
+    .run(&key(), |k| {
+      order.set(order.get() + 1);
+      let order = order.get();
+      let ulid = TaskUlid::from_key(k);
+      insert(ulid.as_str(), order).map_err(|e| TestCaseError::fail(e.to_string()))?;
+      let back: String = db
+        .query_row("SELECT task_key FROM tasks WHERE task_order = ?1", [order], |row| row.get(0))
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+      prop_assert_eq!(TaskUlid::parse(&back).map(|u| u.to_key()), Ok(k));
+      Ok(())
+    })
+    .expect("P9");
+  let overflow = insert("8ZZZZZZZZZZZZZZZZZZZZZZZZZ", 1_000_000).expect_err("128 bit overflow must fail CHECK");
+  let short = insert("0000000000000000000000000", 1_000_001).expect_err("25 characters must fail CHECK");
+  for error in [overflow, short] {
+    assert!(error.to_string().contains("CHECK constraint failed"), "{error}");
+  }
 }
