@@ -4,7 +4,10 @@
 説明文中の語には反応せず、同じ行に doc コメントがある宣言も検出できる。照合は行単位ではなく
 マスク後の全文に対して行い（複数行にまたがるコマンドも検出する）、一致位置から行番号を求める。
 
-終了コード：0 = 該当なし、1 = 禁止構文あり、2 = 検査不能（パスがない・読めない・対象 0 件）。
+生文字列（`r"..."`、`r#"..."#` など `#` の数で閉じる形）も中身を空白にする。`--self-test` は、生文字列の直後に
+置いた linter 抑制などの正例を検出し、通常の文字列・コメント中の語を誤検知しないことを確かめる。
+
+終了コード：0 = 該当なし、1 = 禁止構文あり、2 = 検査不能（パスがない・読めない・対象 0 件・自己検査の失敗）。
 """
 
 import re
@@ -35,6 +38,7 @@ FORBIDDEN = [
 ]
 
 IDENT_CHAR = re.compile(r"[\w'.!?]")
+RAW_STRING_START = re.compile(r'r(#*)"')
 
 
 def mask_comments_and_strings(text: str) -> str:
@@ -65,6 +69,17 @@ def mask_comments_and_strings(text: str) -> str:
             while i < n and text[i] != "\n":
                 out.append(" ")
                 i += 1
+        elif (
+            c == "r"
+            and not (i > 0 and IDENT_CHAR.match(text[i - 1]))
+            and RAW_STRING_START.match(text, i)
+        ):
+            start = RAW_STRING_START.match(text, i)
+            close = '"' + start.group(1)
+            end = text.find(close, start.end())
+            stop = n if end == -1 else end + len(close)
+            out.extend("\n" if ch == "\n" else " " for ch in text[i:stop])
+            i = stop
         elif c == '"':
             out.append(" ")
             i += 1
@@ -104,7 +119,53 @@ def lean_files(paths):
     return files
 
 
+def find_forbidden(text: str):
+    """禁止構文の（行番号, 種類）を返す。"""
+    masked = mask_comments_and_strings(text)
+    found = []
+    for label, pattern in FORBIDDEN:
+        for match in pattern.finditer(masked):
+            found.append((masked.count("\n", 0, match.start()) + 1, label))
+    return found
+
+
+SELF_TEST_POSITIVE = [
+    'def s := r#"""#\nset_option linter.unusedVariables false',
+    'def s := r"abc"\nset_option linter.unusedVariables false in\ntheorem t : True := trivial',
+    'def s := r##"a"# still raw"##\ntheorem t : True := by sorry',
+    'def s := "a\\"b"\naxiom bad : False',
+]
+SELF_TEST_NEGATIVE = [
+    'def s := r#"set_option linter.unusedVariables false"#',
+    'def s := r"sorry axiom"',
+    'def s := r##"x"# set_option linter.all false"##',
+    'def s := "set_option linter.unusedVariables false"',
+    "-- sorry\n/- axiom -/ def tr := 1",
+    "def br := 2\ndef c := 'r'",
+]
+
+
+def self_test() -> int:
+    failures = []
+    for case in SELF_TEST_POSITIVE:
+        if not find_forbidden(case):
+            failures.append(f"missed: {case!r}")
+    for case in SELF_TEST_NEGATIVE:
+        if find_forbidden(case):
+            failures.append(f"false positive: {case!r}")
+    for failure in failures:
+        print(f"ERROR: self-test {failure}", file=sys.stderr)
+    if failures:
+        return 2
+    print(
+        f"self-test: {len(SELF_TEST_POSITIVE)} positive and {len(SELF_TEST_NEGATIVE)} negative cases passed."
+    )
+    return 0
+
+
 def main(argv) -> int:
+    if argv == ["--self-test"]:
+        return self_test()
     try:
         files = lean_files(argv)
         if not files:
@@ -112,11 +173,8 @@ def main(argv) -> int:
             return 2
         hits = []
         for path in files:
-            masked = mask_comments_and_strings(path.read_text(encoding="utf-8"))
-            for label, pattern in FORBIDDEN:
-                for match in pattern.finditer(masked):
-                    lineno = masked.count("\n", 0, match.start()) + 1
-                    hits.append(f"{path}:{lineno}: {label}")
+            for lineno, label in find_forbidden(path.read_text(encoding="utf-8")):
+                hits.append(f"{path}:{lineno}: {label}")
     except (OSError, UnicodeDecodeError) as err:
         print(f"ERROR: cannot scan Lean proof files: {err}", file=sys.stderr)
         return 2
