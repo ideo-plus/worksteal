@@ -1,0 +1,5 @@
+import WorkstealDomainProofs
+
+#print axioms WorkstealDomainProofs.fencing_epoch_new_zero_rejected
+#print axioms WorkstealDomainProofs.fencing_epoch_new_positive
+#print axioms WorkstealDomainProofs.fencing_epoch_checked_next_monotonic

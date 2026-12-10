@@ -1,13 +1,13 @@
-//! Opaque positive integer key identifying a managed repository.
+//! 管理対象リポジトリを一意に識別する正整数キー。
 
 use crate::DomainError;
 
-/// Opaque repository key (`>= 1`) issued by the runtime interner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// ランタイムのインターン表が発行する不透明リポジトリキー（`>= 1`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RepoKey(u32);
 
 impl RepoKey {
-  /// Creates a new `RepoKey`, rejecting `0`.
+  /// `0` を拒否して新しい `RepoKey` を生成する。
   pub const fn new(raw: u32) -> Result<Self, DomainError> {
     if raw == 0 {
       return Err(DomainError::ZeroIdentifier);
@@ -15,7 +15,7 @@ impl RepoKey {
     Ok(Self(raw))
   }
 
-  /// Returns the underlying positive integer value.
+  /// 内部の正整数値を返す。
   pub const fn get(self) -> u32 {
     self.0
   }

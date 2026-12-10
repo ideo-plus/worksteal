@@ -1,0 +1,59 @@
+//! マルチリポジトリ調停を担うルート集約 `SchedulerState`。
+
+use alloc::vec::Vec;
+
+use crate::{DomainError, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool};
+
+/// 複数 `RepoPool`・グローバルホスト資源予算・単調増加 `next_epoch` を保持するルート集約。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerState {
+  /// 管理対象リポジトリプール一覧（`RepoKey` 一意）。
+  pub pools: Vec<RepoPool>,
+  /// 全リポジトリ横断のホスト資源予算。
+  pub host_budget: GlobalHostBudget,
+  /// デーモン全体の一時停止フラグ。
+  pub global_paused: bool,
+  /// 次に発行される単調増加フェンシング世代番号。
+  pub next_epoch: FencingEpoch,
+}
+
+impl SchedulerState {
+  /// 初期状態の `SchedulerState` を生成する。
+  pub const fn new(host_budget: GlobalHostBudget, initial_epoch: FencingEpoch) -> Self {
+    Self { pools: Vec::new(), host_budget, global_paused: false, next_epoch: initial_epoch }
+  }
+
+  /// `RepoKey` の重複を拒否して新しい `RepoPool` を登録する。
+  pub fn add_pool(&mut self, pool: RepoPool) -> Result<(), DomainError> {
+    let mut i: usize = 0;
+    let mut duplicate = false;
+    while i < self.pools.len() {
+      if self.pools[i].repo_key == pool.repo_key {
+        duplicate = true;
+      }
+      i += 1;
+    }
+    if duplicate {
+      return Err(DomainError::DuplicateRepoKey);
+    }
+    self.pools.push(pool);
+    Ok(())
+  }
+
+  /// デーモン全体の `pause` / `resume` 状態を更新する。
+  pub const fn set_global_paused(&mut self, paused: bool) {
+    self.global_paused = paused;
+  }
+
+  /// `RepoKey` に対応するプールのインデックスを検索する。
+  pub fn find_pool_index(&self, target_repo: RepoKey) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < self.pools.len() {
+      if self.pools[i].repo_key == target_repo {
+        return Some(i);
+      }
+      i += 1;
+    }
+    None
+  }
+}

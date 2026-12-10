@@ -1,0 +1,100 @@
+//! `RepoPool` に対する読み取り専用インデックス検索および排他性検査ヘルパ。
+
+use alloc::vec::Vec;
+
+use crate::issue_set::has_common_issue;
+use crate::{IssueNumber, PrNumber, RepoPool, TaskKey, WorkerKey, WorkerSlotState};
+
+/// `TaskKey` に対応するタスクのインデックスを検索する。
+pub fn find_task_index(pool: &RepoPool, target_task: TaskKey) -> Option<usize> {
+  let mut i: usize = 0;
+  while i < pool.tasks.len() {
+    if pool.tasks[i].key == target_task {
+      return Some(i);
+    }
+    i += 1;
+  }
+  None
+}
+
+/// `PrNumber` に紐付くアクティブタスクのインデックスを検索する。
+pub fn find_active_task_index_by_pr(pool: &RepoPool, target_pr: PrNumber) -> Option<usize> {
+  let mut i: usize = 0;
+  while i < pool.tasks.len() {
+    if pool.tasks[i].is_active() && pool.tasks[i].pr_number == Some(target_pr) {
+      return Some(i);
+    }
+    i += 1;
+  }
+  None
+}
+
+/// `WorkerKey` に対応するワーカースロットのインデックスを検索する。
+pub fn find_slot_index(pool: &RepoPool, target_worker: WorkerKey) -> Option<usize> {
+  let mut i: usize = 0;
+  while i < pool.slots.len() {
+    if pool.slots[i].worker_key == target_worker {
+      return Some(i);
+    }
+    i += 1;
+  }
+  None
+}
+
+/// `pool.tasks` に同一 `TaskKey` が既に存在するかを判定する。
+pub fn has_duplicate_task_key(pool: &RepoPool, target_task: TaskKey) -> bool {
+  find_task_index(pool, target_task).is_some()
+}
+
+/// 除外対象 `ignore_idx` 以外のアクティブタスクと `linked_issues` が交わるかを判定する。
+pub fn has_active_issue_conflict(pool: &RepoPool, linked_issues: &[IssueNumber], ignore_idx: Option<usize>) -> bool {
+  if linked_issues.is_empty() {
+    return false;
+  }
+  let mut i: usize = 0;
+  while i < pool.tasks.len() {
+    let skip = match ignore_idx {
+      | Some(idx) => idx == i,
+      | None => false,
+    };
+    if !skip && pool.tasks[i].is_active() && has_common_issue(&pool.tasks[i].linked_issues, linked_issues) {
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+/// 除外対象 `ignore_idx` 以外のアクティブタスクに同一 `PrNumber` が紐付いているかを判定する。
+pub fn has_active_pr_conflict(pool: &RepoPool, target_pr: PrNumber, ignore_idx: Option<usize>) -> bool {
+  let mut i: usize = 0;
+  while i < pool.tasks.len() {
+    let skip = match ignore_idx {
+      | Some(idx) => idx == i,
+      | None => false,
+    };
+    if !skip && pool.tasks[i].is_active() && pool.tasks[i].pr_number == Some(target_pr) {
+      return true;
+    }
+    i += 1;
+  }
+  false
+}
+
+/// 指定ワーカーのリースを解放して `Idle` へ戻す。
+pub fn release_worker_slot(pool: &mut RepoPool, target_worker: WorkerKey) {
+  if let Some(slot_idx) = find_slot_index(pool, target_worker) {
+    pool.slots[slot_idx].state = WorkerSlotState::Idle;
+    pool.slots[slot_idx].current_task = None;
+  }
+}
+
+/// ワーカーの `LocalDeque` 残タスクをすべて `GlobalPriorityQueue` へ移管する。
+pub fn spill_local_deque_to_global(pool: &mut RepoPool, slot_idx: usize) {
+  let drained: Vec<TaskKey> = pool.slots[slot_idx].local_deque.drain_all();
+  let mut i: usize = 0;
+  while i < drained.len() {
+    pool.global_queue.push_unique(drained[i]);
+    i += 1;
+  }
+}
