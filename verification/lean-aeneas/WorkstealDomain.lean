@@ -9806,8 +9806,107 @@ def scheduler_state.SchedulerState.new
       next_epoch := initial_epoch
     }
 
+/-- [worksteal_domain::scheduler_state::pool_has_worker_key]: loop 0:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 121:2-128:1 -/
+@[rust_loop]
+def scheduler_state.pool_has_worker_key_loop
+  (pool : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey)
+  (j : Std.Usize) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len pool.slots
+  if j < i
+  then
+    let ws ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) pool.slots j
+    let b ←
+      worker_key.WorkerKey.Insts.CoreCmpPartialEqWorkerKey.eq ws.worker_key
+        target_worker
+    if b
+    then ok true
+    else
+      let j1 ← j + 1#usize
+      scheduler_state.pool_has_worker_key_loop pool target_worker j1
+  else ok false
+partial_fixpoint
+
+/-- [worksteal_domain::scheduler_state::pool_has_worker_key]:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 119:0-128:1 -/
+@[reducible]
+def scheduler_state.pool_has_worker_key
+  (pool : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey) :
+  Result Bool
+  := do
+  scheduler_state.pool_has_worker_key_loop pool target_worker 0#usize
+
+/-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::has_worker_key]: loop 0:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 70:4-77:3 -/
+@[rust_loop]
+def scheduler_state.SchedulerState.has_worker_key_loop
+  (self : scheduler_state.SchedulerState)
+  (target_worker : worker_key.WorkerKey) (i : Std.Usize) :
+  Result Bool
+  := do
+  let i1 := alloc.vec.Vec.len self.pools
+  if i < i1
+  then
+    let rp ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        repo_pool.RepoPool) self.pools i
+    let b ← scheduler_state.pool_has_worker_key rp target_worker
+    if b
+    then ok true
+    else
+      let i2 ← i + 1#usize
+      scheduler_state.SchedulerState.has_worker_key_loop self target_worker i2
+  else ok false
+partial_fixpoint
+
+/-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::has_worker_key]:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 68:2-77:3 -/
+@[reducible]
+def scheduler_state.SchedulerState.has_worker_key
+  (self : scheduler_state.SchedulerState)
+  (target_worker : worker_key.WorkerKey) :
+  Result Bool
+  := do
+  scheduler_state.SchedulerState.has_worker_key_loop self target_worker 0#usize
+
+/-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::shares_worker_key]: loop 0:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 82:4-89:3 -/
+@[rust_loop]
+def scheduler_state.SchedulerState.shares_worker_key_loop
+  (self : scheduler_state.SchedulerState) (pool : repo_pool.RepoPool)
+  (s : Std.Usize) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len pool.slots
+  if s < i
+  then
+    let ws ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) pool.slots s
+    let b ← scheduler_state.SchedulerState.has_worker_key self ws.worker_key
+    if b
+    then ok true
+    else
+      let s1 ← s + 1#usize
+      scheduler_state.SchedulerState.shares_worker_key_loop self pool s1
+  else ok false
+partial_fixpoint
+
+/-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::shares_worker_key]:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 80:2-89:3 -/
+@[reducible]
+def scheduler_state.SchedulerState.shares_worker_key
+  (self : scheduler_state.SchedulerState) (pool : repo_pool.RepoPool) :
+  Result Bool
+  := do
+  scheduler_state.SchedulerState.shares_worker_key_loop self pool 0#usize
+
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::add_pool]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 34:4-39:5
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 37:4-42:5
     Visibility: public -/
 @[rust_loop]
 def scheduler_state.SchedulerState.add_pool_loop0
@@ -9837,7 +9936,7 @@ def scheduler_state.SchedulerState.add_pool_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::add_pool]: loop 1:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 44:4-54:3
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 50:4-60:3
     Visibility: public -/
 @[rust_loop]
 def scheduler_state.SchedulerState.add_pool_loop1
@@ -9869,7 +9968,7 @@ def scheduler_state.SchedulerState.add_pool_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::add_pool]:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 31:2-54:3
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 34:2-60:3
     Visibility: public -/
 def scheduler_state.SchedulerState.add_pool
   (self : scheduler_state.SchedulerState) (pool : repo_pool.RepoPool) :
@@ -9883,13 +9982,24 @@ def scheduler_state.SchedulerState.add_pool
     ok (core.result.Result.Err domain_error.DomainError.DuplicateRepoKey,
       { pools := v, host_budget := ghb, global_paused := b, next_epoch := fe })
   else
-    let (r, v1) ←
-      scheduler_state.SchedulerState.add_pool_loop1 v fe pool1 0#usize
-    ok (r,
-      { pools := v1, host_budget := ghb, global_paused := b, next_epoch := fe })
+    let b1 ←
+      scheduler_state.SchedulerState.shares_worker_key
+        { pools := v, host_budget := ghb, global_paused := b, next_epoch := fe
+        } pool1
+    if b1
+    then
+      ok (core.result.Result.Err domain_error.DomainError.DuplicateWorkerKey,
+        { pools := v, host_budget := ghb, global_paused := b, next_epoch := fe
+        })
+    else
+      let (r, v1) ←
+        scheduler_state.SchedulerState.add_pool_loop1 v fe pool1 0#usize
+      ok (r,
+        { pools := v1, host_budget := ghb, global_paused := b, next_epoch := fe
+        })
 
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::set_global_paused]:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 57:2-59:3
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 63:2-65:3
     Visibility: public -/
 def scheduler_state.SchedulerState.set_global_paused
   (self : scheduler_state.SchedulerState) (paused : Bool) :
@@ -9898,7 +10008,7 @@ def scheduler_state.SchedulerState.set_global_paused
   ok { self with global_paused := paused }
 
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::find_pool_index]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 64:4-71:3
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 108:4-115:3
     Visibility: public -/
 @[rust_loop]
 def scheduler_state.SchedulerState.find_pool_index_loop
@@ -9923,7 +10033,7 @@ def scheduler_state.SchedulerState.find_pool_index_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::find_pool_index]:
-    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 62:2-71:3
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 106:2-115:3
     Visibility: public -/
 @[reducible]
 def scheduler_state.SchedulerState.find_pool_index
@@ -9931,6 +10041,33 @@ def scheduler_state.SchedulerState.find_pool_index
   Result (Option Std.Usize)
   := do
   scheduler_state.SchedulerState.find_pool_index_loop self target_repo 0#usize
+
+/-- [worksteal_domain::scheduler_state::{worksteal_domain::scheduler_state::SchedulerState}::register_worker]:
+    Source: 'crates/worksteal-domain/src/scheduler_state.rs', lines 95:2-103:3
+    Visibility: public -/
+def scheduler_state.SchedulerState.register_worker
+  (self : scheduler_state.SchedulerState) (target_repo : repo_key.RepoKey)
+  (target_worker : worker_key.WorkerKey) :
+  Result ((core.result.Result Unit domain_error.DomainError) ×
+    scheduler_state.SchedulerState)
+  := do
+  let o ← scheduler_state.SchedulerState.find_pool_index self target_repo
+  match o with
+  | none =>
+    ok (core.result.Result.Err domain_error.DomainError.RepoNotFound, self)
+  | some pool_idx =>
+    let b ← scheduler_state.SchedulerState.has_worker_key self target_worker
+    if b
+    then
+      ok (core.result.Result.Err domain_error.DomainError.DuplicateWorkerKey,
+        self)
+    else
+      let (rp, index_mut_back) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          repo_pool.RepoPool) self.pools pool_idx
+      let (r, rp1) ← repo_pool.RepoPool.register_worker rp target_worker
+      let v := index_mut_back rp1
+      ok (r, { self with pools := v })
 
 /-- [worksteal_domain::scheduling::fault_worker_and_release]:
     Source: 'crates/worksteal-domain/src/scheduling.rs', lines 12:0-61:1 -/

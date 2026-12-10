@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{DomainError, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool};
+use crate::{DomainError, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool, WorkerKey};
 
 /// 複数 `RepoPool`・グローバルホスト資源予算・単調増加 `next_epoch` を保持するルート集約。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,9 @@ impl SchedulerState {
 
   /// `RepoKey` の重複を拒否して新しい `RepoPool` を登録する。
   ///
+  /// 検査順は `DuplicateRepoKey` → `DuplicateWorkerKey`（取り込むプールのワーカーが既存プールに登録済み）→
+  /// `StaleEpoch` とし、すべて状態を変更する前に判定する。
+  ///
   /// 取り込むプールの有効リースはすべて `next_epoch` より厳密に小さい世代でなければならず（不変条件 5）、違反時は
   /// `StaleEpoch` で拒否する。解放済みリースを含む発行済み世代の最大値は、呼び出し側が永続化済みの
   /// `scheduler_meta.next_epoch` を `SchedulerState::new` へ復元することで保証する。
@@ -39,6 +42,9 @@ impl SchedulerState {
     }
     if duplicate {
       return Err(DomainError::DuplicateRepoKey);
+    }
+    if self.shares_worker_key(&pool) {
+      return Err(DomainError::DuplicateWorkerKey);
     }
     let mut t: usize = 0;
     while t < pool.tasks.len() {
@@ -58,6 +64,44 @@ impl SchedulerState {
     self.global_paused = paused;
   }
 
+  /// いずれかのプールに `WorkerKey` が登録済みかを判定する。
+  fn has_worker_key(&self, target_worker: WorkerKey) -> bool {
+    let mut i: usize = 0;
+    while i < self.pools.len() {
+      if pool_has_worker_key(&self.pools[i], target_worker) {
+        return true;
+      }
+      i += 1;
+    }
+    false
+  }
+
+  /// 取り込むプールのワーカーのいずれかが、既存のプールに登録済みかを判定する。
+  fn shares_worker_key(&self, pool: &RepoPool) -> bool {
+    let mut s: usize = 0;
+    while s < pool.slots.len() {
+      if self.has_worker_key(pool.slots[s].worker_key) {
+        return true;
+      }
+      s += 1;
+    }
+    false
+  }
+
+  /// プールをまたいで `WorkerKey` の一意性を検査し、`target_repo` のプールへワーカーを登録する。
+  ///
+  /// 検査順は `RepoNotFound` → `DuplicateWorkerKey` → プール内の検査（`WorkerCapacityExceeded`）とする。
+  /// `SchedulerState` が管理するプールへのワーカー登録は、`RepoPool::register_worker` を直接呼ばずにこの関数を通す。
+  pub fn register_worker(&mut self, target_repo: RepoKey, target_worker: WorkerKey) -> Result<(), DomainError> {
+    let Some(pool_idx) = self.find_pool_index(target_repo) else {
+      return Err(DomainError::RepoNotFound);
+    };
+    if self.has_worker_key(target_worker) {
+      return Err(DomainError::DuplicateWorkerKey);
+    }
+    self.pools[pool_idx].register_worker(target_worker)
+  }
+
   /// `RepoKey` に対応するプールのインデックスを検索する。
   pub fn find_pool_index(&self, target_repo: RepoKey) -> Option<usize> {
     let mut i: usize = 0;
@@ -69,4 +113,16 @@ impl SchedulerState {
     }
     None
   }
+}
+
+/// プールに `WorkerKey` のスロットがあるかを判定する。
+fn pool_has_worker_key(pool: &RepoPool, target_worker: WorkerKey) -> bool {
+  let mut j: usize = 0;
+  while j < pool.slots.len() {
+    if pool.slots[j].worker_key == target_worker {
+      return true;
+    }
+    j += 1;
+  }
+  false
 }

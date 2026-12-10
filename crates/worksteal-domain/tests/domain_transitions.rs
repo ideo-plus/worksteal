@@ -1189,6 +1189,63 @@ fn coderabbit_add_pool_rejects_leases_not_below_next_epoch() {
   restored.add_pool(pool).expect("restored high-water mark admits pool");
 }
 
+fn pool_with_worker(r: u32, w: u32) -> RepoPool {
+  let mut pool = RepoPool::new(repo(r), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(w)).expect("register");
+  pool
+}
+
+#[test]
+fn add_pool_rejects_worker_key_registered_in_another_pool() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  assert_eq!(sched.add_pool(pool_with_worker(2, 7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched.pools.len(), 1);
+  sched.add_pool(pool_with_worker(2, 8)).expect("distinct worker admits pool");
+  assert_eq!(sched.pools.len(), 2);
+}
+
+#[test]
+fn add_pool_checks_repo_key_before_worker_key() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  assert_eq!(sched.add_pool(pool_with_worker(1, 7)), Err(DomainError::DuplicateRepoKey));
+}
+
+#[test]
+fn scheduler_register_worker_rejects_cross_pool_duplicate() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"))).expect("add repo 1");
+  sched.add_pool(RepoPool::new(repo(2), MaxWorkers::new(2).expect("mw"))).expect("add repo 2");
+  sched.register_worker(repo(1), worker(7)).expect("register in repo 1");
+  let snap = sched.clone();
+  assert_eq!(sched.register_worker(repo(2), worker(7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched.register_worker(repo(1), worker(7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched, snap);
+  sched.register_worker(repo(2), worker(8)).expect("register in repo 2");
+  assert_eq!(sched.pools[1].slots.len(), 1);
+  assert_eq!(sched.pools[1].slots[0].worker_key, worker(8));
+}
+
+#[test]
+fn scheduler_register_worker_rejects_unknown_repo() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  let snap = sched.clone();
+  assert_eq!(sched.register_worker(repo(9), worker(7)), Err(DomainError::RepoNotFound));
+  assert_eq!(sched.register_worker(repo(9), worker(8)), Err(DomainError::RepoNotFound));
+  assert_eq!(sched, snap);
+}
+
+#[test]
+fn scheduler_register_worker_keeps_pool_capacity_check() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(RepoPool::new(repo(1), MaxWorkers::new(1).expect("mw"))).expect("add repo 1");
+  sched.register_worker(repo(1), worker(1)).expect("first worker");
+  assert_eq!(sched.register_worker(repo(1), worker(2)), Err(DomainError::WorkerCapacityExceeded));
+  assert_eq!(sched.pools[0].slots.len(), 1);
+}
+
 #[test]
 fn coderabbit_ignored_ejection_does_not_block_later_queue_entry_and_ejection() {
   let k = TaskKey::new(40, 1);
