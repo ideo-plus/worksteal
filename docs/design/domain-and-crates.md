@@ -75,7 +75,7 @@ flowchart TB
 #### Imperative Shell（`worksteal-runtime`）境界の文字列検証型とインターン変換
 - `RepoId`（`owner/repo` 形式検証）⇔ `RepoKey(u32)`
 - `WorkerId`（1〜128 文字 ASCII 識別子検証）⇔ `WorkerKey(u32)`
-- `ModelName`（組み込み必須禁止規則 `high` / `xhigh` と設定 `forbidden_models` の和集合に対し、大文字小文字無視グロブおよびトークン境界で拒否判定）
+- `ModelName`（リポジトリ設定の `forbidden_models` パターン［任意・既定 `[]`］と `allowed_models` が大文字小文字無視グロブ照合で交差する場合に `Err(ConfigError::ForbiddenModel)` で拒否する汎用検証。特定モデル名のハードコードは行わない）
 
 ### 2.3 集約・エンティティ・状態機械
 
@@ -375,7 +375,7 @@ verification/
 | `GitPort` | `GitWorktreeAdapter` | リモート PR ブランチ取得、新規 child worktree 作成、未 push 差分・安全条件 4 点検査、および worktree 作成時の固有 `pre-push` フック設置（`worksteal verify-epoch` を呼び出して旧 `epoch` の push 入口を遮断）。`git push --force` 禁止、検査不能時は安全側（`Escalated`）。 |
 | `HostBudgetPort` | `HostBudgetMonitor` | macOS `sysctl kern.num_files`、`heavy-queue status`、Lean / Apalache プロセス数観測。読み取り専用、取得失敗時は安全側（新規割当抑止）。 |
 | `NotifierPort` | `LieutenantNotifier` | `Escalated` 事案の原因サマリをリポジトリ担当中将へ送信。秘密情報・トークン非含有。 |
-| （公開専用） | `PrometheusMetricsServer` | `127.0.0.1` 限定で `GET /metrics` を公開。読み取り専用、機密値非含有。 |
+| （公開専用） | `PrometheusMetricsServer` | 設定された `metrics.bind_addr`（既定 `127.0.0.1`、LAN・VPN 内明示 IP や `0.0.0.0` を含む任意の有効 IP アドレス指定可）で `GET /metrics` を公開。読み取り専用、機密値非含有。 |
 
 ### 4.2 永続ストア設計（SQLite WAL ＋ Transactional Outbox）
 

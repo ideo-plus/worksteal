@@ -81,7 +81,7 @@ flowchart LR
     Runtime -->|Worktree Diff & Checkout| Git["Git Worktree"]
     Runtime -->|Host Budget Check| Host["macOS sysctl / heavy-queue"]
     Runtime -->|Escalated Summary| Lt["Lieutenant Bot"]
-    Runtime -->|/metrics 127.0.0.1| Prom["Prometheus / vega-nas"]
+    Runtime -->|/metrics| Prom["Prometheus / vega-nas"]
 ```
 
 ---
@@ -332,7 +332,7 @@ flowchart LR
 - **検証手段**：PBT, MBT
 - **根拠要件**：Q12
 - **受け入れシナリオ**：`SC-022`, `SC-023`, `SC-024`
-- **要求文**：もし起動時に読み込んだ `worksteal.yaml` に構文エラー、未知キー、必須項目欠落、型不一致、範囲外数値、重複リポジトリ、または禁止モデル（`high` / `xhigh` 等）が含まれていた場合、システムはデーモンを起動せず、違反フィールドパスと理由を明示したエラーを出力して非ゼロ終了コードで即座に終了（Fail-First）しなければならない。
+- **要求文**：もし起動時に読み込んだ `worksteal.yaml` に構文エラー、未知キー、必須項目欠落、型不一致、範囲外数値、重複リポジトリ、または `forbidden_models` パターンと交差する禁止モデルが含まれていた場合、システムはデーモンを起動せず、違反フィールドパスと理由を明示したエラーを出力して非ゼロ終了コードで即座に終了（Fail-First）しなければならない。
 
 #### REQ-WS-032：設定再読込の原子的検証と失敗時の現行設定維持
 - **EARS 区分**：Unwanted behavior
@@ -354,7 +354,7 @@ flowchart LR
 | Git / Worktree | 出力→入力 | ローカルプロセス実行（`git`） | リモート PR ブランチ取得、child worktree 作成、未 push / 未コミット差分検査。元 worktree 破壊や force push を禁止。 |
 | ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`heavy-queue status` | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
 | 担当中将通知 | 出力 | Orca メール／ボット通知経路 | `Escalated` 遷移時に原因サマリを送信。秘密情報を含めない。 |
-| Prometheus メトリクス | 出力 | HTTP `GET /metrics` over `127.0.0.1` | 読み取り専用。`vega-nas` 等からの収集に対応。資格情報や作業差分本文を露出しない。 |
+| Prometheus メトリクス | 出力 | HTTP `GET /metrics`（既定 `127.0.0.1`、任意の有効 IP 指定可） | 読み取り専用。`vega-nas` 等からの直接収集に対応。資格情報や作業差分本文を露出しない。 |
 | 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 永続化、クラッシュ復元。 |
 
 ---
@@ -391,7 +391,7 @@ flowchart LR
 - **検証手段**：MBT, AST リンタ
 - **根拠要件**：Q11
 - **受け入れシナリオ**：`SC-034`
-- **要求文**：`metrics.enabled` が `true` の場合、システムはループバックアドレス上で Prometheus 形式の `/metrics` エンドポイントを公開し、プール別稼働ワーカー数、キュー長、スティーリング回数、旧 `epoch` 拒否回数、`Escalated` 件数、設定再読込失敗回数、およびホスト資源使用率を出力しつつ、秘密情報およびトークン値をメトリクス・ログの双方へ一切出力してはならない。
+- **要求文**：`metrics.enabled` が `true` の場合、システムは設定された `metrics.bind_addr`（既定 `127.0.0.1`、LAN・VPN 内明示アドレスや `0.0.0.0` を含む任意の有効 IP アドレス指定可）上で Prometheus 形式の `/metrics` エンドポイントを公開し、プール別稼働ワーカー数、キュー長、スティーリング回数、旧 `epoch` 拒否回数、`Escalated` 件数、設定再読込失敗回数、およびホスト資源使用率を出力しつつ、秘密情報およびトークン値をメトリクス・ログの双方へ一切出力してはならない。
 
 #### REQ-WS-033：永続ストアによるクラッシュ耐性と再起動復元
 - **EARS 区分**：Ubiquitous
@@ -405,7 +405,7 @@ flowchart LR
 
 ## 7. 設計および運用上の制約
 
-1. **モデル利用制約**：新規起動および引き継ぎワーカーは、オーナーが個別許可した案件を除き `high` / `xhigh` モデルの使用を禁止する。リポジトリごとの `allowed_models` と `forbidden_models` の双方で境界検証する。
+1. **モデル利用制約**：特定モデル名のハードコードは行わず、各リポジトリの `worksteal.yaml` に宣言された `forbidden_models`（任意・既定 `[]`、大文字小文字無視グロブ照合）と `allowed_models` が交差する場合に起動時・再読込時の境界で拒否する汎用規則を強制する。
 2. **秘密情報非露出**：GitHub トークン、Webhook シークレット、SSH 鍵、個人資格情報は `worksteal.yaml` に平文記載せず、環境変数名参照または OS 資格情報管理に限定する。
 3. **仕様汚染防止**：段 1 で作成する Quint 仕様（`.qnt`）は本文書および Gherkin シナリオのみから記述し、Rust 実装から逆算してはならない。
 4. **ツールチェイン分離**：Veil（仕様側 Lean）と Aeneas（実装側 Lean）は要求する Lean バージョンが異なる可能性があるため、ディレクトリ・`lean-toolchain`・CI ジョブを完全に分離する。

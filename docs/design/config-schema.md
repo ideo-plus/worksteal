@@ -84,7 +84,7 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.enabled` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-030` |
-| `metrics.bind_addr` | string | 任意 | `"127.0.0.1"` | ループバック IP（`127.0.0.1` または `::1`）のみ許可 | 非ループバック IP | `REQ-WS-030` |
+| `metrics.bind_addr` | string | 任意 | `"127.0.0.1"` | 任意の有効 IPv4 / IPv6 アドレス（既定 `"127.0.0.1"`。LAN・VPN 内の明示アドレス例 `"10.0.1.20"` や `"0.0.0.0"` を含む） | 無効な IP アドレス文字列、空文字 | `REQ-WS-030` |
 | `metrics.port` | integer | 任意 | `19108` | `1024..=65535`（`webhook.port` と重複不可） | 範囲外、ポート衝突 | `REQ-WS-030` |
 | `metrics.path` | string | 任意 | `"/metrics"` | `/` で始まる非空 ASCII パス | `/` 以外で開始、空白混入 | `REQ-WS-030` |
 
@@ -109,8 +109,8 @@
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
-| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、組み込み必須禁止規則（`high`/`xhigh`）と `forbidden_models` の和集合に抵触しないこと | 空配列、禁止モデル混入 | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].forbidden_models` | string[] | 任意 | `["*high*", "*xhigh*"]` | 追加専用の拒否リスト（組み込み必須規則 `*high*`/`*xhigh*` と和集合で評価し、大文字小文字無視グロブおよびトークン境界で照合。設定値で組み込み禁止を削除不可） | 空要素混入 | `REQ-WS-031` |
+| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、`forbidden_models` パターンに一致するモデル混入（`Err(ConfigError::ForbiddenModel)`） | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].forbidden_models` | string[] | 任意 | `[]` | 任意の拒否パターン配列（大文字小文字無視グロブ照合。`[]` や任意パターンの指定を許可し、特定モデル名のハードコードは行わない） | 空文字列要素、不正なグロブ構文 | `REQ-WS-031` |
 | `repositories[].heartbeat.inactivity_timeout_sec` | integer | 任意 | `900` | `60..=7200`（既定 15 分） | `59` 以下、`7201` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.grace_period_sec` | integer | 任意 | `120` | `0..=1800`（既定 2 分） | 負数、`1801` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.fast_fail_on_quota_429` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-016` |
@@ -163,8 +163,8 @@
 | 型不一致 | 整数欄に文字列／真偽値／配列、真偽値欄に `"yes"`/`1` 等 | 暗黙変換を行わず型エラーで拒否する |
 | 負数・ゼロ・範囲外 | `max_workers=0`, `inactivity_timeout_sec=-1`, `max_kern_num_files_ratio=0.0 / 1.2 / NaN / Inf` | 範囲制約違反として拒否する |
 | 上限逆転 | `polling.timeout_sec >= polling.interval_sec`、`backoff_max_sec < backoff_initial_sec`、非単調 `backoff_secs` | 論理整合エラーで拒否する |
-| 禁止モデル混入 | `allowed_models` へ `*high*` / `*xhigh*`（大文字小文字混在含む）を投入 | 必ず `Err(ConfigError::ForbiddenModel)` で拒否する |
-| 非ループバック指定 | `webhook.bind_addr: "0.0.0.0"`、`metrics.bind_addr: "192.168.1.10"` | 既定でループバック違反として拒否する |
+| 禁止モデル交差 | 任意の `forbidden_models` パターン（例：`["*high*", "*xhigh*"]` 等）と交差するモデル名を `allowed_models` へ投入（大文字小文字混在含む） | 必ず `Err(ConfigError::ForbiddenModel)` で拒否する（`forbidden_models: []` 時は拒否しない） |
+| バインドアドレス不正 | `webhook.bind_addr: "0.0.0.0"`（非ループバック）、`metrics.bind_addr: "not-an-ip"`（無効 IP） | `webhook.bind_addr` はループバック違反、`metrics.bind_addr` は無効 IP として拒否する（`metrics.bind_addr` の有効 LAN IP や `"0.0.0.0"` は許可） |
 | 重複リポジトリ・重複パス・ポート衝突 | 同一 `owner/repo`・同一 `orca_repo_id`・同一 `local_clone_path` の重複登録、`webhook.port == metrics.port` | 一意性違反で拒否する |
 | 空配列・空バックオフ・バックオフ長不足 | `repositories: []`, `allowed_models: []`, `retry.backoff_secs: []`, `backoff_secs.len() < max_attempts - 1` | 空集合・長さ不足違反で拒否する |
 | 再読込原子性・枠縮小拒否 | 有効設定稼働中にランダム不正 YAML、再起動必須項目変更、または `new_max_workers < current_busy_count` で `reload` 実行 | 現行設定のハッシュおよび全パラメータが 1 ビットも変化しない |

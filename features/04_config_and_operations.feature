@@ -27,10 +27,11 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
         | スキーマに存在しない未知キーの混入                      |
 
     @SC-024 @REQ-WS-031
-    Scenario Outline: 禁止モデルを含む worksteal.yaml は起動時に拒否される
-      Given repositories[0].allowed_models に "<forbidden_model>" が含まれる worksteal.yaml が用意されている
+    Scenario Outline: forbidden_models パターンと交差するモデルを含む worksteal.yaml は起動時に拒否される
+      Given repositories[0].forbidden_models に ["*high*", "*xhigh*"] が設定されている
+      And repositories[0].allowed_models に "<forbidden_model>" が含まれる worksteal.yaml が用意されている
       When worksteal デーモンを起動する
-      Then 禁止モデル規則違反によりデーモンは非ゼロ終了コードで即座に終了する
+      Then forbidden_models 規則違反によりデーモンは非ゼロ終了コードで即座に終了する
 
       Examples:
         | forbidden_model          |
@@ -123,9 +124,9 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
       And 実行・外部境界層は MBT・PBT・AST リンタをすべて通過する
 
     @SC-034 @REQ-WS-030
-    Scenario: Prometheus /metrics がループバック限定で秘密情報を露出せずメトリクスを出力する
-      Given metrics.enabled が true、metrics.bind_addr が "127.0.0.1" でデーモンが稼働中である
-      When ローカルから GET /metrics を取得する
+    Scenario: Prometheus /metrics が設定された bind_addr 上で秘密情報を露出せずメトリクスを出力する
+      Given metrics.enabled が true、metrics.bind_addr が有効な IP アドレス（既定 "127.0.0.1" または LAN 内明示アドレス）でデーモンが稼働中である
+      When GET /metrics を取得する
       Then プール別稼働ワーカー数・キュー長・スティーリング回数・旧 epoch 拒否回数・Escalated 件数・再読込失敗回数が Prometheus 形式で返る
       And 応答およびログに GitHub トークンや Webhook シークレットの値は一切含まれない
 
