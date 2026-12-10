@@ -892,12 +892,13 @@ structure lease.Lease where
 def issue_number.IssueNumber := Std.U64
 
 /-- [worksteal_domain::task::Task]
-    Source: 'crates/worksteal-domain/src/task.rs', lines 12:0-49:1
+    Source: 'crates/worksteal-domain/src/task.rs', lines 12:0-53:1
     Visibility: public -/
 structure task.Task where
   key : task_key.TaskKey
   linked_issues : alloc.vec.Vec issue_number.IssueNumber
   parent_issue : Option issue_number.IssueNumber
+  replaced_pr_number : Option pr_number.PrNumber
   pr_number : Option pr_number.PrNumber
   blocked_by_issues : alloc.vec.Vec issue_number.IssueNumber
   state : task_state.TaskState
@@ -3202,7 +3203,7 @@ def pool_queries.find_slot_index
   pool_queries.find_slot_index_loop pool target_worker 0#usize
 
 /-- [worksteal_domain::pool_queries::release_worker_slot]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 110:0-115:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 131:0-136:1
     Visibility: public -/
 def pool_queries.release_worker_slot
   (pool : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey) :
@@ -5358,7 +5359,7 @@ def worker_slot_state.WorkerSlotState.Insts.CoreCmpPartialEqWorkerSlotState.eq
   ok (self1 = other1)
 
 /-- [worksteal_domain::merge_queue::has_other_idle_worker]: loop 0:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 19:2-26:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 20:2-27:1 -/
 @[rust_loop]
 def merge_queue.has_other_idle_worker_loop
   (pool : repo_pool.RepoPool) (exclude_idx : Std.Usize) (i : Std.Usize) :
@@ -5387,14 +5388,14 @@ def merge_queue.has_other_idle_worker_loop
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::has_other_idle_worker]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 17:0-26:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 18:0-27:1 -/
 @[reducible]
 def merge_queue.has_other_idle_worker
   (pool : repo_pool.RepoPool) (exclude_idx : Std.Usize) : Result Bool := do
   merge_queue.has_other_idle_worker_loop pool exclude_idx 0#usize
 
 /-- [worksteal_domain::merge_queue::task_monotonic_rank]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 28:0-34:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 29:0-35:1 -/
 def merge_queue.task_monotonic_rank
   (state : task_state.TaskState) : Result Std.U8 := do
   match state with
@@ -5408,7 +5409,7 @@ def merge_queue.task_monotonic_rank
   | task_state.TaskState.Escalated => ok 0#u8
 
 /-- [worksteal_domain::pool_queries::spill_local_deque_to_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 121:2-124:3
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 142:2-145:3
     Visibility: public -/
 @[rust_loop]
 def pool_queries.spill_local_deque_to_global_loop
@@ -5429,7 +5430,7 @@ def pool_queries.spill_local_deque_to_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::spill_local_deque_to_global]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 118:0-125:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 139:0-146:1
     Visibility: public -/
 def pool_queries.spill_local_deque_to_global
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) :
@@ -5445,13 +5446,59 @@ def pool_queries.spill_local_deque_to_global
       0#usize
   ok { pool with slots := v, global_queue := gpq }
 
+/-- [worksteal_domain::pool_queries::remove_from_all_local_deques]: loop 0:
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 112:2-115:3
+    Visibility: public -/
+@[rust_loop]
+def pool_queries.remove_from_all_local_deques_loop
+  (pool : repo_pool.RepoPool) (target_task : task_key.TaskKey) (i : Std.Usize)
+  :
+  Result (repo_key.RepoKey × max_workers.MaxWorkers × (alloc.vec.Vec
+    worker_slot.WorkerSlot) × global_priority_queue.GlobalPriorityQueue ×
+    (alloc.vec.Vec task.Task) × Bool)
+  := do
+  let i1 := alloc.vec.Vec.len pool.slots
+  if i < i1
+  then
+    let (ws, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) pool.slots i
+    let ld ← local_deque.LocalDeque.remove_key ws.local_deque target_task
+    let i2 ← i + 1#usize
+    let v := index_mut_back { ws with local_deque := ld }
+    pool_queries.remove_from_all_local_deques_loop { pool with slots := v }
+      target_task i2
+  else
+    ok (pool.repo_key, pool.max_workers, pool.slots, pool.global_queue,
+      pool.tasks, pool.paused)
+partial_fixpoint
+
+/-- [worksteal_domain::pool_queries::remove_from_all_local_deques]:
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 110:0-116:1
+    Visibility: public -/
+def pool_queries.remove_from_all_local_deques
+  (pool : repo_pool.RepoPool) (target_task : task_key.TaskKey) :
+  Result repo_pool.RepoPool
+  := do
+  let (rk, mw, v, gpq, v1, b) ←
+    pool_queries.remove_from_all_local_deques_loop pool target_task 0#usize
+  ok
+    {
+      repo_key := rk,
+      max_workers := mw,
+      slots := v,
+      global_queue := gpq,
+      tasks := v1,
+      paused := b
+    }
+
 /-- [worksteal_domain::merge_queue::transition_task_to_merge_queue]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 36:0-63:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 38:0-67:1 -/
 def merge_queue.transition_task_to_merge_queue
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs_time : timestamp_secs.TimestampSecs)
   (outcome : transition_outcome.TransitionOutcome) :
-  Result (repo_pool.RepoPool × transition_outcome.TransitionOutcome)
+  Result (Bool × repo_pool.RepoPool × transition_outcome.TransitionOutcome)
   := do
   let t ←
     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
@@ -5477,7 +5524,7 @@ def merge_queue.transition_task_to_merge_queue
     let outcome1 ←
       transition_outcome.TransitionOutcome.push_event outcome
         (domain_event.DomainEvent.ObservationIgnored (some t.key))
-    ok (pool, outcome1)
+    ok (false, pool, outcome1)
   else
     let pool1 ←
       match t.active_lease with
@@ -5515,9 +5562,12 @@ def merge_queue.transition_task_to_merge_queue
     let gpq ←
       global_priority_queue.GlobalPriorityQueue.remove_key pool1.global_queue
         t.key
+    let pool2 ←
+      pool_queries.remove_from_all_local_deques
+        { pool1 with global_queue := gpq } t.key
     let (t1, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
-        pool1.tasks task_idx
+        pool2.tasks task_idx
     let v :=
       index_mut_back { t1 with state := task_state.TaskState.InMergeQueue }
     let (t2, index_mut_back1) ←
@@ -5528,10 +5578,10 @@ def merge_queue.transition_task_to_merge_queue
         (domain_event.DomainEvent.TaskStateChanged t.key prev_state
         task_state.TaskState.InMergeQueue)
     let v1 := index_mut_back1 { t2 with pr_updated_at := (some obs_time) }
-    ok ({ pool1 with global_queue := gpq, tasks := v1 }, outcome1)
+    ok (true, { pool2 with tasks := v1 }, outcome1)
 
 /-- [worksteal_domain::merge_queue::transition_task_to_merged]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 65:0-98:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 69:0-102:1 -/
 def merge_queue.transition_task_to_merged
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (closed_issues : Slice issue_number.IssueNumber)
@@ -5688,7 +5738,7 @@ def retry_policy.RetryPolicy.impl.limit
   ok self.limit
 
 /-- [worksteal_domain::merge_queue::apply_ejection_to_task]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 100:0-152:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 104:0-158:1 -/
 def merge_queue.apply_ejection_to_task
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (target_pr : pr_number.PrNumber) (reason : ejection_reason.EjectionReason)
@@ -5699,15 +5749,29 @@ def merge_queue.apply_ejection_to_task
   let t ←
     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
       pool.tasks task_idx
-  let attempts ←
-    attempt_count.AttemptCount.saturating_increment t.retry.attempts
   let (t1, index_mut_back) ←
     alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
       pool.tasks task_idx
-  let v := index_mut_back { t1 with retry := { t1.retry with attempts } }
-  let (t2, index_mut_back1) ←
+  let v :=
+    index_mut_back
+      {
+        t1
+          with
+          last_observed_github_state :=
+            (some (observed_github_state.ObservedGitHubState.Ejected reason))
+      }
+  let t2 ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v
+      task_idx
+  let attempts ←
+    attempt_count.AttemptCount.saturating_increment t2.retry.attempts
+  let (t3, index_mut_back1) ←
     alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task) v
       task_idx
+  let v1 := index_mut_back1 { t3 with retry := { t3.retry with attempts } }
+  let (t4, index_mut_back2) ←
+    alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
+      v1 task_idx
   let outcome1 ←
     transition_outcome.TransitionOutcome.push_event outcome
       (domain_event.DomainEvent.MergeQueueEjected t.key target_pr reason
@@ -5716,17 +5780,17 @@ def merge_queue.apply_ejection_to_task
   let b ← attempt_count.AttemptCount.reached_limit attempts rl
   if b
   then
-    let v1 :=
-      index_mut_back1
-        { t2 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
-    let (t3, index_mut_back2) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
-        v1 task_idx
     let v2 :=
-      index_mut_back2 { t3 with state := task_state.TaskState.Escalated }
-    let (t4, index_mut_back3) ←
+      index_mut_back2
+        { t4 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
+    let (t5, index_mut_back3) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
         v2 task_idx
+    let v3 :=
+      index_mut_back3 { t5 with state := task_state.TaskState.Escalated }
+    let (t6, index_mut_back4) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
+        v3 task_idx
     let outcome2 ←
       transition_outcome.TransitionOutcome.push_event outcome1
         (domain_event.DomainEvent.TaskStateChanged t.key
@@ -5740,27 +5804,27 @@ def merge_queue.apply_ejection_to_task
         (domain_effect.DomainEffect.NotifyLieutenant t.key (some target_pr)
         (escalation_reason.EscalationReason.PoisonPill attempts)
         (alloc.vec.Vec.new issue_number.IssueNumber))
-    let v3 :=
-      index_mut_back3
-        { t4 with retry := { t4.retry with next_retry_at := none } }
-    ok ({ pool with tasks := v3 }, outcome4)
+    let v4 :=
+      index_mut_back4
+        { t6 with retry := { t6.retry with next_retry_at := none } }
+    ok ({ pool with tasks := v4 }, outcome4)
   else
     let backoff ←
       retry_policy.RetryPolicy.backoff_for_attempt retry_cfg attempts
     let i ← duration_secs.DurationSecs.get backoff
     if i = 0#u64
     then
-      let v1 :=
-        index_mut_back1
-          { t2 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
-      let (t3, index_mut_back2) ←
-        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-          task.Task) v1 task_idx
       let v2 :=
-        index_mut_back2 { t3 with state := task_state.TaskState.Queued }
-      let (t4, index_mut_back3) ←
+        index_mut_back2
+          { t4 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
+      let (t5, index_mut_back3) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v2 task_idx
+      let v3 :=
+        index_mut_back3 { t5 with state := task_state.TaskState.Queued }
+      let (t6, index_mut_back4) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          task.Task) v3 task_idx
       let gpq ←
         global_priority_queue.GlobalPriorityQueue.push_unique pool.global_queue
           t.key
@@ -5768,34 +5832,34 @@ def merge_queue.apply_ejection_to_task
         transition_outcome.TransitionOutcome.push_event outcome1
           (domain_event.DomainEvent.TaskStateChanged t.key
           task_state.TaskState.InMergeQueue task_state.TaskState.Queued)
-      let v3 :=
-        index_mut_back3
-          { t4 with retry := { t4.retry with next_retry_at := none } }
-      ok ({ pool with global_queue := gpq, tasks := v3 }, outcome2)
+      let v4 :=
+        index_mut_back4
+          { t6 with retry := { t6.retry with next_retry_at := none } }
+      ok ({ pool with global_queue := gpq, tasks := v4 }, outcome2)
     else
-      let v1 :=
-        index_mut_back1
-          { t2 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
-      let (t3, index_mut_back2) ←
-        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-          task.Task) v1 task_idx
-      let ts ← timestamp_secs.TimestampSecs.saturating_add now backoff
       let v2 :=
-        index_mut_back2 { t3 with state := task_state.TaskState.Cooldown }
-      let (t4, index_mut_back3) ←
+        index_mut_back2
+          { t4 with priority := priority_tier.PriorityTier.MergeQueueRecovery }
+      let (t5, index_mut_back3) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v2 task_idx
+      let ts ← timestamp_secs.TimestampSecs.saturating_add now backoff
+      let v3 :=
+        index_mut_back3 { t5 with state := task_state.TaskState.Cooldown }
+      let (t6, index_mut_back4) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          task.Task) v3 task_idx
       let outcome2 ←
         transition_outcome.TransitionOutcome.push_event outcome1
           (domain_event.DomainEvent.TaskStateChanged t.key
           task_state.TaskState.InMergeQueue task_state.TaskState.Cooldown)
-      let v3 :=
-        index_mut_back3
-          { t4 with retry := { t4.retry with next_retry_at := (some ts) } }
-      ok ({ pool with tasks := v3 }, outcome2)
+      let v4 :=
+        index_mut_back4
+          { t6 with retry := { t6.retry with next_retry_at := (some ts) } }
+      ok ({ pool with tasks := v4 }, outcome2)
 
 /-- [worksteal_domain::task::{worksteal_domain::task::Task}::is_active]:
-    Source: 'crates/worksteal-domain/src/task.rs', lines 94:2-96:3
+    Source: 'crates/worksteal-domain/src/task.rs', lines 99:2-101:3
     Visibility: public -/
 def task.Task.is_active (self : task.Task) : Result Bool := do
   let b ←
@@ -5869,7 +5933,7 @@ def pool_queries.find_active_task_index_by_pr
   pool_queries.find_active_task_index_by_pr_loop pool target_pr 0#usize
 
 /-- [worksteal_domain::merge_queue::advance_observation_watermark]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 172:0-181:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 179:0-188:1 -/
 def merge_queue.advance_observation_watermark
   (target : task.Task) (obs_time : timestamp_secs.TimestampSecs)
   (observed : observed_github_state.ObservedGitHubState) :
@@ -5897,7 +5961,7 @@ def merge_queue.advance_observation_watermark
   else ok { target with last_github_updated_at := o }
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_entered]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 155:0-167:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 161:0-174:1
     Visibility: public -/
 def merge_queue.on_merge_queue_entered
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5911,19 +5975,22 @@ def merge_queue.on_merge_queue_entered
     ok (core.result.Result.Err domain_error.DomainError.TaskNotFound, pool)
   | some task_idx =>
     let outcome ← transition_outcome.TransitionOutcome.empty
-    let (pool1, outcome1) ←
+    let (b, pool1, outcome1) ←
       merge_queue.transition_task_to_merge_queue pool task_idx obs_time outcome
-    let (t, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
-        pool1.tasks task_idx
-    let t1 ←
-      merge_queue.advance_observation_watermark t obs_time
-        observed_github_state.ObservedGitHubState.InMergeQueue
-    let v := index_mut_back t1
-    ok (core.result.Result.Ok outcome1, { pool1 with tasks := v })
+    if b
+    then
+      let (t, index_mut_back) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          task.Task) pool1.tasks task_idx
+      let t1 ←
+        merge_queue.advance_observation_watermark t obs_time
+          observed_github_state.ObservedGitHubState.InMergeQueue
+      let v := index_mut_back t1
+      ok (core.result.Result.Ok outcome1, { pool1 with tasks := v })
+    else ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_merged]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 184:0-196:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 191:0-203:1
     Visibility: public -/
 def merge_queue.on_merge_queue_merged
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5944,7 +6011,7 @@ def merge_queue.on_merge_queue_merged
     ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_ejected]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 199:0-215:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 206:0-222:1
     Visibility: public -/
 def merge_queue.on_merge_queue_ejected
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5989,7 +6056,7 @@ def observed_github_state.ObservedGitHubState.monotonic_rank
   | observed_github_state.ObservedGitHubState.Ejected _ => ok 2#u8
 
 /-- [worksteal_domain::merge_queue::is_same_second_regression]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 217:0-230:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 224:0-237:1 -/
 def merge_queue.is_same_second_regression
   (task : task.Task)
   (observed_state : observed_github_state.ObservedGitHubState) :
@@ -6020,18 +6087,62 @@ def merge_queue.is_same_second_regression
     else ok false
 
 /-- [worksteal_domain::merge_queue::is_stale_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 232:0-246:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 239:0-258:1 -/
 def merge_queue.is_stale_observation
   (task : task.Task) (obs : github_observation.GitHubObservation) :
   Result Bool
   := do
-  let b ←
-    observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
-      obs.source observation_source.ObservationSource.GraphQlPoll
-  if b
-  then
-    match task.last_webhook_observed_at with
-    | none =>
+  match obs.pr_number with
+  | none =>
+    let b ←
+      observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
+        obs.source observation_source.ObservationSource.GraphQlPoll
+    if b
+    then
+      match task.last_webhook_observed_at with
+      | none =>
+        match task.last_github_updated_at with
+        | none => ok false
+        | some prev_at =>
+          let b1 ←
+            core.cmp.PartialOrd.lt.trait_default
+              timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+              obs.github_updated_at prev_at
+          if b1
+          then ok true
+          else
+            let b2 ←
+              timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                obs.github_updated_at prev_at
+            if b2
+            then merge_queue.is_same_second_regression task obs.observed_state
+            else ok false
+      | some wh_at =>
+        let b1 ←
+          core.cmp.PartialOrd.lt.trait_default
+            timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+            obs.fetch_started_at wh_at
+        if b1
+        then ok true
+        else
+          match task.last_github_updated_at with
+          | none => ok false
+          | some prev_at =>
+            let b2 ←
+              core.cmp.PartialOrd.lt.trait_default
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                obs.github_updated_at prev_at
+            if b2
+            then ok true
+            else
+              let b3 ←
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                  obs.github_updated_at prev_at
+              if b3
+              then
+                merge_queue.is_same_second_regression task obs.observed_state
+              else ok false
+    else
       match task.last_github_updated_at with
       | none => ok false
       | some prev_at =>
@@ -6048,50 +6159,152 @@ def merge_queue.is_stale_observation
           if b2
           then merge_queue.is_same_second_regression task obs.observed_state
           else ok false
-    | some wh_at =>
-      let b1 ←
-        core.cmp.PartialOrd.lt.trait_default
-          timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
-          obs.fetch_started_at wh_at
-      if b1
-      then ok true
+  | some obs_pr =>
+    match task.replaced_pr_number with
+    | none =>
+      let b ←
+        observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
+          obs.source observation_source.ObservationSource.GraphQlPoll
+      if b
+      then
+        match task.last_webhook_observed_at with
+        | none =>
+          match task.last_github_updated_at with
+          | none => ok false
+          | some prev_at =>
+            let b1 ←
+              core.cmp.PartialOrd.lt.trait_default
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                obs.github_updated_at prev_at
+            if b1
+            then ok true
+            else
+              let b2 ←
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                  obs.github_updated_at prev_at
+              if b2
+              then
+                merge_queue.is_same_second_regression task obs.observed_state
+              else ok false
+        | some wh_at =>
+          let b1 ←
+            core.cmp.PartialOrd.lt.trait_default
+              timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+              obs.fetch_started_at wh_at
+          if b1
+          then ok true
+          else
+            match task.last_github_updated_at with
+            | none => ok false
+            | some prev_at =>
+              let b2 ←
+                core.cmp.PartialOrd.lt.trait_default
+                  timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                  obs.github_updated_at prev_at
+              if b2
+              then ok true
+              else
+                let b3 ←
+                  timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                    obs.github_updated_at prev_at
+                if b3
+                then
+                  merge_queue.is_same_second_regression task obs.observed_state
+                else ok false
       else
         match task.last_github_updated_at with
         | none => ok false
         | some prev_at =>
-          let b2 ←
+          let b1 ←
             core.cmp.PartialOrd.lt.trait_default
               timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
               obs.github_updated_at prev_at
-          if b2
+          if b1
           then ok true
           else
-            let b3 ←
+            let b2 ←
               timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
                 obs.github_updated_at prev_at
-            if b3
+            if b2
             then merge_queue.is_same_second_regression task obs.observed_state
             else ok false
-  else
-    match task.last_github_updated_at with
-    | none => ok false
-    | some prev_at =>
-      let b1 ←
-        core.cmp.PartialOrd.lt.trait_default
-          timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
-          obs.github_updated_at prev_at
-      if b1
+    | some replaced =>
+      let i ← pr_number.PrNumber.get obs_pr
+      let i1 ← pr_number.PrNumber.get replaced
+      if i = i1
       then ok true
       else
-        let b2 ←
-          timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
-            obs.github_updated_at prev_at
-        if b2
-        then merge_queue.is_same_second_regression task obs.observed_state
-        else ok false
+        let b ←
+          observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
+            obs.source observation_source.ObservationSource.GraphQlPoll
+        if b
+        then
+          match task.last_webhook_observed_at with
+          | none =>
+            match task.last_github_updated_at with
+            | none => ok false
+            | some prev_at =>
+              let b1 ←
+                core.cmp.PartialOrd.lt.trait_default
+                  timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                  obs.github_updated_at prev_at
+              if b1
+              then ok true
+              else
+                let b2 ←
+                  timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                    obs.github_updated_at prev_at
+                if b2
+                then
+                  merge_queue.is_same_second_regression task obs.observed_state
+                else ok false
+          | some wh_at =>
+            let b1 ←
+              core.cmp.PartialOrd.lt.trait_default
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                obs.fetch_started_at wh_at
+            if b1
+            then ok true
+            else
+              match task.last_github_updated_at with
+              | none => ok false
+              | some prev_at =>
+                let b2 ←
+                  core.cmp.PartialOrd.lt.trait_default
+                    timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                    obs.github_updated_at prev_at
+                if b2
+                then ok true
+                else
+                  let b3 ←
+                    timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                      obs.github_updated_at prev_at
+                  if b3
+                  then
+                    merge_queue.is_same_second_regression task
+                      obs.observed_state
+                  else ok false
+        else
+          match task.last_github_updated_at with
+          | none => ok false
+          | some prev_at =>
+            let b1 ←
+              core.cmp.PartialOrd.lt.trait_default
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialOrdTimestampSecs
+                obs.github_updated_at prev_at
+            if b1
+            then ok true
+            else
+              let b2 ←
+                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs.eq
+                  obs.github_updated_at prev_at
+              if b2
+              then
+                merge_queue.is_same_second_regression task obs.observed_state
+              else ok false
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 0:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 250:2-253:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 262:2-265:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -6112,7 +6325,7 @@ def merge_queue.append_outcome_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 1:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 255:2-258:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 267:2-270:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -6133,7 +6346,7 @@ def merge_queue.append_outcome_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 248:0-259:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 260:0-271:1 -/
 def merge_queue.append_outcome
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -6143,7 +6356,7 @@ def merge_queue.append_outcome
   merge_queue.append_outcome_loop1 dst1 v 0#usize
 
 /-- [worksteal_domain::task_ops::verify_merged_issue_closures]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 194:0-239:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 210:0-255:1
     Visibility: public -/
 def task_ops.verify_merged_issue_closures
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -6235,7 +6448,7 @@ def task_ops.verify_merged_issue_closures
         else ok (core.result.Result.Ok outcome, pool)
 
 /-- [worksteal_domain::merge_queue::apply_observed_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 261:0-305:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 273:0-317:1 -/
 def merge_queue.apply_observed_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6272,7 +6485,7 @@ def merge_queue.apply_observed_state
         ok (r1, pool1, outcome)
     else ok (core.result.Result.Ok (), pool, outcome)
   | observed_github_state.ObservedGitHubState.InMergeQueue =>
-    let (pool1, outcome1) ←
+    let (_, pool1, outcome1) ←
       merge_queue.transition_task_to_merge_queue pool task_idx
         obs.github_updated_at outcome
     ok (core.result.Result.Ok (), pool1, outcome1)
@@ -6346,6 +6559,21 @@ def merge_queue.apply_observed_state
           (domain_event.DomainEvent.ObservationIgnored (some t.key))
       ok (core.result.Result.Ok (), pool, outcome1)
 
+/-- [worksteal_domain::merge_queue::applied_state_candidate]:
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 321:0-326:1 -/
+def merge_queue.applied_state_candidate
+  (observed : observed_github_state.ObservedGitHubState) :
+  Result (Option observed_github_state.ObservedGitHubState)
+  := do
+  match observed with
+  | observed_github_state.ObservedGitHubState.Open =>
+    ok (some observed_github_state.ObservedGitHubState.Open)
+  | observed_github_state.ObservedGitHubState.InMergeQueue =>
+    ok (some observed_github_state.ObservedGitHubState.InMergeQueue)
+  | observed_github_state.ObservedGitHubState.Merged =>
+    ok (some observed_github_state.ObservedGitHubState.Merged)
+  | observed_github_state.ObservedGitHubState.Ejected _ => ok none
+
 /-- [worksteal_domain::priority_tier::{worksteal_domain::priority_tier::PriorityTier}::rank]:
     Source: 'crates/worksteal-domain/src/priority_tier.rs', lines 18:2-25:3
     Visibility: public -/
@@ -6371,7 +6599,7 @@ def priority_tier.PriorityTier.higher
   else ok other
 
 /-- [worksteal_domain::task::{worksteal_domain::task::Task}::effective_priority]:
-    Source: 'crates/worksteal-domain/src/task.rs', lines 104:2-115:3
+    Source: 'crates/worksteal-domain/src/task.rs', lines 109:2-120:3
     Visibility: public -/
 def task.Task.effective_priority
   (self : task.Task) : Result priority_tier.PriorityTier := do
@@ -6395,7 +6623,7 @@ def task.Task.effective_priority
        | some ov1 => ok ov1
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 307:0-352:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 328:0-376:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6434,6 +6662,7 @@ def merge_queue.update_existing_task_metadata
   let (t1, index_mut_back) ←
     alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task) v
       task_idx
+  let o ← merge_queue.applied_state_candidate obs.observed_state
   let v1 :=
     index_mut_back
       { t1 with last_github_updated_at := (some obs.github_updated_at) }
@@ -6443,14 +6672,10 @@ def merge_queue.update_existing_task_metadata
   let b1 ← alloc.vec.Vec.is_empty norm_linked
   let v2 ←
     if b1
-    then
-      ok (index_mut_back1
-        { t2 with last_observed_github_state := (some obs.observed_state) })
+    then ok (index_mut_back1 { t2 with last_observed_github_state := o })
     else
       do
-      let v3 :=
-        index_mut_back1
-          { t2 with last_observed_github_state := (some obs.observed_state) }
+      let v3 := index_mut_back1 { t2 with last_observed_github_state := o }
       let (t3, index_mut_back2) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v3 task_idx
@@ -6479,14 +6704,25 @@ def merge_queue.update_existing_task_metadata
         then ok (v3, outcome)
         else
           do
+          let b4 := core.option.Option.is_some t3.pr_number
+          let v6 ←
+            if b4
+            then
+              do
+              let (t4, index_mut_back2) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  task.Task) v3 task_idx
+              ok (index_mut_back2
+                { t4 with replaced_pr_number := t3.pr_number })
+            else ok v3
           let (t4, index_mut_back2) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-              task.Task) v3 task_idx
+              task.Task) v6 task_idx
           let outcome3 ←
             transition_outcome.TransitionOutcome.push_event outcome
               (domain_event.DomainEvent.PrLinked t.key pr)
-          let v6 := index_mut_back2 { t4 with pr_number := obs.pr_number }
-          ok (v6, outcome3)
+          let v7 := index_mut_back2 { t4 with pr_number := obs.pr_number }
+          ok (v7, outcome3)
       let (t4, index_mut_back2) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v5 task_idx
@@ -6586,8 +6822,40 @@ def pool_queries.is_in_any_local_deque
   := do
   pool_queries.is_in_any_local_deque_loop0 pool target_task false 0#usize
 
+/-- [worksteal_domain::pool_queries::requeue_runnable_task]:
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 120:0-128:1
+    Visibility: public -/
+def pool_queries.requeue_runnable_task
+  (pool : repo_pool.RepoPool) (task_idx : Std.Usize) :
+  Result repo_pool.RepoPool
+  := do
+  let t ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
+      pool.tasks task_idx
+  let pt ← task.Task.effective_priority t
+  let is_recovery ←
+    priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier.eq pt
+      priority_tier.PriorityTier.MergeQueueRecovery
+  if is_recovery
+  then
+    let pool1 ← pool_queries.remove_from_all_local_deques pool t.key
+    let gpq ←
+      global_priority_queue.GlobalPriorityQueue.push_unique pool1.global_queue
+        t.key
+    ok { pool1 with global_queue := gpq }
+  else
+    let b ← pool_queries.is_in_any_local_deque pool t.key
+    if b
+    then ok pool
+    else
+      let pool1 ← pool_queries.remove_from_all_local_deques pool t.key
+      let gpq ←
+        global_priority_queue.GlobalPriorityQueue.push_unique
+          pool1.global_queue t.key
+      ok { pool1 with global_queue := gpq }
+
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 354:0-380:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 378:0-402:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6633,19 +6901,13 @@ def merge_queue.sync_task_blocked_state
             task.Task) v task_idx
         let v1 :=
           index_mut_back1 { t3 with state := task_state.TaskState.Queued }
-        let b3 ←
-          pool_queries.is_in_any_local_deque { pool with tasks := v1 } t.key
-        let gpq ←
-          if b3
-          then ok pool.global_queue
-          else
-            global_priority_queue.GlobalPriorityQueue.push_unique
-              pool.global_queue t.key
+        let pool1 ←
+          pool_queries.requeue_runnable_task { pool with tasks := v1 } task_idx
         let outcome1 ←
           transition_outcome.TransitionOutcome.push_event outcome
             (domain_event.DomainEvent.TaskStateChanged t.key
             task_state.TaskState.Blocked task_state.TaskState.Queued)
-        ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
+        ok (pool1, outcome1)
       else
         let b3 ←
           task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
@@ -6804,7 +7066,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 382:0-414:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 404:0-436:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6970,7 +7232,7 @@ def retry_tracker.RetryTracker.new : Result retry_tracker.RetryTracker := do
   ok { attempts := ac, next_retry_at := none }
 
 /-- [worksteal_domain::task::{worksteal_domain::task::Task}::new]:
-    Source: 'crates/worksteal-domain/src/task.rs', lines 56:2-86:3
+    Source: 'crates/worksteal-domain/src/task.rs', lines 60:2-91:3
     Visibility: public -/
 def task.Task.new
   (key : task_key.TaskKey) (raw_linked_issues : Slice issue_number.IssueNumber)
@@ -6994,6 +7256,7 @@ def task.Task.new
       key,
       linked_issues,
       parent_issue,
+      replaced_pr_number := none,
       pr_number := none,
       blocked_by_issues,
       state,
@@ -7022,7 +7285,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 417:0-473:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 439:0-495:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
@@ -7058,10 +7321,11 @@ def merge_queue.apply_github_observation
       else
         match obs.pr_number with
         | none =>
+          let o1 ← merge_queue.applied_state_candidate obs.observed_state
           let b2 ←
             observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
               obs.source observation_source.ObservationSource.Webhook
-          let o1 ←
+          let o2 ←
             if b2
             then ok (some obs.fetch_started_at)
             else ok task.last_webhook_observed_at
@@ -7071,9 +7335,9 @@ def merge_queue.apply_github_observation
               {
                 task
                   with
-                  last_webhook_observed_at := o1,
+                  last_webhook_observed_at := o2,
                   last_github_updated_at := (some obs.github_updated_at),
-                  last_observed_github_state := (some obs.observed_state)
+                  last_observed_github_state := o1
               }
           let b3 ←
             task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq task.state
@@ -7110,10 +7374,11 @@ def merge_queue.apply_github_observation
             ok (core.result.Result.Err
               domain_error.DomainError.PrAlreadyLinked, pool)
           else
+            let o1 ← merge_queue.applied_state_candidate obs.observed_state
             let b3 ←
               observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
                 obs.source observation_source.ObservationSource.Webhook
-            let o1 ←
+            let o2 ←
               if b3
               then ok (some obs.fetch_started_at)
               else ok task.last_webhook_observed_at
@@ -7125,9 +7390,9 @@ def merge_queue.apply_github_observation
                     with
                     pr_number := obs.pr_number,
                     pr_updated_at := (some obs.github_updated_at),
-                    last_webhook_observed_at := o1,
+                    last_webhook_observed_at := o2,
                     last_github_updated_at := (some obs.github_updated_at),
-                    last_observed_github_state := (some obs.observed_state)
+                    last_observed_github_state := o1
                 }
             let b4 ←
               task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq
@@ -7833,50 +8098,53 @@ def task.Task.Insts.CoreFmtDebug.fmt
       issue_number.IssueNumber.Insts.CoreFmtDebug) self.parent_issue
   let dyn3 :=
     Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
-      pr_number.PrNumber.Insts.CoreFmtDebug) self.pr_number
+      pr_number.PrNumber.Insts.CoreFmtDebug) self.replaced_pr_number
   let dyn4 :=
+    Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
+      pr_number.PrNumber.Insts.CoreFmtDebug) self.pr_number
+  let dyn5 :=
     Dyn.mk _ (core.fmt.DebugVec issue_number.IssueNumber.Insts.CoreFmtDebug)
       self.blocked_by_issues
-  let dyn5 := Dyn.mk _ task_state.TaskState.Insts.CoreFmtDebug self.state
-  let dyn6 :=
-    Dyn.mk _ priority_tier.PriorityTier.Insts.CoreFmtDebug self.priority
+  let dyn6 := Dyn.mk _ task_state.TaskState.Insts.CoreFmtDebug self.state
   let dyn7 :=
+    Dyn.mk _ priority_tier.PriorityTier.Insts.CoreFmtDebug self.priority
+  let dyn8 :=
     Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
       priority_tier.PriorityTier.Insts.CoreFmtDebug) self.override_priority
-  let dyn8 := Dyn.mk _ core.fmt.DebugBool self.excluded_locally
-  let dyn9 := Dyn.mk _ core.fmt.DebugBool self.excluded_by_label
-  let dyn10 :=
-    Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
-      timestamp_secs.TimestampSecs.Insts.CoreFmtDebug) self.pr_updated_at
+  let dyn9 := Dyn.mk _ core.fmt.DebugBool self.excluded_locally
+  let dyn10 := Dyn.mk _ core.fmt.DebugBool self.excluded_by_label
   let dyn11 :=
     Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
+      timestamp_secs.TimestampSecs.Insts.CoreFmtDebug) self.pr_updated_at
+  let dyn12 :=
+    Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
       timestamp_secs.TimestampSecs.Insts.CoreFmtDebug) self.pr_merged_at
-  let dyn12 := Dyn.mk _ core.fmt.DebugBool self.unclosed_issue_notified
-  let dyn13 :=
+  let dyn13 := Dyn.mk _ core.fmt.DebugBool self.unclosed_issue_notified
+  let dyn14 :=
     Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
       lease.Lease.Insts.CoreFmtDebug) self.active_lease
-  let dyn14 :=
-    Dyn.mk _ retry_tracker.RetryTracker.Insts.CoreFmtDebug self.retry
   let dyn15 :=
-    Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
-      timestamp_secs.TimestampSecs.Insts.CoreFmtDebug)
-      self.last_webhook_observed_at
+    Dyn.mk _ retry_tracker.RetryTracker.Insts.CoreFmtDebug self.retry
   let dyn16 :=
     Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
       timestamp_secs.TimestampSecs.Insts.CoreFmtDebug)
-      self.last_github_updated_at
+      self.last_webhook_observed_at
   let dyn17 :=
+    Dyn.mk _ (core.option.Option.Insts.CoreFmtDebug
+      timestamp_secs.TimestampSecs.Insts.CoreFmtDebug)
+      self.last_github_updated_at
+  let dyn18 :=
     Dyn.mk _ (core.fmt.DebugShared (core.option.Option.Insts.CoreFmtDebug
       observed_github_state.ObservedGitHubState.Insts.CoreFmtDebug))
       self.last_observed_github_state
   let s :=
     Array.to_slice
-      (Array.make 18#usize [
+      (Array.make 19#usize [
         dyn, dyn1, dyn2, dyn3, dyn4, dyn5, dyn6, dyn7, dyn8, dyn9, dyn10,
-        dyn11, dyn12, dyn13, dyn14, dyn15, dyn16, dyn17
+        dyn11, dyn12, dyn13, dyn14, dyn15, dyn16, dyn17, dyn18
         ])
   core.fmt.Formatter.debug_struct_fields_finish f (toStr
-    "Task key linked_issues parent_issue pr_number blocked_by_issues state priority override_priority excluded_locally excluded_by_label pr_updated_at pr_merged_at unclosed_issue_notified active_lease retry last_webhook_observed_at last_github_updated_at last_observed_github_state")
+    "Task key linked_issues parent_issue replaced_pr_number pr_number blocked_by_issues state priority override_priority excluded_locally excluded_by_label pr_updated_at pr_merged_at unclosed_issue_notified active_lease retry last_webhook_observed_at last_github_updated_at last_observed_github_state")
     s
 
 /-- Trait implementation: [worksteal_domain::task::{impl core::fmt::Debug for worksteal_domain::task::Task}]
@@ -7985,6 +8253,9 @@ def task.Task.Insts.CoreCloneClone.clone
       issue_number.IssueNumber.Insts.CoreCloneClone self.parent_issue
   let o1 ←
     core.option.Option.Insts.CoreCloneClone.clone
+      pr_number.PrNumber.Insts.CoreCloneClone self.replaced_pr_number
+  let o2 ←
+    core.option.Option.Insts.CoreCloneClone.clone
       pr_number.PrNumber.Insts.CoreCloneClone self.pr_number
   let v1 ←
     alloc.vec.CloneVec.clone issue_number.IssueNumber.Insts.CoreCloneClone
@@ -7992,32 +8263,32 @@ def task.Task.Insts.CoreCloneClone.clone
   let ts ← task_state.TaskState.Insts.CoreCloneClone.clone self.state
   let pt ←
     priority_tier.PriorityTier.Insts.CoreCloneClone.clone self.priority
-  let o2 ←
+  let o3 ←
     core.option.Option.Insts.CoreCloneClone.clone
       priority_tier.PriorityTier.Insts.CoreCloneClone self.override_priority
   let b ← lift (core.clone.impls.CloneBool.clone self.excluded_locally)
   let b1 ← lift (core.clone.impls.CloneBool.clone self.excluded_by_label)
-  let o3 ←
+  let o4 ←
     core.option.Option.Insts.CoreCloneClone.clone
       timestamp_secs.TimestampSecs.Insts.CoreCloneClone self.pr_updated_at
-  let o4 ←
+  let o5 ←
     core.option.Option.Insts.CoreCloneClone.clone
       timestamp_secs.TimestampSecs.Insts.CoreCloneClone self.pr_merged_at
   let b2 ←
     lift (core.clone.impls.CloneBool.clone self.unclosed_issue_notified)
-  let o5 ←
+  let o6 ←
     core.option.Option.Insts.CoreCloneClone.clone
       lease.Lease.Insts.CoreCloneClone self.active_lease
   let rt ← retry_tracker.RetryTracker.Insts.CoreCloneClone.clone self.retry
-  let o6 ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      timestamp_secs.TimestampSecs.Insts.CoreCloneClone
-      self.last_webhook_observed_at
   let o7 ←
     core.option.Option.Insts.CoreCloneClone.clone
       timestamp_secs.TimestampSecs.Insts.CoreCloneClone
-      self.last_github_updated_at
+      self.last_webhook_observed_at
   let o8 ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      timestamp_secs.TimestampSecs.Insts.CoreCloneClone
+      self.last_github_updated_at
+  let o9 ←
     core.option.Option.Insts.CoreCloneClone.clone
       observed_github_state.ObservedGitHubState.Insts.CoreCloneClone
       self.last_observed_github_state
@@ -8026,21 +8297,22 @@ def task.Task.Insts.CoreCloneClone.clone
       key := tk,
       linked_issues := v,
       parent_issue := o,
-      pr_number := o1,
+      replaced_pr_number := o1,
+      pr_number := o2,
       blocked_by_issues := v1,
       state := ts,
       priority := pt,
-      override_priority := o2,
+      override_priority := o3,
       excluded_locally := b,
       excluded_by_label := b1,
-      pr_updated_at := o3,
-      pr_merged_at := o4,
+      pr_updated_at := o4,
+      pr_merged_at := o5,
       unclosed_issue_notified := b2,
-      active_lease := o5,
+      active_lease := o6,
       retry := rt,
-      last_webhook_observed_at := o6,
-      last_github_updated_at := o7,
-      last_observed_github_state := o8
+      last_webhook_observed_at := o7,
+      last_github_updated_at := o8,
+      last_observed_github_state := o9
     }
 
 /-- Trait implementation: [worksteal_domain::task::{impl core::clone::Clone for worksteal_domain::task::Task}]
@@ -8169,72 +8441,79 @@ def task.Task.Insts.CoreCmpPartialEqTask.eq
               let b3 ←
                 core.option.Option.Insts.CoreCmpPartialEqOption.eq
                   pr_number.PrNumber.Insts.CoreCmpPartialEqPrNumber
-                  self.pr_number other.pr_number
+                  self.replaced_pr_number other.replaced_pr_number
               if b3
               then
                 let b4 ←
-                  alloc.vec.partial_eq.PartialEqVec.eq
-                    issue_number.IssueNumber.Insts.CoreCmpPartialEqIssueNumber
-                    self.blocked_by_issues other.blocked_by_issues
+                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                    pr_number.PrNumber.Insts.CoreCmpPartialEqPrNumber
+                    self.pr_number other.pr_number
                 if b4
                 then
                   let b5 ←
-                    task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq
-                      self.state other.state
+                    alloc.vec.partial_eq.PartialEqVec.eq
+                      issue_number.IssueNumber.Insts.CoreCmpPartialEqIssueNumber
+                      self.blocked_by_issues other.blocked_by_issues
                   if b5
                   then
                     let b6 ←
-                      priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier.eq
-                        self.priority other.priority
+                      task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq
+                        self.state other.state
                     if b6
                     then
                       let b7 ←
-                        core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                          priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier
-                          self.override_priority other.override_priority
+                        priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier.eq
+                          self.priority other.priority
                       if b7
                       then
                         let b8 ←
                           core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                            timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
-                            self.pr_updated_at other.pr_updated_at
+                            priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier
+                            self.override_priority other.override_priority
                         if b8
                         then
                           let b9 ←
                             core.option.Option.Insts.CoreCmpPartialEqOption.eq
                               timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
-                              self.pr_merged_at other.pr_merged_at
+                              self.pr_updated_at other.pr_updated_at
                           if b9
                           then
                             let b10 ←
                               core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                                lease.Lease.Insts.CoreCmpPartialEqLease
-                                self.active_lease other.active_lease
+                                timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
+                                self.pr_merged_at other.pr_merged_at
                             if b10
                             then
                               let b11 ←
-                                retry_tracker.RetryTracker.Insts.CoreCmpPartialEqRetryTracker.eq
-                                  self.retry other.retry
+                                core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                                  lease.Lease.Insts.CoreCmpPartialEqLease
+                                  self.active_lease other.active_lease
                               if b11
                               then
                                 let b12 ←
-                                  core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                                    timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
-                                    self.last_webhook_observed_at
-                                    other.last_webhook_observed_at
+                                  retry_tracker.RetryTracker.Insts.CoreCmpPartialEqRetryTracker.eq
+                                    self.retry other.retry
                                 if b12
                                 then
                                   let b13 ←
                                     core.option.Option.Insts.CoreCmpPartialEqOption.eq
                                       timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
-                                      self.last_github_updated_at
-                                      other.last_github_updated_at
+                                      self.last_webhook_observed_at
+                                      other.last_webhook_observed_at
                                   if b13
                                   then
-                                    core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                                      observed_github_state.ObservedGitHubState.Insts.CoreCmpPartialEqObservedGitHubState
-                                      self.last_observed_github_state
-                                      other.last_observed_github_state
+                                    let b14 ←
+                                      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                                        timestamp_secs.TimestampSecs.Insts.CoreCmpPartialEqTimestampSecs
+                                        self.last_github_updated_at
+                                        other.last_github_updated_at
+                                    if b14
+                                    then
+                                      core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                                        observed_github_state.ObservedGitHubState.Insts.CoreCmpPartialEqObservedGitHubState
+                                        self.last_observed_github_state
+                                        other.last_observed_github_state
+                                    else ok false
                                   else ok false
                                 else ok false
                               else ok false
@@ -9923,7 +10202,7 @@ def scheduling.evaluate_heartbeat
       ok (core.result.Result.Ok «to», pool)
 
 /-- [worksteal_domain::task::{worksteal_domain::task::Task}::is_excluded]:
-    Source: 'crates/worksteal-domain/src/task.rs', lines 89:2-91:3
+    Source: 'crates/worksteal-domain/src/task.rs', lines 94:2-96:3
     Visibility: public -/
 def task.Task.is_excluded (self : task.Task) : Result Bool := do
   if self.excluded_locally
@@ -9931,7 +10210,7 @@ def task.Task.is_excluded (self : task.Task) : Result Bool := do
   else ok self.excluded_by_label
 
 /-- [worksteal_domain::task::{worksteal_domain::task::Task}::is_schedulable]:
-    Source: 'crates/worksteal-domain/src/task.rs', lines 99:2-101:3
+    Source: 'crates/worksteal-domain/src/task.rs', lines 104:2-106:3
     Visibility: public -/
 def task.Task.is_schedulable (self : task.Task) : Result Bool := do
   let b ←
@@ -10405,12 +10684,13 @@ def scheduling.merge_outcomes
   scheduling.merge_outcomes_loop1 dst1 v 0#usize
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 334:2-341:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 334:2-339:3 -/
 @[rust_loop]
-def scheduling.ensure_epochs_for_batch_loop
-  (pool : repo_pool.RepoPool) (probe : fencing_epoch.FencingEpoch)
-  (i : Std.Usize) :
-  Result (core.result.Result Unit domain_error.DomainError)
+def scheduling.ensure_epochs_for_batch_loop0
+  (pool : repo_pool.RepoPool) (idle : Std.Usize) (i : Std.Usize) :
+  Result (repo_key.RepoKey × max_workers.MaxWorkers × (alloc.vec.Vec
+    worker_slot.WorkerSlot) × global_priority_queue.GlobalPriorityQueue ×
+    (alloc.vec.Vec task.Task) × Bool × Std.Usize)
   := do
   let i1 := alloc.vec.Vec.len pool.slots
   if i < i1
@@ -10421,34 +10701,89 @@ def scheduling.ensure_epochs_for_batch_loop
     let b ←
       worker_slot_state.WorkerSlotState.Insts.CoreCmpPartialEqWorkerSlotState.eq
         ws.state worker_slot_state.WorkerSlotState.Idle
-    if b
-    then
-      let r ← fencing_epoch.FencingEpoch.checked_next probe
-      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-      match cf with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let i2 ← i + 1#usize
-        scheduling.ensure_epochs_for_batch_loop pool val i2
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Unit (core.convert.FromSame domain_error.DomainError) residual
-    else
-      let i2 ← i + 1#usize
-      scheduling.ensure_epochs_for_batch_loop pool probe i2
+    let idle1 ← if b
+                  then idle + 1#usize
+                  else ok idle
+    let i2 ← i + 1#usize
+    scheduling.ensure_epochs_for_batch_loop0 pool idle1 i2
+  else
+    ok (pool.repo_key, pool.max_workers, pool.slots, pool.global_queue,
+      pool.tasks, pool.paused, idle)
+partial_fixpoint
+
+/-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 1:
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 342:2-347:3 -/
+@[rust_loop]
+def scheduling.ensure_epochs_for_batch_loop1
+  (v : alloc.vec.Vec task.Task) (runnable : Std.Usize) (t : Std.Usize) :
+  Result Std.Usize
+  := do
+  let i := alloc.vec.Vec.len v
+  if t < i
+  then
+    let t1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v t
+    let b ← task.Task.is_schedulable t1
+    let runnable1 ← if b
+                      then runnable + 1#usize
+                      else ok runnable
+    let t2 ← t + 1#usize
+    scheduling.ensure_epochs_for_batch_loop1 v runnable1 t2
+  else ok runnable
+partial_fixpoint
+
+/-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 2:
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 357:2-362:1 -/
+@[rust_loop]
+def scheduling.ensure_epochs_for_batch_loop2
+  (needed : Std.Usize) (probe : fencing_epoch.FencingEpoch) (k : Std.Usize) :
+  Result (core.result.Result Unit domain_error.DomainError)
+  := do
+  if k < needed
+  then
+    let r ← fencing_epoch.FencingEpoch.checked_next probe
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let k1 ← k + 1#usize
+      scheduling.ensure_epochs_for_batch_loop2 needed val k1
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Unit (core.convert.FromSame domain_error.DomainError) residual
   else ok (core.result.Result.Ok ())
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 331:0-341:1 -/
-@[reducible]
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 331:0-362:1 -/
 def scheduling.ensure_epochs_for_batch
   (pool : repo_pool.RepoPool) (next_epoch : fencing_epoch.FencingEpoch) :
   Result (core.result.Result Unit domain_error.DomainError)
   := do
-  scheduling.ensure_epochs_for_batch_loop pool next_epoch 0#usize
+  let (rk, mw, v, gpq, v1, b, idle) ←
+    scheduling.ensure_epochs_for_batch_loop0 pool 0#usize 0#usize
+  let runnable ← scheduling.ensure_epochs_for_batch_loop1 v1 0#usize 0#usize
+  let max_workers ← max_workers.MaxWorkers.as_usize mw
+  let busy ←
+    repo_pool.RepoPool.busy_count
+      {
+        repo_key := rk,
+        max_workers := mw,
+        slots := v,
+        global_queue := gpq,
+        tasks := v1,
+        paused := b
+      }
+  let capacity ← lift (core.num.Usize.saturating_sub max_workers busy)
+  let needed ← if idle < capacity
+                 then ok idle
+                 else ok capacity
+  let needed1 ← if runnable < needed
+                  then ok runnable
+                  else ok needed
+  scheduling.ensure_epochs_for_batch_loop2 needed1 next_epoch 0#usize
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 358:2-375:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 379:2-396:1
     Visibility: public -/
 @[rust_loop]
 def scheduling.schedule_and_steal_loop
@@ -10529,7 +10864,7 @@ def scheduling.schedule_and_steal_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 344:0-375:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 365:0-396:1
     Visibility: public -/
 def scheduling.schedule_and_steal
   (pool : repo_pool.RepoPool)
@@ -10851,7 +11186,7 @@ def task_key.TaskKey.impl.lo (self : task_key.TaskKey) : Result Std.U64 := do
   ok self.lo
 
 /-- [worksteal_domain::task_ops::enqueue_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 17:0-42:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 18:0-43:1
     Visibility: public -/
 def task_ops.enqueue_task
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
@@ -10895,7 +11230,7 @@ def task_ops.enqueue_task
         { pool with global_queue := gpq, tasks := v })
 
 /-- [worksteal_domain::task_ops::link_pr_to_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 45:0-67:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 46:0-76:1
     Visibility: public -/
 def task_ops.link_pr_to_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -10918,14 +11253,35 @@ def task_ops.link_pr_to_task
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
           pool.tasks task_idx
       let b1 ← pool_queries.option_pr_eq t.pr_number pr_number
-      let v ←
-        if b1
-        then ok pool.tasks
+      if b1
+      then
+        let outcome ← transition_outcome.TransitionOutcome.empty
+        let outcome1 ←
+          transition_outcome.TransitionOutcome.push_event outcome
+            (domain_event.DomainEvent.PrLinked task_key pr_number)
+        ok (core.result.Result.Ok outcome1, pool)
+      else
+        let b2 ←
+          task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t.state
+            task_state.TaskState.AwaitingIssueClose
+        if b2
+        then
+          ok (core.result.Result.Err
+            domain_error.DomainError.InvalidStateTransition, pool)
         else
-          do
+          let b3 := core.option.Option.is_some t.pr_number
+          let v ←
+            if b3
+            then
+              do
+              let (t1, index_mut_back) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  task.Task) pool.tasks task_idx
+              ok (index_mut_back { t1 with replaced_pr_number := t.pr_number })
+            else ok pool.tasks
           let (t1, index_mut_back) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-              task.Task) pool.tasks task_idx
+              task.Task) v task_idx
           let v1 := index_mut_back { t1 with pr_number := (some pr_number) }
           let (t2, index_mut_back1) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
@@ -10938,15 +11294,16 @@ def task_ops.link_pr_to_task
           let (t4, index_mut_back3) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
               task.Task) v3 task_idx
-          ok (index_mut_back3 { t4 with last_observed_github_state := none })
-      let outcome ← transition_outcome.TransitionOutcome.empty
-      let outcome1 ←
-        transition_outcome.TransitionOutcome.push_event outcome
-          (domain_event.DomainEvent.PrLinked task_key pr_number)
-      ok (core.result.Result.Ok outcome1, { pool with tasks := v })
+          let outcome ← transition_outcome.TransitionOutcome.empty
+          let outcome1 ←
+            transition_outcome.TransitionOutcome.push_event outcome
+              (domain_event.DomainEvent.PrLinked task_key pr_number)
+          let v4 :=
+            index_mut_back3 { t4 with last_observed_github_state := none }
+          ok (core.result.Result.Ok outcome1, { pool with tasks := v4 })
 
 /-- [worksteal_domain::task_ops::exclude_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 70:0-83:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 79:0-92:1
     Visibility: public -/
 def task_ops.exclude_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) (by_label : Bool) :
@@ -10983,7 +11340,7 @@ def task_ops.exclude_task
     ok (core.result.Result.Ok outcome1, { pool with tasks := v })
 
 /-- [worksteal_domain::task_ops::unexclude_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 86:0-103:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 95:0-112:1
     Visibility: public -/
 def task_ops.unexclude_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) (by_label : Bool) :
@@ -11020,7 +11377,7 @@ def task_ops.unexclude_task
     ok (core.result.Result.Ok outcome1, { pool with tasks := v })
 
 /-- [worksteal_domain::task_ops::reprioritize_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 106:0-119:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 115:0-135:1
     Visibility: public -/
 def task_ops.reprioritize_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey)
@@ -11041,14 +11398,56 @@ def task_ops.reprioritize_task
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v
         task_idx
     let effective ← task.Task.effective_priority t1
+    let b ←
+      priority_tier.PriorityTier.Insts.CoreCmpPartialEqPriorityTier.eq
+        effective priority_tier.PriorityTier.MergeQueueRecovery
+    let (rk, mw, v1, gpq, v2, b1) ←
+      if b
+      then
+        do
+        let b2 ←
+          pool_queries.is_in_any_local_deque { pool with tasks := v } task_key
+        if b2
+        then
+          let pool1 ←
+            pool_queries.remove_from_all_local_deques { pool with tasks := v }
+              task_key
+          let t2 ←
+            alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+              task.Task) pool1.tasks task_idx
+          let b3 ←
+            task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
+              task_state.TaskState.Queued
+          let gpq1 ←
+            if b3
+            then
+              global_priority_queue.GlobalPriorityQueue.push_unique
+                pool1.global_queue task_key
+            else ok pool1.global_queue
+          ok (pool1.repo_key, pool1.max_workers, pool1.slots, gpq1,
+            pool1.tasks, pool1.paused)
+        else
+          ok (pool.repo_key, pool.max_workers, pool.slots, pool.global_queue,
+            v, pool.paused)
+      else
+        ok (pool.repo_key, pool.max_workers, pool.slots, pool.global_queue, v,
+          pool.paused)
     let outcome ← transition_outcome.TransitionOutcome.empty
     let outcome1 ←
       transition_outcome.TransitionOutcome.push_event outcome
         (domain_event.DomainEvent.TaskPriorityUpdated task_key effective)
-    ok (core.result.Result.Ok outcome1, { pool with tasks := v })
+    ok (core.result.Result.Ok outcome1,
+      {
+        repo_key := rk,
+        max_workers := mw,
+        slots := v1,
+        global_queue := gpq,
+        tasks := v2,
+        paused := b1
+      })
 
 /-- [worksteal_domain::task_ops::set_pool_paused]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 125:2-132:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 141:2-148:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.set_pool_paused_loop
@@ -11115,7 +11514,7 @@ def task_ops.set_pool_paused_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::set_pool_paused]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 122:0-136:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 138:0-152:1
     Visibility: public -/
 def task_ops.set_pool_paused
   (pool : repo_pool.RepoPool) (paused : Bool) :
@@ -11129,7 +11528,7 @@ def task_ops.set_pool_paused
   ok (outcome1, { pool with slots := v, paused })
 
 /-- [worksteal_domain::task_ops::pause_repo]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 139:0-141:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 155:0-157:1
     Visibility: public -/
 def task_ops.pause_repo
   (pool : repo_pool.RepoPool) :
@@ -11138,7 +11537,7 @@ def task_ops.pause_repo
   task_ops.set_pool_paused pool true
 
 /-- [worksteal_domain::task_ops::resume_repo]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 144:0-146:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 160:0-162:1
     Visibility: public -/
 def task_ops.resume_repo
   (pool : repo_pool.RepoPool) :
@@ -11147,7 +11546,7 @@ def task_ops.resume_repo
   task_ops.set_pool_paused pool false
 
 /-- [worksteal_domain::task_ops::complete_awaiting_task_manually]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 149:0-170:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 165:0-186:1
     Visibility: public -/
 def task_ops.complete_awaiting_task_manually
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) :
@@ -11194,7 +11593,7 @@ def task_ops.complete_awaiting_task_manually
       ok (core.result.Result.Ok outcome1, { pool with tasks := v2 })
 
 /-- [worksteal_domain::task_ops::recover_escalated_task]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 173:0-191:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 189:0-207:1
     Visibility: public -/
 def task_ops.recover_escalated_task
   (pool : repo_pool.RepoPool) (task_key : task_key.TaskKey) :
@@ -11258,7 +11657,7 @@ def task_ops.recover_escalated_task
         { pool with global_queue := gpq, tasks := v1 })
 
 /-- [worksteal_domain::task_ops::tick_cooldown]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 245:2-264:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 261:2-280:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.tick_cooldown_loop
@@ -11337,7 +11736,7 @@ def task_ops.tick_cooldown_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::tick_cooldown]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 242:0-266:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 258:0-282:1
     Visibility: public -/
 def task_ops.tick_cooldown
   (pool : repo_pool.RepoPool) (now : timestamp_secs.TimestampSecs) :
@@ -11357,7 +11756,7 @@ def task_ops.tick_cooldown
     })
 
 /-- [worksteal_domain::task_ops::promote_stale_prs]: loop 0:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 276:2-292:3
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 292:2-308:3
     Visibility: public -/
 @[rust_loop]
 def task_ops.promote_stale_prs_loop
@@ -11435,7 +11834,7 @@ def task_ops.promote_stale_prs_loop
 partial_fixpoint
 
 /-- [worksteal_domain::task_ops::promote_stale_prs]:
-    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 269:0-294:1
+    Source: 'crates/worksteal-domain/src/task_ops.rs', lines 285:0-310:1
     Visibility: public -/
 def task_ops.promote_stale_prs
   (pool : repo_pool.RepoPool)

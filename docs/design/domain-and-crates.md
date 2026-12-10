@@ -105,7 +105,7 @@ flowchart TB
   - `state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
   - `excluded_locally: bool`、`excluded_by_label: bool`（直交する一時除外フラグ。主状態 `state` を破壊しない）
   - `pr_updated_at: Option<TimestampSecs>`、`pr_merged_at: Option<TimestampSecs>`（ローカル `Clock` 基準の観測時刻 `now` を記録）、`unclosed_issue_notified: bool`（PR マージ後の `linked_issues` クローズ照合と閉じ漏れ通知済み追跡）
-  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`、`last_observed_github_state: Option<ObservedGitHubState>`（`last_github_updated_at` 時点で最後に適用した観測状態。同一秒内の順位比較を `TaskState` から独立して行い、脱落後の遅延再送を冪等に吸収する。PR 付け替え時は `pr_updated_at` とともにリセットする）
+  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`、`last_observed_github_state: Option<ObservedGitHubState>`（`last_github_updated_at` 時点で最後に適用した観測状態。同一秒内の順位比較を `TaskState` から独立して行い、脱落後の遅延再送を冪等に吸収する。PR 付け替え時は `pr_updated_at` とともにリセットする）、`replaced_pr_number: Option<PrNumber>`（付け替えで置き換えられた直前の PR。遅延到着した旧 PR の観測を破棄する。マージ済み PR を持つ `AwaitingIssueClose` タスクの別 PR への付け替えは拒否する）
 - **`WorkerSlot`**：
   - `worker_key: WorkerKey`、`state: WorkerSlotState`、`current_task: Option<TaskKey>`、`local_deque: LocalDeque`
 - **`LocalDeque`**：ワーカー固有の有界キュー（追撃修正・レビュー対応・派生子タスク）。

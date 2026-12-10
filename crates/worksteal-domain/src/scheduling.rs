@@ -326,16 +326,37 @@ fn merge_outcomes(dst: &mut TransitionOutcome, src: TransitionOutcome) {
   }
 }
 
-/// 一括割当の途中で `EpochOverflow` が起きて確定済み割当の副作用を失わないよう、`Idle` ワーカー数分の世代番号を
-/// 事前に確保できるかを状態変更前に検証する。
+/// 一括割当の途中で `EpochOverflow` が起きて確定済み割当の副作用を失わないよう、実際に発生しうる割当数
+/// （`Idle` ワーカー数・空き枠数・実行可能タスク数の最小値）分の世代番号を状態変更前に確保できるかを検証する。
 fn ensure_epochs_for_batch(pool: &RepoPool, next_epoch: FencingEpoch) -> Result<(), DomainError> {
-  let mut probe = next_epoch;
+  let mut idle: usize = 0;
   let mut i: usize = 0;
   while i < pool.slots.len() {
     if pool.slots[i].state == WorkerSlotState::Idle {
-      probe = probe.checked_next()?;
+      idle += 1;
     }
     i += 1;
+  }
+  let mut runnable: usize = 0;
+  let mut t: usize = 0;
+  while t < pool.tasks.len() {
+    if pool.tasks[t].is_schedulable() {
+      runnable += 1;
+    }
+    t += 1;
+  }
+  let max_workers = pool.max_workers.as_usize();
+  let busy = pool.busy_count();
+  let capacity = max_workers.saturating_sub(busy);
+  let mut needed = if idle < capacity { idle } else { capacity };
+  if runnable < needed {
+    needed = runnable;
+  }
+  let mut probe = next_epoch;
+  let mut k: usize = 0;
+  while k < needed {
+    probe = probe.checked_next()?;
+    k += 1;
   }
   Ok(())
 }

@@ -16,6 +16,10 @@ pub struct Task {
   pub linked_issues: Vec<IssueNumber>,
   /// 親 Issue がある場合の任意参照。
   pub parent_issue: Option<IssueNumber>,
+  /// 付け替えで置き換えられた直前の PR 番号（遅延到着した旧 PR の観測を破棄する）。
+  ///
+  /// 抽出後の Lean 構造体で `pr_number` フィールドが型名前空間 `pr_number` を隠さないよう、`pr_number` より前に置く。
+  pub replaced_pr_number: Option<PrNumber>,
   /// 紐付く PR 番号（1 タスク＝0..1 PR）。
   pub pr_number: Option<PrNumber>,
   /// 重複なし・昇順正規化済みの未解決外部 `blocked by` 依存 Issue 集合。
@@ -82,6 +86,7 @@ impl Task {
       last_webhook_observed_at: None,
       last_github_updated_at: None,
       last_observed_github_state: None,
+      replaced_pr_number: None,
     }
   }
 

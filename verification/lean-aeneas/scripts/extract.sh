@@ -61,12 +61,17 @@ if [ "${1:-}" = "--check" ]; then
   COMMITTED="${OUT_DIR}/WorkstealDomain.committed.lean"
   git -C "${REPO_ROOT}" show "HEAD:verification/lean-aeneas/WorkstealDomain.lean" > "${COMMITTED}"
   diff -u "${COMMITTED}" "${OUT_DIR}/WorkstealDomain.lean"
-  if ! git -C "${REPO_ROOT}" diff --quiet HEAD -- verification/lean-aeneas/WorkstealDomain.lean; then
+  # assume-unchanged 等で git diff が隠す編集も検出できるよう、作業ツリーのモデルをバイト単位で HEAD と比較する。
+  if ! cmp -s "${COMMITTED}" "${LEAN_DIR}/WorkstealDomain.lean"; then
     echo "ERROR: working-tree WorkstealDomain.lean differs from HEAD; commit the regenerated model before verifying." >&2
     exit 1
   fi
   echo "Drift check passed: 0 differences."
 else
+  if [ -d "${LEAN_DIR}/WorkstealDomain.lean" ] || [ -L "${LEAN_DIR}/WorkstealDomain.lean" ]; then
+    echo "ERROR: ${LEAN_DIR}/WorkstealDomain.lean must be a regular file." >&2
+    exit 1
+  fi
   TMP_MODEL="$(mktemp "${LEAN_DIR}/.WorkstealDomain.lean.XXXXXX")"
   trap 'rm -f "${TMP_MODEL}"' EXIT
   cp "${OUT_DIR}/WorkstealDomain.lean" "${TMP_MODEL}"
