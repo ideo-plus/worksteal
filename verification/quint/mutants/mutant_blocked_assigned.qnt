@@ -43,6 +43,7 @@ module mutant_blocked_assigned {
         W::github' = W::github,
         W::now' = W::now,
         W::metrics' = W::metrics,
+        W::ghost' = W::ghost,
       }
     }
   }

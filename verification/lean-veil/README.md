@@ -1,6 +1,6 @@
 # 仕様側 Lean 4 / Veil 検証環境（`verification/lean-veil/`）
 
-本ディレクトリは、Quint 形式仕様（[verification/quint/worksteal.qnt](../quint/worksteal.qnt)）を対象とする仕様側 Lean 4（Veil）検証のための隔離環境である。
+本ディレクトリは、Quint 形式仕様（[verification/quint/worksteal.qnt](../quint/worksteal.qnt) および有界検証モジュール [verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt)）を対象とする仕様側 Lean 4（Veil）検証のための隔離環境である。
 
 ## 1. 環境完全分離方針（Veil vs Aeneas）
 
@@ -23,15 +23,19 @@ Veil 系の検証結果を文書・PR・報告へ記載する際は、以下の�
 4. **対象境界の明示**：Veil 系のいずれの結果も、検証対象は **Quint 仕様自体（`.qnt` パス・対象コミット SHA・不変条件名）** であり、「Rust 実装の証明」とは絶対に表記しない。
 5. **予約語衝突回避**：Veil 変換時の予約語衝突を防ぐため、`verification/quint/` 配下の全 `.qnt` ファイルでは識別子名 `invariant` を使用せず、`inv` および `*Inv` を使用する。
 
-## 3. ローカル環境での疎通状況と実行規約
+## 3. ツール要件・実行規約・実測結果
 
-- **現行ローカル `quint` CLI の実測状況**：
-  - `quint --version` は `0.32.0` であり、`quint verify --help` で選択可能な `--backend` は `apalache` と `tlc` のみ（`--backend veil` オプションは未搭載）。
-  - ローカルの `~/.quint/veil/` 配下には `leanprover/lean4:v4.35.0` の Veil 用 Lean 4 ワークスペースが構築済みであることを確認済み（本ディレクトリの [lean-toolchain](lean-toolchain) も同一バージョンへ整合）。
-- **実行時の `heavy-queue` 必須化**：
-  - Veil 変換後の Lean 4 ビルド・検査（`lake build` 等）および Veil 対応 Quint CLI を実行する場合は、ホスト全体の Lean 同時ビルド上限（同時 1 本）を守るため、必ず以下経由で実行する。
-    ```sh
-    /Users/j5ik2o/.local/bin/heavy-queue run --kind lean -- <コマンド>
-    ```
-- **現在の位置付けと限界**：
-  - 本段（段 1a）では `quint` `0.32.0` 環境制約により `--backend veil` の自動実行は未実施であり、環境分離構成（`lean-toolchain`・表記規則・予約語衝突回避済みの `.qnt` 仕様）を先行確立した。Veil 対応バックエンドが利用可能になった時点で、同一 `.qnt` 仕様に対して `heavy-queue run --kind lean` 経由で `#model_check compiled`／`--inductive-invariant`／`--proofs`・`#updr` を段階実行する。
+### 3.1 ツール要件と `heavy-queue` 実行規約
+
+- 必要ツール：`quint >= 0.35.0`（`--backend veil`・`--inductive-invariant`・`--proofs`・`--synthesize-invariant` 対応）および [lean-toolchain](lean-toolchain) に整合する Lean 4（`v4.35.0`、`elan` 管理）。
+- Veil 変換および Lean 4 ビルド・検査を実行する際は、ホスト全体の Lean 同時ビルド上限（同時 1 本）を守るため、必ず `heavy-queue` 経由で実行する。
+  ```sh
+  heavy-queue run --kind lean -- quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
+  ```
+
+### 3.2 実測結果（`quint 0.35.0` / Lean `v4.35.0`）
+
+- **検証種別**：`--backend veil`（`#model_check compiled`）による **Lean カーネル未検証の全状態検査**（※ Lean カーネル検証済み証明および Rust 実装の証明ではない）。
+- **検証対象**：[verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt) の合成不変条件 `inv`（12 不変条件すべてを包含）。
+- **実測値**：`[Veil] Explored 58260880 states.` / `[ok] No violation found (222311ms)`（約 222.3 秒・58,260,880 状態を完全探索し違反 0 件）。
+- **今後の拡張**：無界ドメインに対する `--inductive-invariant`（SMT ソルバー信頼証明）および `--proofs` / `#updr`（Lean カーネル検証済み証明）は、仕様の確定後に本隔離環境上で段階的に追加する。

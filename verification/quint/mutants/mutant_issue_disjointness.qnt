@@ -23,6 +23,7 @@ module mutant_issue_disjointness {
         excluded_locally: false,
         excluded_by_label: false,
         active_lease: W::None,
+        last_worker: W::None,
         last_epoch: 0,
         attempts: 0,
         cooldown_until: 0,
@@ -33,6 +34,7 @@ module mutant_issue_disjointness {
         unpushed_safe_4conds: true,
         last_worktree_action: W::WtNone,
         last_obs_seq: 0,
+        last_webhook_observed_at: 0,
         escalated_reason: W::EscNone,
       }
       all {
@@ -47,6 +49,7 @@ module mutant_issue_disjointness {
         W::next_epoch' = W::next_epoch,
         W::now' = W::now,
         W::metrics' = W::metrics,
+        W::ghost' = W::ghost,
       }
     }
   }

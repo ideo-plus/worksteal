@@ -368,16 +368,41 @@ module worksteal_tests {
         unwrapLease(tasks.get(1).active_lease).effective_activity_at == 2000,
       })
 
-  // SC-010 & SC-011: Inactivity <= 1020s kept alive; > 1020s expires lease & drains LocalDeque
+  // SC-010 boundary: at 1020s (900 + 120), lease expiration MUST be disabled (.fail())
+  run sc010BoundaryNotExpiredFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(advanceTime(1020))
+      .then(heartbeatExpireLease(1).fail())
+
+  // REV7-005: duplicate push to another worker's LocalDeque MUST fail (.fail())
+  run localDequeDuplicatePushFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(2, 1, Set(6), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(pushToLocalDeque(1, 2))
+      .then(pushToLocalDeque(2, 2).fail())
+
+  // REV7-005: stealTask with wrong oldWId MUST fail (.fail())
+  run stealWrongOldWorkerFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(heartbeatFastFail(1, OrcaErrored))
+      .then(advanceTime(30))
+      .then(cooldownExpire(1))
+      .then(stealTask(2, 1, 2).fail())
+
+  // SC-010 & SC-011: > 1020s expires lease, drains LocalDeque, and allows valid steal
   run sc010And011InactivityTimeoutAndLocalDequeStealTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
       .then(enqueueTask(2, 1, Set(6), None, Normal, WtNoPrClean, true))
       .then(assignTask(1, 1))
       .then(pushToLocalDeque(1, 2))
-      .then(advanceTime(1020))
-      // At 1020s, lease is NOT expired; advancing 1 more second to 1021s expires it
-      .then(advanceTime(1))
+      .then(advanceTime(1021))
       .then(heartbeatExpireLease(1))
       .expect(and {
         inv,
@@ -479,7 +504,6 @@ module worksteal_tests {
       .expect(and {
         inv,
         tasks.get(1).last_worktree_action == WtHandoverExisting,
-        metrics.unpushed_diff_losses == 0,
       })
 
   // SC-018: No PR + unpushed diff + unsafe (or EscalateOnly) -> Escalated, diff preserved
@@ -497,7 +521,6 @@ module worksteal_tests {
         tasks.get(1).state == Escalated,
         tasks.get(1).escalated_reason == EscUnpushedDiffUnsafe,
         workers.get(2).status == WorkerIdle,
-        metrics.unpushed_diff_losses == 0,
         metrics.lieutenant_notifications == 1,
       })
 
@@ -541,7 +564,7 @@ module worksteal_tests {
         inv,
         tasks.get(1).state == Escalated,
         workers.get(1).status == WorkerIdle,
-        metrics.restricted_auto_executions == 0,
+        ghost.restricted_requested.contains(1),
       })
       .then(manualResolveEscalated(1, false))
       .then(requestRestrictedAction(1, BranchProtectionChange))
@@ -555,7 +578,8 @@ module worksteal_tests {
       .expect(and {
         inv,
         tasks.get(1).state == Completed,
-        metrics.restricted_auto_executions == 0,
+        tasks.get(1).attempts == 0,
+        not(ghost.restricted_requested.contains(1)),
         metrics.lieutenant_notifications == 5,
       })
 
@@ -594,18 +618,38 @@ module worksteal_tests {
         tasks.get(1).state == Queued,
         workers.get(1).status == WorkerIdle,
         next_epoch == 0,
-        metrics.dry_run_side_effects == 0,
       })
       .then(setDryRun(false))
       .expect(inv)
 
-  // SC-027: Pause & resume (global and per-repo) preserve queue state
+  // SC-026 negative guard: assignTask MUST fail while dry_run=true (.fail())
+  run sc026DryRunAssignFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(setDryRun(true))
+      .then(assignTask(1, 1).fail())
+
+  // SC-027 negative guard: assignTask MUST fail while global_paused=true (.fail())
+  run sc027GlobalPauseAssignFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(setGlobalPause(true))
+      .then(assignTask(1, 1).fail())
+
+  // SC-027 negative guard: assignTask MUST fail while repo paused=true (.fail())
+  run sc027RepoPauseAssignFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(setRepoPause(1, true))
+      .then(assignTask(1, 1).fail())
+
+  // SC-027: Pause & resume preserve queue state and allow assignment after resume
   run sc027PauseResumeTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
       .then(setGlobalPause(true))
-      .then(setRepoPause(1, true))
       .then(setGlobalPause(false))
+      .then(setRepoPause(1, true))
       .then(setRepoPause(1, false))
       .then(assignTask(1, 1))
       .expect(and {
@@ -613,7 +657,17 @@ module worksteal_tests {
         tasks.get(1).state == Assigned,
       })
 
-  // SC-028: Multi-repo pool isolation (repo 2 idle worker cannot steal repo 1 task)
+  // SC-028 negative guard: Repo 2 Idle worker 3 MUST NOT be able to take Repo 1 task 3 (.fail())
+  run sc028CrossRepoAssignFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(2, 1, Set(5), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(3, 1, Set(6), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 2))
+      .then(assignTask(2, 1))
+      .then(assignTask(3, 3).fail())
+
+  // SC-028: Multi-repo pool isolation
   run sc028MultiRepoIsolationTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
@@ -621,25 +675,70 @@ module worksteal_tests {
       .then(enqueueTask(3, 1, Set(6), None, Normal, WtNoPrClean, true))
       .then(assignTask(1, 2))
       .then(assignTask(2, 1))
-      // Repo 2 worker 3 is Idle, repo 1 task 3 stays Queued (never assigned to worker 3)
       .expect(and {
         inv,
         workers.get(3).status == WorkerIdle,
         tasks.get(3).state == Queued,
       })
 
-  // SC-029: Global host resource limits block assignment until recovered
+  // SC-029 negative guards: host resource limits MUST block assignTask (.fail())
+  run sc029KernNumFilesLimitFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(updateHostResources(500, 0, 0))
+      .then(assignTask(1, 1).fail())
+
+  run sc029LeanBuildLimitFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(updateHostResources(200, 1, 0))
+      .then(assignTask(1, 1).fail())
+
+  run sc029ApalacheLimitFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(updateHostResources(200, 0, 1))
+      .then(assignTask(1, 1).fail())
+
+  // SC-029: Assignment resumes once host resources recover
   run sc029HostResourceLimitsTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
-      .then(updateHostResources(500, 0, 0)) // kern.num_files at limit
-      .then(updateHostResources(200, 1, 0)) // lean build at limit
-      .then(updateHostResources(200, 0, 1)) // apalache at limit
-      .then(updateHostResources(200, 0, 0)) // recovered
+      .then(updateHostResources(500, 0, 0))
+      .then(updateHostResources(200, 0, 0))
       .then(assignTask(1, 1))
       .expect(and {
         inv,
         tasks.get(1).state == Assigned,
+      })
+
+  // REV7-007 negative guard: dynamically Blocked task MUST NOT be assignable (.fail())
+  run dynamicBlockedAssignFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(syncGitHubAddBlocker(1, 6))
+      .then(assignTask(1, 1).fail())
+
+  // REV7-007: Dynamic Queued -> Blocked transition & Completed resets attempts=0
+  run dynamicQueuedToBlockedAndResetAttemptsTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .expect(and { inv, tasks.get(1).state == Queued })
+      .then(syncGitHubAddBlocker(1, 6))
+      .expect(and { inv, tasks.get(1).state == Blocked })
+      .then(syncGitHubCloseIssue(6))
+      .expect(and { inv, tasks.get(1).state == Queued })
+      .then(assignTask(1, 1))
+      .then(heartbeatFastFail(1, OrcaErrored)) // attempts = 1
+      .then(advanceTime(30))
+      .then(cooldownExpire(1))
+      .then(stealTask(2, 1, 1))
+      .then(syncGitHubCloseIssue(1))
+      .then(reportComplete(2, 1, 2))
+      .expect(and {
+        inv,
+        tasks.get(1).state == Completed,
+        tasks.get(1).attempts == 0,
       })
 
   // SC-030: Hybrid local enqueue + orthogonal exclude (preserves primary state) + reprioritize

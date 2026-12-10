@@ -38,6 +38,7 @@ module mutant_poison_pill {
             W::next_epoch' = W::next_epoch,
             W::now' = W::now,
             W::metrics' = W::metrics,
+            W::ghost' = W::ghost,
           }
         }
       }

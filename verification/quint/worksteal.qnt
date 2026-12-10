@@ -102,6 +102,7 @@ module worksteal {
     excluded_locally: bool,
     excluded_by_label: bool,
     active_lease: Option[Lease],
+    last_worker: Option[WorkerId],
     last_epoch: Epoch,
     attempts: int,
     cooldown_until: Time,
@@ -112,6 +113,7 @@ module worksteal {
     unpushed_safe_4conds: bool,
     last_worktree_action: WorktreeAction,
     last_obs_seq: int,
+    last_webhook_observed_at: Time,
     escalated_reason: EscalationReason,
   }
 
@@ -147,21 +149,45 @@ module worksteal {
     issue_blocked_by: IssueId -> Set[IssueId],
   }
 
+  type AcceptedEpochOp = {
+    key: TaskKey,
+    submitted_epoch: Epoch,
+    lease_epoch: Epoch,
+  }
+
+  type DispatchSnapshot = {
+    key: TaskKey,
+    was_dry_run: bool,
+    was_global_paused: bool,
+    was_repo_paused: bool,
+    host_ok: bool,
+  }
+
+  type HandoverSnapshot = {
+    key: TaskKey,
+    wt_state: WorktreeState,
+    wt_action: WorktreeAction,
+    safe4: bool,
+    policy: UnpushedDiffPolicy,
+  }
+
+  type GhostObs = {
+    accepted_epoch_ops: Set[AcceptedEpochOp],
+    restricted_requested: Set[TaskKey],
+    dispatch_snapshots: Set[DispatchSnapshot],
+    handover_snapshots: Set[HandoverSnapshot],
+    stale_poll_dropped: bool,
+  }
+
   type MetricsAndSafety = {
     stale_epoch_rejections: int,
-    stale_epoch_accepted: int,
     duplicate_key_rejections: int,
     issue_conflict_rejections: int,
     pr_conflict_rejections: int,
     reload_failures: int,
-    restricted_auto_executions: int,
-    unpushed_diff_losses: int,
-    dry_run_side_effects: int,
-    safety_rail_violations: int,
     lieutenant_notifications: int,
     close_leak_warnings: int,
     processed_webhook_ids: Set[int],
-    last_webhook_observed_at: Time,
   }
 
   pure val REPOS: Set[RepoId] = Set(1, 2)
@@ -319,6 +345,18 @@ module worksteal {
         ws.put(l.worker, { ...w, status: WorkerIdle, current_task: None })
     }
 
+  pure def removeKeyFromAllDeques(ws: WorkerId -> Worker, key: TaskKey): WorkerId -> Worker =
+    WORKERS.mapBy(w => {
+      val cur = ws.get(w)
+      { ...cur, local_deque: cur.local_deque.exclude(Set(key)) }
+    })
+
+  pure def unwrapWorker(opt: Option[WorkerId]): WorkerId =
+    match opt {
+      | None => 0
+      | Some(w) => w
+    }
+
   pure def unwrapTaskKey(opt: Option[TaskKey]): TaskKey =
     match opt {
       | None => 0
@@ -344,6 +382,7 @@ module worksteal {
   var next_epoch: Epoch
   var now: Time
   var metrics: MetricsAndSafety
+  var ghost: GhostObs
 
   // ---------------------------------------------------------------------------
   // 4. Initialization
@@ -379,19 +418,20 @@ module worksteal {
     now' = 0,
     metrics' = {
       stale_epoch_rejections: 0,
-      stale_epoch_accepted: 0,
       duplicate_key_rejections: 0,
       issue_conflict_rejections: 0,
       pr_conflict_rejections: 0,
       reload_failures: 0,
-      restricted_auto_executions: 0,
-      unpushed_diff_losses: 0,
-      dry_run_side_effects: 0,
-      safety_rail_violations: 0,
       lieutenant_notifications: 0,
       close_leak_warnings: 0,
       processed_webhook_ids: Set(),
-      last_webhook_observed_at: 0,
+    },
+    ghost' = {
+      accepted_epoch_ops: Set(),
+      restricted_requested: Set(),
+      dispatch_snapshots: Set(),
+      handover_snapshots: Set(),
+      stale_poll_dropped: false,
     },
   }
 
@@ -399,7 +439,7 @@ module worksteal {
   // 5. Actions (Guarded Transitions)
   // ---------------------------------------------------------------------------
 
-  // Enqueue a task (single issue, multi-issue w/ or w/o parent, or local no-issue task)
+  // 1. Enqueue a task (single issue, multi-issue w/ or w/o parent, or local no-issue task)
   action enqueueTask(
     key: TaskKey,
     repo: RepoId,
@@ -427,6 +467,7 @@ module worksteal {
       excluded_locally: false,
       excluded_by_label: false,
       active_lease: None,
+      last_worker: None,
       last_epoch: 0,
       attempts: 0,
       cooldown_until: 0,
@@ -437,6 +478,7 @@ module worksteal {
       unpushed_safe_4conds: safe4,
       last_worktree_action: WtNone,
       last_obs_seq: 0,
+      last_webhook_observed_at: 0,
       escalated_reason: EscNone,
     }
     all {
@@ -460,10 +502,11 @@ module worksteal {
       github' = github,
       next_epoch' = next_epoch,
       now' = now,
+      ghost' = ghost,
     }
   }
 
-  // GitHub issue closes -> unblocks Blocked tasks and completes AwaitingIssueClose tasks
+  // 2. GitHub issue closes -> unblocks Blocked tasks and completes AwaitingIssueClose tasks (resets attempts=0)
   action syncGitHubCloseIssue(issue: IssueId): bool = {
     val newGh = { ...github, closed_issues: github.closed_issues.union(Set(issue)) }
     val updatedTasks = tasks.keys().mapBy(k => {
@@ -471,7 +514,7 @@ module worksteal {
       if (t.state == Blocked and unresolvedExternalBlockers(t.linked_issues, newGh).size() == 0)
         { ...t, state: Queued }
       else if (t.state == AwaitingIssueClose and allLinkedIssuesClosed(t, newGh))
-        { ...t, state: Completed }
+        { ...t, state: Completed, attempts: 0 }
       else
         t
     })
@@ -488,10 +531,51 @@ module worksteal {
       next_epoch' = next_epoch,
       now' = now,
       metrics' = metrics,
+      ghost' = ghost,
     }
   }
 
-  // Orthogonal exclusion flags (preserves primary TaskState)
+  // 3. GitHub adds an open blocked_by dependency -> dynamic Queued -> Blocked transition
+  action syncGitHubAddBlocker(issue: IssueId, blocker: IssueId): bool = all {
+    ISSUES.contains(issue),
+    ISSUES.contains(blocker),
+    issue != blocker,
+    not(github.closed_issues.contains(blocker)),
+    not(github.issue_blocked_by.get(issue).contains(blocker)),
+    // Do not retroactively invalidate an already-Assigned task
+    tasks.keys().forall(k =>
+      tasks.get(k).state == Assigned implies not(tasks.get(k).linked_issues.contains(issue))
+    ),
+    {
+      val newBlocked = github.issue_blocked_by.put(
+        issue,
+        github.issue_blocked_by.get(issue).union(Set(blocker))
+      )
+      val newGh = { ...github, issue_blocked_by: newBlocked }
+      val updatedTasks = tasks.keys().mapBy(k => {
+        val t = tasks.get(k)
+        if (t.state == Queued and unresolvedExternalBlockers(t.linked_issues, newGh).size() > 0)
+          { ...t, state: Blocked }
+        else
+          t
+      })
+      all {
+        github' = newGh,
+        tasks' = updatedTasks,
+        workers' = workers,
+        repo_configs' = repo_configs,
+        global_paused' = global_paused,
+        dry_run' = dry_run,
+        host_res' = host_res,
+        next_epoch' = next_epoch,
+        now' = now,
+        metrics' = metrics,
+        ghost' = ghost,
+      }
+    }
+  }
+
+  // 4. Orthogonal exclusion flags (preserves primary TaskState)
   action setTaskExcluded(key: TaskKey, by_label: bool, flag: bool): bool = all {
     tasks.keys().contains(key),
     {
@@ -510,11 +594,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Local priority override
+  // 5. Local priority override
   action reprioritizeTask(key: TaskKey, prio: PriorityTier): bool = all {
     tasks.keys().contains(key),
     {
@@ -530,11 +615,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Promote stale PR (> stale_pr_threshold_sec) to StalePrRecovery
+  // 6. Promote stale PR (> stale_pr_threshold_sec) to StalePrRecovery
   action promoteStalePr(key: TaskKey): bool = all {
     tasks.keys().contains(key),
     {
@@ -559,11 +645,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Add a follow-up / child task to a worker's LocalDeque (same repo only)
+  // 7. Add a follow-up / child task to a worker's LocalDeque (same repo only, unique across all workers)
   action pushToLocalDeque(wId: WorkerId, key: TaskKey): bool = all {
     WORKERS.contains(wId),
     tasks.keys().contains(key),
@@ -574,7 +661,7 @@ module worksteal {
         t.repo == w.repo,
         t.state == Queued,
         w.status != WorkerFaulted,
-        not(w.local_deque.contains(key)),
+        WORKERS.forall(other => not(workers.get(other).local_deque.contains(key))),
         workers' = workers.put(wId, { ...w, local_deque: w.local_deque.union(Set(key)) }),
         tasks' = tasks,
         repo_configs' = repo_configs,
@@ -585,11 +672,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Initial fresh assignment (last_epoch == 0)
+  // 8. Initial fresh assignment (last_epoch == 0)
   action assignTask(wId: WorkerId, key: TaskKey): bool = all {
     WORKERS.contains(wId),
     tasks.keys().contains(key),
@@ -603,6 +691,15 @@ module worksteal {
         epoch: newEpoch,
         effective_activity_at: now,
         idle_observed_at: None,
+      }
+      val cleanedWorkers = removeKeyFromAllDeques(workers, key)
+      val wClean = cleanedWorkers.get(wId)
+      val snap: DispatchSnapshot = {
+        key: key,
+        was_dry_run: dry_run,
+        was_global_paused: global_paused,
+        was_repo_paused: cfg.paused,
+        host_ok: hostResourcesWithinLimits(host_res),
       }
       all {
         not(global_paused),
@@ -619,14 +716,18 @@ module worksteal {
           ...t,
           state: Assigned,
           active_lease: Some(newLease),
+          last_worker: Some(wId),
           last_epoch: newEpoch,
         }),
-        workers' = workers.put(wId, {
-          ...w,
+        workers' = cleanedWorkers.put(wId, {
+          ...wClean,
           status: WorkerBusy,
           current_task: Some(key),
-          local_deque: w.local_deque.exclude(Set(key)),
         }),
+        ghost' = {
+          ...ghost,
+          dispatch_snapshots: ghost.dispatch_snapshots.union(Set(snap)),
+        },
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
@@ -638,7 +739,7 @@ module worksteal {
     }
   }
 
-  // Dry-run scheduling evaluation: zero persistent mutation or side effects
+  // 9. Dry-run scheduling evaluation: zero persistent mutation or side effects
   action dryRunEvaluate(wId: WorkerId, key: TaskKey): bool = all {
     dry_run,
     WORKERS.contains(wId),
@@ -663,18 +764,18 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Steal a previously assigned / faulted / MQ-dropped task with 4-branch worktree handover + InterruptWorker
+  // 10. Steal a previously assigned / faulted / MQ-dropped task with 4-branch worktree handover + InterruptWorker
   action stealTask(newWId: WorkerId, key: TaskKey, oldWId: WorkerId): bool = all {
     WORKERS.contains(newWId),
     WORKERS.contains(oldWId),
     tasks.keys().contains(key),
     {
       val newW = workers.get(newWId)
-      val oldW = workers.get(oldWId)
       val t = tasks.get(key)
       val cfg = repo_configs.get(newW.repo)
       val wtDecision = decideWorktreeAction(t, cfg)
@@ -685,8 +786,8 @@ module worksteal {
         hostResourcesWithinLimits(host_res),
         newW.status == WorkerIdle,
         t.repo == newW.repo,
-        oldW.repo == newW.repo,
         t.last_epoch > 0,
+        t.last_worker == Some(oldWId),
         repoBusyCount(workers, newW.repo) < cfg.max_workers,
         isSelectedByPriority(newW, key, tasks, github, cfg),
         match wtDecision {
@@ -701,6 +802,7 @@ module worksteal {
               workers' = workers,
               next_epoch' = next_epoch,
               metrics' = { ...metrics, lieutenant_notifications: metrics.lieutenant_notifications + 1 },
+              ghost' = ghost,
             }
           | Some(wtAct) =>
             {
@@ -711,21 +813,38 @@ module worksteal {
                 effective_activity_at: now,
                 idle_observed_at: None,
               }
+              val cleanedWorkers = removeKeyFromAllDeques(workers, key)
+              val oldWClean = cleanedWorkers.get(oldWId)
               val workersWithInterrupt =
                 if (oldWId != newWId)
-                  workers.put(oldWId, {
-                    ...oldW,
-                    interrupted_epochs: oldW.interrupted_epochs.union(Set(t.last_epoch)),
+                  cleanedWorkers.put(oldWId, {
+                    ...oldWClean,
+                    interrupted_epochs: oldWClean.interrupted_epochs.union(Set(t.last_epoch)),
                   })
                 else
-                  workers
+                  cleanedWorkers
               val targetW = workersWithInterrupt.get(newWId)
+              val snap: DispatchSnapshot = {
+                key: key,
+                was_dry_run: dry_run,
+                was_global_paused: global_paused,
+                was_repo_paused: cfg.paused,
+                host_ok: hostResourcesWithinLimits(host_res),
+              }
+              val hSnap: HandoverSnapshot = {
+                key: key,
+                wt_state: t.worktree_state,
+                wt_action: wtAct,
+                safe4: t.unpushed_safe_4conds,
+                policy: cfg.unpushed_diff_policy,
+              }
               all {
                 next_epoch' = newEpoch,
                 tasks' = tasks.put(key, {
                   ...t,
                   state: Assigned,
                   active_lease: Some(newLease),
+                  last_worker: Some(newWId),
                   last_epoch: newEpoch,
                   recovery_tier: None,
                   last_worktree_action: wtAct,
@@ -734,9 +853,13 @@ module worksteal {
                   ...targetW,
                   status: WorkerBusy,
                   current_task: Some(key),
-                  local_deque: targetW.local_deque.exclude(Set(key)),
                 }),
                 metrics' = metrics,
+                ghost' = {
+                  ...ghost,
+                  dispatch_snapshots: ghost.dispatch_snapshots.union(Set(snap)),
+                  handover_snapshots: ghost.handover_snapshots.union(Set(hSnap)),
+                },
               }
             }
         },
@@ -750,32 +873,41 @@ module worksteal {
     }
   }
 
-  // Worker attaches a PR to its assigned task (enforces PR uniqueness and epoch fencing)
+  // 11. Worker attaches a PR to its assigned task (enforces PR uniqueness and epoch fencing)
   action attachPr(wId: WorkerId, key: TaskKey, pr: PrId, ep: Epoch): bool = all {
     WORKERS.contains(wId),
     tasks.keys().contains(key),
     PRS.contains(pr),
     {
       val t = tasks.get(key)
-      val leaseMatches = match t.active_lease {
-        | None => false
-        | Some(l) => l.worker == wId and l.epoch == ep
-      }
+      val l = unwrapLease(t.active_lease)
+      val leaseMatches = t.active_lease != None and l.worker == wId and l.epoch == ep
       all {
         if (not(leaseMatches) or t.state != Assigned) all {
           tasks' = tasks,
           metrics' = { ...metrics, stale_epoch_rejections: metrics.stale_epoch_rejections + 1 },
+          ghost' = ghost,
         } else if (hasPrConflict(tasks, key, pr)) all {
           tasks' = tasks,
           metrics' = { ...metrics, pr_conflict_rejections: metrics.pr_conflict_rejections + 1 },
+          ghost' = ghost,
         } else all {
           tasks' = tasks.put(key, {
             ...t,
             pr_number: Some(pr),
             pr_opened_at: Some(now),
             worktree_state: WtPrExists,
+            last_worktree_action: WtNone,
           }),
           metrics' = metrics,
+          ghost' = {
+            ...ghost,
+            accepted_epoch_ops: ghost.accepted_epoch_ops.union(Set({
+              key: key,
+              submitted_epoch: ep,
+              lease_epoch: l.epoch,
+            })),
+          },
         },
         workers' = workers,
         repo_configs' = repo_configs,
@@ -789,7 +921,34 @@ module worksteal {
     }
   }
 
-  // Composite heartbeat: Working + (worktree process OR heavy-queue) extends lease
+  // 12. Update worktree state while a worker is executing
+  action updateWorktreeState(key: TaskKey, wt: WorktreeState, safe4: bool): bool = all {
+    tasks.keys().contains(key),
+    {
+      val t = tasks.get(key)
+      all {
+        t.state == Assigned,
+        tasks' = tasks.put(key, {
+          ...t,
+          worktree_state: wt,
+          unpushed_safe_4conds: safe4,
+          last_worktree_action: WtNone,
+        }),
+        workers' = workers,
+        repo_configs' = repo_configs,
+        global_paused' = global_paused,
+        dry_run' = dry_run,
+        host_res' = host_res,
+        github' = github,
+        next_epoch' = next_epoch,
+        now' = now,
+        metrics' = metrics,
+        ghost' = ghost,
+      }
+    }
+  }
+
+  // 13. Composite heartbeat: Working + (worktree process OR heavy-queue) extends lease
   action heartbeatExtend(wId: WorkerId, has_wt_proc: bool, has_hq: bool): bool = all {
     WORKERS.contains(wId),
     has_wt_proc or has_hq,
@@ -823,13 +982,14 @@ module worksteal {
             next_epoch' = next_epoch,
             now' = now,
             metrics' = metrics,
+            ghost' = ghost,
           }
         }
       }
     }
   }
 
-  // Observe Idle/Completed while Busy (starts grace period timer)
+  // 14. Observe Idle/Completed while Busy (starts grace period timer)
   action heartbeatObserveIdle(wId: WorkerId): bool = all {
     WORKERS.contains(wId),
     {
@@ -858,13 +1018,14 @@ module worksteal {
             next_epoch' = next_epoch,
             now' = now,
             metrics' = metrics,
+            ghost' = ghost,
           }
         }
       }
     }
   }
 
-  // Fast-fail on HTTP 429 / QuotaPaused / Errored (no waiting for 900s timeout)
+  // 15. Fast-fail on HTTP 429 / QuotaPaused / Errored (no waiting for 900s timeout)
   action heartbeatFastFail(wId: WorkerId, sig: OrcaSignal): bool = all {
     WORKERS.contains(wId),
     Set(OrcaHttp429, OrcaQuotaPaused, OrcaErrored).contains(sig),
@@ -907,13 +1068,14 @@ module worksteal {
             github' = github,
             next_epoch' = next_epoch,
             now' = now,
+            ghost' = ghost,
           }
         }
       }
     }
   }
 
-  // Lease expiration via inactivity (> 900 + 120) or Idle/Completed + grace (> 120)
+  // 16. Lease expiration via inactivity (> 900 + 120) or Idle/Completed + grace (> 120)
   action heartbeatExpireLease(wId: WorkerId): bool = all {
     WORKERS.contains(wId),
     {
@@ -963,13 +1125,14 @@ module worksteal {
             github' = github,
             next_epoch' = next_epoch,
             now' = now,
+            ghost' = ghost,
           }
         }
       }
     }
   }
 
-  // Cooldown expires -> task becomes Queued (or Blocked if external deps exist)
+  // 17. Cooldown expires -> task becomes Queued (or Blocked if external deps exist)
   action cooldownExpire(key: TaskKey): bool = all {
     tasks.keys().contains(key),
     {
@@ -989,23 +1152,23 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Worker reports task completion (epoch-fenced)
+  // 18. Worker reports task completion (epoch-fenced; Completed resets attempts=0)
   action reportComplete(wId: WorkerId, key: TaskKey, ep: Epoch): bool = all {
     WORKERS.contains(wId),
     tasks.keys().contains(key),
     {
       val t = tasks.get(key)
-      val validLease = match t.active_lease {
-        | None => false
-        | Some(l) => l.worker == wId and l.epoch == ep
-      }
+      val l = unwrapLease(t.active_lease)
+      val validLease = t.active_lease != None and l.worker == wId and l.epoch == ep
       all {
         if (t.state == Assigned and validLease) {
-          val nextState = if (allLinkedIssuesClosed(t, github)) Completed else AwaitingIssueClose
+          val isComplete = allLinkedIssuesClosed(t, github)
+          val nextState = if (isComplete) Completed else AwaitingIssueClose
           val w = workers.get(wId)
           all {
             tasks' = tasks.put(key, {
@@ -1013,6 +1176,7 @@ module worksteal {
               state: nextState,
               active_lease: None,
               merged_at: Some(now),
+              attempts: if (isComplete) 0 else t.attempts,
             }),
             workers' = workers.put(wId, {
               ...w,
@@ -1020,11 +1184,20 @@ module worksteal {
               current_task: None,
             }),
             metrics' = metrics,
+            ghost' = {
+              ...ghost,
+              accepted_epoch_ops: ghost.accepted_epoch_ops.union(Set({
+                key: key,
+                submitted_epoch: ep,
+                lease_epoch: l.epoch,
+              })),
+            },
           }
         } else all {
           tasks' = tasks,
           workers' = workers,
           metrics' = { ...metrics, stale_epoch_rejections: metrics.stale_epoch_rejections + 1 },
+          ghost' = ghost,
         },
         repo_configs' = repo_configs,
         global_paused' = global_paused,
@@ -1037,20 +1210,27 @@ module worksteal {
     }
   }
 
-  // Push gate verification (epoch-fenced)
+  // 19. Push gate verification (epoch-fenced)
   action verifyPushGate(key: TaskKey, ep: Epoch): bool = all {
     tasks.keys().contains(key),
     {
       val t = tasks.get(key)
-      val validEpoch = match t.active_lease {
-        | None => false
-        | Some(l) => l.epoch == ep
-      }
+      val l = unwrapLease(t.active_lease)
+      val validEpoch = t.active_lease != None and l.epoch == ep
       all {
         if (t.state == Assigned and validEpoch) all {
           metrics' = metrics,
+          ghost' = {
+            ...ghost,
+            accepted_epoch_ops: ghost.accepted_epoch_ops.union(Set({
+              key: key,
+              submitted_epoch: ep,
+              lease_epoch: l.epoch,
+            })),
+          },
         } else all {
           metrics' = { ...metrics, stale_epoch_rejections: metrics.stale_epoch_rejections + 1 },
+          ghost' = ghost,
         },
         tasks' = tasks,
         workers' = workers,
@@ -1065,7 +1245,7 @@ module worksteal {
     }
   }
 
-  // Unified idempotent GitHubObservation handler (Webhook + periodic GraphQL polling)
+  // 20. Unified idempotent GitHubObservation handler (per-task last_webhook_observed_at)
   action observeGitHub(
     key: TaskKey,
     kind: ObservationKind,
@@ -1079,33 +1259,40 @@ module worksteal {
     {
       val t = tasks.get(key)
       val cfg = repo_configs.get(t.repo)
-      val stalePoll = is_graphql_poll and obs_time < metrics.last_webhook_observed_at
+      val stalePoll = is_graphql_poll and obs_time < t.last_webhook_observed_at
       val dupWebhook = not(is_graphql_poll) and metrics.processed_webhook_ids.contains(webhook_id)
       val staleSeq = obs_seq <= t.last_obs_seq
-      val newLastWhTime =
-        if (not(is_graphql_poll) and obs_time > metrics.last_webhook_observed_at)
+      val newTaskWhTime =
+        if (not(is_graphql_poll) and obs_time > t.last_webhook_observed_at)
           obs_time
         else
-          metrics.last_webhook_observed_at
+          t.last_webhook_observed_at
       val newWhIds =
         if (not(is_graphql_poll))
           metrics.processed_webhook_ids.union(Set(webhook_id))
         else
           metrics.processed_webhook_ids
       all {
-        if (stalePoll or dupWebhook or staleSeq) all {
+        if (stalePoll) all {
           tasks' = tasks,
           workers' = workers,
           metrics' = metrics,
+          ghost' = { ...ghost, stale_poll_dropped: true },
+        } else if (dupWebhook or staleSeq) all {
+          tasks' = tasks,
+          workers' = workers,
+          metrics' = metrics,
+          ghost' = ghost,
         } else match kind {
           | ObsPrOpen => all {
-              tasks' = tasks.put(key, { ...t, last_obs_seq: obs_seq }),
+              tasks' = tasks.put(key, {
+                ...t,
+                last_obs_seq: obs_seq,
+                last_webhook_observed_at: newTaskWhTime,
+              }),
               workers' = workers,
-              metrics' = {
-                ...metrics,
-                processed_webhook_ids: newWhIds,
-                last_webhook_observed_at: newLastWhTime,
-              },
+              metrics' = { ...metrics, processed_webhook_ids: newWhIds },
+              ghost' = ghost,
             }
           | ObsPrInMergeQueue => all {
               t.state == Assigned,
@@ -1115,13 +1302,11 @@ module worksteal {
                 state: InMergeQueue,
                 active_lease: None,
                 last_obs_seq: obs_seq,
+                last_webhook_observed_at: newTaskWhTime,
               }),
               workers' = releaseWorkerIfAssigned(workers, t.active_lease),
-              metrics' = {
-                ...metrics,
-                processed_webhook_ids: newWhIds,
-                last_webhook_observed_at: newLastWhTime,
-              },
+              metrics' = { ...metrics, processed_webhook_ids: newWhIds },
+              ghost' = ghost,
             }
           | ObsPrDroppedFromMq =>
             {
@@ -1136,22 +1321,24 @@ module worksteal {
                   active_lease: None,
                   attempts: nextAttempts,
                   last_obs_seq: obs_seq,
+                  last_webhook_observed_at: newTaskWhTime,
                   escalated_reason: if (hitLimit) EscPoisonPill else t.escalated_reason,
                 }),
                 workers' = workers,
                 metrics' = {
                   ...metrics,
                   processed_webhook_ids: newWhIds,
-                  last_webhook_observed_at: newLastWhTime,
                   lieutenant_notifications:
                     if (hitLimit) metrics.lieutenant_notifications + 1
                     else metrics.lieutenant_notifications,
                 },
+                ghost' = ghost,
               }
             }
           | ObsPrMerged =>
             {
-              val nextState = if (allLinkedIssuesClosed(t, github)) Completed else AwaitingIssueClose
+              val isComplete = allLinkedIssuesClosed(t, github)
+              val nextState = if (isComplete) Completed else AwaitingIssueClose
               all {
                 t.state == InMergeQueue or t.state == Assigned,
                 tasks' = tasks.put(key, {
@@ -1159,14 +1346,13 @@ module worksteal {
                   state: nextState,
                   active_lease: None,
                   merged_at: Some(now),
+                  attempts: if (isComplete) 0 else t.attempts,
                   last_obs_seq: obs_seq,
+                  last_webhook_observed_at: newTaskWhTime,
                 }),
                 workers' = releaseWorkerIfAssigned(workers, t.active_lease),
-                metrics' = {
-                  ...metrics,
-                  processed_webhook_ids: newWhIds,
-                  last_webhook_observed_at: newLastWhTime,
-                },
+                metrics' = { ...metrics, processed_webhook_ids: newWhIds },
+                ghost' = ghost,
               }
             }
         },
@@ -1181,7 +1367,7 @@ module worksteal {
     }
   }
 
-  // Post-merge issue close grace exceeded -> warn lieutenant once, stay AwaitingIssueClose
+  // 21. Post-merge issue close grace exceeded -> warn lieutenant once, stay AwaitingIssueClose
   action checkIssueCloseGrace(key: TaskKey): bool = all {
     tasks.keys().contains(key),
     {
@@ -1210,11 +1396,12 @@ module worksteal {
         github' = github,
         next_epoch' = next_epoch,
         now' = now,
+        ghost' = ghost,
       }
     }
   }
 
-  // Restricted 5 areas -> unconditional Escalated, zero auto-execution
+  // 22. Restricted 5 areas -> unconditional Escalated, zero auto-execution
   action requestRestrictedAction(key: TaskKey, act: RestrictedAction): bool = all {
     tasks.keys().contains(key),
     Set(
@@ -1237,6 +1424,10 @@ module worksteal {
         }),
         workers' = releaseWorkerIfAssigned(workers, t.active_lease),
         metrics' = { ...metrics, lieutenant_notifications: metrics.lieutenant_notifications + 1 },
+        ghost' = {
+          ...ghost,
+          restricted_requested: ghost.restricted_requested.union(Set(key)),
+        },
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
@@ -1248,7 +1439,7 @@ module worksteal {
     }
   }
 
-  // Manual completion or manual return from Escalated
+  // 23. Manual completion or manual return from Escalated (resets attempts=0 & clears restricted_requested)
   action manualResolveEscalated(key: TaskKey, to_completed: bool): bool = all {
     tasks.keys().contains(key),
     {
@@ -1262,9 +1453,13 @@ module worksteal {
         tasks' = tasks.put(key, {
           ...t,
           state: nextState,
-          attempts: if (to_completed) t.attempts else 0,
+          attempts: 0,
           escalated_reason: EscNone,
         }),
+        ghost' = {
+          ...ghost,
+          restricted_requested: ghost.restricted_requested.exclude(Set(key)),
+        },
         workers' = workers,
         repo_configs' = repo_configs,
         global_paused' = global_paused,
@@ -1278,7 +1473,7 @@ module worksteal {
     }
   }
 
-  // Operational controls: pause / resume (global or per-repo), dry-run toggle
+  // 24. Global pause / resume
   action setGlobalPause(p: bool): bool = all {
     global_paused != p,
     global_paused' = p,
@@ -1291,8 +1486,10 @@ module worksteal {
     next_epoch' = next_epoch,
     now' = now,
     metrics' = metrics,
+    ghost' = ghost,
   }
 
+  // 25. Per-repo pause / resume
   action setRepoPause(r: RepoId, p: bool): bool = all {
     REPOS.contains(r),
     {
@@ -1309,10 +1506,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
+  // 26. Dry-run mode toggle
   action setDryRun(d: bool): bool = all {
     dry_run != d,
     dry_run' = d,
@@ -1325,9 +1524,10 @@ module worksteal {
     next_epoch' = next_epoch,
     now' = now,
     metrics' = metrics,
+    ghost' = ghost,
   }
 
-  // Atomic reload: rejects invalid schema or max_workers < current busy count
+  // 27. Atomic reload: rejects invalid schema or max_workers < current busy count
   action reloadRepoConfig(
     r: RepoId,
     new_max_workers: int,
@@ -1359,11 +1559,12 @@ module worksteal {
         github' = github,
         next_epoch' = next_epoch,
         now' = now,
+        ghost' = ghost,
       }
     }
   }
 
-  // Host resource pressure updates
+  // 28. Host resource pressure updates
   action updateHostResources(kern: int, lean: int, apalache: int): bool = all {
     host_res' = {
       kern_num_files_permille: kern,
@@ -1379,9 +1580,10 @@ module worksteal {
     next_epoch' = next_epoch,
     now' = now,
     metrics' = metrics,
+    ghost' = ghost,
   }
 
-  // Faulted worker recovers to Idle
+  // 29. Faulted worker recovers to Idle
   action recoverWorker(wId: WorkerId): bool = all {
     WORKERS.contains(wId),
     {
@@ -1398,11 +1600,12 @@ module worksteal {
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
+        ghost' = ghost,
       }
     }
   }
 
-  // Daemon crash + launchd restart from SQLite WAL: monotonic next_epoch preserved
+  // 30. Daemon crash + launchd restart from SQLite WAL: monotonic next_epoch preserved
   action daemonRestart: bool = all {
     tasks' = tasks,
     workers' = workers,
@@ -1414,35 +1617,10 @@ module worksteal {
     next_epoch' = next_epoch,
     now' = now,
     metrics' = metrics,
+    ghost' = ghost,
   }
 
-  // Update worktree state while a worker is executing (e.g. pushed remote branch or unpushed diff)
-  action updateWorktreeState(key: TaskKey, wt: WorktreeState, safe4: bool): bool = all {
-    tasks.keys().contains(key),
-    {
-      val t = tasks.get(key)
-      all {
-        t.state == Assigned,
-        tasks' = tasks.put(key, {
-          ...t,
-          worktree_state: wt,
-          unpushed_safe_4conds: safe4,
-          last_worktree_action: WtNone,
-        }),
-        workers' = workers,
-        repo_configs' = repo_configs,
-        global_paused' = global_paused,
-        dry_run' = dry_run,
-        host_res' = host_res,
-        github' = github,
-        next_epoch' = next_epoch,
-        now' = now,
-        metrics' = metrics,
-      }
-    }
-  }
-
-  // Abstract time progression
+  // 31. Abstract time progression
   action advanceTime(delta: int): bool = all {
     delta > 0,
     now' = now + delta,
@@ -1455,79 +1633,236 @@ module worksteal {
     github' = github,
     next_epoch' = next_epoch,
     metrics' = metrics,
+    ghost' = ghost,
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Nondeterministic Step Relation
+  // 6. Nondeterministic Step Relation (Per-branch scoped nondet — zero hoisting)
   // ---------------------------------------------------------------------------
-  action step: bool = {
-    nondet k = TASK_KEYS.oneOf()
-    nondet r = REPOS.oneOf()
-    nondet w = WORKERS.oneOf()
-    nondet oldW = WORKERS.oneOf()
-    nondet i1 = ISSUES.oneOf()
-    nondet i2 = ISSUES.oneOf()
-    nondet pr = PRS.oneOf()
-    nondet prio = Set(Normal, BugFirst).oneOf()
-    nondet wt = Set(WtPrExists, WtNoPrPushed, WtNoPrUnpushedDiff, WtNoPrClean).oneOf()
-    nondet safe4 = Set(true, false).oneOf()
-    nondet flag = Set(true, false).oneOf()
-    nondet sig = Set(OrcaHttp429, OrcaQuotaPaused, OrcaErrored).oneOf()
-    nondet act = Set(
-      ForcePush,
-      BranchProtectionChange,
-      DesignApproval,
-      CiWorkflowChangeApproval,
-      ExternalRepoOperation
-    ).oneOf()
-    nondet kind = Set(ObsPrOpen, ObsPrInMergeQueue, ObsPrDroppedFromMq, ObsPrMerged).oneOf()
-    nondet ep = Set(0, 1, 2, 3).oneOf()
-    nondet delta = Set(30, 120, 1021).oneOf()
-    nondet seq = Set(1, 2, 3).oneOf()
-    nondet whId = Set(1, 2, 3).oneOf()
-    nondet newMax = Set(0, 1, 2).oneOf()
-    nondet pol = Set(HandoverOrEscalate, EscalateOnly).oneOf()
-    nondet kern = Set(200, 500).oneOf()
-    nondet lean = Set(0, 1).oneOf()
-    nondet apa = Set(0, 1).oneOf()
-    any {
-      enqueueTask(k, r, Set(i1), None, prio, wt, safe4),
-      enqueueTask(k, r, Set(i1, i2), Some(6), prio, wt, safe4),
-      enqueueTask(k, r, Set(), None, prio, WtNoPrClean, true),
-      syncGitHubCloseIssue(i1),
-      setTaskExcluded(k, flag, safe4),
-      reprioritizeTask(k, prio),
-      promoteStalePr(k),
-      pushToLocalDeque(w, k),
-      assignTask(w, k),
-      dryRunEvaluate(w, k),
-      stealTask(w, k, oldW),
-      attachPr(w, k, pr, ep),
-      updateWorktreeState(k, wt, safe4),
-      heartbeatExtend(w, flag, safe4),
-      heartbeatObserveIdle(w),
-      heartbeatFastFail(w, sig),
-      heartbeatExpireLease(w),
-      cooldownExpire(k),
-      reportComplete(w, k, ep),
-      verifyPushGate(k, ep),
-      observeGitHub(k, kind, seq, now, whId, flag),
-      checkIssueCloseGrace(k),
-      requestRestrictedAction(k, act),
-      manualResolveEscalated(k, flag),
-      setGlobalPause(flag),
-      setRepoPause(r, flag),
-      setDryRun(flag),
-      reloadRepoConfig(r, newMax, pol, flag),
-      updateHostResources(kern, lean, apa),
-      recoverWorker(w),
-      daemonRestart,
-      advanceTime(delta),
-    }
+  action step: bool = any {
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet r = REPOS.oneOf()
+      nondet i1 = ISSUES.oneOf()
+      nondet prio = Set(Normal, BugFirst).oneOf()
+      enqueueTask(k, r, Set(i1), None, prio, WtNoPrClean, true)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet r = REPOS.oneOf()
+      nondet i1 = ISSUES.oneOf()
+      nondet i2 = ISSUES.oneOf()
+      enqueueTask(k, r, Set(i1, i2), Some(6), Normal, WtNoPrClean, true)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet r = REPOS.oneOf()
+      enqueueTask(k, r, Set(), None, Normal, WtNoPrClean, true)
+    },
+    {
+      nondet i = ISSUES.oneOf()
+      syncGitHubCloseIssue(i)
+    },
+    {
+      nondet i = ISSUES.oneOf()
+      nondet b = ISSUES.oneOf()
+      syncGitHubAddBlocker(i, b)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet byLabel = Set(true, false).oneOf()
+      nondet flag = Set(true, false).oneOf()
+      setTaskExcluded(k, byLabel, flag)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet prio = Set(Normal, BugFirst).oneOf()
+      reprioritizeTask(k, prio)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      promoteStalePr(k)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      pushToLocalDeque(w, k)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      assignTask(w, k)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      dryRunEvaluate(w, k)
+    },
+    {
+      nondet newW = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      all {
+        tasks.keys().contains(k),
+        tasks.get(k).last_worker != None,
+        stealTask(newW, k, unwrapWorker(tasks.get(k).last_worker)),
+      }
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet pr = PRS.oneOf()
+      all {
+        tasks.keys().contains(k),
+        tasks.get(k).active_lease != None,
+        {
+          val l = unwrapLease(tasks.get(k).active_lease)
+          attachPr(l.worker, k, pr, l.epoch)
+        }
+      }
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      nondet pr = PRS.oneOf()
+      attachPr(w, k, pr, 0)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet wt = Set(WtPrExists, WtNoPrPushed, WtNoPrUnpushedDiff, WtNoPrClean).oneOf()
+      nondet safe4 = Set(true, false).oneOf()
+      updateWorktreeState(k, wt, safe4)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet hasWt = Set(true, false).oneOf()
+      nondet hasHq = Set(true, false).oneOf()
+      heartbeatExtend(w, hasWt, hasHq)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      heartbeatObserveIdle(w)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet sig = Set(OrcaHttp429, OrcaQuotaPaused, OrcaErrored).oneOf()
+      heartbeatFastFail(w, sig)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      heartbeatExpireLease(w)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      cooldownExpire(k)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      nondet ep = Set(0, next_epoch).oneOf()
+      reportComplete(w, k, ep)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet ep = Set(0, next_epoch).oneOf()
+      verifyPushGate(k, ep)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet obsTime = Set(0, now).oneOf()
+      nondet isPoll = Set(true, false).oneOf()
+      nondet freshSeq = Set(true, false).oneOf()
+      nondet freshWh = Set(true, false).oneOf()
+      all {
+        tasks.keys().contains(k),
+        {
+          val seq = if (freshSeq) tasks.get(k).last_obs_seq + 1 else 1
+          val whId = if (freshWh) metrics.processed_webhook_ids.size() + 1 else 1
+          observeGitHub(k, ObsPrOpen, seq, obsTime, whId, isPoll)
+        }
+      }
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet isPoll = Set(true, false).oneOf()
+      all {
+        tasks.keys().contains(k),
+        observeGitHub(k, ObsPrInMergeQueue, tasks.get(k).last_obs_seq + 1, now, metrics.processed_webhook_ids.size() + 1, isPoll)
+      }
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet isPoll = Set(true, false).oneOf()
+      all {
+        tasks.keys().contains(k),
+        observeGitHub(k, ObsPrDroppedFromMq, tasks.get(k).last_obs_seq + 1, now, metrics.processed_webhook_ids.size() + 1, isPoll)
+      }
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet isPoll = Set(true, false).oneOf()
+      all {
+        tasks.keys().contains(k),
+        observeGitHub(k, ObsPrMerged, tasks.get(k).last_obs_seq + 1, now, metrics.processed_webhook_ids.size() + 1, isPoll)
+      }
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      checkIssueCloseGrace(k)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet act = Set(
+        ForcePush,
+        BranchProtectionChange,
+        DesignApproval,
+        CiWorkflowChangeApproval,
+        ExternalRepoOperation
+      ).oneOf()
+      requestRestrictedAction(k, act)
+    },
+    {
+      nondet k = TASK_KEYS.oneOf()
+      nondet toComp = Set(true, false).oneOf()
+      manualResolveEscalated(k, toComp)
+    },
+    {
+      nondet p = Set(true, false).oneOf()
+      setGlobalPause(p)
+    },
+    {
+      nondet r = REPOS.oneOf()
+      nondet p = Set(true, false).oneOf()
+      setRepoPause(r, p)
+    },
+    {
+      nondet d = Set(true, false).oneOf()
+      setDryRun(d)
+    },
+    {
+      nondet r = REPOS.oneOf()
+      nondet newMax = Set(0, 1, 2).oneOf()
+      nondet pol = Set(HandoverOrEscalate, EscalateOnly).oneOf()
+      nondet valid = Set(true, false).oneOf()
+      reloadRepoConfig(r, newMax, pol, valid)
+    },
+    {
+      nondet kern = Set(200, 500).oneOf()
+      nondet lean = Set(0, 1).oneOf()
+      nondet apa = Set(0, 1).oneOf()
+      updateHostResources(kern, lean, apa)
+    },
+    {
+      nondet w = WORKERS.oneOf()
+      recoverWorker(w)
+    },
+    daemonRestart,
+    {
+      nondet delta = Set(30, 120, 1021).oneOf()
+      advanceTime(delta)
+    },
   }
 
   // ---------------------------------------------------------------------------
-  // 7. Safety Properties (12 Required Invariants + Composite `inv`)
+  // 7. Safety Properties (12 Required Non-Vacuous Invariants + Composite `inv`)
   // ---------------------------------------------------------------------------
 
   // 1. No double assignment & bijection between Assigned tasks and Busy workers + repo isolation
@@ -1579,9 +1914,11 @@ module worksteal {
       repoBusyCount(workers, r) <= repo_configs.get(r).max_workers,
     })
 
-  // 3. Stale epoch & non-assigned reports/updates/push gates always rejected
+  // 3. Stale epoch rejected & active lease epochs pairwise unique (ghost-observed, non-vacuous)
   val staleEpochRejectedInv: bool = and {
-    metrics.stale_epoch_accepted == 0,
+    ghost.accepted_epoch_ops.forall(op =>
+      op.lease_epoch > 0 and op.submitted_epoch == op.lease_epoch
+    ),
     tasks.keys().forall(k => {
       val t = tasks.get(k)
       and {
@@ -1592,6 +1929,19 @@ module worksteal {
         },
       }
     }),
+    tasks.keys().forall(k1 =>
+      tasks.keys().forall(k2 =>
+        (k1 != k2) implies
+          match tasks.get(k1).active_lease {
+            | None => true
+            | Some(l1) =>
+              match tasks.get(k2).active_lease {
+                | None => true
+                | Some(l2) => l1.epoch != l2.epoch
+              }
+          }
+      )
+    ),
   }
 
   // 4. Tasks with unresolved external blocked_by_issues are never assigned
@@ -1642,13 +1992,22 @@ module worksteal {
       )
     )
 
-  // 8. Restricted 5 areas never auto-executed
+  // 8. Restricted 5 areas never auto-executed: every requested task stays Escalated w/o lease until manually resolved
   val noRestrictedAutoActionInv: bool =
-    metrics.restricted_auto_executions == 0
+    ghost.restricted_requested.forall(k => and {
+      tasks.keys().contains(k),
+      tasks.get(k).state == Escalated,
+      tasks.get(k).escalated_reason == EscRestrictedAction,
+      tasks.get(k).active_lease == None,
+    })
 
   // 9. Unpushed local diff never silently dropped or overwritten by new worktree
   val noUnpushedDiffLossInv: bool = and {
-    metrics.unpushed_diff_losses == 0,
+    ghost.handover_snapshots.forall(h =>
+      (h.wt_state == WtNoPrUnpushedDiff)
+        implies
+      (h.wt_action == WtHandoverExisting and h.safe4 and h.policy == HandoverOrEscalate)
+    ),
     tasks.keys().forall(k => {
       val t = tasks.get(k)
       (t.worktree_state == WtNoPrUnpushedDiff and t.last_worktree_action != WtNone)
@@ -1673,13 +2032,16 @@ module worksteal {
       }
     })
 
-  // 12. Safety rails: dry-run, pause, host resource limits never violated
-  val safetyRailInv: bool = and {
-    metrics.dry_run_side_effects == 0,
-    metrics.safety_rail_violations == 0,
-  }
+  // 12. Safety rails: every actual dispatch occurred when !dry_run, !paused, and host resources within limits
+  val safetyRailInv: bool =
+    ghost.dispatch_snapshots.forall(snap => and {
+      not(snap.was_dry_run),
+      not(snap.was_global_paused),
+      not(snap.was_repo_paused),
+      snap.host_ok,
+    })
 
-  // Composite safety invariant
+  // Composite safety property
   val inv: bool = and {
     noDoubleAssignmentInv,
     repoWorkerCapInv,
@@ -1696,11 +2058,28 @@ module worksteal {
   }
 
   // ---------------------------------------------------------------------------
-  // 8. Liveness / Temporal Properties (Eventual Consistency under Weak Fairness)
+  // 8. Reachability Witnesses (for `quint run --witnesses`)
   // ---------------------------------------------------------------------------
-  // Under weak fairness of scheduling, polling, and time progression (and assuming
-  // pause / host resource pressure do not persist forever), no executable task disappears:
-  // every executable task eventually becomes Assigned, Completed, Escalated, or Excluded.
+  val stealWitness: bool =
+    tasks.keys().exists(k => tasks.get(k).last_worktree_action != WtNone)
+
+  val poisonPillEscalatedWitness: bool =
+    tasks.keys().exists(k =>
+      tasks.get(k).state == Escalated and tasks.get(k).escalated_reason == EscPoisonPill
+    )
+
+  val mqDroppedWitness: bool =
+    tasks.keys().exists(k => tasks.get(k).recovery_tier == Some(MergeQueueRecovery))
+
+  val issueCloseWarnedWitness: bool =
+    metrics.close_leak_warnings > 0
+
+  val stalePollDroppedWitness: bool =
+    ghost.stale_poll_dropped
+
+  // ---------------------------------------------------------------------------
+  // 9. Liveness / Temporal Properties (Eventual Consistency under Weak Fairness)
+  // ---------------------------------------------------------------------------
   temporal noExecutableTaskLostTemporal: bool =
     always(
       TASK_KEYS.forall(k =>
@@ -1718,7 +2097,6 @@ module worksteal {
       )
     )
 
-  // Every AwaitingIssueClose task eventually reaches Completed or emits a close-leak warning.
   temporal awaitingIssueCloseResolvesTemporal: bool =
     always(
       TASK_KEYS.forall(k =>
@@ -1733,4 +2111,7 @@ module worksteal {
           )
       )
     )
+
+  // Smoke test ensuring `inv` holds at `init` (also satisfies `quint test` on quint >= 0.35.0)
+  run initInvTest = init.expect(inv)
 }

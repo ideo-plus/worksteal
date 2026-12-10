@@ -1,5 +1,6 @@
 // -*- mode: Quint; -*-
-// Mutant 9: Breaks `noUnpushedDiffLossInv` by creating a new worktree and discarding unpushed local diffs.
+// Mutant 9: Breaks `noUnpushedDiffLossInv` by creating a new worktree and discarding unpushed local diffs
+// (no self-declared counter; caught genuinely via task state & ghost `handover_snapshots`).
 
 module mutant_unpushed_diff_loss {
   import worksteal as W from "../worksteal"
@@ -16,15 +17,22 @@ module mutant_unpushed_diff_loss {
         w.status == W::WorkerIdle,
         t.worktree_state == W::WtNoPrUnpushedDiff,
         not(t.unpushed_safe_4conds),
-        // BUG: creates WtNewFromBase and silently drops unpushed diff!
+        // BUG: creates WtNewFromBase on unsafe unpushed diff instead of escalating!
         W::tasks' = W::tasks.put(key, {
           ...t,
           last_worktree_action: W::WtNewFromBase,
         }),
-        W::metrics' = {
-          ...W::metrics,
-          unpushed_diff_losses: W::metrics.unpushed_diff_losses + 1,
+        W::ghost' = {
+          ...W::ghost,
+          handover_snapshots: W::ghost.handover_snapshots.union(Set({
+            key: key,
+            wt_state: t.worktree_state,
+            wt_action: W::WtNewFromBase,
+            safe4: t.unpushed_safe_4conds,
+            policy: W::repo_configs.get(t.repo).unpushed_diff_policy,
+          })),
         },
+        W::metrics' = W::metrics,
         W::workers' = W::workers,
         W::repo_configs' = W::repo_configs,
         W::global_paused' = W::global_paused,
