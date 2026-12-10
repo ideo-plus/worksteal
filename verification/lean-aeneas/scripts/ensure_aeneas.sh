@@ -41,10 +41,22 @@ if [ -L "${LINK_PATH}" ]; then
   if [ "${CURRENT}" = "${TARGET_DIR}" ]; then
     exit 0
   fi
-  rm -f "${LINK_PATH}"
 elif [ -e "${LINK_PATH}" ]; then
   echo "ERROR: ${LINK_PATH} exists and is not a symlink." >&2
   exit 1
 fi
 
-ln -s "${TARGET_DIR}" "${LINK_PATH}"
+# 並行実行でも削除と作成の間に隙間ができないよう、一時リンクを作ってから rename で原子的に置き換える。
+python3 - "${TARGET_DIR}" "${LINK_PATH}" <<'PY'
+import os
+import sys
+
+target, link = sys.argv[1], sys.argv[2]
+tmp = f"{link}.tmp.{os.getpid()}"
+os.symlink(target, tmp)
+try:
+    os.replace(tmp, link)
+except BaseException:
+    os.unlink(tmp)
+    raise
+PY

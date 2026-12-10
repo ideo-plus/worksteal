@@ -32,7 +32,8 @@ CHARON_BIN="${AENEAS_ROOT}/charon"
 AENEAS_BIN="${AENEAS_ROOT}/aeneas"
 
 # 実行ごとに専用の出力ディレクトリを使い、並行実行が互いの入力を削除しないようにする。
-OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/worksteal-aeneas-extract.XXXXXX")"
+TMP_BASE="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+OUT_DIR="$(mktemp -d "${TMP_BASE}/worksteal-aeneas-extract.XXXXXX")"
 TMP_MODEL=""
 cleanup() {
   rm -rf "${OUT_DIR}"
@@ -80,7 +81,7 @@ if [ "${1:-}" = "--check" ]; then
   fi
   echo "Drift check passed: 0 differences."
 else
-  if [ -e "${LEAN_DIR}/WorkstealDomain.lean" ] && { [ ! -f "${LEAN_DIR}/WorkstealDomain.lean" ] || [ -L "${LEAN_DIR}/WorkstealDomain.lean" ]; }; then
+  if [ -L "${LEAN_DIR}/WorkstealDomain.lean" ] || { [ -e "${LEAN_DIR}/WorkstealDomain.lean" ] && [ ! -f "${LEAN_DIR}/WorkstealDomain.lean" ]; }; then
     echo "ERROR: ${LEAN_DIR}/WorkstealDomain.lean must be a regular file." >&2
     exit 1
   fi

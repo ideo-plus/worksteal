@@ -55,8 +55,8 @@ pub fn link_pr_to_task(
     return Err(DomainError::PrAlreadyLinked);
   }
   if !option_pr_eq(pool.tasks[task_idx].pr_number, pr_number) {
-    // マージ済み PR の状態（`AwaitingIssueClose`）を別 PR へ持ち越さない。
-    if pool.tasks[task_idx].state == TaskState::AwaitingIssueClose {
+    // Merge Queue 在籍・マージ済み PR の状態（`InMergeQueue` / `AwaitingIssueClose`）を別 PR へ持ち越さない。
+    if matches!(pool.tasks[task_idx].state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose) {
       return Err(DomainError::InvalidStateTransition);
     }
     // 別 PR への付け替え時は旧 PR 固有の観測メタデータを持ち越さない（新 PR の観測・滞留判定を旧 PR の時刻で歪めない）。

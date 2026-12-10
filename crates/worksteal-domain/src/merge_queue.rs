@@ -275,6 +275,19 @@ fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   }
 }
 
+/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済みへの
+/// `InMergeQueue`）かを判定する。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
+/// 無視した観測が後続の正当な観測を古いものとして巻き添えで破棄しないようにする。
+fn is_lifecycle_inapplicable(target: &Task, observed: ObservedGitHubState) -> bool {
+  match observed {
+    | ObservedGitHubState::Ejected(_) => target.state != TaskState::InMergeQueue,
+    | ObservedGitHubState::InMergeQueue => {
+      matches!(target.state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed)
+    },
+    | ObservedGitHubState::Open | ObservedGitHubState::Merged => false,
+  }
+}
+
 fn append_outcome(dst: &mut TransitionOutcome, src: TransitionOutcome) {
   let mut i: usize = 0;
   while i < src.events.len() {
@@ -326,7 +339,6 @@ fn apply_observed_state(
         && let Some(pr_number) = pool.tasks[task_idx].pr_number
       {
         apply_ejection_to_task(pool, task_idx, pr_number, reason, retry_policy, now, outcome);
-        pool.tasks[task_idx].last_github_updated_at = Some(obs.github_updated_at);
       } else {
         outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
       }
@@ -335,12 +347,8 @@ fn apply_observed_state(
   Ok(())
 }
 
-/// 観測の順位（時刻・状態）を記録する。`Ejected` は脱落遷移を実際に適用した時点でのみ記録し、無視された脱落が
-/// 後続の `InMergeQueue` 観測や脱落の再送を巻き添えで破棄しないようにする。
+/// 観測の順位（時刻・状態）を記録する。
 fn record_observation_order(target: &mut Task, obs: &GitHubObservation) {
-  if matches!(obs.observed_state, ObservedGitHubState::Ejected(_)) {
-    return;
-  }
   target.last_github_updated_at = Some(obs.github_updated_at);
   target.last_observed_github_state = Some(obs.observed_state);
 }
@@ -427,7 +435,10 @@ fn apply_observation_to_existing(
   now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError> {
   let task_key = pool.tasks[task_idx].key;
-  if is_stale_observation(&pool.tasks[task_idx], obs) || pool.tasks[task_idx].state == TaskState::Completed {
+  if is_stale_observation(&pool.tasks[task_idx], obs)
+    || pool.tasks[task_idx].state == TaskState::Completed
+    || is_lifecycle_inapplicable(&pool.tasks[task_idx], obs.observed_state)
+  {
     let mut outcome = TransitionOutcome::empty();
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return Ok(outcome);
@@ -489,7 +500,10 @@ pub fn apply_github_observation(
     task.pr_number = Some(pr);
     task.pr_updated_at = Some(obs.github_updated_at);
   }
-  record_observation_order(&mut task, &obs);
+  // 新規タスクは `InMergeQueue` でないため `Ejected` は適用されない。無視される脱落は順位として記録しない。
+  if !matches!(obs.observed_state, ObservedGitHubState::Ejected(_)) {
+    record_observation_order(&mut task, &obs);
+  }
   if obs.source == ObservationSource::Webhook {
     task.last_webhook_observed_at = Some(obs.fetch_started_at);
   }

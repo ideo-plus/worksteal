@@ -6342,8 +6342,32 @@ def merge_queue.is_stale_observation
                 merge_queue.is_same_second_regression task obs.observed_state
               else ok false
 
+/-- [worksteal_domain::merge_queue::is_lifecycle_inapplicable]:
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 281:0-289:1 -/
+def merge_queue.is_lifecycle_inapplicable
+  (target : task.Task) (observed : observed_github_state.ObservedGitHubState) :
+  Result Bool
+  := do
+  match observed with
+  | observed_github_state.ObservedGitHubState.Open => ok false
+  | observed_github_state.ObservedGitHubState.InMergeQueue =>
+    match target.state with
+    | task_state.TaskState.Blocked => ok false
+    | task_state.TaskState.Queued => ok false
+    | task_state.TaskState.Assigned => ok false
+    | task_state.TaskState.InMergeQueue => ok true
+    | task_state.TaskState.AwaitingIssueClose => ok true
+    | task_state.TaskState.Cooldown => ok false
+    | task_state.TaskState.Completed => ok true
+    | task_state.TaskState.Escalated => ok false
+  | observed_github_state.ObservedGitHubState.Merged => ok false
+  | observed_github_state.ObservedGitHubState.Ejected _ =>
+    core.cmp.PartialEq.ne.trait_default
+      task_state.TaskState.Insts.CoreCmpPartialEqTaskState target.state
+      task_state.TaskState.InMergeQueue
+
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 0:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 280:2-283:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 293:2-296:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -6364,7 +6388,7 @@ def merge_queue.append_outcome_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 1:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 285:2-288:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 298:2-301:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -6385,7 +6409,7 @@ def merge_queue.append_outcome_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 278:0-289:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 291:0-302:1 -/
 def merge_queue.append_outcome
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -6487,7 +6511,7 @@ def task_ops.verify_merged_issue_closures
         else ok (core.result.Result.Ok outcome, pool)
 
 /-- [worksteal_domain::merge_queue::apply_observed_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 291:0-336:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 304:0-348:1 -/
 def merge_queue.apply_observed_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6591,13 +6615,7 @@ def merge_queue.apply_observed_state
         let (pool1, outcome1) ←
           merge_queue.apply_ejection_to_task pool task_idx pr_number reason
             retry_policy now outcome
-        let (t1, index_mut_back) ←
-          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-            task.Task) pool1.tasks task_idx
-        let v :=
-          index_mut_back
-            { t1 with last_github_updated_at := (some obs.github_updated_at) }
-        ok (core.result.Result.Ok (), { pool1 with tasks := v }, outcome1)
+        ok (core.result.Result.Ok (), pool1, outcome1)
     else
       let outcome1 ←
         transition_outcome.TransitionOutcome.push_event outcome
@@ -6605,31 +6623,18 @@ def merge_queue.apply_observed_state
       ok (core.result.Result.Ok (), pool, outcome1)
 
 /-- [worksteal_domain::merge_queue::record_observation_order]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 340:0-346:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 351:0-354:1 -/
 def merge_queue.record_observation_order
   (target : task.Task) (obs : github_observation.GitHubObservation) :
   Result task.Task
   := do
-  let (oghs, b) ←
-    match obs.observed_state with
-    | observed_github_state.ObservedGitHubState.Open =>
-      ok (observed_github_state.ObservedGitHubState.Open, false)
-    | observed_github_state.ObservedGitHubState.InMergeQueue =>
-      ok (observed_github_state.ObservedGitHubState.InMergeQueue, false)
-    | observed_github_state.ObservedGitHubState.Merged =>
-      ok (observed_github_state.ObservedGitHubState.Merged, false)
-    | observed_github_state.ObservedGitHubState.Ejected _ =>
-      ok (obs.observed_state, true)
-  if b
-  then ok target
-  else
-    ok
-      {
-        target
-          with
-          last_github_updated_at := (some obs.github_updated_at),
-          last_observed_github_state := (some oghs)
-      }
+  ok
+    {
+      target
+        with
+        last_github_updated_at := (some obs.github_updated_at),
+        last_observed_github_state := (some obs.observed_state)
+    }
 
 /-- [worksteal_domain::priority_tier::{worksteal_domain::priority_tier::PriorityTier}::rank]:
     Source: 'crates/worksteal-domain/src/priority_tier.rs', lines 18:2-25:3
@@ -6774,7 +6779,7 @@ def pool_queries.promote_local_recovery_to_global
     else ok pool
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 348:0-393:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 356:0-401:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6935,7 +6940,7 @@ def pool_queries.requeue_runnable_task
       ok { pool1 with global_queue := gpq }
 
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 395:0-419:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 403:0-427:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7146,7 +7151,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 421:0-453:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 429:0-464:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7179,77 +7184,25 @@ def merge_queue.apply_observation_to_existing
           (domain_event.DomainEvent.ObservationIgnored (some t.key))
       ok (core.result.Result.Ok outcome1, pool)
     else
-      let b2 ← alloc.vec.Vec.is_empty obs.linked_issues
-      let norm_linked ←
-        if b2
-        then ok (alloc.vec.Vec.new issue_number.IssueNumber)
-        else
-          let s := alloc.vec.Vec.deref obs.linked_issues
-          issue_set.normalize_issue_list s
-      let b3 ← alloc.vec.Vec.is_empty norm_linked
-      if b3
+      let b2 ← merge_queue.is_lifecycle_inapplicable t obs.observed_state
+      if b2
       then
-        match obs.pr_number with
-        | none =>
-          let outcome ← transition_outcome.TransitionOutcome.empty
-          let (pool1, outcome1) ←
-            merge_queue.update_existing_task_metadata pool task_idx obs
-              norm_linked outcome
-          let (pool2, outcome2) ←
-            merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
-          let (r, pool3, outcome3) ←
-            merge_queue.apply_observed_state pool2 task_idx obs retry_policy
-              issue_close_verify_grace_sec now outcome2
-          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            let (pool4, outcome4) ←
-              merge_queue.sync_task_blocked_state pool3 task_idx obs outcome3
-            ok (core.result.Result.Ok outcome4, pool4)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                transition_outcome.TransitionOutcome (core.convert.FromSame
-                domain_error.DomainError) residual
-            ok (r1, pool3)
-        | some pr =>
-          let b4 ←
-            pool_queries.has_active_pr_conflict pool pr (some task_idx)
-          if b4
-          then
-            ok (core.result.Result.Err
-              domain_error.DomainError.PrAlreadyLinked, pool)
-          else
-            let outcome ← transition_outcome.TransitionOutcome.empty
-            let (pool1, outcome1) ←
-              merge_queue.update_existing_task_metadata pool task_idx obs
-                norm_linked outcome
-            let (pool2, outcome2) ←
-              merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
-            let (r, pool3, outcome3) ←
-              merge_queue.apply_observed_state pool2 task_idx obs retry_policy
-                issue_close_verify_grace_sec now outcome2
-            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue _ =>
-              let (pool4, outcome4) ←
-                merge_queue.sync_task_blocked_state pool3 task_idx obs outcome3
-              ok (core.result.Result.Ok outcome4, pool4)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r1 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  transition_outcome.TransitionOutcome (core.convert.FromSame
-                  domain_error.DomainError) residual
-              ok (r1, pool3)
+        let outcome ← transition_outcome.TransitionOutcome.empty
+        let outcome1 ←
+          transition_outcome.TransitionOutcome.push_event outcome
+            (domain_event.DomainEvent.ObservationIgnored (some t.key))
+        ok (core.result.Result.Ok outcome1, pool)
       else
-        let s := alloc.vec.Vec.deref norm_linked
-        let b4 ←
-          pool_queries.has_active_issue_conflict pool s (some task_idx)
+        let b3 ← alloc.vec.Vec.is_empty obs.linked_issues
+        let norm_linked ←
+          if b3
+          then ok (alloc.vec.Vec.new issue_number.IssueNumber)
+          else
+            let s := alloc.vec.Vec.deref obs.linked_issues
+            issue_set.normalize_issue_list s
+        let b4 ← alloc.vec.Vec.is_empty norm_linked
         if b4
         then
-          ok (core.result.Result.Err
-            domain_error.DomainError.IssueAlreadyOwned, pool)
-        else
           match obs.pr_number with
           | none =>
             let outcome ← transition_outcome.TransitionOutcome.empty
@@ -7303,6 +7256,70 @@ def merge_queue.apply_observation_to_existing
                     transition_outcome.TransitionOutcome (core.convert.FromSame
                     domain_error.DomainError) residual
                 ok (r1, pool3)
+        else
+          let s := alloc.vec.Vec.deref norm_linked
+          let b5 ←
+            pool_queries.has_active_issue_conflict pool s (some task_idx)
+          if b5
+          then
+            ok (core.result.Result.Err
+              domain_error.DomainError.IssueAlreadyOwned, pool)
+          else
+            match obs.pr_number with
+            | none =>
+              let outcome ← transition_outcome.TransitionOutcome.empty
+              let (pool1, outcome1) ←
+                merge_queue.update_existing_task_metadata pool task_idx obs
+                  norm_linked outcome
+              let (pool2, outcome2) ←
+                merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
+              let (r, pool3, outcome3) ←
+                merge_queue.apply_observed_state pool2 task_idx obs
+                  retry_policy issue_close_verify_grace_sec now outcome2
+              let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                let (pool4, outcome4) ←
+                  merge_queue.sync_task_blocked_state pool3 task_idx obs
+                    outcome3
+                ok (core.result.Result.Ok outcome4, pool4)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    transition_outcome.TransitionOutcome (core.convert.FromSame
+                    domain_error.DomainError) residual
+                ok (r1, pool3)
+            | some pr =>
+              let b6 ←
+                pool_queries.has_active_pr_conflict pool pr (some task_idx)
+              if b6
+              then
+                ok (core.result.Result.Err
+                  domain_error.DomainError.PrAlreadyLinked, pool)
+              else
+                let outcome ← transition_outcome.TransitionOutcome.empty
+                let (pool1, outcome1) ←
+                  merge_queue.update_existing_task_metadata pool task_idx obs
+                    norm_linked outcome
+                let (pool2, outcome2) ←
+                  merge_queue.sync_task_blocked_state pool1 task_idx obs
+                    outcome1
+                let (r, pool3, outcome3) ←
+                  merge_queue.apply_observed_state pool2 task_idx obs
+                    retry_policy issue_close_verify_grace_sec now outcome2
+                let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+                match cf with
+                | core.ops.control_flow.ControlFlow.Continue _ =>
+                  let (pool4, outcome4) ←
+                    merge_queue.sync_task_blocked_state pool3 task_idx obs
+                      outcome3
+                  ok (core.result.Result.Ok outcome4, pool4)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r1 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      transition_outcome.TransitionOutcome
+                      (core.convert.FromSame domain_error.DomainError) residual
+                  ok (r1, pool3)
 
 /-- [worksteal_domain::retry_tracker::{worksteal_domain::retry_tracker::RetryTracker}::new]:
     Source: 'crates/worksteal-domain/src/retry_tracker.rs', lines 16:2-18:3
@@ -7364,7 +7381,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 456:0-511:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 467:0-525:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
@@ -7400,14 +7417,28 @@ def merge_queue.apply_github_observation
       else
         match obs.pr_number with
         | none =>
+          let (oghs, b2) ←
+            match obs.observed_state with
+            | observed_github_state.ObservedGitHubState.Open =>
+              ok (observed_github_state.ObservedGitHubState.Open, false)
+            | observed_github_state.ObservedGitHubState.InMergeQueue =>
+              ok (observed_github_state.ObservedGitHubState.InMergeQueue,
+                false)
+            | observed_github_state.ObservedGitHubState.Merged =>
+              ok (observed_github_state.ObservedGitHubState.Merged, false)
+            | observed_github_state.ObservedGitHubState.Ejected _ =>
+              ok (obs.observed_state, true)
           let task1 ←
-            merge_queue.record_observation_order task
-              { obs with base_priority := o }
-          let b2 ←
+            if b2
+            then ok task
+            else
+              merge_queue.record_observation_order task
+                { obs with base_priority := o, observed_state := oghs }
+          let b3 ←
             observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
               obs.source observation_source.ObservationSource.Webhook
           let task2 ←
-            if b2
+            if b3
             then
               ok
                 {
@@ -7418,11 +7449,11 @@ def merge_queue.apply_github_observation
             else ok task1
           let task_idx := alloc.vec.Vec.len pool.tasks
           let v ← alloc.vec.Vec.push pool.tasks task2
-          let b3 ←
+          let b4 ←
             task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq task2.state
               task_state.TaskState.Queued
           let gpq ←
-            if b3
+            if b4
             then
               global_priority_queue.GlobalPriorityQueue.push_unique
                 pool.global_queue new_task_key
@@ -7434,8 +7465,8 @@ def merge_queue.apply_github_observation
           let (r, pool1, outcome2) ←
             merge_queue.apply_observed_state
               { pool with global_queue := gpq, tasks := v } task_idx
-              { obs with base_priority := o } retry_policy
-              issue_close_verify_grace_sec now outcome1
+              { obs with base_priority := o, observed_state := oghs }
+              retry_policy issue_close_verify_grace_sec now outcome1
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -7453,19 +7484,40 @@ def merge_queue.apply_github_observation
             ok (core.result.Result.Err
               domain_error.DomainError.PrAlreadyLinked, pool)
           else
+            let (oghs, b3) ←
+              match obs.observed_state with
+              | observed_github_state.ObservedGitHubState.Open =>
+                ok (observed_github_state.ObservedGitHubState.Open, false)
+              | observed_github_state.ObservedGitHubState.InMergeQueue =>
+                ok (observed_github_state.ObservedGitHubState.InMergeQueue,
+                  false)
+              | observed_github_state.ObservedGitHubState.Merged =>
+                ok (observed_github_state.ObservedGitHubState.Merged, false)
+              | observed_github_state.ObservedGitHubState.Ejected _ =>
+                ok (obs.observed_state, true)
             let task1 ←
-              merge_queue.record_observation_order
-                {
-                  task
-                    with
-                    pr_number := obs.pr_number,
-                    pr_updated_at := (some obs.github_updated_at)
-                } { obs with base_priority := o }
-            let b3 ←
+              if b3
+              then
+                ok
+                  {
+                    task
+                      with
+                      pr_number := obs.pr_number,
+                      pr_updated_at := (some obs.github_updated_at)
+                  }
+              else
+                merge_queue.record_observation_order
+                  {
+                    task
+                      with
+                      pr_number := obs.pr_number,
+                      pr_updated_at := (some obs.github_updated_at)
+                  } { obs with base_priority := o, observed_state := oghs }
+            let b4 ←
               observation_source.ObservationSource.Insts.CoreCmpPartialEqObservationSource.eq
                 obs.source observation_source.ObservationSource.Webhook
             let task2 ←
-              if b3
+              if b4
               then
                 ok
                   {
@@ -7476,11 +7528,11 @@ def merge_queue.apply_github_observation
               else ok task1
             let task_idx := alloc.vec.Vec.len pool.tasks
             let v ← alloc.vec.Vec.push pool.tasks task2
-            let b4 ←
+            let b5 ←
               task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq
                 task2.state task_state.TaskState.Queued
             let gpq ←
-              if b4
+              if b5
               then
                 global_priority_queue.GlobalPriorityQueue.push_unique
                   pool.global_queue new_task_key
@@ -7496,8 +7548,8 @@ def merge_queue.apply_github_observation
             let (r, pool1, outcome3) ←
               merge_queue.apply_observed_state
                 { pool with global_queue := gpq, tasks := v } task_idx
-                { obs with base_priority := o } retry_policy
-                issue_close_verify_grace_sec now outcome2
+                { obs with base_priority := o, observed_state := oghs }
+                retry_policy issue_close_verify_grace_sec now outcome2
             let cf ← core.result.Result.Insts.CoreOpsTry.branch r
             match cf with
             | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -11331,8 +11383,15 @@ def task_ops.link_pr_to_task
         ok (core.result.Result.Ok outcome1, pool)
       else
         let b2 ←
-          task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t.state
-            task_state.TaskState.AwaitingIssueClose
+          match t.state with
+          | task_state.TaskState.Blocked => ok false
+          | task_state.TaskState.Queued => ok false
+          | task_state.TaskState.Assigned => ok false
+          | task_state.TaskState.InMergeQueue => ok true
+          | task_state.TaskState.AwaitingIssueClose => ok true
+          | task_state.TaskState.Cooldown => ok false
+          | task_state.TaskState.Completed => ok false
+          | task_state.TaskState.Escalated => ok false
         if b2
         then
           ok (core.result.Result.Err
