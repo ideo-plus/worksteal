@@ -4,7 +4,8 @@
 説明文中の語には反応せず、同じ行に doc コメントがある宣言も検出できる。照合は行単位ではなく
 マスク後の全文に対して行い（複数行にまたがるコマンドも検出する）、一致位置から行番号を求める。
 
-生文字列（`r"..."`、`r#"..."#` など `#` の数で閉じる形）も中身を空白にする。`--self-test` は、生文字列の直後に
+生文字列（`r"..."`、`r#"..."#` など `#` の数で閉じる形）も中身を空白にする。linter 抑制・`warningAsError false`・
+`debug.skipKernelTC` はマスク前の全文にも照合し、補間文字列（`s!"{'"'}"` など）でマスクがずれても見逃さない。`--self-test` は、生文字列の直後に
 置いた linter 抑制などの正例を検出し、通常の文字列・コメント中の語を誤検知しないことを確かめる。
 
 終了コード：0 = 該当なし、1 = 禁止構文あり、2 = 検査不能（パスがない・読めない・対象 0 件・自己検査の失敗）。
@@ -119,14 +120,22 @@ def lean_files(paths):
     return files
 
 
+# 信頼を逃がす設定（linter 抑制・warningAsError の解除・カーネル検査の省略）は、マスク前の全文にも照合する。
+# 補間文字列（`s!"{'"'}"` など）の中の `"` でマスクがずれても、後続の抑制を見逃さないためである。
+# 証明ファイルでは、これらの語をコメントや文字列にも書かない。
+UNMASKED_LABELS = {"debug.skipKernelTC", "warningAsError false", "linter suppression"}
+
+
 def find_forbidden(text: str):
     """禁止構文の（行番号, 種類）を返す。"""
     masked = mask_comments_and_strings(text)
-    found = []
+    found = set()
     for label, pattern in FORBIDDEN:
-        for match in pattern.finditer(masked):
-            found.append((masked.count("\n", 0, match.start()) + 1, label))
-    return found
+        sources = [masked, text] if label in UNMASKED_LABELS else [masked]
+        for source in sources:
+            for match in pattern.finditer(source):
+                found.add((source.count("\n", 0, match.start()) + 1, label))
+    return sorted(found)
 
 
 SELF_TEST_POSITIVE = [
@@ -134,12 +143,14 @@ SELF_TEST_POSITIVE = [
     'def s := r"abc"\nset_option linter.unusedVariables false in\ntheorem t : True := trivial',
     'def s := r##"a"# still raw"##\ntheorem t : True := by sorry',
     'def s := "a\\"b"\naxiom bad : False',
+    'def s := s!"{\'"\'}"\nset_option linter.unusedVariables false\ndef t := "x"',
+    'def s := s!"{"\\""}"\nset_option linter.unusedVariables false\ndef t := "x"',
 ]
 SELF_TEST_NEGATIVE = [
-    'def s := r#"set_option linter.unusedVariables false"#',
+    'def s := r#"sorry"#',
     'def s := r"sorry axiom"',
-    'def s := r##"x"# set_option linter.all false"##',
-    'def s := "set_option linter.unusedVariables false"',
+    'def s := r##"x"# axiom"##',
+    'def s := "admit native_decide"',
     "-- sorry\n/- axiom -/ def tr := 1",
     "def br := 2\ndef c := 'r'",
 ]
