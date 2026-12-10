@@ -50,4 +50,26 @@ else
   echo "WARNING: node_modules/aislop not installed; skipping aislop checks. Run 'npm ci' to enable local aislop verification." >&2
 fi
 
+LEAN_PATHS=(
+  crates/worksteal-domain tools/syn-check/judge verification/lean-aeneas
+  Cargo.toml Cargo.lock tools/syn-check/Cargo.toml tools/syn-check/Cargo.lock .github/workflows/ci.yml
+)
+lean_relevant_changes() {
+  local base
+  base="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+  # 基点を特定できない場合は安全側で検証を必須にする。
+  [ -z "${base}" ] && return 0
+  [ -n "$(git diff --name-only "${base}" -- "${LEAN_PATHS[@]}")" ] && return 0
+  [ -n "$(git status --porcelain -- "${LEAN_PATHS[@]}")" ] && return 0
+  return 1
+}
+
+if lean_relevant_changes; then
+  echo "==> [9/9] lean-aeneas zero gates (drift, lake build, transitive axioms, sorry/admit)"
+  # verify.sh は自身で heavy-queue --kind lean へ委譲するため、run_heavy で二重に包まない。
+  bash verification/lean-aeneas/scripts/verify.sh
+else
+  echo "==> [9/9] lean-aeneas zero gates: skipped (no Lean-relevant changes against origin/main)"
+fi
+
 echo "check_pr.sh: ALL CHECKS PASSED."

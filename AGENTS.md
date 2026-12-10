@@ -43,11 +43,12 @@
 ## 4. Lean 4 環境分離とゼロゲート
 
 - **環境完全分離**：仕様側 Lean（Veil：`verification/lean-veil/`）と実装側 Lean（Aeneas：`verification/lean-aeneas/`）はディレクトリ、`lean-toolchain`、`lakefile`、CI ジョブを完全に分離する（詳細は [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) 第 3 章）。
-- **ゼロゲート 4 条件**：Lean 4 証明は以下すべてを 0 違反で通過させる。
+- **ゼロゲート 5 条件**：Lean 4 証明（`worksteal-domain` と `tools/syn-check/judge`）は以下すべてを 0 違反で通過させる（`verification/lean-aeneas/scripts/verify.sh`、CI `Lean Verify Gate`）。
   1. `sorry` / `admit` = 0
   2. 依存公理は標準 3 公理（`propext`, `Classical.choice`, `Quot.sound`）のみ
   3. Charon / Aeneas 再抽出結果との生成物ドリフト = 0
   4. `lake build` 警告 = 0
+  5. 抽出モデルの `.Insts.` 以外の定義から未解釈公理への推移的な参照 = 0
 
 ## 5. Review Thread Resolution（RTR）運用
 

@@ -1,29 +1,44 @@
 # `verification/lean-aeneas`（実装側 Lean 4 / Charon・Aeneas 検証環境）
 
-本ディレクトリは、`crates/worksteal-domain`（Functional Core）を Charon / Aeneas により Lean 4 へ自動抽出し、ゼロゲート 4 条件の下で定理証明を行う独立 Lean 4 プロジェクトである。
+本ディレクトリは、`crates/worksteal-domain`（Functional Core）と `tools/syn-check/judge`（`syn-check` の純粋判定器）を Charon / Aeneas により Lean 4 へ自動抽出し、ゼロゲート 5 条件の下で定理証明を行う独立 Lean 4 プロジェクトである。
 
 ## 4 軸完全分離（`verification/lean-veil/` との独立性）
 
 - **ディレクトリ**：`verification/lean-aeneas/`（`verification/lean-veil/` とは完全分離）
-- **`lean-toolchain`**：`leanprover/lean4:v4.36.0`（Aeneas バックエンド準拠、`lean-veil` のツールチェインと独立）
+- **`lean-toolchain`**：`leanprover/lean4:v4.36.0`（Aeneas バックエンド準拠、`lean-veil` の `v4.35.0` と独立）
 - **`lakefile.lean`**：Aeneas Lean ライブラリ（`.aeneas/backends/lean`）のみを参照し、`heavyQueueGuard` によりローカルでのキュー外 `lake build` を防止
-- **CI ジョブ**：`lean-veil` とは独立したジョブで実行する。CI 必須ゲートへの組み込みは段 2c（Issue #15「ゼロゲート CI 統合」）で行い、段 2b 時点では下記 `verify.sh` を `heavy-queue run --kind lean` 経由でローカル実行して PR に証跡を記録する
+- **CI ジョブ**：`.github/workflows/ci.yml` の `Lean 4 Aeneas Zero Gates`（キャッシュキー接頭辞 `lean-aeneas-*`）と、その結果を必ず報告する `Lean Verify Gate`。Veil 系のジョブ・キャッシュとは共有しない
+- **Aeneas の版**：[aeneas-version](aeneas-version) の 1 ファイルを正本とし、CI はこの版のリリース資産（実行ファイルと Linux 向けビルド済み Lean ライブラリ）を取得する
 
-## ゼロゲート 4 条件
+## 構成
 
-1. **生成物ドリフト = 0**：`scripts/extract.sh --check` により再抽出結果とコミット済み `WorkstealDomain.lean` の差分が 0。
-2. **`lake build` 警告 = 0**：`warningAsError := true` 下で `lake build` が警告 0・エラー 0 で通過。
-3. **`sorry` / `admit` = 0**：`WorkstealDomainProofs` 配下に `sorry` / `admit` が 0 件。
-4. **標準 3 公理のみ**：`Axioms.lean` の `#print axioms` 出力が `{propext, Classical.choice, Quot.sound}` の部分集合のみ。
+| パス | 内容 |
+| --- | --- |
+| `WorkstealDomain.lean` / `SynCheckJudge.lean` | Charon / Aeneas の生成物（手で編集しない） |
+| `WorkstealDomainProofs/` | `worksteal-domain` の不変条件 `WellFormed` と 7 定理の証明（責務ごとにモジュール分割） |
+| `SynCheckJudgeProofs/` | 判定器の閾値境界・単調性・判定表・層境界・ロック列走査の証明 |
+| `AxiomAudit.lean` | 推移的な公理監査（抽出モデルと証明名前空間の全体を走査し、必須定理の存在も検査） |
+| `scripts/extract.sh` | 2 クレートの再抽出（`--check` でドリフト検査） |
+| `scripts/verify.sh` | ゼロゲート 5 条件の一括検証 |
+
+## ゼロゲート 5 条件
+
+1. **生成物ドリフト = 0**：`scripts/extract.sh --check` により、2 クレートの再抽出結果とコミット済みモデルの差分が 0。
+2. **`lake build` 警告 = 0**：全ライブラリで `warningAsError := true` の下、警告 0・エラー 0 で通過。
+3. **推移的な未解釈公理参照 = 0**：`AxiomAudit.lean` が抽出モデルの `.Insts.` 以外の全定義から依存を推移的にたどり、Aeneas が生成した `axiom` を含む標準 3 公理以外へ到達しないことを検査する。
+4. **`sorry` / `admit` = 0**：証明ファイルに `sorry` / `admit` と信頼を逃がす構文（`native_decide`、`axiom` 宣言など）が 0 件。
+5. **標準 3 公理のみ**：証明名前空間の全定理の依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合で、必須定理がすべて存在する。
 
 ## 実行方法
 
-ローカル実行はホスト全体の Lean 同時 1 本制約を守るため、必ず `heavy-queue run --kind lean` 経由で実行する（各スクリプトは未ラップ時に自動で `heavy-queue run --kind lean` へ委譲する）。
+ローカル実行はホスト全体の Lean 同時 1 本制約を守るため、必ず `heavy-queue run --kind lean` 経由で実行する（各スクリプトは未ラップ時に自動で `heavy-queue run --kind lean` へ委譲する）。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
 
 ```sh
-# 再抽出（WorkstealDomain.lean を更新）
+# 再抽出（WorkstealDomain.lean と SynCheckJudge.lean を更新）
 heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/extract.sh
 
-# ゼロゲート 4 条件の一括検証（ドリフト 0・lake build 警告 0・sorry 0・標準 3 公理）
+# ゼロゲート 5 条件の一括検証
 heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/verify.sh
 ```
+
+`scripts/check_pr.sh` は、`origin/main` との差分が抽出入力または Lean 証明に及ぶ場合に限り `verify.sh` を実行する。

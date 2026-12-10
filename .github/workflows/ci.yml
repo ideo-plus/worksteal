@@ -213,6 +213,186 @@ jobs:
       - name: Run aislop scan gate
         run: npm run check:aislop
 
+  lean-changes:
+    name: Detect Lean-relevant changes
+    runs-on: ubuntu-latest
+    outputs:
+      lean: ${{ steps.filter.outputs.lean }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changes to the Aeneas extraction inputs and Lean proofs
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MQ_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          emit() {
+            echo "lean=$1" >> "${GITHUB_OUTPUT}"
+            echo "lean-relevant changes: $1 (${2})"
+            exit 0
+          }
+          case "${EVENT_NAME}" in
+            pull_request) base="${PR_BASE_SHA}" ;;
+            merge_group) base="${MQ_BASE_SHA}" ;;
+            *) emit true "event ${EVENT_NAME} always runs the Lean gates" ;;
+          esac
+          if [ -z "${base}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            emit true "base commit unavailable"
+          fi
+          if git diff --name-only --no-renames "${base}" HEAD -- \
+            crates/worksteal-domain tools/syn-check/judge verification/lean-aeneas \
+            Cargo.toml Cargo.lock tools/syn-check/Cargo.toml tools/syn-check/Cargo.lock \
+            .github/workflows/ci.yml | grep -q .; then
+            emit true "diff against ${base}"
+          fi
+          emit false "no diff against ${base}"
+
+  lean-aeneas:
+    name: Lean 4 Aeneas Zero Gates
+    needs: lean-changes
+    if: needs.lean-changes.outputs.lean == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read pinned Aeneas version
+        id: pins
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < verification/lean-aeneas/aeneas-version)"
+          echo "aeneas=${version}" >> "${GITHUB_OUTPUT}"
+          echo "aeneas_dir=${RUNNER_TOOL_CACHE}/worksteal-aeneas/${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache Aeneas / Charon release and prebuilt Aeneas Lean library
+        id: aeneas-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pins.outputs.aeneas_dir }}
+          key: lean-aeneas-bin-${{ runner.os }}-${{ steps.pins.outputs.aeneas }}
+
+      - name: Download Aeneas release
+        if: steps.aeneas-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AENEAS_VERSION: ${{ steps.pins.outputs.aeneas }}
+          AENEAS_DIR: ${{ steps.pins.outputs.aeneas_dir }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          gh release download "${AENEAS_VERSION}" -R AeneasVerif/aeneas -D "${work}" \
+            -p aeneas-linux-x86_64.tar.gz -p lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz
+          mkdir -p "${AENEAS_DIR}"
+          tar -xzf "${work}/aeneas-linux-x86_64.tar.gz" -C "${AENEAS_DIR}"
+          root="$(dirname "$(find "${AENEAS_DIR}" -maxdepth 2 -type f -name aeneas | head -n 1)")"
+          if [ "${root}" != "${AENEAS_DIR}" ]; then
+            cp -a "${root}/." "${AENEAS_DIR}/"
+          fi
+          test -x "${AENEAS_DIR}/aeneas" && test -x "${AENEAS_DIR}/charon"
+          test -f "${AENEAS_DIR}/backends/lean/lakefile.lean"
+          mkdir -p "${AENEAS_DIR}/backends/lean/.lake/build"
+          tar -xzf "${work}/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" -C "${AENEAS_DIR}/backends/lean/.lake/build"
+          rm -rf "${work}"
+
+      - name: Install the Rust nightly required by Charon
+        env:
+          AENEAS_DIR: ${{ steps.pins.outputs.aeneas_dir }}
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "${AENEAS_DIR}/rust-toolchain")"
+          test -n "${channel}"
+          rustup toolchain install "${channel}" --profile minimal \
+            --component rustc-dev --component llvm-tools --component rust-src
+
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+
+      - name: Cache elan toolchain (lean-aeneas)
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan/toolchains
+          key: lean-aeneas-elan-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lean-toolchain') }}
+
+      - name: Cache mathlib oleans (lean-aeneas)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mathlib
+          key: lean-aeneas-mathlib-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lake-manifest.json') }}
+
+      - name: Cache Lake build outputs (lean-aeneas)
+        uses: actions/cache@v4
+        with:
+          path: verification/lean-aeneas/.lake
+          key: lean-aeneas-lake-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lean-toolchain', 'verification/lean-aeneas/lake-manifest.json', 'verification/lean-aeneas/**/*.lean') }}
+          restore-keys: |
+            lean-aeneas-lake-${{ runner.os }}-${{ hashFiles('verification/lean-aeneas/lean-toolchain', 'verification/lean-aeneas/lake-manifest.json') }}-
+            lean-aeneas-lake-${{ runner.os }}-
+
+      - name: Fetch mathlib cache
+        env:
+          AENEAS_DIR: ${{ steps.pins.outputs.aeneas_dir }}
+        working-directory: verification/lean-aeneas
+        run: |
+          set -euo pipefail
+          bash scripts/ensure_aeneas.sh
+          lake exe cache get
+
+      - name: Run lean-aeneas zero gates (drift, build, axioms, sorry)
+        env:
+          AENEAS_DIR: ${{ steps.pins.outputs.aeneas_dir }}
+          LEAN_NUM_THREADS: "4"
+        run: bash verification/lean-aeneas/scripts/verify.sh
+
+  lean-verify-gate:
+    name: Lean Verify Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - lean-changes
+      - lean-aeneas
+    steps:
+      - name: Require the Lean gates whenever Lean-relevant inputs changed
+        env:
+          CHANGES_RESULT: ${{ needs.lean-changes.result }}
+          LEAN_RELEVANT: ${{ needs.lean-changes.outputs.lean }}
+          LEAN_RESULT: ${{ needs.lean-aeneas.result }}
+        run: |
+          echo "lean-changes: ${CHANGES_RESULT} (lean=${LEAN_RELEVANT})"
+          echo "lean-aeneas: ${LEAN_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "::error::Lean change detection did not succeed."
+            exit 1
+          fi
+          if [ "${LEAN_RELEVANT}" = "true" ]; then
+            if [ "${LEAN_RESULT}" != "success" ]; then
+              echo "::error::Lean-relevant inputs changed but the lean-aeneas zero gates did not succeed."
+              exit 1
+            fi
+          elif [ "${LEAN_RELEVANT}" = "false" ]; then
+            if [ "${LEAN_RESULT}" != "skipped" ]; then
+              echo "::error::lean-aeneas must be skipped when no Lean-relevant input changed (got ${LEAN_RESULT})."
+              exit 1
+            fi
+          else
+            echo "::error::Unexpected lean change detection output: '${LEAN_RELEVANT}'."
+            exit 1
+          fi
+          echo "Lean Verify Gate passed."
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
@@ -223,6 +403,7 @@ jobs:
       - rust-check
       - syn-check
       - aislop-check
+      - lean-verify-gate
     steps:
       - name: Verify all required CI jobs succeeded
         env:
@@ -231,17 +412,20 @@ jobs:
           RUST_RESULT: ${{ needs.rust-check.result }}
           SYN_RESULT: ${{ needs.syn-check.result }}
           AISLOP_RESULT: ${{ needs.aislop-check.result }}
+          LEAN_GATE_RESULT: ${{ needs.lean-verify-gate.result }}
         run: |
           echo "docs-and-spec-check: ${DOCS_RESULT}"
           echo "quint-check: ${QUINT_RESULT}"
           echo "rust-check: ${RUST_RESULT}"
           echo "syn-check: ${SYN_RESULT}"
           echo "aislop-check: ${AISLOP_RESULT}"
+          echo "lean-verify-gate: ${LEAN_GATE_RESULT}"
           if [ "${DOCS_RESULT}" != "success" ] || \
              [ "${QUINT_RESULT}" != "success" ] || \
              [ "${RUST_RESULT}" != "success" ] || \
              [ "${SYN_RESULT}" != "success" ] || \
-             [ "${AISLOP_RESULT}" != "success" ]; then
+             [ "${AISLOP_RESULT}" != "success" ] || \
+             [ "${LEAN_GATE_RESULT}" != "success" ]; then
             echo "::error::One or more required CI jobs did not succeed."
             exit 1
           fi

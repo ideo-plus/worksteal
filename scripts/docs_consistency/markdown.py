@@ -12,7 +12,7 @@ import yaml
 
 from docs_consistency.common import FenceTracker, rel_str
 
-SKIP_DIRS = {".git", "target", "node_modules", ".venv", "__pycache__"}
+SKIP_DIRS = {".git", "target", "node_modules", ".venv", "__pycache__", ".lake", ".aeneas"}
 
 MD_INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(.+)$")
