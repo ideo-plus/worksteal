@@ -3,7 +3,7 @@
 - 対象ファイル名：`worksteal.yaml`
 - 現行スキーマバージョン：`schema_version: 1`
 - 対象リポジトリ：`https://github.com/ideo-plus/worksteal`
-- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
+- 関連 Issue：`https://github.com/ideo-plus/worksteal/issues/2`, `https://github.com/ideo-plus/worksteal/issues/9`（親 Issue：`https://github.com/ideo-plus/worksteal/issues/1`）
 - 上流要求正本：[docs/spec/srs.md](../spec/srs.md)
 - ドメイン設計：[docs/design/domain-and-crates.md](domain-and-crates.md)
 
@@ -120,12 +120,13 @@
 | `repositories[].retry.max_attempts` | integer | 任意 | `3` | `1..=10`（`RetryLimit`） | `0` 以下、`11` 以上 | `REQ-WS-024` |
 | `repositories[].retry.backoff_secs` | integer[] | 任意 | `[30, 120, 300]` | 要素数 `>= max_attempts - 1`（最小 1）、各要素 `1..=86400`、非減少列。`n` 回目失敗（`n < max_attempts`）は `backoff_secs[n - 1]` を参照し、`max_attempts` 回目失敗は即 `Escalated`（既定 `max_attempts=3` では 1 回目 `30s`・2 回目 `120s`・3 回目即 `Escalated`、余剰要素 `300s` は `max_attempts` 引上げ時に利用） | 空配列、`len < max_attempts - 1`、`0` 以下、減少列 | `REQ-WS-024` |
 | `repositories[].stale_pr_threshold_sec` | integer | 任意 | `3600` | `300..=86400`（既定 1 時間） | `299` 以下、`86401` 以上 | `REQ-WS-011` |
+| `repositories[].issue_close_verify_grace_sec` | integer | 任意 | `120` | `0..=3600`（既定 2 分。PR マージ後に `linked_issues` 全件の `CLOSED` 反映を待ってから閉じ漏れ通知を発行する猶予秒数。定期リコンシリエーション `polling.interval_sec` との整合に用いる） | 負数、`3601` 以上、非整数 | `REQ-WS-037` |
 | `repositories[].worktree.unpushed_diff_policy` | string | 任意 | `"handover_or_escalate"` | `"handover_or_escalate"` \| `"escalate_only"` | 列挙外文字列 | `REQ-WS-023` |
 | `repositories[].worktree.child_worktree_prefix` | string | 任意 | `"ws-steal"` | `[a-z0-9_-]{1,32}` | パストラバーサル（`..`, `/`）、空文字 | `REQ-WS-021` |
-| `repositories[].priority.bug_first_labels` | string[] | 任意 | `["bug", "bug-first", "regression"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-011` |
-| `repositories[].priority.severity_labels` | string[] | 任意 | `["severity:critical", "severity:high"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-011` |
+| `repositories[].priority.bug_first_labels` | string[] | 任意 | `["bug", "bug-first", "regression"]` | 非空文字列の配列（複数 Issue タスクでは `linked_issues` 内 1 件でも一致すれば `BugFirst` を継承） | 空要素混入 | `REQ-WS-011`, `REQ-WS-036` |
+| `repositories[].priority.severity_labels` | string[] | 任意 | `["severity:critical", "severity:high"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-011`, `REQ-WS-036` |
 | `repositories[].priority.exclude_labels` | string[] | 任意 | `["worksteal:exclude", "blocked:human"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-009` |
-| `repositories[].escalation.target_bot` | string | 任意 | `lieutenant_bot` と同値 | 非空の通知先ボット識別子 | 空文字 | `REQ-WS-024`, `REQ-WS-026` |
+| `repositories[].escalation.target_bot` | string | 任意 | `lieutenant_bot` と同値 | 非空の通知先ボット識別子 | 空文字 | `REQ-WS-024`, `REQ-WS-026`, `REQ-WS-037` |
 | `repositories[].escalation.channel` | string | 任意 | `"orca-mail"` | `"orca-mail"` \| `"stdout"` | 列挙外文字列 | `REQ-WS-026` |
 | `repositories[].escalation.include_diff_summary` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-023`, `REQ-WS-026` |
 
@@ -144,7 +145,7 @@
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
 - さらに再読込固有の不変条件検査として、以下を区分して評価する。
-  - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
+  - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`issue_close_verify_grace_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
   - **再読込拒否・デーモン再起動必須フィールド**：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更、`Busy` ワーカーが残存するリポジトリの削除、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
 - 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える。
 - 検証に失敗した場合は、新設定を破棄して現行の有効設定を完全に維持し、構造化エラーログ、`worksteal_config_reload_failures_total` メトリクス加算、および運用アラートを発行する。
@@ -252,6 +253,7 @@ repositories:
       max_attempts: 3
       backoff_secs: [30, 120, 300]
     stale_pr_threshold_sec: 3600
+    issue_close_verify_grace_sec: 120
     worktree:
       unpushed_diff_policy: handover_or_escalate
       child_worktree_prefix: ws-steal
@@ -295,6 +297,7 @@ repositories:
       max_attempts: 3
       backoff_secs: [30, 120, 300]
     stale_pr_threshold_sec: 3600
+    issue_close_verify_grace_sec: 120
     worktree:
       unpushed_diff_policy: handover_or_escalate
       child_worktree_prefix: frk-steal

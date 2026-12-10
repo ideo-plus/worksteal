@@ -98,10 +98,10 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
     @SC-030 @REQ-WS-009
     Scenario: ハイブリッド投入・一時除外・優先度上書きを GitHub 同期と整合させて反映する
       Given GitHub 同期済みの通常タスク Issue #120 と Issue #121 が存在する
-      When 担当中将が worksteal enqueue でローカルタスク Local#1 を投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
+      When 担当中将が worksteal enqueue で Issue 紐付けなしのローカルタスクを投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
       Then Issue #120 は元状態を保持したまま一時除外フラグが有効になり割り当てられない
       And Issue #121 は上書き優先度 BugFirst で処理される
-      And Local#1 がキューへ統合され、直後の GitHub 定期ポーリングでもローカル上書きが消失しない
+      And 新規の独立 TaskKey を持つローカルタスクがキューへ統合され、直後の GitHub 定期ポーリングでもローカル上書きが消失しない
 
     @SC-031 @REQ-WS-010
     Scenario: Webhook の遅延・重複・順序逆転に対して冪等に同一最新状態へ収束する
@@ -119,7 +119,7 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
     Scenario: 形式検証・MBT・PBT・AST リンタの必須ゲートがすべて満たされる
       Given 中核ドメインが純粋 Rust 制約を満たし clean-room Quint 仕様が作成されている
       When CI 検証ゲート（Lean 4、Apalache/TLC、空虚仕様防止 4 条件、ITF 1:1 MBT、PBT、worksteal-lint）を実行する
-      Then Lean 4 は 5 定理を sorry 0・標準 3 公理・ドリフト 0・警告 0 で通過する
+      Then Lean 4 は 7 定理を sorry 0・標準 3 公理・ドリフト 0・警告 0 で通過する
       And Quint はミュータント違反検出と全 action 到達を含む 4 条件を通過する
       And 実行・外部境界層は MBT・PBT・AST リンタをすべて通過する
 
@@ -131,8 +131,8 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
       And 応答およびログに GitHub トークンや Webhook シークレットの値は一切含まれない
 
     @SC-035 @REQ-WS-033
-    Scenario: デーモン再起動後に SQLite WAL から状態と単調増加 epoch が巻き戻らず復元される
-      Given デーモンが Issue #140 を epoch=12 で割当中に異常終了し launchd により再起動された
-      When デーモンが SQLite WAL ストアから状態を復元し次の割当を実行する
-      Then 復元後の next_epoch は 13 以上であり過去の epoch=12 以下が再発行されない
+    Scenario: デーモン再起動後に SQLite WAL から状態と単調増加 epoch・TaskKey 採番が巻き戻らず復元される
+      Given デーモンが Issue #140（TaskKey=42）を epoch=12 で割当中に異常終了し launchd により再起動された
+      When デーモンが SQLite WAL ストアから状態を復元し次のタスク登録および割当を実行する
+      Then 復元後の next_epoch は 13 以上、next_task_key は 43 以上であり過去の epoch=12 以下および TaskKey=42 以下が再発行されない
       And 旧 epoch=12 以前からの遅延完了報告は再起動後も拒否される
