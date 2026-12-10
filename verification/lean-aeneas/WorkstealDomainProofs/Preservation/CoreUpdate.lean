@@ -491,4 +491,65 @@ theorem wfcore_reslot {ts : List TCore} {ss ss' : List SCore} {m m' e : Nat} (h 
   · intro s hs hle
     exact h.leased_has_task s (hmem s hs) hle
 
+/-- タスク 1 件の一般の更新：キーとリースを保ち、割当の有無を変えず、Issue 列と PR が他のアクティブなタスクと
+衝突しなければ保たれる（観測によるメタデータ更新と依存同期に使う）。 -/
+theorem wfcore_set_task {ts : List TCore} {ss : List SCore} {m e : Nat} (h : WFCore ts ss m e) {i : Nat}
+    (hi : i < ts.length) {x : TCore} (hk : x.key = ts[i].key) (hl : x.lease = ts[i].lease)
+    (hA : x.state = .Assigned ↔ ts[i].state = .Assigned) (hls : SortedNodup x.linked)
+    (hbs : SortedNodup x.blocked) (hbd : x.blocked.Disjoint x.linked) (hun : x.state = .Assigned → x.blocked = [])
+    (hdis : ∀ k (hk : k < ts.length), k ≠ i → isActive ts[k].state = true → isActive x.state = true →
+      ts[k].linked.Disjoint x.linked)
+    (hpr : ∀ k (hk : k < ts.length), k ≠ i → isActive ts[k].state = true → isActive x.state = true →
+      ∀ n, x.pr = some n → ts[k].pr ≠ some n) :
+    WFCore (ts.set i x) ss m e := by
+  have mem : ∀ t ∈ ts.set i x, t = x ∨ t ∈ ts := by
+    intro t ht
+    rcases mem_set_cases ht with rfl | ⟨k, hk, _, rfl⟩
+    · exact Or.inl rfl
+    · exact Or.inr (List.getElem_mem hk)
+  have hti := List.getElem_mem hi
+  refine ⟨?_, h.worker_keys_nodup, h.slots_le_cap, ?_, ?_, ?_, h.leased_has_task, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [map_set_eq_of hi hk]; exact h.task_keys_nodup
+  · intro t ht
+    rcases mem t ht with rfl | ht0
+    · rw [hA, hl]; exact h.assigned_iff_lease _ hti
+    · exact h.assigned_iff_lease t ht0
+  · intro t ht l hl'
+    rcases mem t ht with rfl | ht0
+    · rw [hl] at hl'; rw [hk]; exact h.lease_to_slot _ hti l hl'
+    · exact h.lease_to_slot t ht0 l hl'
+  · intro s hs k hk'
+    obtain ⟨hle, t0, ht0, hk0, l, hl0, hw0⟩ := h.slot_to_lease s hs k hk'
+    refine ⟨hle, ?_⟩
+    obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp ht0
+    by_cases hji : j = i
+    · subst hji
+      exact ⟨x, mem_set_self hi, by rw [hk, hk0], l, by rw [hl, hl0], hw0⟩
+    · exact ⟨ts[j], mem_set_of_ne hj hji, hk0, l, hl0, hw0⟩
+  · intro t ht l hl'
+    rcases mem t ht with rfl | ht0
+    · rw [hl] at hl'; exact h.epochs_lt_next _ hti l hl'
+    · exact h.epochs_lt_next t ht0 l hl'
+  · have : (ts.set i x).filterMap (·.lease) = ts.filterMap (·.lease) :=
+      filterMap_eq_of_map_eq (map_set_eq_of hi hl)
+    rw [this]; exact h.epochs_nodup
+  · intro t ht; rcases mem t ht with rfl | ht0
+    · exact hls
+    · exact h.linked_sorted t ht0
+  · intro t ht; rcases mem t ht with rfl | ht0
+    · exact hbs
+    · exact h.blocked_sorted t ht0
+  · intro t ht; rcases mem t ht with rfl | ht0
+    · exact hbd
+    · exact h.blocked_disj_linked t ht0
+  · intro t ht ha; rcases mem t ht with rfl | ht0
+    · exact hun ha
+    · exact h.assigned_unblocked t ht0 ha
+  · refine pairwise_set_of h.issue_disjoint ?_ ?_
+    · intro k hk' _ hki _ ha hb; exact (hdis k hk' hki hb ha).symm
+    · intro k hk' _ hki _ ha hb; exact hdis k hk' hki ha hb
+  · refine pairwise_set_of h.pr_unique ?_ ?_
+    · intro k hk' _ hki _ ha hb n hn; exact hpr k hk' hki hb ha n hn
+    · intro k hk' _ hki _ ha hb n hn hx; exact hpr k hk' hki ha hb n hx hn
+
 end WorkstealDomainProofs

@@ -4,7 +4,7 @@ import WorkstealDomainProofs.Spec.VecOps
 /-! 失敗加算・上限判定・遷移結果（`TransitionOutcome`）への追記の仕様。
 
 定理 5 `poison_pill_escalated`（`apply_ejection_to_task`）の証明で使っている。ハートビート側の失敗遷移
-`fault_worker_and_release` の証明（#22）でも使う予定である。 -/
+`fault_worker_and_release` の証明（`Theorems/PoisonPill.lean`）でも使う。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain

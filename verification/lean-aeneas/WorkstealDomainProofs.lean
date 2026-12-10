@@ -20,6 +20,10 @@ import WorkstealDomainProofs.Preservation.Assign
 import WorkstealDomainProofs.Preservation.Reload
 import WorkstealDomainProofs.Preservation.Enqueue
 import WorkstealDomainProofs.Preservation.Step
+import WorkstealDomainProofs.Preservation.Heartbeat
+import WorkstealDomainProofs.Preservation.Batch
+import WorkstealDomainProofs.Preservation.Sync
+import WorkstealDomainProofs.Preservation.Reach
 import WorkstealDomainProofs.Theorems.Common
 import WorkstealDomainProofs.Theorems.Observation
 import WorkstealDomainProofs.Theorems.NoDoubleAssignment
@@ -28,3 +32,8 @@ import WorkstealDomainProofs.Theorems.StaleEpoch
 import WorkstealDomainProofs.Theorems.BlockedTask
 import WorkstealDomainProofs.Theorems.IssueDisjointness
 import WorkstealDomainProofs.Theorems.PrUniqueness
+import WorkstealDomainProofs.Theorems.Reachable
+import WorkstealDomainProofs.Theorems.PoisonPill
+import WorkstealDomainProofs.Theorems.PoisonPillObservation
+import WorkstealDomainProofs.Scheduler.WellFormed
+import WorkstealDomainProofs.Theorems.CrossRepo

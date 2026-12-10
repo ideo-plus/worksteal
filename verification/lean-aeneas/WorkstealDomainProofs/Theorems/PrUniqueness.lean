@@ -2,7 +2,8 @@ import WorkstealDomainProofs.Theorems.IssueDisjointness
 
 /-! 定理 7 `pr_uniqueness_preserved`：異なるアクティブなタスクは同じ PR を持たない（`REQ-WS-034`）。
 
-- 保存側：24 の基本遷移の `ok` で返ったステップについて示す（部分正当性。複合 3 遷移を含む到達可能性は #22）。
+- 保存側：公開 27 遷移の `ok` で返ったステップについて示す（部分正当性。到達可能状態での主張は
+  `pr_uniqueness_reachable`）。
   受理側（`link_pr_to_task` が成功した後も `WellFormed`）も同じ形である。
 - 拒否側（全正当性）：
   - `link_pr_to_task`：別のアクティブなタスクが持つ PR への紐付けは、必ず `Err PrAlreadyLinked` を返す。
@@ -34,10 +35,10 @@ theorem pr_uniqueness_rejects_link (pool : repo_pool.RepoPool) (k : task_key.Tas
       exact prConflictFrom_of_mem pr _ _ 0 i t ht (by simp [hidx]; omega) hact hpr
     simp [hb']
 
-/-- 定理 7（保存）：24 の基本遷移は PR 一意性を保つ。 -/
+/-- 定理 7（保存）：公開 27 遷移は PR 一意性を保つ。 -/
 theorem pr_uniqueness_preserved {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
-    (h : WellFormed p e) (hs : BasicStep p e p' e') : PrUnique p' :=
-  (wellFormed_basicStep h hs).pr_unique
+    (h : WellFormed p e) (hs : Step p e p' e') : PrUnique p' :=
+  (wellFormed_step h hs).pr_unique
 
 /-- 定理 7（受理側）：`link_pr_to_task` が成功した後も `WellFormed`（PR 一意性を含む）が成り立つ。 -/
 theorem pr_uniqueness_accepts_link {pool p' : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch}

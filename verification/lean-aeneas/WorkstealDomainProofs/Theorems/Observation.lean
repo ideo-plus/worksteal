@@ -6,7 +6,7 @@ import WorkstealDomainProofs.Spec.Total
 - 重複検査・`Task.new`・Issue 衝突検査・PR 衝突検査の全正当性 Spec（`*_spec`）
 - Issue 衝突検査の健全性（真を返したなら衝突がある、`has_active_issue_conflict_sound`）
 - GitHub 観測の既存タスク経路：入口（`find_task_index`）の還元と、無視 3 分岐（古い観測・Completed・
-  適用不能）を閉じる共通の手順 `observation_ignore_prefix`。#22 の `apply_github_observation` の保存証明でも使う。 -/
+  適用不能）を閉じる共通の手順 `observation_ignore_prefix`。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
