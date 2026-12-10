@@ -211,7 +211,7 @@ theorem wf_link_pr_to_task {p p' : repo_pool.RepoPool} {e : fencing_epoch.Fencin
       · pstep hx as b2 hb2
         split at hx
         · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
-        · pmut hx; pmut hx; pmut hx; pmut hx
+        · pmut hx; pmut hx; pmut hx; pmut hx; pmut hx; pmut hx
           pfinish hx
           obtain ⟨-, rfl⟩ := hx
           refine wf_set_pr h hi (pr := pr) (by simp [taskCore]) ?_

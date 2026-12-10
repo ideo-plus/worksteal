@@ -73,12 +73,13 @@ theorem wf_recover_escalated_task {p p' : repo_pool.RepoPool} {e : fencing_epoch
       pmut hx; pstep hx as rt hrt; pidx hx as hi2; pstep hx as b1 hb1
       pstep hx as ns hns
       pmut hx; pstep hx as b2 hb2
-      pstep hx as ⟨gpq, v1⟩ hgv
+      pstep hx as pool1 hp1
       pfinish hx
       obtain ⟨-, rfl⟩ := hx
-      split at hns <;> simp only [ok_eq_ok_iff] at hns <;> subst hns <;> split at hgv <;>
-        (try pstep hgv as g hg) <;> simp only [ok_eq_ok_iff, Prod.mk.injEq] at hgv <;> obtain ⟨-, rfl⟩ := hgv <;>
-        wf_weak_close h hi
+      split at hns <;> simp only [ok_eq_ok_iff] at hns <;> subst hns <;> split at hp1 <;>
+        first
+        | (simp only [ok_eq_ok_iff] at hp1; subst hp1; wf_weak_close h hi)
+        | (refine (requeue_runnable_task_core _ _ hp1).wf ?_; wf_weak_close h hi)
 
 theorem wf_verify_merged_issue_closures {p p' : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch}
     {k : task_key.TaskKey} {closed} {g now} {r} (h : WellFormed p e)

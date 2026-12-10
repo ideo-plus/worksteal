@@ -60,9 +60,60 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Quint CLI
+      # Quint は package.json の devDependencies で版を固定し、package-lock.json どおりに導入する。
+      - name: Install pinned Quint CLI
         if: steps.detect.outputs.has_quint == 'true'
-        run: npm install --no-save @informalsystems/quint
+        run: npm ci
+
+      # Quint は Rust evaluator を初回実行時に無認証の GitHub API から取得し、共有ランナーのレート制限（QNT516）で
+      # 失敗しうる。evaluator の版を固定版 Quint から読み、キャッシュとミス時の認証つき取得で無認証 API を呼ばせない。
+      - name: Resolve Quint Rust evaluator version
+        id: qe
+        if: steps.detect.outputs.has_quint == 'true'
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION")"
+          if [ -z "${version}" ] || [ "${version}" = "undefined" ]; then
+            echo "::error::Could not resolve QUINT_EVALUATOR_VERSION from the pinned Quint package."
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Quint Rust evaluator
+        id: qe-cache
+        if: steps.detect.outputs.has_quint == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint/rust-evaluator-${{ steps.qe.outputs.version }}
+          key: quint-evaluator-${{ runner.os }}-${{ runner.arch }}-${{ steps.qe.outputs.version }}
+
+      - name: Prefetch Quint Rust evaluator (authenticated, SHA-256 verified)
+        if: steps.detect.outputs.has_quint == 'true' && steps.qe-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QE_VERSION: ${{ steps.qe.outputs.version }}
+          # QE_ASSET と QE_SHA256 はこの版と x64 ランナーに固定した値である。Quint の版上げやランナー変更の際は 3 つとも更新する。
+          QE_EXPECTED_VERSION: v0.8.0
+          QE_ASSET: quint_evaluator-x86_64-unknown-linux-gnu.tar.gz
+          QE_SHA256: 774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51
+        run: |
+          set -euo pipefail
+          if [ "${QE_VERSION}" != "${QE_EXPECTED_VERSION}" ]; then
+            echo "::error::Pinned Quint requires Rust evaluator ${QE_VERSION}, but this step pins ${QE_EXPECTED_VERSION}. Update QE_EXPECTED_VERSION, QE_ASSET and QE_SHA256 in .github/workflows/ci.yml."
+            exit 1
+          fi
+          if [ "${RUNNER_ARCH}" != "X64" ]; then
+            echo "::error::QE_ASSET is the x86_64 Linux evaluator, but the runner architecture is ${RUNNER_ARCH}. Update QE_ASSET and QE_SHA256 in .github/workflows/ci.yml."
+            exit 1
+          fi
+          dir="${HOME}/.quint/rust-evaluator-${QE_VERSION}"
+          tmp="$(mktemp -d)"
+          gh release download "evaluator/${QE_VERSION}" -R quint-co/quint -p "${QE_ASSET}" -D "${tmp}"
+          echo "${QE_SHA256}  ${tmp}/${QE_ASSET}" | sha256sum -c -
+          mkdir -p "${dir}"
+          tar -xzf "${tmp}/${QE_ASSET}" -C "${dir}"
+          chmod +x "${dir}/quint_evaluator"
+          test -x "${dir}/quint_evaluator"
 
       - name: Run quint typecheck, quint test, and mutant violation checks
         if: steps.detect.outputs.has_quint == 'true'

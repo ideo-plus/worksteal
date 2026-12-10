@@ -81,7 +81,8 @@ fn evaluate_idle_or_completed_grace(
   now: TimestampSecs,
 ) -> TransitionOutcome {
   if let Some(deadline) = lease.grace_deadline {
-    if now >= deadline {
+    // Quint の `heartbeatExpireLease` と同じく、猶予期限を厳密に過ぎたときだけ失効させる。
+    if now > deadline {
       return fault_worker_and_release(pool, slot_idx, task_idx, lease, retry_policy, now);
     }
     return TransitionOutcome::empty();

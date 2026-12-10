@@ -6,7 +6,7 @@ import WorkstealDomainProofs.Theorems.PrUniqueness
 
 /-! 状態の性質である定理 1・2 (i)・4・6・7 の「任意の到達可能状態」版。
 
-`reachable_wellFormed` により、`RepoPool::new` から公開 27 遷移の成功ステップ（と共有 `next_epoch` の前進）だけで
+`reachable_wellFormed` により、`RepoPool::new` から公開 29 遷移の成功ステップ（と共有 `next_epoch` の前進）だけで
 到達できる状態はすべて `WellFormed` を満たす。各定理は `WellFormed` を仮定した状態の性質なので、そのまま移る。
 定理 3（`stale_epoch_rejected*`）は `WellFormed` を仮定しない無条件の定理なので、到達可能状態版は置かない。 -/
 

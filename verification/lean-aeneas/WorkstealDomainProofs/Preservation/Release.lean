@@ -224,15 +224,13 @@ theorem wf_transition_task_to_merged {p p1 : repo_pool.RepoPool} {e : fencing_ep
     (hx : merge_queue.transition_task_to_merged p idx closed now out = ok (p1, out1)) : WellFormed p1 e := by
   unfold merge_queue.transition_task_to_merged at hx
   pidx hx as hi0
-  pstep hx as b hb
-  rw [taskState_eq_eq, ok_eq_ok_iff] at hb
-  subst hb
+  pstep hx as ⟨prev, b⟩ hb
   split at hx
   · pfinish hx; obtain ⟨rfl, -⟩ := hx; exact h
   · rename_i hnc
-    simp only [decide_eq_true_eq] at hnc
     have hact : isActive p.tasks.val[idx.val].state = true := by
       cases hs : p.tasks.val[idx.val].state <;> simp_all [isActive]
+    clear hb
     pstep hx as pool1 hp1
     split at hp1
     · -- リースなし：弱い更新

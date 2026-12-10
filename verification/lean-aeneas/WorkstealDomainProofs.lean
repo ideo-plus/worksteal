@@ -8,6 +8,7 @@ import WorkstealDomainProofs.Spec.Eq
 import WorkstealDomainProofs.Spec.IssueSet
 import WorkstealDomainProofs.Spec.Normalize
 import WorkstealDomainProofs.Spec.Total
+import WorkstealDomainProofs.Spec.WellFormedCheck
 import WorkstealDomainProofs.Invariant.WellFormed
 import WorkstealDomainProofs.Invariant.Core
 import WorkstealDomainProofs.Preservation.CoreUpdate
@@ -16,6 +17,7 @@ import WorkstealDomainProofs.Preservation.TaskOps
 import WorkstealDomainProofs.Preservation.Loops
 import WorkstealDomainProofs.Preservation.Pool
 import WorkstealDomainProofs.Preservation.Release
+import WorkstealDomainProofs.Preservation.Escalate
 import WorkstealDomainProofs.Preservation.Assign
 import WorkstealDomainProofs.Preservation.Reload
 import WorkstealDomainProofs.Preservation.Enqueue
@@ -36,5 +38,6 @@ import WorkstealDomainProofs.Theorems.PrUniqueness
 import WorkstealDomainProofs.Theorems.Reachable
 import WorkstealDomainProofs.Theorems.PoisonPill
 import WorkstealDomainProofs.Theorems.PoisonPillObservation
+import WorkstealDomainProofs.Theorems.Escalation
 import WorkstealDomainProofs.Scheduler.WellFormed
 import WorkstealDomainProofs.Theorems.CrossRepo

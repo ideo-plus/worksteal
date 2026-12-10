@@ -3,7 +3,7 @@ import WorkstealDomainProofs.Theorems.Common
 /-! 定理 4 `blocked_task_never_assigned`（状態の性質）：未解決の外部依存（`blocked_by_issues`）を 1 件でも
 持つタスクは `Assigned` でない（`REQ-WS-008`、`REQ-WS-035`）。
 
-遷移側：公開 27 遷移の後も未解決依存を持つタスクは `Assigned` でなく（`blocked_task_never_assigned_step`）、
+遷移側：公開 29 遷移の後も未解決依存を持つタスクは `Assigned` でなく（`blocked_task_never_assigned_step`）、
 割当（`schedule_next` / `steal_task` / `schedule_and_steal`）が `Assigned` にしたタスクは遷移前から未解決依存を持たない。
 任意の到達可能状態での主張は `Theorems/Reachable.lean` の `blocked_task_never_assigned_reachable`。
 
@@ -19,7 +19,7 @@ theorem blocked_task_never_assigned {p : repo_pool.RepoPool} {e : fencing_epoch.
     (h : WellFormed p e) : ∀ t ∈ p.tasks.val, t.blocked_by_issues.val ≠ [] → t.state ≠ .Assigned :=
   fun t ht hb ha => hb (h.assigned_unblocked t ht ha)
 
-/-- 定理 4（遷移形）：公開 27 遷移の後も、未解決依存を持つタスクは `Assigned` でない。 -/
+/-- 定理 4（遷移形）：公開 29 遷移の後も、未解決依存を持つタスクは `Assigned` でない。 -/
 theorem blocked_task_never_assigned_step {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
     (h : WellFormed p e) (hs : Step p e p' e') :
     ∀ t ∈ p'.tasks.val, t.blocked_by_issues.val ≠ [] → t.state ≠ .Assigned :=

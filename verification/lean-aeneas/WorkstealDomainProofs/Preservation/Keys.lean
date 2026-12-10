@@ -1,6 +1,6 @@
 import WorkstealDomainProofs.Preservation.Reach
 
-/-! スロットのワーカーキーの枠条件：`RepoPool::register_worker` 以外の公開 26 遷移は、プールのワーカーキーの列を
+/-! スロットのワーカーキーの枠条件：`RepoPool::register_worker` 以外の公開 28 遷移は、プールのワーカーキーの列を
 変えない（`apply_max_workers_reload` は順序を保つとは限らないが、再読込後に残るワーカーキーはすべて再読込前から
 存在していたもの）。`SchedulerState` 層で、プール単位の歩みが新しい
 `WorkerKey` を持ち込まないこと（`poolStep_noNewWorkers`）の根拠になる。 -/
@@ -160,7 +160,7 @@ theorem transition_task_to_merged_kf {p p1 : repo_pool.RepoPool} {idx : Usize} {
     (hx : merge_queue.transition_task_to_merged p idx closed now out = ok (p1, out1)) : KeyFrame p p1 := by
   unfold merge_queue.transition_task_to_merged at hx
   pidx hx as hi0
-  pstep hx as b hb
+  pstep hx as ⟨prev, b⟩ hb
   split at hx
   · pfinish hx; obtain ⟨rfl, -⟩ := hx; exact ⟨rfl, rfl⟩
   · pstep hx as pool1 hp1
@@ -236,7 +236,7 @@ theorem fault_worker_and_release_kf {p p' : repo_pool.RepoPool} {si ti : Usize} 
   obtain ⟨y, sl, gq, rfl, hsl, -⟩ := fault_worker_and_release_shape hsi hti hx
   exact ⟨wkl_of_core_set (by simpa [slotsCore] using hsl) (fun _ => rfl), rfl⟩
 
-/-! ### 公開 26 遷移 -/
+/-! ### 公開 28 遷移 -/
 
 theorem enqueue_task_kf {p p' : repo_pool.RepoPool} {k l par b pri r}
     (hx : task_ops.enqueue_task p k l par b pri = ok (r, p')) : KeyFrame p p' := by
@@ -310,10 +310,68 @@ theorem recover_escalated_task_kf {p p' : repo_pool.RepoPool} {k r}
     · pmut hx; pstep hx as rt hrt; pidx hx as hi2; pstep hx as b1 hb1
       pstep hx as ns hns
       pmut hx; pstep hx as b2 hb2
-      pstep hx as ⟨gpq, v1⟩ hgv
+      pstep hx as pool1 hp1
       pfinish hx
       obtain ⟨-, rfl⟩ := hx
-      exact ⟨rfl, rfl⟩
+      split at hp1
+      · have hk := requeue_runnable_task_kf hp1
+        exact hk
+      · simp only [ok_eq_ok_iff] at hp1
+        subst hp1
+        exact ⟨rfl, rfl⟩
+
+theorem escalate_task_kf {p p' : repo_pool.RepoPool} {k c r}
+    (hx : task_ops.escalate_task p k c = ok (r, p')) : KeyFrame p p' := by
+  unfold task_ops.escalate_task at hx
+  pstep hx as o ho
+  cases o with
+  | none => simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact ⟨rfl, rfl⟩
+  | some idx =>
+    simp only at hx
+    pidx hx as hi
+    pstep hx as ⟨prev, b⟩ hpb
+    split at hx
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact ⟨rfl, rfl⟩
+    pstep hx as reason hreason
+    pstep hx as out hout
+    pstep hx as ⟨pool1, out1⟩ hp1
+    have hk1 : KeyFrame p pool1 := by
+      split at hp1
+      · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hp1
+        obtain ⟨rfl, -⟩ := hp1
+        exact ⟨rfl, rfl⟩
+      · pmut hp1
+        pstep hp1 as p2 hp2
+        have hk2 := release_worker_slot_kf hp2
+        pstep hp1 as out2 hout2
+        simp only [ok_eq_ok_iff, Prod.mk.injEq] at hp1
+        obtain ⟨rfl, -⟩ := hp1
+        exact hk2
+    pstep hx as gq hgq
+    pmut hx; pmut hx
+    pfinish hx
+    obtain ⟨-, rfl⟩ := hx
+    exact hk1
+
+theorem complete_escalated_task_kf {p p' : repo_pool.RepoPool} {k r}
+    (hx : task_ops.complete_escalated_task p k = ok (r, p')) : KeyFrame p p' := by
+  unfold task_ops.complete_escalated_task at hx
+  pstep hx as o ho
+  cases o with
+  | none => simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact ⟨rfl, rfl⟩
+  | some idx =>
+    simp only at hx
+    pidx hx as hi
+    pstep hx as b hb
+    split at hx
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact ⟨rfl, rfl⟩
+    · pmut hx; pmut hx; pstep hx as rt hrt; pmut hx
+      pstep hx as gq hgq
+      pstep hx as pool1 hp1
+      pfinish hx
+      obtain ⟨-, rfl⟩ := hx
+      have hk := remove_from_all_local_deques_kf hp1
+      exact hk
 
 /-- タスク列を走査するループは、各歩で `{ pool with global_queue := _, tasks := _ }` を次に渡し、終わりにその欄を
 返す。したがってスロット列とリポジトリキーは元のまま。 -/
@@ -958,12 +1016,12 @@ theorem apply_github_observation_kf {p p' : repo_pool.RepoPool} {k obs rp g now 
       simp only at hx
       exact apply_observation_to_existing_kf hx
 
-/-! ### `register_worker` を除く 26 遷移と `NoNewWorkers` -/
+/-! ### `register_worker` を除く 28 遷移と `NoNewWorkers` -/
 
 /-- プール単位の歩みが新しい `WorkerKey` を持ち込まない。 -/
 def NoNewWorkers (p p' : repo_pool.RepoPool) : Prop := ∀ w ∈ wks p', w ∈ wks p
 
-/-- 公開 27 遷移から `RepoPool::register_worker` だけを除いた 26 遷移の成功ステップ（関数の同一性で分ける）。
+/-- 公開 29 遷移から `RepoPool::register_worker` だけを除いた 28 遷移の成功ステップ（関数の同一性で分ける）。
 
 「成功」は抽出モデルの外側の `ok`（パニックや容量超過による `fail` でないこと）を指し、Rust の `Ok` とは区別する。
 外側の `ok` の中身が Rust のドメインエラーである場合（例：`schedule_and_steal` が `EpochOverflow` で元の状態・割当なしを
@@ -982,6 +1040,8 @@ inductive PoolStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo_
   | complete_awaiting_task_manually {p p' e k r} :
       task_ops.complete_awaiting_task_manually p k = ok (r, p') → PoolStep p e p' e
   | recover_escalated_task {p p' e k r} : task_ops.recover_escalated_task p k = ok (r, p') → PoolStep p e p' e
+  | escalate_task {p p' e k c r} : task_ops.escalate_task p k c = ok (r, p') → PoolStep p e p' e
+  | complete_escalated_task {p p' e k r} : task_ops.complete_escalated_task p k = ok (r, p') → PoolStep p e p' e
   | verify_merged_issue_closures {p p' e k closed g now r} :
       task_ops.verify_merged_issue_closures p k closed g now = ok (r, p') → PoolStep p e p' e
   | tick_cooldown {p p' e now o} : task_ops.tick_cooldown p now = ok (o, p') → PoolStep p e p' e
@@ -1013,7 +1073,7 @@ inductive PoolStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo_
   | evaluate_heartbeat {p p' e w sig hbp rp now r} :
       scheduling.evaluate_heartbeat p w sig hbp rp now = ok (r, p') → PoolStep p e p' e
 
-/-- 26 遷移はどれも公開 27 遷移の成功ステップである。 -/
+/-- 28 遷移はどれも公開 29 遷移の成功ステップである。 -/
 theorem poolStep_step {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch} (hs : PoolStep p e p' e') :
     Step p e p' e' := by
   cases hs with
@@ -1027,6 +1087,8 @@ theorem poolStep_step {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingE
   | resume_repo hx => exact .basic (.resume_repo hx)
   | complete_awaiting_task_manually hx => exact .basic (.complete_awaiting_task_manually hx)
   | recover_escalated_task hx => exact .basic (.recover_escalated_task hx)
+  | escalate_task hx => exact .basic (.escalate_task hx)
+  | complete_escalated_task hx => exact .basic (.complete_escalated_task hx)
   | verify_merged_issue_closures hx => exact .basic (.verify_merged_issue_closures hx)
   | tick_cooldown hx => exact .basic (.tick_cooldown hx)
   | promote_stale_prs hx => exact .basic (.promote_stale_prs hx)
@@ -1044,7 +1106,7 @@ theorem poolStep_step {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingE
   | schedule_and_steal hx => exact .schedule_and_steal hx
   | evaluate_heartbeat hx => exact .evaluate_heartbeat hx
 
-/-- `register_worker` を除く 26 遷移は、新しい `WorkerKey` を持ち込まず、リポジトリキーを変えない。 -/
+/-- `register_worker` を除く 28 遷移は、新しい `WorkerKey` を持ち込まず、リポジトリキーを変えない。 -/
 theorem poolStep_keys {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
     (hs : PoolStep p e p' e') : NoNewWorkers p p' ∧ p'.repo_key = p.repo_key := by
   have eqk : KeyFrame p p' → NoNewWorkers p p' ∧ p'.repo_key = p.repo_key :=
@@ -1060,6 +1122,8 @@ theorem poolStep_keys {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingE
   | resume_repo hx => exact eqk (resume_repo_kf hx)
   | complete_awaiting_task_manually hx => exact eqk (complete_awaiting_task_manually_kf hx)
   | recover_escalated_task hx => exact eqk (recover_escalated_task_kf hx)
+  | escalate_task hx => exact eqk (escalate_task_kf hx)
+  | complete_escalated_task hx => exact eqk (complete_escalated_task_kf hx)
   | verify_merged_issue_closures hx => exact eqk (verify_merged_issue_closures_kf hx)
   | tick_cooldown hx => exact eqk (tick_cooldown_kf hx)
   | promote_stale_prs hx => exact eqk (promote_stale_prs_kf hx)
@@ -1077,7 +1141,7 @@ theorem poolStep_keys {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingE
   | schedule_and_steal hx => exact eqk (schedule_and_steal_kf hx)
   | evaluate_heartbeat hx => exact eqk (evaluate_heartbeat_kf hx)
 
-/-- `register_worker` を除く 26 遷移は、新しい `WorkerKey` を持ち込まない。 -/
+/-- `register_worker` を除く 28 遷移は、新しい `WorkerKey` を持ち込まない。 -/
 theorem poolStep_noNewWorkers {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
     (hs : PoolStep p e p' e') : NoNewWorkers p p' :=
   (poolStep_keys hs).1

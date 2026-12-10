@@ -43,7 +43,11 @@ fn transition_task_to_merge_queue(
 ) -> bool {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  if matches!(prev_state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed) {
+  // `Escalated` は担当中将の手動解決まで GitHub 観測で動かさない。
+  if matches!(
+    prev_state,
+    TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed | TaskState::Escalated
+  ) {
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return false;
   }
@@ -75,7 +79,8 @@ fn transition_task_to_merged(
 ) {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  if prev_state == TaskState::Completed {
+  // `Escalated` は担当中将の手動解決（`complete_escalated_task` など）まで GitHub 観測で動かさない。
+  if matches!(prev_state, TaskState::Completed | TaskState::Escalated) {
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return;
   }
@@ -275,12 +280,17 @@ fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   }
 }
 
-/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済みへの
-/// `InMergeQueue`）かを判定する。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
+/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue`・`Escalated` 以外への `Ejected`、投入済み・
+/// マージ済みへの `InMergeQueue`）かを判定する。
+///
+/// `Escalated` への `InMergeQueue`・`Merged`・`Ejected` はここでは破棄せず、メタデータと依存（`blocked_by_issues`）の
+/// 同期だけを適用する。主状態の遷移は `transition_task_to_merge_queue`・`transition_task_to_merged`・
+/// `apply_observed_state` が `Escalated` を無視することで抑止する（新しい外部依存を復帰前に取り込み、
+/// `recover_escalated_task` が未解決依存のあるタスクを `Queued` にしないため）。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
 /// 無視した観測が後続の正当な観測を古いものとして巻き添えで破棄しないようにする。
 fn is_lifecycle_inapplicable(target: &Task, observed: ObservedGitHubState) -> bool {
   match observed {
-    | ObservedGitHubState::Ejected(_) => target.state != TaskState::InMergeQueue,
+    | ObservedGitHubState::Ejected(_) => !matches!(target.state, TaskState::InMergeQueue | TaskState::Escalated),
     | ObservedGitHubState::InMergeQueue => {
       matches!(target.state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed)
     },
