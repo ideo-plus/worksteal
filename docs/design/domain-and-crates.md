@@ -13,9 +13,9 @@
 
 ```mermaid
 flowchart TB
-    CLI["worksteal-cli\n(CLI / launchd エントリポイント / --dry-run 出力)"]
-    RT["worksteal-runtime\n(Imperative Shell: 単一イベントループ / アダプタ / SQLite WAL / 設定ローダ)"]
-    DOM["worksteal-domain\n(Functional Core: 純粋 Rust / Aeneas・Lean 4 抽出対象)"]
+    CLI["worksteal-cli\n(CLI / launchd エントリポイント / verify-epoch / --dry-run 出力)"]
+    RT["worksteal-runtime\n(Imperative Shell: 単一イベントループ / 境界パーサ・インターン変換 / ポート・アダプタ / SQLite WAL)"]
+    DOM["worksteal-domain\n(Functional Core: 純粋 Rust・整数キー・非 String / Aeneas・Lean 4 抽出対象)"]
     LINT["worksteal-lint\n(syn AST リンタ / CI 静的ゲート)"]
 
     CLI --> RT
@@ -28,10 +28,10 @@ flowchart TB
 
 | クレート | 役割 | 依存許可 | 検証手段 |
 | --- | --- | --- | --- |
-| `worksteal-domain` | Domain Primitive、集約、状態機械、スケジューリング・スティーリング・ハートビート・フェンシング・権限境界の純粋判定器 | `core` / `alloc`（標準ライブラリ非 I/O サブセットのみ） | Charon / Aeneas → Lean 4（5 定理、`sorry 0`）、単体テスト、`worksteal-lint` |
-| `worksteal-runtime` | 単一イベントループ、`worksteal.yaml` ローダ・境界検証、SQLite WAL 永続化、外部アダプタ群（GitHub / Webhook / Orca / Git / Host / Prometheus） | `worksteal-domain`、非同期ランタイム、SQLite、HTTP/YAML パーサ | Quint ITF 1:1 MBT、PBT（YAML / Webhook / GraphQL JSON）、`worksteal-lint` |
-| `worksteal-cli` | `launchd` デーモン起動、管理サブコマンド（`enqueue` / `exclude` / `reprioritize` / `pause` / `resume` / `reload` / `status`）、`--dry-run` 出力 | `worksteal-runtime`、`worksteal-domain`、CLI 引数パーサ | 結合テスト、MBT、`worksteal-lint` |
-| `worksteal-lint` | `syn` クレートを用いた独自 AST リンタ。Functional Core 制約およびリポジトリ設計規約を CI で機械強制する | `syn`、`walkdir` 等の解析用クレートのみ | リンタ自身の正負テスト（違反コードを確実に検出） |
+| `worksteal-domain` | 整数キー・Domain Primitive、集約（`RepoPool` 粒度）、状態機械、スケジューリング・スティーリング・ハートビート・フェンシング・権限境界の純粋判定器 | `core` / `alloc`（非 I/O・非 `String` サブセットのみ） | Charon / Aeneas → Lean 4（5 定理、`sorry 0`）、単体テスト、`worksteal-lint` |
+| `worksteal-runtime` | 単一イベントループ、`worksteal.yaml` ローダ・境界検証（`owner/repo`・`WorkerId`・禁止モデル判定・文字列⇔整数キーインターン変換）、SQLite WAL 永続化（Transactional Outbox 含む）、ポートトレイトおよび外部アダプタ群 | `worksteal-domain`、非同期ランタイム、SQLite、HTTP/YAML パーサ | Quint ITF 1:1 MBT、PBT（YAML / Webhook / GraphQL JSON）、`worksteal-lint` |
+| `worksteal-cli` | `launchd` デーモン起動、管理サブコマンド（`enqueue` / `exclude` / `unexclude` / `reprioritize` / `pause` / `resume` / `reload` / `status`）、ワーカー・フック向けフェンシングサブコマンド（`verify-epoch` / `report-complete` / `report-status`）、`--dry-run` 出力 | `worksteal-runtime`、`worksteal-domain`、CLI 引数パーサ | 結合テスト、MBT、`worksteal-lint` |
+| `worksteal-lint` | `syn` クレートを用いた独自 AST リンタ。Functional Core 制約（Aeneas 適合制約を含む）およびリポジトリ設計規約を CI で機械強制する | `syn`、`walkdir` 等の解析用クレートのみ | リンタ自身の正負テスト（違反コードを確実に検出） |
 
 ---
 
@@ -42,141 +42,259 @@ flowchart TB
 `worksteal-domain` は Charon で LLBC へ抽出し、Aeneas で Lean 4 の純粋関数へ自動翻訳する対象である（`REQ-WS-027`）。したがって以下の制約をクレート全体で厳守し、`worksteal-lint` で機械強制する。
 
 1. **I/O および環境依存の完全禁止**：`std::io`、`std::fs`、`std::net`、`std::process`、`std::env`、`std::time::SystemTime` / `Instant` の使用を禁止する。時刻はすべて呼び出し元から `TimestampSecs` 値として渡す。
-2. **ロック・同期プリミティブおよび内部可変性の完全禁止**：`Cell`、`RefCell`、`UnsafeCell`、`Mutex`、`RwLock`、`Atomic*`、`Rc`、`Arc` を禁止する。状態更新は通常の排他可変参照 `&mut self` で記述し、Aeneas の借用翻訳に委ねる。
-3. **`unsafe` の完全禁止**：クレート先頭に `#![forbid(unsafe_code)]` を置き、FFI や生ポインタを一切使わない。
-4. **浮動小数点の完全禁止**：`f32` / `f64` を禁止する。`kern.num_files` 使用率などの比率は千分率 `Permille`（`u16`, `0..=1000`）で表現する。
-5. **静的ディスパッチと具体型**：`dyn Trait`、高階クロージャ（`Fn` / `FnMut` / `FnOnce` を受け取る汎用高階 API）、複雑なジェネリクスを避け、具体的な `struct` と `enum` および単一ループ・有界サイズコレクションで構成する。
-6. **チェック付き整数算術**：`FencingEpoch` 加算、バックオフ時刻計算、スロット計数はすべて `checked_add` / `checked_sub` / `saturating_*` を用い、算術オーバーフローによるパニックや巻き戻しを不可能にする。
-7. **純粋データによる入出力（Command / Event / Effect）**：外部からの入力は `DomainCommand`、状態変化の事実は `DomainEvent`、実行すべき副作用の要求は `DomainEffect` として純粋データで返す。
+2. **文字列型および文字列操作の完全禁止**：`alloc::string::String`、`str`、`to_ascii_lowercase`、`contains`、`split` 等の文字列処理は Charon / Aeneas の標準 3 公理翻訳を破綻させるため、`worksteal-domain` 内での使用を全面禁止する。識別子は不透明整数キー（`RepoKey(u32)`、`WorkerKey(u32)`、`TaskKey(u64)`）のみを扱い、`owner/repo` 形式検証・`WorkerId` ASCII 検証・`ModelName` 禁止モデル判定および文字列⇔整数キーの双方向インターン変換は Imperative Shell（`worksteal-runtime` の境界パーサ＋PBT）が担う。
+3. **ロック・同期プリミティブおよび内部可変性の完全禁止**：`Cell`、`RefCell`、`UnsafeCell`、`Mutex`、`RwLock`、`Atomic*`、`Rc`、`Arc` を禁止する。状態更新は排他可変参照 `&mut self` で記述し、Aeneas の借用翻訳に委ねる。
+4. **`unsafe` の完全禁止**：クレート先頭に `#![forbid(unsafe_code)]` を置き、FFI や生ポインタを一切使わない。
+5. **浮動小数点の完全禁止**：`f32` / `f64` を禁止する。`kern.num_files` 使用率などの比率は千分率 `Permille`（`u16`, `0..=1000`）で表現する。
+6. **静的ディスパッチ・明示的インデックスループ・単一 `&mut RepoPool` 粒度**：`dyn Trait`、高階クロージャ、および `Iterator` コンビネータ（`.iter().any()` 等）を禁止し、明示的インデックス `while` ループと補助補題で Lean 4 証明できる形状へ固定する。Lean 4 証明対象の遷移関数は単一 `&mut RepoPool` を受け取るフラットな粒度へ分割し、`RetryPolicy` や `HeartbeatPolicy` は各 `Task` に複製せずリポジトリ単位の不変参照として渡す。
+7. **チェック付き整数算術**：`FencingEpoch` 加算、バックオフ時刻計算、スロット計数はすべて `checked_add` / `checked_sub` / `saturating_add` を用い、算術オーバーフローによるパニックや巻き戻しを不可能にする。
+8. **純粋データによる入出力（Command / Event / Effect）**：外部からの入力は `DomainCommand`、状態変化の事実は `DomainEvent`、実行すべき副作用の要求は `DomainEffect` として純粋データで返す。
 
 ### 2.2 Domain Primitive（値オブジェクト）一覧
 
-すべてのプリミティブは生成関数（`try_new`）で不変条件を検証し、不正値の生成を型システムで不可能にする。
+#### Functional Core（`worksteal-domain`）内の値オブジェクト（すべて整数・列挙型ベース）
 
 | 型名 | 内部表現 | 不変条件・生成時検証 | 対応要求 |
 | --- | --- | --- | --- |
-| `RepoId` | `String`（非空） | `owner/repo` 形式（`/` が 1 つ、前後非空、空白・制御文字なし） | `REQ-WS-005` |
-| `TaskId` | `enum { GitHubIssue(u64), GitHubPr(u64), LocalTask(u64) }` | 各番号は `>= 1` | `REQ-WS-008`, `REQ-WS-009` |
-| `WorkerId` | `String`（非空） | 1〜128 文字の ASCII 識別子 | `REQ-WS-005` |
+| `RepoKey` | `u32` | 不透明リポジトリ整数キー（`>= 1`、`worksteal-runtime` のインターン表が発行） | `REQ-WS-005` |
+| `TaskKey` | `enum { GitHubIssue(u64), GitHubPr(u64), LocalTask(u64) }` | 各番号は `>= 1` | `REQ-WS-008`, `REQ-WS-009` |
+| `WorkerKey` | `u32` | 不透明ワーカー整数キー（`>= 1`、`worksteal-runtime` のインターン表が発行） | `REQ-WS-005` |
 | `FencingEpoch` | `u64` | `>= 1`。`checked_next()` で単調増加し、`u64::MAX` 到達時はエラー | `REQ-WS-018`, `REQ-WS-019` |
 | `MaxWorkers` | `u16` | `1..=64` の有界正整数 | `REQ-WS-006` |
-| `DurationSecs` | `u64` | 非負秒数（タイムアウト用は `>= 1` を別スマートコンストラクタで強制） | `REQ-WS-017`, `REQ-WS-024` |
+| `DurationSecs` | `u64` | 非負秒数（タイムアウト用は `>= 1` を別コンストラクタで強制） | `REQ-WS-017`, `REQ-WS-024` |
 | `TimestampSecs` | `u64` | UNIX エポック秒の純粋値。比較・差分はチェック付き算術 | `REQ-WS-015`, `REQ-WS-017` |
 | `Permille` | `u16` | `0..=1000`（`500` = 50.0%） | `REQ-WS-007` |
 | `RetryLimit` | `u8` | `1..=10`（既定 `3`） | `REQ-WS-024` |
-| `AttemptCount` | `u8` | `0..=u8::MAX`。`checked_inc()` で加算 | `REQ-WS-024` |
-| `ModelName` | `String`（非空） | 小文字化判定で `high` / `xhigh` トークンを含む禁止モデルを既定拒否 | `REQ-WS-031` |
+| `AttemptCount` | `u8` | `0..=u8::MAX`。加算は `saturating_add(1)` で飽和し、上限超過時は安全側 `Escalated` へ倒す | `REQ-WS-024` |
 | `PriorityTier` | `enum { MergeQueueRecovery = 0, StalePrRecovery = 1, BugFirst = 2, Normal = 3 }` | 数値が小さいほど高優先（厳格全順序） | `REQ-WS-011` |
-| `RestrictedAction` | `enum { ForcePush, BranchProtectionChange, DesignApproval, CiWorkflowChangeApproval, ExternalRepoOperation }` | 禁止操作 5 領域の網羅列挙 | `REQ-WS-004`, `REQ-WS-025` |
+| `RestrictedAction` | `enum { ForcePush, BranchProtectionChange, DesignApproval, CiWorkflowChangeApproval, ExternalRepoOperation }` | 禁止操作 5 領域の網羅列挙（`ForcePush` は履歴破壊を伴うブランチ削除を包含） | `REQ-WS-004`, `REQ-WS-025` |
 | `WorktreeState` | `enum { HasExistingPr { pr_number: u64 }, NoPrWithPushedBranch, NoPrWithUnpushedLocalDiff, NoPrClean }` | 作業ツリー引き継ぎ 3 分岐＋クリーン状態の網羅列挙 | `REQ-WS-021`〜`REQ-WS-023` |
 | `WorktreePolicy` | `enum { HandoverOrEscalate, EscalateOnly }` | 未 push 差分残存時のポリシー | `REQ-WS-023` |
 | `OrcaWorkerStatus` | `enum { Working, Idle, Completed, Errored, QuotaPaused }` | Orca 側状態の網羅列挙 | `REQ-WS-015`, `REQ-WS-016` |
+
+#### Imperative Shell（`worksteal-runtime`）境界の文字列検証型とインターン変換
+- `RepoId`（`owner/repo` 形式検証）⇔ `RepoKey(u32)`
+- `WorkerId`（1〜128 文字 ASCII 識別子検証）⇔ `WorkerKey(u32)`
+- `ModelName`（組み込み必須禁止規則 `high` / `xhigh` と設定 `forbidden_models` の和集合に対し、大文字小文字無視グロブおよびトークン境界で拒否判定）
 
 ### 2.3 集約・エンティティ・状態機械
 
 #### 主要集約とエンティティ
 
-- **`SchedulerState`**（最上位集約）：
-  - `pools: Vec<RepoPool>`（`RepoId` の一意性を保持）
+- **`SchedulerState`**（ルート集約：マルチリポジトリ調停）：
+  - `pools: Vec<RepoPool>`（`RepoKey` 一意）
   - `host_budget: GlobalHostBudget`
   - `global_paused: bool`
   - `next_epoch: FencingEpoch`
-- **`RepoPool`**（リポジトリ隔離境界）：
-  - `repo_id: RepoId`
+- **`RepoPool`**（リポジトリ隔離境界・Lean 4 証明対象単位）：
+  - `repo_key: RepoKey`
   - `max_workers: MaxWorkers`
   - `slots: Vec<WorkerSlot>`（要素数は常に `<= max_workers`）
   - `global_queue: GlobalPriorityQueue`
   - `tasks: Vec<Task>`
   - `paused: bool`
 - **`Task`**：
-  - `id: TaskId`、`state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
-  - `blocked_by: Vec<TaskId>`、`pr_number: Option<u64>`
-  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_source_seq: u64`（冪等化用）
+  - `key: TaskKey`、`state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
+  - `excluded_locally: bool`、`excluded_by_label: bool`（直交する一時除外フラグ。主状態 `state` を破壊しない）
+  - `blocked_by: Vec<TaskKey>`、`pr_number: Option<u64>`、`pr_updated_at: Option<TimestampSecs>`
+  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`
 - **`WorkerSlot`**：
-  - `worker_id: WorkerId`、`state: WorkerSlotState`、`current_task: Option<TaskId>`、`local_deque: LocalDeque`
-- **`LocalDeque`**：ワーカー固有の有界 FIFO/LIFO キュー（追撃修正・レビュー対応・派生子タスク）。
+  - `worker_key: WorkerKey`、`state: WorkerSlotState`、`current_task: Option<TaskKey>`、`local_deque: LocalDeque`
+- **`LocalDeque`**：ワーカー固有の有界キュー（追撃修正・レビュー対応・派生子タスク）。
 - **`GlobalPriorityQueue`**：`PriorityTier` 昇順、同一 tier 内は投入順で取り出す有界優先キュー。
-- **`Lease`**：`worker_id`、`task_id`、`epoch: FencingEpoch`、`last_activity_at: TimestampSecs`、`grace_deadline: Option<TimestampSecs>`。
-- **`RetryTracker`**：`attempts: AttemptCount`、`limit: RetryLimit`、`backoff_secs: Vec<DurationSecs>`、`next_retry_at: Option<TimestampSecs>`。
-- **`GlobalHostBudget`**：`kern_num_files_ratio_permille: Permille`、`max_kern_num_files_permille: Permille`、`active_lean_builds: u16`、`max_lean_builds: u16`、`active_apalache_runs: u16`、`max_apalache_runs: u16`。
+- **`Lease`**：`worker_key: WorkerKey`、`task_key: TaskKey`、`epoch: FencingEpoch`、`effective_activity_at: TimestampSecs`、`grace_deadline: Option<TimestampSecs>`。
+- **`RetryTracker`**：`attempts: AttemptCount`、`next_retry_at: Option<TimestampSecs>`（`limit` と `backoff_secs` はリポジトリ単位の `&RetryPolicy` として外部から渡す）。`attempts` は正常完了（`Completed`）または担当中将による手動復帰時に `0` へリセットし、失敗加算時は `saturating_add(1)` を用いる。
+- **`RetryPolicy`**（リポジトリ単位）：`limit: RetryLimit`、`backoff_secs: Vec<DurationSecs>`（`backoff_secs.len() >= limit - 1`）。
+- **`GlobalHostBudget`**：`kern_num_files_ratio_permille: Permille`、`max_kern_num_files_permille: Permille`、`active_lean_builds: u16`、`max_lean_builds: u16`、`active_apalache_runs: u16`、`max_apalache_runs: u16`。いずれか 1 つでも上限到達時は全リポジトリ横断で新規タスク割当および新規ワーカー起動を抑止する（`REQ-WS-007`）。
+
+#### `LocalDeque` のライフサイクル規則
+1. **投入条件**：ワーカーが担当中の PR（マージキュー投入前）に対して発生した追撃修正・レビュー対応・派生子タスクを、当該ワーカーの `LocalDeque` へ積む。在籍中の `TaskState` は `Queued`（依存未解決なら `Blocked`）とする。
+2. **選択優先順**：空きワーカーへの次タスク選択では、`GlobalPriorityQueue` に最高優先度 `MergeQueueRecovery` が存在する場合はそれを最優先する。それ以外では自身の `LocalDeque` 先頭（実行可能かつ非除外）を優先し、空であれば `GlobalPriorityQueue` から `StalePrRecovery` → `BugFirst` → `Normal` の順に選択する。
+3. **PR の `InMergeQueue` 投入時**：担当ワーカーのリースを解放して `Idle` とする。`LocalDeque` に残る未着手の派生子タスクはそのまま次タスク候補として保持するか、同一 `RepoPool` 内の別 `Idle` ワーカーがいる場合は `GlobalPriorityQueue` へ昇格して並列処理可能にする。
+4. **`Faulted` 発生時**：担当中タスクおよび `LocalDeque` に残る全タスクを当該ワーカーから切り離し、`GlobalPriorityQueue` へ移管して同一 `RepoPool` 内の空きワーカーによるスティーリング対象とする。
 
 #### `TaskState` 状態遷移表
 
+`excluded_locally || excluded_by_label` が `true` の間、タスクは新規割当・スティーリングの対象外となるが、`TaskState` 自体は破壊されず、除外解除時に元の `TaskState` のまま自動復帰する。
+
 | 現在状態 | トリガ / イベント | ガード条件 | 遷移先状態 | 主な `DomainEffect` |
 | --- | --- | --- | --- | --- |
-| `Blocked` | GitHub 同期 | 全 `blocked_by` が `Completed` | `Queued` | なし |
-| `Queued` | スケジューリング評価 | 空き枠あり・`!paused`・ホスト資源余裕あり・`blocked_by` 空 | `Assigned` | `SpawnWorker` または `ResumeWorker`（新 `epoch`） |
-| `Assigned` | PR の Merge Queue 投入観測 | `epoch` 一致 | `InMergeQueue` | リース解放（`WorkerSlot` → `Idle`） |
-| `Assigned` | 完了報告受信 | 最新 `epoch` 一致 | `Completed` | リース解放（`WorkerSlot` → `Idle`） |
-| `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts + 1 < limit` | `Cooldown` | `InterruptWorker`（旧ワーカー）、バックオフ設定 |
-| `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts + 1 >= limit` | `Escalated` | `InterruptWorker`、`NotifyLieutenant` |
+| `Blocked` | `GitHubObservation` 同期 | 全 `blocked_by` が `pool.tasks` 内に存在し `Completed` | `Queued` | なし |
+| `Queued` | `GitHubObservation` 同期 | 未完了（または未登録）の `blocked_by` が 1 件以上追加された | `Blocked` | なし |
+| `Queued` | 滞留 PR 定期チェック | 関連 PR の無活動時間が `stale_pr_threshold_sec` 超過 | `Queued`（`StalePrRecovery` へ昇格） | なし |
+| `Queued` | スケジューリング評価 | 空き枠あり（`Busy < max_workers`）・`!paused`・非除外・ホスト資源余裕あり・全 `blocked_by` 完了 | `Assigned` | `SpawnWorker` または `ResumeWorker`（新 `epoch`） |
+| `Assigned` | PR の Merge Queue 投入観測（`GitHubObservation`） | 観測 `pr_number` が対象タスクの `pr_number` と一致し、最新観測順序に反しないこと（`FencingEpoch` は GitHub イベント非保持のため不要） | `InMergeQueue` | リース解放（`WorkerSlot` → `Idle`） |
+| `Assigned` | ワーカー完了報告受信 | `verify_fencing` 合格（`active_lease == Some(l)` かつ `l.epoch == reported_epoch`） | `Completed` | リース解放（`WorkerSlot` → `Idle`）、`attempts = 0` リセット |
+| `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown` | `InterruptWorker`（旧ワーカー）、バックオフ設定（`backoff_secs[attempts - 1]`） |
+| `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) >= retry_policy.limit` | `Escalated` | `InterruptWorker`、`NotifyLieutenant` |
 | `Assigned` | 禁止操作 5 領域要求 / 引き継ぎ不能未 push 差分 | 無条件 | `Escalated` | `NotifyLieutenant`（原因サマリ） |
-| `InMergeQueue` | Merge Queue マージ完了観測 | なし | `Completed` | なし |
-| `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts + 1 < limit` | `Queued`（`MergeQueueRecovery`） | 最高優先度で再投入（必要時 `Cooldown` 経由） |
-| `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts + 1 >= limit` | `Escalated` | `NotifyLieutenant` |
-| `Cooldown` | 時刻進行（`now >= next_retry_at`） | `blocked_by` 空 | `Queued` | なし |
-| 任意（非 `Completed`） | `worksteal exclude` | なし | `Excluded` | 進行中ならリース解除・`InterruptWorker` |
-| `Excluded` | 除外解除 | `blocked_by` 空 / 未解決 | `Queued` / `Blocked` | なし |
+| `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致 | `Completed` | `attempts = 0` リセット |
+| `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown`（解除後 `Queued`・`MergeQueueRecovery`） | バックオフ設定（即時再試行設定時は `Queued`） |
+| `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts.saturating_add(1) >= retry_policy.limit` | `Escalated` | `NotifyLieutenant` |
+| `Cooldown` | 時刻進行（`tick_cooldown`: `now >= next_retry_at`） | 全 `blocked_by` 完了 / 未完了 | `Queued` / `Blocked` | なし |
+| `Escalated` | 担当中将による手動復帰指示 | なし | `Queued` / `Blocked` | `attempts = 0` リセット |
 
 #### `WorkerSlotState` 状態遷移表
 
 | 現在状態 | トリガ | 遷移先状態 | 備考 |
 | --- | --- | --- | --- |
-| `Idle` | タスク割当 / スティーリング確定 | `Busy` | `Lease` と新 `FencingEpoch` を付与 |
-| `Busy` | PR の Merge Queue 投入または完了報告（最新 `epoch`） | `Idle` | `Lease` を解放し次タスク着手可能 |
-| `Busy` | 複合ハートビート失効または fast-fail（429 / `QuotaPaused` / `Errored`） | `Faulted` | 進行中タスク＋`LocalDeque` 残タスクをスティーリング対象へ解放 |
+| `Idle` | タスク割当 / スティーリング確定 | `Busy` | `Lease`（`effective_activity_at = now`）と新 `FencingEpoch` を付与 |
+| `Busy` | PR の Merge Queue 投入または完了報告（`verify_fencing` 合格） | `Idle` | `Lease` を解放し次タスク着手可能 |
+| `Busy` | 複合ハートビート失効・fast-fail（429 / `QuotaPaused` / `Errored`）・または外部プロセスなしの `Idle`/`Completed` 放置確認後 | `Faulted` | 進行中タスク＋`LocalDeque` 残タスクを `GlobalPriorityQueue` へ解放 |
 | `Busy` | `pause` 指示（稼働中タスク完了待ち） | `Draining` | 新規割当停止 |
 | `Faulted` | 健全性回復・再登録 | `Idle` | クリア後に再利用可能 |
 
-### 2.4 中核判定器・遷移関数のシグネチャ設計
+#### 複合ハートビート評価規則（`REQ-WS-015`〜`REQ-WS-017`）
+1. **fast-fail（即時 `Faulted`）**：`OrcaWorkerStatus::QuotaPaused`（429 含む）または `Errored` を観測したとき、経過時間にかかわらず即座に `Faulted` とする。
+2. **活動前進によるリース延長**：`OrcaWorkerStatus::Working` かつ作業ツリー内プロセス実行（`extend_on_worktree_process`）または `heavy-queue` 実行（`extend_on_heavy_queue`）を観測したティックでは、`Lease.effective_activity_at = now` へ前進更新し、`grace_deadline = None` としてリースを延長する。これにより長時間ビルド終了直後の誤失効を防ぐ。
+3. **`Idle` / `Completed` 放置対策**：`Busy` 中に `OrcaWorkerStatus::Idle` または `Completed` かつ作業ツリー内プロセス・`heavy-queue` なしを観測した場合、`grace_deadline` が未設定なら `now + grace_period_sec` を設定し（即時リコンシリエーションで完了が確認できた場合は `Completed` へ遷移）、`grace_deadline` 超過後も未完了であれば `Faulted` と判定する。
+4. **無活動タイムアウト**：外部プロセスなしの無活動経過時間 `now - effective_activity_at` が `inactivity_timeout_sec + grace_period_sec` を超過したときリース失効とし、`Faulted` へ遷移させる。
 
-すべての状態遷移は `SchedulerState` の純粋メソッド（`&mut self`）として集約し、`Result<TransitionOutcome, DomainError>`（`TransitionOutcome = { events: Vec<DomainEvent>, effects: Vec<DomainEffect> }`）を返す。
+#### Webhook と定期 GraphQL ポーリングの統一観測と競合解決（`REQ-WS-010`）
+Webhook と GraphQL の双方を共通観測型 `GitHubObservation` へ正規化し、単一の冪等遷移関数 `apply_github_observation` へ入力する。
 
 ```rust
-pub fn apply_github_sync(
-    &mut self,
-    repo_id: &RepoId,
-    snapshot: GitHubSyncSnapshot,
+pub enum ObservationSource {
+    Webhook,
+    GraphQlPoll,
+}
+
+pub struct GitHubObservation {
+    pub source: ObservationSource,
+    pub task_key: TaskKey,
+    pub pr_number: Option<u64>,
+    pub fetch_started_at: TimestampSecs,
+    pub github_updated_at: TimestampSecs,
+    pub delivery_id_hash: Option<u64>,
+    pub observed_state: ObservedGitHubState,
+}
+```
+
+- **古い GraphQL スナップショットの無視**：`source == GraphQlPoll` かつ `fetch_started_at < task.last_webhook_observed_at` の観測は古いスナップショットとして無害に破棄し、Webhook による最新遷移の巻き戻しを防ぐ。
+- **同一秒内の状態順位付け**：`github_updated_at` が同一秒で衝突した場合は進行方向の順位（`Open < InMergeQueue < Merged`）で単調適用し、逆行イベントを無視する（脱落イベントは明示的な `Ejected` 種別として処理）。
+- **`webhook_dedup` TTL 後の遅延再送**：SQLite の `webhook_dedup` テーブルは `storage.webhook_dedup_ttl_sec`（既定 86400 秒）で刈り込むが、TTL 経過後に遅延再送されたイベントも上記 `github_updated_at` および状態順位比較により `apply_github_observation` が冪等に吸収する。
+
+#### 作業ツリー引き継ぎ 3 分岐と安全条件（`REQ-WS-021`〜`REQ-WS-023`）
+1. **未 push 差分相当の網羅分類**：PR 未作成の worktree において、未コミット変更、未 push コミット、untracked ファイル、detached HEAD 上の作業、`git stash` の存在、およびリモートブランチとの diverged または upstream 未設定はすべて `WorktreeState::NoPrWithUnpushedLocalDiff`（黙殺・消失禁止）として分類する。
+2. **`existing_worktree_handover_safe == true` の必要十分条件**：以下 4 条件をすべて満たす場合のみ `true` とし、1 つでも未充足または検査不能なら安全側（`false` → `Escalated`）へ倒す。
+   - 旧ワーカーおよび当該作業ツリー内の全子プロセスの終了確認済み
+   - `.git/index.lock` の不在
+   - `rebase` / `merge` / `cherry-pick` / `bisect` の非進行中
+   - detached HEAD でないこと
+3. **4 バリアントの決定規則**：
+   - `HasExistingPr { pr_number }` → 元 worktree 非接触で新規 child worktree にリモート PR ブランチをチェックアウト
+   - `NoPrWithPushedBranch` → 新規 child worktree にリモート作業ブランチをチェックアウトして続行
+   - `NoPrWithUnpushedLocalDiff` → `HandoverOrEscalate` かつ `existing_worktree_handover_safe == true` のみ既存 worktree 引き継ぎ、それ以外は差分保全のまま `Escalated`
+   - `NoPrClean` → 既定ベースブランチから新規 child worktree を作成して開始
+
+### 2.4 中核判定器・遷移関数のシグネチャ設計
+
+Lean 4 証明対象の遷移関数は単一 `&mut RepoPool` 粒度で定義し、全操作を純粋関数として網羅する。
+
+```rust
+pub fn apply_github_observation(
+    pool: &mut RepoPool,
+    obs: GitHubObservation,
+    retry_policy: &RetryPolicy,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn on_merge_queue_entered(
-    &mut self,
-    repo_id: &RepoId,
+    pool: &mut RepoPool,
     pr_number: u64,
-    now: TimestampSecs,
+    obs_time: TimestampSecs,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn on_merge_queue_merged(
+    pool: &mut RepoPool,
+    pr_number: u64,
+    obs_time: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn on_merge_queue_ejected(
-    &mut self,
-    repo_id: &RepoId,
+    pool: &mut RepoPool,
     pr_number: u64,
     reason: EjectionReason,
+    retry_policy: &RetryPolicy,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
 pub fn evaluate_heartbeat(
-    &mut self,
-    repo_id: &RepoId,
-    worker_id: &WorkerId,
+    pool: &mut RepoPool,
+    worker_key: WorkerKey,
     signal: CompositeHeartbeatSignal,
-    policy: &HeartbeatPolicy,
+    hb_policy: &HeartbeatPolicy,
+    retry_policy: &RetryPolicy,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
+
+pub fn tick_cooldown(
+    pool: &mut RepoPool,
+    now: TimestampSecs,
+) -> TransitionOutcome;
+
+pub fn promote_stale_prs(
+    pool: &mut RepoPool,
+    stale_pr_threshold_sec: DurationSecs,
+    now: TimestampSecs,
+) -> TransitionOutcome;
 
 pub fn schedule_and_steal(
-    &mut self,
-    repo_id: &RepoId,
+    pool: &mut RepoPool,
+    host_budget: &GlobalHostBudget,
+    global_paused: bool,
+    next_epoch: &mut FencingEpoch,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
 
+pub fn verify_fencing(
+    pool: &RepoPool,
+    task_key: TaskKey,
+    reported_epoch: FencingEpoch,
+) -> Result<(), DomainError>;
+
 pub fn verify_fencing_and_complete(
-    &mut self,
-    repo_id: &RepoId,
-    task_id: TaskId,
+    pool: &mut RepoPool,
+    task_key: TaskKey,
     reported_epoch: FencingEpoch,
     now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError>;
+
+pub fn verify_fencing_and_update_status(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    reported_epoch: FencingEpoch,
+    now: TimestampSecs,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn enqueue_local_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    priority: PriorityTier,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn exclude_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    by_label: bool,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn unexclude_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    by_label: bool,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn reprioritize_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    priority: PriorityTier,
+) -> Result<TransitionOutcome, DomainError>;
+
+pub fn set_pool_paused(
+    pool: &mut RepoPool,
+    paused: bool,
+) -> TransitionOutcome;
 
 pub fn decide_worktree_handover(
     worktree_state: WorktreeState,
@@ -189,25 +307,33 @@ pub fn check_action_authority(
 ) -> AuthorityDecision;
 ```
 
-- `apply_github_sync` と Webhook 由来の遷移は同一の冪等マージ関数（`reconcile_task_state`）を経由し、古い世代や重複イベントを無害に吸収する（`REQ-WS-010`）。
-- `decide_worktree_handover` は純粋関数として 3 分岐（`HasExistingPr` → 新規 child worktree、`NoPrWithPushedBranch` → 新規 child worktree、`NoPrWithUnpushedLocalDiff` → 既存 worktree 引き継ぎまたは `Escalated`）を決定する（`REQ-WS-021`〜`REQ-WS-023`）。
-- `check_action_authority` は `RestrictedAction` の 5 領域を検出した瞬間に無条件で `AuthorityDecision::Escalate(reason)` を返す（`REQ-WS-004`, `REQ-WS-025`）。
+- `verify_fencing` は完了報告・状態更新・push 入口の 3 経路で共通利用され、`active_lease == None` または `epoch` 不一致であれば必ず `Err(DomainError::StaleEpoch)` を返す（`REQ-WS-019`）。
+- `set_pool_paused` および `SchedulerState::set_global_paused` は即時 `pause`/`resume` を純粋状態へ反映する（`REQ-WS-003`）。
 
 ---
 
 ## 3. 形式検証および Lean 4 定理証明設計
 
-### 3.1 Lean 4 証明対象 5 定理（Aeneas 抽出モデル）
+### 3.1 帰納不変条件 `WellFormed` と Lean 4 証明対象 5 定理
 
-`worksteal-domain` から Charon / Aeneas で抽出した Lean 4 関数に対し、抽象化関数 `abs : RustSchedulerState → SpecState` を定義して以下 5 定理を証明する（`REQ-WS-027`）。
+`worksteal-domain` から Charon / Aeneas で抽出した Lean 4 関数に対し、まず構造的整合条件 `WellFormed(pool)` を定義し、初期状態で成立かつ全遷移関数が `WellFormed(pool)` を保存することを帰納証明の土台に据える（`REQ-WS-027`）。
 
-| 定理名 | 数学的主張 | 対応要求 |
+#### `WellFormed(pool)` の構成条件
+1. `pool.tasks` 内の `TaskKey` は重複しない、`pool.slots` 内の `WorkerKey` は重複しない。
+2. `pool.slots.len() <= pool.max_workers`。
+3. 任意のタスク `t` について、`t.state == TaskState::Assigned` であることと `t.active_lease.is_some()` であることは同値である。
+4. `Task.active_lease` と `WorkerSlot.current_task` は全単射である（あるタスク `t` が `active_lease = Some(l)` を持つことと、`l.worker_key` のスロットが `Busy` かつ `current_task == Some(t.key)` であることは同値）。
+5. すべての有効な `Lease.epoch` は互いに異なり、`next_epoch` より厳密に小さい。
+
+#### 証明対象 5 定理
+
+| 定理名 | 数学的主張（`WellFormed(pool)` 前提） | 対応要求 |
 | --- | --- | --- |
-| `no_double_assignment` | 任意の到達可能状態において、同一の `TaskId` を `current_task` または有効な `Lease` として保持する `Busy` ワーカーは高々 1 つである（二重割当 0）。 | `REQ-WS-014` |
-| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない。 | `REQ-WS-005`, `REQ-WS-006` |
-| `stale_epoch_rejected` | `reported_epoch != task.active_lease.epoch` である任意の完了報告・状態更新・push 検証は必ず `Err(DomainError::StaleEpoch)` を返し、状態 `SchedulerState` を一切変更しない。 | `REQ-WS-018`, `REQ-WS-019` |
-| `blocked_task_never_assigned` | `task.blocked_by` に `Completed` でない依存タスクが 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008` |
-| `poison_pill_escalates` | `task.retry.attempts >= task.retry.limit` に到達した失敗遷移の後、当該タスクの状態は必ず `TaskState::Escalated` となり `NotifyLieutenant` 副作用が生成される。 | `REQ-WS-024` |
+| `no_double_assignment` | 任意の到達可能状態において、同一の `TaskKey` を `current_task` または有効な `Lease` として保持する `Busy` ワーカーは高々 1 つである（二重割当 0）。 | `REQ-WS-014` |
+| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。 | `REQ-WS-005`, `REQ-WS-006` |
+| `stale_epoch_rejected` | `task.active_lease != Some(l) || l.epoch != reported_epoch` である任意の完了報告・状態更新・push 検証（`verify_fencing*`）は必ず `Err(DomainError::StaleEpoch)` を返し、状態 `RepoPool` を一切変更しない。 | `REQ-WS-018`, `REQ-WS-019` |
+| `blocked_task_never_assigned` | `task.blocked_by` に「`pool.tasks` 内に存在しない（未登録＝安全側で未完了扱い）」または「`state != TaskState::Completed`」の依存タスクが 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008` |
+| `poison_pill_escalates` | `task.retry.attempts.saturating_add(1) >= retry_policy.limit` に到達した失敗遷移の後、当該タスクの状態は必ず `TaskState::Escalated` となり `NotifyLieutenant` 副作用が生成される。 | `REQ-WS-024` |
 
 ### 3.2 CI ゼロゲート（Lean 4 / Aeneas）
 
@@ -220,7 +346,7 @@ CI では以下の 4 指標すべてが **0** であることを必須ゲート�
 
 ### 3.3 clean-room Quint 仕様汚染防止と Veil / Aeneas 環境分離
 
-- **仕様汚染防止（clean-room 原則）**：段 1 で記述する `specs/quint/*.qnt` は [docs/spec/srs.md](../spec/srs.md) および `features/*.feature` のみから記述し、Rust 実装のコードを写し取らない（`REQ-WS-028`）。
+- **仕様汚染防止（clean-room 原則）**：段 1 で記述する `verification/quint/*.qnt` は [docs/spec/srs.md](../spec/srs.md) および `features/*.feature` のみから記述し、Rust 実装のコードを写し取らない（`REQ-WS-028`）。
 - **ツールチェイン完全分離**：仕様側（Veil → Lean）と実装側（Charon / Aeneas → Lean）は要求する Lean バージョンが異なるため、以下のようにディレクトリ・`lean-toolchain`・CI ジョブを完全分離する。
 
 ```text
@@ -234,41 +360,46 @@ verification/
 
 ## 4. Imperative Shell（`worksteal-runtime` / `worksteal-cli` / `worksteal-lint`）設計
 
-### 4.1 単一イベントループと外部境界アダプタ
+### 4.1 単一イベントループ・ポートトレイト・外部境界アダプタ
 
-`worksteal-runtime` は単一ライター原則に基づき、すべての入力（ローカル Webhook、定期 GraphQL ポーリング、ハートビートタイマー、CLI コマンド、`SIGHUP` 設定再読込）を 1 本の有界チャネル経由で単一イベントループへ集約する。イベントループは `worksteal-domain` の純粋遷移関数を呼び出し、SQLite WAL へ状態を原子コミットした後、`--dry-run` でなければ `DomainEffect` を外部アダプタへ非同期ディスパッチする。
+`worksteal-runtime` は単一ライター原則に基づき、すべての入力（ローカル Webhook、定期 GraphQL ポーリング、ハートビートタイマー、CLI コマンド、`SIGHUP` 設定再読込）を 1 本の有界チャネル経由で単一イベントループへ集約する。
 
-| アダプタ | 責務 | 境界防御・障害時挙動 |
+また、ITF 1:1 MBT リプレイを決定論的に実行するため、外部境界はすべて `worksteal-runtime` 内のポートトレイト（`Clock`、`GitHubPort`、`OrcaPort`、`GitPort`、`HostBudgetPort`、`NotifierPort`）として抽象化し、本番では実アダプタ、MBT 時は決定論的テストダブル（フェイク）を注入する。
+
+| ポートトレイト | 本番アダプタ | 責務と境界防御 |
 | --- | --- | --- |
-| `GitHubGraphQlAdapter` | Issue・ラベル・sub-issue・`blocked by`・Open PR・Merge Queue の定期一括取得 | 生 JSON を境界で型変換（PBT 対象）。タイムアウト・レート制限時は指数バックオフ。 |
-| `LocalWebhookServer` | `127.0.0.1` 限定で既存 Orca GitHub イベント連携からの転送を受信 | 共有シークレット HMAC 検証、最大ボディサイズ超過即拒否、生ペイロード PBT 対象。 |
-| `OrcaCliAdapter` | `orca` CLI によるワーカー状態取得、起動・再開・中断通知（`InterruptWorker`） | 引数インジェクション防止（シェル非経由 `Command::new`）、タイムアウト厳守。 |
-| `GitWorktreeAdapter` | リモート PR ブランチ取得、新規 child worktree 作成、未 push / 未コミット差分検査 | 元 worktree 非接触原則、`git push --force` 禁止、差分検査不能時は安全側（`Escalated`）へ倒す。 |
-| `HostBudgetMonitor` | macOS `sysctl kern.num_files`、`heavy-queue status`、Lean / Apalache プロセス数観測 | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
-| `LieutenantNotifier` | `Escalated` 事案の原因サマリをリポジトリ担当中将へ送信 | 送信失敗時は再送キューで保持。秘密情報・トークンを含めない。 |
-| `PrometheusMetricsServer` | `127.0.0.1` 限定で `GET /metrics` を公開 | 読み取り専用。メトリクスラベルへ機密値を入れない。 |
+| `Clock` | `SystemClock` | 現在 UNIX 秒（`TimestampSecs`）の供給。MBT 時は手動進行する `FakeClock` を注入。 |
+| `GitHubPort` | `GitHubGraphQlAdapter` | Issue・ラベル・sub-issue・`blocked by`・Open PR・Merge Queue の定期一括取得と `GitHubObservation` 変換。生 JSON を境界で型変換（PBT 対象）。 |
+| （受信専用） | `LocalWebhookServer` | `127.0.0.1` 限定で既存 Orca GitHub イベント連携からの転送を受信し `GitHubObservation` へ変換。共有シークレット HMAC 検証、最大ボディサイズ超過即拒否、生ペイロード PBT 対象。 |
+| `OrcaPort` | `OrcaCliAdapter` | `orca` CLI によるワーカー状態取得、起動・再開・中断通知（`InterruptWorker`）。シェル非経由 `Command::new`、タイムアウト厳守。 |
+| `GitPort` | `GitWorktreeAdapter` | リモート PR ブランチ取得、新規 child worktree 作成、未 push 差分・安全条件 4 点検査、および worktree 作成時の固有 `pre-push` フック設置（`worksteal verify-epoch` を呼び出して旧 `epoch` の push 入口を遮断）。`git push --force` 禁止、検査不能時は安全側（`Escalated`）。 |
+| `HostBudgetPort` | `HostBudgetMonitor` | macOS `sysctl kern.num_files`、`heavy-queue status`、Lean / Apalache プロセス数観測。読み取り専用、取得失敗時は安全側（新規割当抑止）。 |
+| `NotifierPort` | `LieutenantNotifier` | `Escalated` 事案の原因サマリをリポジトリ担当中将へ送信。秘密情報・トークン非含有。 |
+| （公開専用） | `PrometheusMetricsServer` | `127.0.0.1` 限定で `GET /metrics` を公開。読み取り専用、機密値非含有。 |
 
-### 4.2 永続ストア設計（SQLite WAL）
+### 4.2 永続ストア設計（SQLite WAL ＋ Transactional Outbox）
 
 #### 採用根拠
-`launchd` 常駐の単一ホストデーモンにおいて、外部 DB サーバを増やさずに ACID トランザクション、クラッシュ耐性、`FencingEpoch` の単調増加永続化、および再起動復元を満たす最小構成として SQLite（`journal_mode = WAL`、`synchronous = FULL`、`foreign_keys = ON`）を採用する（`REQ-WS-033`）。
+`launchd` 常駐の単一ホストデーモンにおいて、ACID トランザクション、クラッシュ耐性、`FencingEpoch` の単調増加永続化、単一正本での `pause` 状態管理、および副作用の取りこぼし防止を満たす最小構成として SQLite（`journal_mode = WAL`、`synchronous = FULL`、`foreign_keys = ON`）を採用する（`REQ-WS-033`）。
 
 #### テーブル概要
 
 | テーブル名 | 主キー / 制約 | 保持内容 |
 | --- | --- | --- |
 | `scheduler_meta` | `id = 1 CHECK (id = 1)` | `next_epoch INTEGER NOT NULL`（単調増加カウンタ）、`global_paused INTEGER NOT NULL`、`config_hash TEXT NOT NULL` |
-| `repo_state` | `repo_id TEXT PRIMARY KEY` | `paused INTEGER NOT NULL`、`last_sync_at INTEGER` |
-| `tasks` | `(repo_id, task_id) PRIMARY KEY` | `state TEXT`、`priority_tier INTEGER`、`override_priority INTEGER`、`pr_number INTEGER`、`blocked_by_json TEXT`、`attempts INTEGER`、`next_retry_at INTEGER`、`last_source_seq INTEGER` |
-| `leases` | `(repo_id, task_id) PRIMARY KEY` | `worker_id TEXT NOT NULL`、`epoch INTEGER NOT NULL UNIQUE`、`worktree_path TEXT`、`last_activity_at INTEGER`、`grace_deadline INTEGER` |
+| `repo_state` | `repo_id TEXT PRIMARY KEY` | `repo_key INTEGER NOT NULL UNIQUE`、`paused INTEGER NOT NULL`、`last_sync_at INTEGER` |
+| `tasks` | `(repo_id, task_id) PRIMARY KEY` | `state TEXT`、`priority_tier INTEGER`、`override_priority INTEGER`、`excluded_locally INTEGER`、`excluded_by_label INTEGER`、`pr_number INTEGER`、`blocked_by_json TEXT`、`attempts INTEGER`、`next_retry_at INTEGER`、`last_webhook_observed_at INTEGER`、`last_github_updated_at INTEGER` |
+| `leases` | `(repo_id, task_id) PRIMARY KEY`, `UNIQUE (repo_id, worker_id)` | `worker_id TEXT NOT NULL`、`epoch INTEGER NOT NULL UNIQUE`、`worktree_path TEXT`、`effective_activity_at INTEGER`、`grace_deadline INTEGER` |
 | `local_deques` | `(repo_id, worker_id, seq) PRIMARY KEY` | `task_id TEXT NOT NULL`、`enqueued_at INTEGER NOT NULL` |
-| `webhook_dedup` | `delivery_id TEXT PRIMARY KEY` | `received_at INTEGER NOT NULL`、`payload_hash TEXT NOT NULL`（保持期間経過で自動刈り込み） |
+| `pending_effects` | `effect_id INTEGER PRIMARY KEY AUTOINCREMENT`, `idempotency_key TEXT NOT NULL UNIQUE` | `repo_id TEXT`、`task_id TEXT`、`epoch INTEGER`、`effect_type TEXT`、`payload_json TEXT`、`status TEXT`（`pending` / `dispatched`）、`created_at INTEGER`（Transactional Outbox） |
+| `webhook_dedup` | `delivery_id TEXT PRIMARY KEY` | `received_at INTEGER NOT NULL`、`payload_hash TEXT NOT NULL`（`storage.webhook_dedup_ttl_sec` 経過で刈り込み） |
 | `audit_events` | `id INTEGER PRIMARY KEY AUTOINCREMENT` | `occurred_at INTEGER`、`repo_id TEXT`、`task_id TEXT`、`epoch INTEGER`、`event_type TEXT`、`summary TEXT` |
 
-#### トランザクション境界と旧 `epoch` 排他
-- 状態遷移、リース更新、`next_epoch` 加算、および `audit_events` 追記は必ず単一トランザクション内で原子コミットする。
-- `leases` の更新・完了報告は `WHERE repo_id = ? AND task_id = ? AND epoch = ?` の条件付き更新とし、一致行 0 件の場合は `StaleEpoch` として拒否する。
-- デーモン再起動時は `scheduler_meta.next_epoch` をそのまま復元し、クラッシュ直前に発行された `epoch` 以下の値が再発行されることを構造的に防止する。
+#### トランザクション境界・Transactional Outbox・クラッシュ復元
+- 状態遷移、リース更新、`next_epoch` 加算、`audit_events` 追記、および `pending_effects`（Transactional Outbox）への未実行 `DomainEffect` 挿入は、必ず単一の SQLite トランザクション内で原子コミットする。
+- 通常運転時はコミット直後に Outbox ディスパッチャが `pending_effects`（`status = 'pending'`）を冪等キー付きで外部アダプタへ実行し、完了後に `status = 'dispatched'` へ更新する（`--dry-run` 時はトランザクション自体を書かず判定結果のみ出力）。
+- デーモンがコミット直後にクラッシュして再起動した場合、起動時に `scheduler_meta.next_epoch` を巻き戻さず復元するとともに、`pending_effects` に残存する未完了エントリ（`InterruptWorker`、`SpawnWorker`、`NotifyLieutenant` 等）を冪等キー付きで再ディスパッチし、副作用の永久消失を防止する。
+- `leases` の更新・完了報告は `WHERE repo_id = ? AND task_id = ? AND epoch = ?` の条件付き更新とし、一致行 0 件の場合は `StaleEpoch` として拒否する。さらに `UNIQUE (repo_id, worker_id)` により 1 ワーカーへの二重割当を DB 制約でも防御する。
 
 ### 4.3 `syn` AST リンタ（`worksteal-lint`）検査ルール
 
@@ -282,13 +413,14 @@ verification/
 | `WS-LINT-006` | 全クレート | 許可コメントなき `#[allow(...)]` による lint 抑制、および本番コードでの `unwrap()` / `expect()` / `todo!()` の禁止（テストコードを除く） |
 | `WS-LINT-007` | `worksteal-runtime` | `git push --force` / `-f` 等の破壊的コマンド引数の埋め込み禁止 |
 | `WS-LINT-008` | 全クレート | 1 公開ドメイン型につき 1 ファイル規約（肥大ファイル抑止） |
+| `WS-LINT-009` | `worksteal-domain` | `String` / `str` 文字列型および `Iterator` コンビネータ（`.iter().any()` / `.map()` / `.filter()` 等）の使用禁止（Aeneas 適合のため明示的インデックスループのみ許可） |
 
 ### 4.4 MBT・PBT 検証境界設計
 
 - **ITF 1:1 MBT リプレイハーネス**（`worksteal-runtime` テストスイート）：
-  - Quint シミュレータ（`quint run --out-itf` / `--mbt`）が出力した JSON トレースを 1 ステップずつ読み込み、インメモリ／一時 SQLite WAL 上の `worksteal-runtime`＋`worksteal-domain` へ再生する。
-  - 各ステップ終了後、抽象化関数を通じて観察可能な状態（割当タスク集合、ワーカー状態、最新 `epoch`、`Escalated` 集合、キュー優先順）が ITF トレースの期待状態と 1:1 で一致することを検証する（`REQ-WS-029`）。
+  - Quint シミュレータ（`quint run --out-itf` / `--mbt`）が出力した JSON トレースを 1 ステップずつ読み込み、一時 SQLite WAL および決定論的フェイクポート（`FakeClock`, `FakeGitHubPort`, `FakeOrcaPort`, `FakeGitPort`, `FakeHostBudgetPort`, `FakeNotifierPort`）を注入した `worksteal-runtime`＋`worksteal-domain` へ再生する。
+  - 各ステップ終了後、抽象化関数を通じて観察可能な状態（割当タスク集合、ワーカー状態、最新 `epoch`、`Escalated` 集合、キュー優先順、Outbox 状態）が ITF トレースの期待状態と 1:1 で一致することを検証する（`REQ-WS-029`）。
 - **境界 PBT（Property-Based Testing）**：
-  - **YAML 設定 PBT**：構文破損、アンカー爆弾、未知キー、型不一致、負数／ゼロ、禁止モデル混入、重複リポジトリに対してパニックせず確実に検証エラーを返すこと（詳細は [config-schema.md](config-schema.md) 第 5 章）。
+  - **YAML 設定 PBT**：構文破損、アンカー爆弾、未知キー、型不一致、負数／ゼロ、禁止モデル混入、重複リポジトリ／重複 `orca_repo_id`／重複 `local_clone_path` に対してパニックせず確実に検証エラーを返すこと（詳細は [config-schema.md](config-schema.md) 第 4 章）。
   - **生 Webhook ペイロード PBT**：不正署名、巨大ボディ、欠損フィールド、重複・順序逆転イベント列に対してパニックせず冪等収束すること。
   - **GitHub GraphQL JSON PBT**：null 混入、空ページ、異常な DAG 循環参照（`A blocked by B` かつ `B blocked by A`）に対してパニックせず安全に `Blocked` / `Escalated` へ収束すること。

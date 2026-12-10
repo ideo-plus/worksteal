@@ -30,14 +30,15 @@
 | `daemon.log_level` | string | 任意 | `"info"` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` \| `"trace"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`（CLI `--dry-run` が優先上書き） | 非真偽値 | `REQ-WS-002` |
-| `daemon.pause_state_file` | string | 任意 | `"<work_dir>/pause.state"` | 非空パス | 空文字、NUL 文字混入 | `REQ-WS-003` |
 | `daemon.tick_interval_sec` | integer | 任意 | `10` | `1..=300` | `0` 以下、`301` 以上、非整数 | `REQ-WS-001` |
+
+注：`pause` 状態は SQLite WAL（`scheduler_meta.global_paused` および `repo_state.paused`）を単一正本とし、別ファイルによる二重管理は行わない（`REQ-WS-003`, `REQ-WS-033`）。
 
 ### 2.2 `global_limits`（グローバルホスト資源上限）
 
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `global_limits.max_kern_num_files_ratio` | number | 任意 | `0.50` | `0.05 <= x <= 0.80`（境界で `Permille` `50..=800` へ変換） | `NaN`、`Inf`、`<= 0.0`、`> 0.80`、非数値 | `REQ-WS-007` |
+| `global_limits.max_kern_num_files_ratio` | number | 任意 | `0.50` | `0.05 <= x <= 0.80`、小数第 3 位以内（境界で厳密に `Permille = round(x * 1000)` の `50..=800` へ変換） | `NaN`、`Inf`、`< 0.05`、`> 0.80`、小数第 4 位以下あり、非数値 | `REQ-WS-007` |
 | `global_limits.max_concurrent_lean_builds` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
 | `global_limits.max_concurrent_apalache_runs` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
 | `global_limits.heavy_queue.enabled` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-007`, `REQ-WS-015` |
@@ -49,9 +50,10 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `storage.sqlite_path` | string | 必須 | なし | 非空パス（親ディレクトリ作成可能） | 空文字、`:memory:` の本番指定 | `REQ-WS-033` |
-| `storage.wal_mode` | boolean | 任意 | `true` | `true` のみ推奨（`false` は起動拒否または警告） | `false`（クラッシュ耐性要件違反） | `REQ-WS-033` |
+| `storage.wal_mode` | boolean | 任意 | `true` | `true` のみ許可（`false` は起動拒否） | `false`（クラッシュ耐性要件違反） | `REQ-WS-033` |
 | `storage.busy_timeout_ms` | integer | 任意 | `5000` | `100..=60000` | `99` 以下、`60001` 以上 | `REQ-WS-033` |
 | `storage.retention_days` | integer | 任意 | `30` | `1..=365` | `0` 以下、`366` 以上 | `REQ-WS-033` |
+| `storage.webhook_dedup_ttl_sec` | integer | 任意 | `86400` | `300..=2592000`（`webhook_dedup` 保持 TTL。TTL 経過後の遅延再送も冪等遷移関数が吸収） | `299` 以下、`2592001` 以上 | `REQ-WS-010`, `REQ-WS-033` |
 | `storage.snapshot_interval_sec` | integer | 任意 | `300` | `30..=86400` | `29` 以下、`86401` 以上 | `REQ-WS-033` |
 
 ### 2.4 `webhook`（ローカル Webhook 受信口）
@@ -74,6 +76,8 @@
 | `polling.timeout_sec` | integer | 任意 | `30` | `5..=300` かつ `timeout_sec < interval_sec` | 範囲外、`timeout_sec >= interval_sec` | `REQ-WS-010` |
 | `polling.backoff_initial_sec` | integer | 任意 | `15` | `1..=600` | `0` 以下、`601` 以上 | `REQ-WS-010` |
 | `polling.backoff_max_sec` | integer | 任意 | `600` | `backoff_initial_sec <= backoff_max_sec <= 3600` | 上限逆転、範囲外 | `REQ-WS-010` |
+| `polling.auth_source` | string | 任意 | `"gh_cli"` | `"gh_cli"`（`gh` CLI 資格情報） \| `"token_env"` | 列挙外文字列 | `REQ-WS-010` |
+| `polling.token_env` | string | 条件付必須 | なし | `auth_source == "token_env"` のとき `[A-Z_][A-Z0-9_]*` 形式の環境変数名 | 環境変数名形式違反、トークン直書き、未設定環境変数 | `REQ-WS-010` |
 
 ### 2.6 `metrics`（Prometheus メトリクス）
 
@@ -100,13 +104,13 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID | 空文字、空白混入 | `REQ-WS-005` |
-| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス | 空文字、NUL 文字混入 | `REQ-WS-005` |
+| `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス、正規化後の配列内一意 | 空文字、NUL 文字混入、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
-| `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数 | `REQ-WS-006`, `REQ-WS-031` |
+| `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
-| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、すべて `forbidden_models` に抵触しないこと | 空配列、禁止モデル混入 | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].forbidden_models` | string[] | 任意 | `["*high*", "*xhigh*"]` | グロブ／トークン拒否リスト（既定パターン削除不可） | 既定の `high`/`xhigh` 保護を無効化する空指定 | `REQ-WS-031` |
+| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、組み込み必須禁止規則（`high`/`xhigh`）と `forbidden_models` の和集合に抵触しないこと | 空配列、禁止モデル混入 | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].forbidden_models` | string[] | 任意 | `["*high*", "*xhigh*"]` | 追加専用の拒否リスト（組み込み必須規則 `*high*`/`*xhigh*` と和集合で評価し、大文字小文字無視グロブおよびトークン境界で照合。設定値で組み込み禁止を削除不可） | 空要素混入 | `REQ-WS-031` |
 | `repositories[].heartbeat.inactivity_timeout_sec` | integer | 任意 | `900` | `60..=7200`（既定 15 分） | `59` 以下、`7201` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.grace_period_sec` | integer | 任意 | `120` | `0..=1800`（既定 2 分） | 負数、`1801` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.fast_fail_on_quota_429` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-016` |
@@ -114,7 +118,7 @@
 | `repositories[].heartbeat.extend_on_worktree_process` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-015` |
 | `repositories[].heartbeat.extend_on_heavy_queue` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-015` |
 | `repositories[].retry.max_attempts` | integer | 任意 | `3` | `1..=10`（`RetryLimit`） | `0` 以下、`11` 以上 | `REQ-WS-024` |
-| `repositories[].retry.backoff_secs` | integer[] | 任意 | `[30, 120, 300]` | 要素数 `>= 1`、各要素 `1..=86400`、非減少列 | 空配列、`0` 以下、減少列 | `REQ-WS-024` |
+| `repositories[].retry.backoff_secs` | integer[] | 任意 | `[30, 120, 300]` | 要素数 `>= max_attempts - 1`（最小 1）、各要素 `1..=86400`、非減少列。`n` 回目失敗（`n < max_attempts`）は `backoff_secs[n - 1]` を参照し、`max_attempts` 回目失敗は即 `Escalated`（既定 `max_attempts=3` では 1 回目 `30s`・2 回目 `120s`・3 回目即 `Escalated`、余剰要素 `300s` は `max_attempts` 引上げ時に利用） | 空配列、`len < max_attempts - 1`、`0` 以下、減少列 | `REQ-WS-024` |
 | `repositories[].stale_pr_threshold_sec` | integer | 任意 | `3600` | `300..=86400`（既定 1 時間） | `299` 以下、`86401` 以上 | `REQ-WS-011` |
 | `repositories[].worktree.unpushed_diff_policy` | string | 任意 | `"handover_or_escalate"` | `"handover_or_escalate"` \| `"escalate_only"` | 列挙外文字列 | `REQ-WS-023` |
 | `repositories[].worktree.child_worktree_prefix` | string | 任意 | `"ws-steal"` | `[a-z0-9_-]{1,32}` | パストラバーサル（`..`, `/`）、空文字 | `REQ-WS-021` |
@@ -139,7 +143,10 @@
 
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
-- 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える（既に稼働中のワーカーは強制終了せず、次回割当・ハートビート評価から新設定を適用する）。
+- さらに再読込固有の不変条件検査として、以下を区分して評価する。
+  - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
+  - **再読込拒否・デーモン再起動必須フィールド**：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更、`Busy` ワーカーが残存するリポジトリの削除、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
+- 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える。
 - 検証に失敗した場合は、新設定を破棄して現行の有効設定を完全に維持し、構造化エラーログ、`worksteal_config_reload_failures_total` メトリクス加算、および運用アラートを発行する。
 
 ---
@@ -158,9 +165,9 @@
 | 上限逆転 | `polling.timeout_sec >= polling.interval_sec`、`backoff_max_sec < backoff_initial_sec`、非単調 `backoff_secs` | 論理整合エラーで拒否する |
 | 禁止モデル混入 | `allowed_models` へ `*high*` / `*xhigh*`（大文字小文字混在含む）を投入 | 必ず `Err(ConfigError::ForbiddenModel)` で拒否する |
 | 非ループバック指定 | `webhook.bind_addr: "0.0.0.0"`、`metrics.bind_addr: "192.168.1.10"` | 既定でループバック違反として拒否する |
-| 重複リポジトリ・ポート衝突 | 同一 `owner/repo` の重複登録、`webhook.port == metrics.port` | 一意性違反で拒否する |
-| 空配列・空バックオフ | `repositories: []`, `allowed_models: []`, `retry.backoff_secs: []` | 空集合違反で拒否する |
-| 再読込原子性 | 有効設定稼働中にランダム不正 YAML で `reload` 実行 | 現行設定のハッシュおよび全パラメータが 1 ビットも変化しない |
+| 重複リポジトリ・重複パス・ポート衝突 | 同一 `owner/repo`・同一 `orca_repo_id`・同一 `local_clone_path` の重複登録、`webhook.port == metrics.port` | 一意性違反で拒否する |
+| 空配列・空バックオフ・バックオフ長不足 | `repositories: []`, `allowed_models: []`, `retry.backoff_secs: []`, `backoff_secs.len() < max_attempts - 1` | 空集合・長さ不足違反で拒否する |
+| 再読込原子性・枠縮小拒否 | 有効設定稼働中にランダム不正 YAML、再起動必須項目変更、または `new_max_workers < current_busy_count` で `reload` 実行 | 現行設定のハッシュおよび全パラメータが 1 ビットも変化しない |
 
 ---
 
@@ -179,7 +186,6 @@ daemon:
   log_level: info
   log_format: json
   dry_run: false
-  pause_state_file: /var/lib/worksteal/pause.state
   tick_interval_sec: 10
 
 global_limits:
@@ -196,6 +202,7 @@ storage:
   wal_mode: true
   busy_timeout_ms: 5000
   retention_days: 30
+  webhook_dedup_ttl_sec: 86400
   snapshot_interval_sec: 300
 
 webhook:
@@ -212,6 +219,7 @@ polling:
   timeout_sec: 30
   backoff_initial_sec: 15
   backoff_max_sec: 600
+  auth_source: gh_cli
 
 metrics:
   enabled: true

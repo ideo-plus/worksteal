@@ -24,18 +24,18 @@ Feature: 作業ツリー引き継ぎ 3 分岐・ポイズンピル対策・権�
       Then "worker-2" 用に新規 child worktree が作成されリモートブランチ "feat/issue-81" から作業を続行する
 
     @SC-017 @REQ-WS-023
-    Scenario: PR 未作成かつ未 push ローカル差分残存時は handover_or_escalate ポリシーで既存 worktree を引き継ぐ
+    Scenario: PR 未作成かつ未 push ローカル差分残存時は handover_or_escalate ポリシーで安全条件を満たす既存 worktree を引き継ぐ
       Given リポジトリの worktree.unpushed_diff_policy が "handover_or_escalate" である
-      And Issue #82 は PR 未作成であり旧 worktree "/worktrees/ws-82" に未 push コミットと未コミット差分が残存している
-      And 旧 worktree "/worktrees/ws-82" に実行中ロックや破壊的競合が存在しない
+      And Issue #82 は PR 未作成であり旧 worktree "/worktrees/ws-82" に未 push コミット・未コミット変更・untracked ファイルが残存している
+      And 旧ワーカーおよび作業ツリー内プロセスの終了確認済み・".git/index.lock" 不在・rebase/merge/cherry-pick/bisect 非進行中・detached HEAD 非該当のすべてを満たしている
       When 空きワーカー "worker-2" が Issue #82 をスティールする
       Then 未 push 差分を保持したまま既存 worktree "/worktrees/ws-82" が "worker-2" へ引き継がれる
       And ローカル差分の破棄や黙殺は一切行われない
 
     @SC-018 @REQ-WS-023
     Scenario: 未 push ローカル差分が残存し既存 worktree を安全に引き継げない場合は差分を保全して Escalated にする
-      Given Issue #83 は PR 未作成であり旧 worktree "/worktrees/ws-83" に未 push ローカル差分が残存している
-      And リポジトリの worktree.unpushed_diff_policy が "escalate_only" である、または既存 worktree が引き継ぎ不能である
+      Given Issue #83 は PR 未作成であり旧 worktree "/worktrees/ws-83" に未 push ローカル差分（untracked・detached HEAD・git stash・diverged を含む）が残存している
+      And リポジトリの worktree.unpushed_diff_policy が "escalate_only" である、または安全引き継ぎ条件のいずれかが未充足もしくは検査不能である
       When worksteal が Issue #83 のスティーリング可否を判定する
       Then Issue #83 は差分を保持したまま Escalated 状態へ遷移する
       And 担当中将 "worksteal中将" へ未保存差分ありの原因サマリと worktree パスが通知される
@@ -55,7 +55,7 @@ Feature: 作業ツリー引き継ぎ 3 分岐・ポイズンピル対策・権�
       And 担当中将 "worksteal中将" へタスク ID・失敗履歴・最終 epoch・原因サマリ付き通知が送信される
 
     @SC-020 @REQ-WS-004 @REQ-WS-025
-    Scenario Outline: 禁止操作 5 領域を要求された場合は自動実行せず無条件に Escalated へ遷移する
+    Scenario Outline: 禁止操作 5 領域（履歴破壊を伴うブランチ削除を含む）を要求された場合は自動実行せず無条件に Escalated へ遷移する
       Given Issue #95 が実行中またはリカバリ判定中である
       When 次の手順として禁止操作 "<restricted_action>" が必要と判定される
       Then worksteal は "<restricted_action>" を一切実行しない
@@ -63,12 +63,12 @@ Feature: 作業ツリー引き継ぎ 3 分岐・ポイズンピル対策・権�
       And 担当中将 "worksteal中将" へ禁止操作の種別と理由を含む通知が送信される
 
       Examples:
-        | restricted_action        |
-        | ForcePush                |
-        | BranchProtectionChange   |
-        | DesignApproval           |
-        | CiWorkflowChangeApproval |
-        | ExternalRepoOperation    |
+        | restricted_action                                |
+        | ForcePush（履歴破壊を伴うブランチ削除を含む）    |
+        | BranchProtectionChange                           |
+        | DesignApproval                                   |
+        | CiWorkflowChangeApproval                         |
+        | ExternalRepoOperation                            |
 
     @SC-021 @REQ-WS-004 @REQ-WS-025 @REQ-WS-026
     Scenario: 許可範囲内の通常操作は自動実行し、判断・例外対応のみを担当中将へ委譲する

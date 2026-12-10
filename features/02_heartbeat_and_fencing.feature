@@ -76,5 +76,4 @@ Feature: 複合ハートビート・即時異常検知・スプリットブレ�
     Scenario: スティーリング確定時に旧ワーカーへ中断通知を送信する
       Given "worker-1" が Issue #70（epoch=5）のリースを失効した
       When "worker-2" への Issue #70（epoch=6）のスティーリングが確定する
-      Then Functional Core が "worker-1" 宛の InterruptWorker 副作用（旧 epoch=5、新 epoch=6）を生成する
-      And Imperative Shell が "worker-1" へ中断通知または停止指示を送信する
+      Then 旧担当 "worker-1" に対して旧 epoch=5 の無効化と新 epoch=6 への移譲を示す中断通知または停止指示が送信される

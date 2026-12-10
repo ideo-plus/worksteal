@@ -45,13 +45,21 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
       Then 新設定は一切適用されず現行設定（max_workers=2）が維持される
       And 再読込失敗アラートが記録され設定再読込失敗メトリクスが 1 加算される
 
+    @SC-036 @REQ-WS-006 @REQ-WS-032
+    Scenario: 現行 Busy ワーカー数を下回る max_workers 縮小 reload は拒否され現行設定が維持される
+      Given リポジトリ "j5ik2o/fraktor-rs" が max_workers=3 で稼働し、現在 3 台のワーカーが Busy である
+      When max_workers を 2 へ縮小した worksteal.yaml に対して worksteal reload を実行する
+      Then 現行 Busy ワーカー数を下回る枠縮小違反として reload が拒否される
+      And 新設定は一切適用されず現行設定（max_workers=3）が維持される
+      And 設定再読込失敗メトリクスが 1 加算される
+
   Rule: dry-run・pause/resume・マルチリポジトリ分離・グローバル資源上限を守る
 
     @SC-026 @REQ-WS-002
     Scenario: --dry-run モードは判定結果のみを出力し副作用を一切実行しない
       Given 実行可能な Issue #100 と空きワーカー "worker-1" が存在する
       When worksteal を --dry-run オプション付きで実行する
-      Then SpawnWorker などの予定 DomainEffect 一覧が構造化出力される
+      Then ワーカー割当などの予定された操作一覧が構造化出力される
       And Orca ワーカー起動・Git 作業ツリー変更・GitHub 更新・SQLite 書き込みは一切発生しない
 
     @SC-027 @REQ-WS-003
@@ -90,7 +98,7 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
     Scenario: ハイブリッド投入・一時除外・優先度上書きを GitHub 同期と整合させて反映する
       Given GitHub 同期済みの通常タスク Issue #120 と Issue #121 が存在する
       When 担当中将が worksteal enqueue でローカルタスク Local#1 を投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
-      Then Issue #120 は Excluded となり割り当てられない
+      Then Issue #120 は元状態を保持したまま一時除外フラグが有効になり割り当てられない
       And Issue #121 は上書き優先度 BugFirst で処理される
       And Local#1 がキューへ統合され、直後の GitHub 定期ポーリングでもローカル上書きが消失しない
 
@@ -108,11 +116,11 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
 
     @SC-033 @REQ-WS-027 @REQ-WS-028 @REQ-WS-029
     Scenario: 形式検証・MBT・PBT・AST リンタの必須ゲートがすべて満たされる
-      Given worksteal-domain が純粋 Rust 制約を満たし clean-room Quint 仕様が作成されている
+      Given 中核ドメインが純粋 Rust 制約を満たし clean-room Quint 仕様が作成されている
       When CI 検証ゲート（Lean 4、Apalache/TLC、空虚仕様防止 4 条件、ITF 1:1 MBT、PBT、worksteal-lint）を実行する
       Then Lean 4 は 5 定理を sorry 0・標準 3 公理・ドリフト 0・警告 0 で通過する
       And Quint はミュータント違反検出と全 action 到達を含む 4 条件を通過する
-      And Imperative Shell は MBT・PBT・AST リンタをすべて通過する
+      And 実行・外部境界層は MBT・PBT・AST リンタをすべて通過する
 
     @SC-034 @REQ-WS-030
     Scenario: Prometheus /metrics がループバック限定で秘密情報を露出せずメトリクスを出力する

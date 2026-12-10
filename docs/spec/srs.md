@@ -128,7 +128,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q1, Q9
 - **受け入れシナリオ**：`SC-020`, `SC-021`
-- **要求文**：もしタスクまたはリカバリ手順が未保存差分の破棄、`git push --force`、ブランチ削除による履歴破壊、またはブランチ保護の解除を伴う場合、システムはその操作を一切実行してはならず、対象タスクを `Escalated` へ遷移させなければならない。
+- **要求文**：もしタスクまたはリカバリ手順が未保存差分の破棄、`git push --force`、ブランチ削除による履歴破壊（`RestrictedAction::ForcePush` 領域に包含）、またはブランチ保護の解除を伴う場合、システムはその操作を一切実行してはならず、対象タスクを `Escalated` へ遷移させなければならない。
 
 ### 4.2 マルチリポジトリ分離とグローバル資源上限（Q2）
 
@@ -145,8 +145,8 @@ flowchart LR
 - **性質区分**：不変条件
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q2
-- **受け入れシナリオ**：`SC-002`, `SC-028`
-- **要求文**：システムは各 `RepoPool` において、稼働中の割当済みワーカー数（既存エージェント種別の合算）が当該リポジトリの `max_workers` を超えないことを常に保証しなければならない。
+- **受け入れシナリオ**：`SC-002`, `SC-028`, `SC-036`
+- **要求文**：システムは各 `RepoPool` において、稼働中の割当済みワーカー数（既存エージェント種別の合算）が当該リポジトリの `max_workers` を超えないことを常に保証しなければならず、設定再読込（`worksteal reload`）においても現行 `Busy` ワーカー数を下回る `max_workers` 縮小を拒否しなければならない。
 
 #### REQ-WS-007：グローバルホスト資源上限の横断適用
 - **EARS 区分**：State-driven
@@ -154,7 +154,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q2
 - **受け入れシナリオ**：`SC-029`
-- **要求文**：ホスト全体の `kern.num_files` 使用率が `global_limits.max_kern_num_files_ratio` 以上、同時 Lean ビルド数が `global_limits.max_concurrent_lean_builds` 以上、または同時 Apalache 実行数が `global_limits.max_concurrent_apalache_runs` 以上である状態にある間、システムは該当資源を消費する新規タスク割当および新規ワーカー起動を全リポジトリ横断で抑止しなければならない。
+- **要求文**：ホスト全体の `kern.num_files` 使用率が `global_limits.max_kern_num_files_ratio` 以上、同時 Lean ビルド数が `global_limits.max_concurrent_lean_builds` 以上、または同時 Apalache 実行数が `global_limits.max_concurrent_apalache_runs` 以上である状態にある間、システムは全リポジトリ横断で新規タスク割当および新規ワーカー起動を抑止しなければならない。
 
 ### 4.3 タスク正本とハイブリッド操作（Q3）
 
@@ -172,7 +172,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q3
 - **受け入れシナリオ**：`SC-030`
-- **要求文**：担当中将またはオーナーから `worksteal enqueue`（ローカル投入）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外されたタスクの割当抑止および上書きされた優先度の即時反映を行わなければならない。
+- **要求文**：担当中将またはオーナーから `worksteal enqueue`（ローカル投入）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外はタスクの主状態（`InMergeQueue`・`Escalated` 等）を破壊しない直交フラグ（`excluded_locally` / `excluded_by_label`）として保持して解除時に元状態へ復帰させ、上書きされた優先度を即時反映しなければならない。
 
 ### 4.4 PR / Merge Queue 二段観測と冪等収束（Q4）
 
@@ -182,7 +182,7 @@ flowchart LR
 - **検証手段**：Quint, MBT, PBT
 - **根拠要件**：Q4
 - **受け入れシナリオ**：`SC-031`, `SC-032`
-- **要求文**：既存 Orca GitHub イベント連携からローカル Webhook 受信口（`127.0.0.1`）へ転送されたイベント、または定期 GraphQL ポーリングによるリコンシリエーション結果を受信したとき、システムは双方を同一の冪等な状態遷移関数へ入力し、イベントの重複、遅延、順序逆転、または Webhook 欠損が発生しても正しい最新状態へ収束させなければならない。
+- **要求文**：既存 Orca GitHub イベント連携からローカル Webhook 受信口（`127.0.0.1`）へ転送されたイベント、または定期 GraphQL ポーリングによるリコンシリエーション結果を受信したとき、システムは双方を共通観測型 `GitHubObservation` へ正規化して同一の冪等な状態遷移関数へ入力し、`fetch_started_at < last_webhook_observed_at` となる古い GraphQL スナップショットの無視、重複・遅延・順序逆転・`webhook_dedup` TTL 経過後の遅延再送の無害吸収、および Webhook 欠損時の自動修復により正しい最新状態へ収束させなければならない。
 
 ### 4.5 ForkJoinPool 2 層キューとスティーリング（Q5）
 
@@ -192,7 +192,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q5
 - **受け入れシナリオ**：`SC-001`, `SC-004`
-- **要求文**：システムは各ワーカーに固有の `LocalDeque`（自身が作成した PR がマージキューに入るまでの追撃修正・レビュー対応・派生子タスクを保持）と、リポジトリ内で共有する `GlobalPriorityQueue` を備え、グローバル優先キューからは常に「① マージキュー脱落リカバリ（`MergeQueueRecovery`）→ ② 1 時間超滞留 PR・CI/レビュー回収（`StalePrRecovery`）→ ③ バグ修正（`BugFirst`）→ ④ 通常タスク（`Normal`）」の厳格な優先順でタスクを選択しなければならない。
+- **要求文**：システムは各ワーカーに固有の `LocalDeque`（自身が作成した PR がマージキューに入るまでの追撃修正・レビュー対応・派生子タスクを保持）と、リポジトリ内で共有する `GlobalPriorityQueue` を備え、滞留時間が `stale_pr_threshold_sec`（既定 3600 秒）を超過した未解決 PR を `StalePrRecovery` へ昇格させつつ、空きワーカーに対しては `GlobalPriorityQueue` の最高優先度 `MergeQueueRecovery` を最優先し、それ以外の通常選択では自身の `LocalDeque`、次いで `GlobalPriorityQueue` の「① マージキュー脱落リカバリ（`MergeQueueRecovery`）→ ② 1 時間超滞留 PR・CI/レビュー回収（`StalePrRecovery`）→ ③ バグ修正（`BugFirst`）→ ④ 通常タスク（`Normal`）」の厳格な優先順でタスクを選択しなければならない。
 
 #### REQ-WS-012：マージキュー投入時点での担当ワーカー解放
 - **EARS 区分**：Event-driven
@@ -226,7 +226,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q6
 - **受け入れシナリオ**：`SC-008`, `SC-009`
-- **要求文**：割当済みワーカーの Orca 状態が `Working` であり、かつ作業ツリー内プロセスまたは `heavy-queue` の実行が観測されている間、システムはワーカーからの自己ハートビート送信を要求せず、当該ワーカーのリースを自動的に延長しなければならない。
+- **要求文**：割当済みワーカーの Orca 状態が `Working` であり、かつ作業ツリー内プロセスまたは `heavy-queue` の実行が観測されている間、システムはワーカーからの自己ハートビート送信を要求せず、活動観測ティックごとに `Lease.effective_activity_at` を現在時刻へ前進更新して当該ワーカーのリースを自動的に延長しなければならない。
 
 #### REQ-WS-016：クォータ上限およびプロセス異常終了の即時停止判定（fast-fail）
 - **EARS 区分**：Unwanted behavior
@@ -242,7 +242,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q6
 - **受け入れシナリオ**：`SC-010`, `SC-011`
-- **要求文**：作業ツリー内プロセスおよび `heavy-queue` 実行が存在せず、かつ最終活動時刻からの経過時間が当該リポジトリの `heartbeat.inactivity_timeout_sec`（既定 900 秒）と `heartbeat.grace_period_sec`（既定 120 秒）の合計を超過した状態にあるとき、システムは当該リースを失効させ、担当ワーカーを `Faulted` としてタスクをスティーリング可能にしなければならない。
+- **要求文**：作業ツリー内プロセスおよび `heavy-queue` 実行が存在せず、最終活動時刻（`effective_activity_at`）からの経過時間が当該リポジトリの `heartbeat.inactivity_timeout_sec`（既定 900 秒）と `heartbeat.grace_period_sec`（既定 120 秒）の合計を超過したとき、または `Busy` 中に `OrcaWorkerStatus::Idle` もしくは `Completed` かつ外部プロセスなしを観測し猶予期間（`grace_period_sec`）経過または即時リコンシリエーション確認後も未完了であるとき、システムは当該リースを失効させ、担当ワーカーを `Faulted` としてタスクをスティーリング可能にしなければならない。
 
 ### 4.7 スプリットブレイン防止（Q7）
 
@@ -294,7 +294,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q8
 - **受け入れシナリオ**：`SC-017`, `SC-018`
-- **要求文**：もし PR 未作成の停止タスクに未 push のローカル差分（コミット済み未 push または未コミット変更）が残存している場合、システムは設定された `worktree.unpushed_diff_policy` に従い、既存 worktree が安全に引き継ぎ可能であれば既存 worktree を引き継ぎ、引き継ぎ不能または `escalate_only` 設定であれば未保存差分ありのサマリを添えて `Escalated` へ遷移させ、差分を黙殺または消失させてはならない。
+- **要求文**：もし PR 未作成の停止タスクに未 push のローカル差分（未コミット変更、未 push コミット、untracked ファイル、detached HEAD 上の変更、`git stash`、またはリモートとの diverged／upstream 未設定のいずれか）が残存している場合、システムは設定された `worktree.unpushed_diff_policy` に従い、安全引き継ぎの必要十分条件（旧ワーカーおよび作業ツリー内プロセスの終了確認済み、`.git/index.lock` 不在、rebase/merge/cherry-pick/bisect 非進行中、かつ detached HEAD でないこと）をすべて満たす場合のみ既存 worktree を引き継ぎ、1 つでも未充足・検査不能または `escalate_only` 設定であれば未保存差分ありのサマリを添えて `Escalated` へ遷移させ、差分を黙殺または消失させてはならない。なお PR 未作成かつ未 push 差分が一切ないクリーン状態（`NoPrClean`）では、既定ベースブランチから新規 child worktree を作成して開始しなければならない。
 
 ### 4.9 ポイズンピル対策と権限境界（Q9）
 
@@ -312,7 +312,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q9
 - **受け入れシナリオ**：`SC-020`, `SC-021`
-- **要求文**：システムは自動実行を「ワーカー起動・続行／リカバリ指示・通常ブランチ作業・通常 PR 更新・通常キュー再投入」に限定し、もし `ForcePush`、`BranchProtectionChange`、`DesignApproval`、`CiWorkflowChangeApproval`、または `ExternalRepoOperation` のいずれかを要求された場合、自動実行を拒否して無条件に `Escalated` へ遷移させなければならない。
+- **要求文**：システムは自動実行を「ワーカー起動・続行／リカバリ指示・通常ブランチ作業・通常 PR 更新・通常キュー再投入」に限定し、もし `ForcePush`（履歴破壊を伴うブランチ削除を含む）、`BranchProtectionChange`、`DesignApproval`、`CiWorkflowChangeApproval`、または `ExternalRepoOperation` のいずれかを要求された場合、自動実行を拒否して無条件に `Escalated` へ遷移させなければならない。
 
 ### 4.10 担当中将（LLM）との責務分離（Q10）
 
@@ -339,8 +339,8 @@ flowchart LR
 - **性質区分**：安全性
 - **検証手段**：MBT, PBT
 - **根拠要件**：Q12
-- **受け入れシナリオ**：`SC-025`
-- **要求文**：もし稼働中の設定再読込（`worksteal reload` または `SIGHUP`）において新しい `worksteal.yaml` がスキーマ検証または不変条件検査に失敗した場合、システムは新設定を一切適用せず現行の有効設定を原子的に維持し、検証失敗アラートを記録およびメトリクス計上しなければならない。
+- **受け入れシナリオ**：`SC-025`, `SC-036`
+- **要求文**：もし稼働中の設定再読込（`worksteal reload` または `SIGHUP`）において新しい `worksteal.yaml` がスキーマ検証、変更不可フィールド制約、または現行 `Busy` ワーカー数を下回る `max_workers` 縮小禁止などの不変条件検査に失敗した場合、システムは新設定を一切適用せず現行の有効設定を原子的に維持し、検証失敗アラートを記録およびメトリクス計上しなければならない。
 
 ---
 
@@ -423,7 +423,7 @@ flowchart LR
 | 実装検証（Functional Core） | `worksteal-domain` の純粋状態遷移・判定器・Domain Primitive | 不変条件、5 定理（二重割当 0、枠上限厳守、旧 `epoch` 拒否、未解決依存不着手、上限超過時 `Escalated`） | Charon, Aeneas → Lean 4（`sorry 0`、標準 3 公理） |
 | 実装検証（Imperative Shell） | `worksteal-runtime`、`worksteal-cli`、永続ストア、外部境界アダプタ | 仕様との 1:1 一致、クラッシュ復元、不正入力耐性、構造規約 | Quint ITF MBT リプレイ、PBT（`proptest` 等）、`worksteal-lint`（`syn` AST リンタ） |
 
-### 8.2 空虚仕様防止 4 条件
+### 8.2 空虚仕様防止 4 条件および結果整合の公正性前提
 
 Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0 になる」空虚な仕様へ陥ることを防ぐため、以下 4 条件を必須ゲートとする。
 
@@ -432,12 +432,17 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 3. **実装対応表の維持**：Quint の状態変数・action と `worksteal-domain` の型・関数の対応表を設計文書および PR で維持する。
 4. **探索範囲と限界の明記**：Apalache のステップ上限や TLC の有限定数（タスク数・ワーカー数・リポジトリ数）と、その外側に残る限界を明記する。
 
+また、`REQ-WS-028` の結果整合（「実行可能タスクの消失 0」）は TLC 上で以下の時相述語および弱公正性前提（Weak Fairness）の下で検査する。
+
+- **形式述語**：すべての実行可能タスク `t` について、`[] (Executable(t) => <> (Assigned(t) \/ Completed(t) \/ Escalated(t) \/ Excluded(t)))` が成り立つこと（ここで `Executable(t)` は `t` が `Queued` であり、すべての `blocked_by` 依存が `Completed`、かつ除外フラグがともに `false` であることを指す）。
+- **TLC 公正性前提**：(1) スケジューラ評価（`schedule_and_steal`）、定期 GraphQL リコンシリエーション、および時刻進行（`tick`）に対して弱公正性を仮定する、(2) デーモンおよび対象リポジトリが一時停止状態（`paused`）に永続滞留しないこと、およびグローバルホスト資源が上限超過状態に永続滞留せず有限時間で回復することを仮定する。
+
 ### 8.3 形式検証の限界と信頼計算基盤（TCB）
 
 形式検証はすべての不具合を排除する万能手段ではない。本システムにおける信頼計算基盤（TCB）および限界を以下に明示する。
 
 - **TCB の範囲**：Lean 4 カーネルおよび標準 3 公理（`propext`, `Classical.choice`, `Quot.sound`）、Charon / Aeneas の変換器、Rust コンパイラ（`rustc`）、Quint / Apalache / TLC / Z3、SQLite エンジン、macOS カーネル、および実行ハードウェア。
-- **証明境界外の領域**：ネットワーク I/O、GitHub API 側の仕様変更、Orca CLI の実プロセス挙動、ファイルシステム障害、および「SRS の要求自体が運用者の真の意図と一致しているか」は定理証明の対象外である。これらは Gherkin 受け入れシナリオ、ITF 1:1 MBT、境界 PBT、および `--dry-run` / `pause` の運用安全網で補完する。
+- **証明境界外の領域**：ネットワーク I/O、GitHub API 側の仕様変更、Orca CLI の実プロセス挙動、ファイルシステム障害、および「SRS の要求自体が運用者の真の意図と一致しているか」は定理証明の対象外である。また、push 入口の旧 `epoch` 拒否は worktree 固有の `pre-push` フック（`worksteal verify-epoch` 呼び出し）で強制するが、ワーカーが `git push --no-verify` 等でローカルフックを意図的に迂回した場合の遮断はローカルプロセス境界の限界であり、GitHub 側のブランチ保護規則・必須 CI チェック・Merge Queue による多層防御で補完する。その他の境界外領域は Gherkin 受け入れシナリオ、ITF 1:1 MBT、境界 PBT、および `--dry-run` / `pause` の運用安全網で補完する。
 
 ---
 
@@ -446,7 +451,7 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 | 確定要件 | 要件要約 | SRS 要求 ID | Gherkin シナリオ ID | 検証層 | 設計・スキーマ参照先 |
 | --- | --- | --- | --- | --- | --- |
 | Q1 | `launchd` 常駐＋CLI、`--dry-run`、即時 `pause`/`resume`、非破壊操作 | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q2 | 複数リポジトリプール分離＋グローバルホスト資源上限 | `REQ-WS-005`, `REQ-WS-006`, `REQ-WS-007` | `SC-002`, `SC-028`, `SC-029` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| Q2 | 複数リポジトリプール分離＋グローバルホスト資源上限 | `REQ-WS-005`, `REQ-WS-006`, `REQ-WS-007` | `SC-002`, `SC-028`, `SC-029`, `SC-036` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q3 | GitHub 一次真実同期（DAG `blocked by`）＋ローカル明示操作ハイブリッド | `REQ-WS-008`, `REQ-WS-009` | `SC-001`, `SC-003`, `SC-030` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q4 | ローカル Webhook＋定期 GraphQL ポーリングの同一冪等遷移関数集約 | `REQ-WS-010` | `SC-031`, `SC-032` | Quint, MBT, PBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q5 | ForkJoinPool 2 層キュー、マージキュー投入解放、脱落・停止スティーリング | `REQ-WS-011`, `REQ-WS-012`, `REQ-WS-013`, `REQ-WS-014` | `SC-001`, `SC-004`, `SC-005`, `SC-006`, `SC-011` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
@@ -456,4 +461,4 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 | Q9 | ポイズンピル 3 回上限＋バックオフ、許可範囲限定と禁止操作 5 領域 `Escalated` | `REQ-WS-004`, `REQ-WS-024`, `REQ-WS-025` | `SC-019`, `SC-020`, `SC-021` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q10 | 定常の決定論的フロー制御と担当中将（LLM）の判断・例外対応の責務分離 | `REQ-WS-026` | `SC-019`, `SC-021` | MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q11 | 形式検証 2 層分離（Lean 4 / Quint / MBT / PBT / AST リンタ / Prometheus） | `REQ-WS-027`, `REQ-WS-028`, `REQ-WS-029`, `REQ-WS-030`, `REQ-WS-033` | `SC-032`, `SC-033`, `SC-034`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q12 | `worksteal.yaml` 宣言的記述、起動時 Fail-First 検証、再読込原子維持、PBT | `REQ-WS-031`, `REQ-WS-032` | `SC-022`, `SC-023`, `SC-024`, `SC-025` | PBT, MBT | [config-schema.md](../design/config-schema.md) |
+| Q12 | `worksteal.yaml` 宣言的記述、起動時 Fail-First 検証、再読込原子維持、PBT | `REQ-WS-031`, `REQ-WS-032` | `SC-022`, `SC-023`, `SC-024`, `SC-025`, `SC-036` | PBT, MBT | [config-schema.md](../design/config-schema.md) |
