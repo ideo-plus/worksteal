@@ -2,8 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::issue_set::{all_issues_closed, collect_unclosed_issues, filter_internal_blockers, normalize_issue_list};
-use crate::pool_queries::{find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key};
+use crate::issue_set::{all_issues_closed, collect_unclosed_issues};
+use crate::pool_queries::{
+  find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key, option_pr_eq,
+};
 use crate::{
   DomainEffect, DomainError, DomainEvent, DurationSecs, EscalationReason, IssueNumber, PrNumber, PriorityTier,
   RepoPool, Task, TaskKey, TaskState, TimestampSecs, TransitionOutcome, WorkerSlotState,
@@ -20,17 +22,14 @@ pub fn enqueue_task(
   blocked_by_issues: Vec<IssueNumber>,
   priority: PriorityTier,
 ) -> Result<TransitionOutcome, DomainError> {
-  let norm_linked = normalize_issue_list(&linked_issues);
-  let norm_blocked = filter_internal_blockers(&norm_linked, &blocked_by_issues);
-
   if has_duplicate_task_key(pool, new_task_key) {
     return Err(DomainError::DuplicateTaskKey);
   }
-  if has_active_issue_conflict(pool, &norm_linked, None) {
+  let task = Task::new(new_task_key, &linked_issues, parent_issue, &blocked_by_issues, priority);
+  if has_active_issue_conflict(pool, &task.linked_issues, None) {
     return Err(DomainError::IssueAlreadyOwned);
   }
 
-  let task = Task::new(new_task_key, norm_linked, parent_issue, norm_blocked, priority);
   let initial_state = task.state;
   pool.tasks.push(task);
   if initial_state == TaskState::Queued {
@@ -54,7 +53,13 @@ pub fn link_pr_to_task(
   if has_active_pr_conflict(pool, pr_number, Some(task_idx)) {
     return Err(DomainError::PrAlreadyLinked);
   }
-  pool.tasks[task_idx].pr_number = Some(pr_number);
+  if !option_pr_eq(pool.tasks[task_idx].pr_number, pr_number) {
+    // 別 PR への付け替え時は旧 PR 固有の観測メタデータを持ち越さない（新 PR の観測・滞留判定を旧 PR の時刻で歪めない）。
+    pool.tasks[task_idx].pr_number = Some(pr_number);
+    pool.tasks[task_idx].pr_updated_at = None;
+    pool.tasks[task_idx].last_github_updated_at = None;
+    pool.tasks[task_idx].last_observed_github_state = None;
+  }
 
   let mut outcome = TransitionOutcome::empty();
   outcome.push_event(DomainEvent::PrLinked { task_key, pr_number });

@@ -89,6 +89,23 @@ pub fn has_active_pr_conflict(pool: &RepoPool, target_pr: PrNumber, ignore_idx: 
   false
 }
 
+/// いずれかのワーカーの `LocalDeque` が `target_task` を保持しているかを判定する。
+pub fn is_in_any_local_deque(pool: &RepoPool, target_task: TaskKey) -> bool {
+  let mut found = false;
+  let mut i: usize = 0;
+  while i < pool.slots.len() {
+    let mut j: usize = 0;
+    while j < pool.slots[i].local_deque.entries.len() {
+      if pool.slots[i].local_deque.entries[j] == target_task {
+        found = true;
+      }
+      j += 1;
+    }
+    i += 1;
+  }
+  found
+}
+
 /// 指定ワーカーのリースを解放して `Idle` へ戻す。
 pub fn release_worker_slot(pool: &mut RepoPool, target_worker: WorkerKey) {
   if let Some(slot_idx) = find_slot_index(pool, target_worker) {

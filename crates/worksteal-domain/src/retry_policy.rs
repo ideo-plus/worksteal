@@ -8,9 +8,9 @@ use crate::{AttemptCount, DomainError, DurationSecs, RetryLimit};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
   /// `Escalated` へ倒す連続失敗・スティール上限（`1..=10`）。
-  pub limit: RetryLimit,
+  limit: RetryLimit,
   /// 非減少の正秒数バックオフ配列（`len >= limit - 1` かつ最小 1 要素）。
-  pub backoff_secs: Vec<DurationSecs>,
+  backoff_secs: Vec<DurationSecs>,
 }
 
 impl RetryPolicy {
@@ -36,6 +36,11 @@ impl RetryPolicy {
       return Err(DomainError::InvalidRetryPolicy);
     }
     Ok(Self { limit, backoff_secs })
+  }
+
+  /// `Escalated` へ倒す連続失敗・スティール上限を返す。
+  pub const fn limit(&self) -> RetryLimit {
+    self.limit
   }
 
   /// `attempts` 回目失敗（`1 <= attempts < limit`）に適用するバックオフ秒数を返す。

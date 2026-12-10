@@ -16,13 +16,16 @@ pub enum ObservedGitHubState {
 }
 
 impl ObservedGitHubState {
-  /// 同一秒衝突時の進行方向順位（`Open < InMergeQueue < Merged`）を返す。
+  /// 同一秒衝突時の進行方向順位（`Open < InMergeQueue < Ejected < Merged`）を返す。
+  ///
+  /// `Ejected` は同一秒の `InMergeQueue` より後に起きた観測として順位付けし、脱落適用後に遅延再送された
+  /// `InMergeQueue` を巻き戻しとして破棄できるようにする。
   pub const fn monotonic_rank(self) -> u8 {
     match self {
       | Self::Open => 0,
       | Self::InMergeQueue => 1,
-      | Self::Merged => 2,
-      | Self::Ejected(_) => 1,
+      | Self::Ejected(_) => 2,
+      | Self::Merged => 3,
     }
   }
 }

@@ -24,6 +24,10 @@ impl SchedulerState {
   }
 
   /// `RepoKey` の重複を拒否して新しい `RepoPool` を登録する。
+  ///
+  /// 取り込むプールの有効リースはすべて `next_epoch` より厳密に小さい世代でなければならず（不変条件 5）、違反時は
+  /// `StaleEpoch` で拒否する。解放済みリースを含む発行済み世代の最大値は、呼び出し側が永続化済みの
+  /// `scheduler_meta.next_epoch` を `SchedulerState::new` へ復元することで保証する。
   pub fn add_pool(&mut self, pool: RepoPool) -> Result<(), DomainError> {
     let mut i: usize = 0;
     let mut duplicate = false;
@@ -35,6 +39,15 @@ impl SchedulerState {
     }
     if duplicate {
       return Err(DomainError::DuplicateRepoKey);
+    }
+    let mut t: usize = 0;
+    while t < pool.tasks.len() {
+      if let Some(lease) = pool.tasks[t].active_lease
+        && lease.epoch.get() >= self.next_epoch.get()
+      {
+        return Err(DomainError::StaleEpoch);
+      }
+      t += 1;
     }
     self.pools.push(pool);
     Ok(())

@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::issue_set::{all_issues_closed, filter_internal_blockers, normalize_issue_list};
 use crate::pool_queries::{
   find_active_task_index_by_pr, find_slot_index, find_task_index, has_active_issue_conflict, has_active_pr_conflict,
-  has_duplicate_task_key, option_pr_eq, release_worker_slot, spill_local_deque_to_global,
+  has_duplicate_task_key, is_in_any_local_deque, option_pr_eq, release_worker_slot, spill_local_deque_to_global,
 };
 use crate::task_ops::verify_merged_issue_closures;
 use crate::{
@@ -27,7 +27,7 @@ fn has_other_idle_worker(pool: &RepoPool, exclude_idx: usize) -> bool {
 
 fn task_monotonic_rank(state: TaskState) -> u8 {
   match state {
-    | TaskState::Completed | TaskState::AwaitingIssueClose => 2,
+    | TaskState::Completed | TaskState::AwaitingIssueClose => 3,
     | TaskState::InMergeQueue => 1,
     | TaskState::Blocked | TaskState::Queued | TaskState::Assigned | TaskState::Cooldown | TaskState::Escalated => 0,
   }
@@ -112,7 +112,7 @@ fn apply_ejection_to_task(
   pool.tasks[task_idx].priority = PriorityTier::MergeQueueRecovery;
   outcome.push_event(DomainEvent::MergeQueueEjected { task_key, pr_number: target_pr, reason, attempts });
 
-  if attempts.reached_limit(retry_cfg.limit) {
+  if attempts.reached_limit(retry_cfg.limit()) {
     pool.tasks[task_idx].state = TaskState::Escalated;
     pool.tasks[task_idx].retry.next_retry_at = None;
     let esc_reason = EscalationReason::PoisonPill { attempts };
@@ -162,7 +162,22 @@ pub fn on_merge_queue_entered(
   };
   let mut outcome = TransitionOutcome::empty();
   transition_task_to_merge_queue(pool, task_idx, obs_time, &mut outcome);
+  advance_observation_watermark(&mut pool.tasks[task_idx], obs_time, ObservedGitHubState::InMergeQueue);
   Ok(outcome)
+}
+
+/// 直接 API 経由の観測で GitHub 観測ウォーターマークを前進させる（後退は行わない）。
+///
+/// Webhook / ポーリング経路と同じ順序比較を維持し、再投入より前の `Ejected` が遅延再送されても再適用されないようにする。
+fn advance_observation_watermark(target: &mut Task, obs_time: TimestampSecs, observed: ObservedGitHubState) {
+  let newer = match target.last_github_updated_at {
+    | Some(prev_at) => obs_time > prev_at,
+    | None => true,
+  };
+  if newer {
+    target.last_github_updated_at = Some(obs_time);
+    target.last_observed_github_state = Some(observed);
+  }
 }
 
 /// Merge Queue マージ完了観測を適用し、Issue 全件クローズなら `Completed`、未クローズ残存なら `AwaitingIssueClose` へ遷移する。
@@ -199,6 +214,21 @@ pub fn on_merge_queue_ejected(
   Ok(outcome)
 }
 
+fn is_same_second_regression(task: &Task, observed_state: ObservedGitHubState) -> bool {
+  let observed_rank = match task.last_observed_github_state {
+    | Some(prev_state) => prev_state.monotonic_rank(),
+    | None => 0,
+  };
+  let state_rank = task_monotonic_rank(task.state);
+  let prev_rank = if observed_rank > state_rank { observed_rank } else { state_rank };
+  let obs_rank = observed_state.monotonic_rank();
+  if obs_rank < prev_rank {
+    return true;
+  }
+  // 同一時刻・同一順位の `Ejected` は適用済み脱落の再送であり、失敗回数を二重加算しない。
+  obs_rank == prev_rank && matches!(observed_state, ObservedGitHubState::Ejected(_))
+}
+
 fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   if obs.source == ObservationSource::GraphQlPoll
     && let Some(wh_at) = task.last_webhook_observed_at
@@ -206,18 +236,13 @@ fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   {
     return true;
   }
-  if let Some(prev_at) = task.last_github_updated_at {
-    if obs.github_updated_at < prev_at {
-      return true;
-    }
-    if obs.github_updated_at == prev_at
-      && !matches!(obs.observed_state, ObservedGitHubState::Ejected(_))
-      && obs.observed_state.monotonic_rank() < task_monotonic_rank(task.state)
-    {
-      return true;
-    }
+  match task.last_github_updated_at {
+    | Some(prev_at) => {
+      obs.github_updated_at < prev_at
+        || (obs.github_updated_at == prev_at && is_same_second_regression(task, obs.observed_state))
+    },
+    | None => false,
   }
-  false
 }
 
 fn append_outcome(dst: &mut TransitionOutcome, src: TransitionOutcome) {
@@ -301,6 +326,7 @@ fn update_existing_task_metadata(
     pool.tasks[task_idx].last_webhook_observed_at = Some(next_wh);
   }
   pool.tasks[task_idx].last_github_updated_at = Some(obs.github_updated_at);
+  pool.tasks[task_idx].last_observed_github_state = Some(obs.observed_state);
 
   if !norm_linked.is_empty() {
     pool.tasks[task_idx].linked_issues = norm_linked;
@@ -342,7 +368,9 @@ fn sync_task_blocked_state(
   pool.tasks[task_idx].blocked_by_issues = next_blocked;
   if pool.tasks[task_idx].state == TaskState::Blocked && pool.tasks[task_idx].blocked_by_issues.is_empty() {
     pool.tasks[task_idx].state = TaskState::Queued;
-    pool.global_queue.push_unique(task_key);
+    if !is_in_any_local_deque(pool, task_key) {
+      pool.global_queue.push_unique(task_key);
+    }
     outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: TaskState::Blocked, to: TaskState::Queued });
   } else if pool.tasks[task_idx].state == TaskState::Queued && !pool.tasks[task_idx].blocked_by_issues.is_empty() {
     pool.tasks[task_idx].state = TaskState::Blocked;
@@ -380,6 +408,8 @@ fn apply_observation_to_existing(
   update_existing_task_metadata(pool, task_idx, obs, norm_linked, &mut outcome);
   sync_task_blocked_state(pool, task_idx, obs, &mut outcome);
   apply_observed_state(pool, task_idx, obs, retry_policy, issue_close_verify_grace_sec, now, &mut outcome)?;
+  // `Ejected` で `InMergeQueue` を離れたタスクへ同一スナップショットの依存を反映し、`Cooldown` 解除後の誤割当を防ぐ。
+  sync_task_blocked_state(pool, task_idx, obs, &mut outcome);
   Ok(outcome)
 }
 
@@ -399,12 +429,15 @@ pub fn apply_github_observation(
     return apply_observation_to_existing(pool, task_idx, &obs, retry_policy, issue_close_verify_grace_sec, now);
   }
 
-  let norm_linked = normalize_issue_list(&obs.linked_issues);
-  let norm_blocked = filter_internal_blockers(&norm_linked, &obs.blocked_by_issues);
   if has_duplicate_task_key(pool, new_task_key) {
     return Err(DomainError::DuplicateTaskKey);
   }
-  if has_active_issue_conflict(pool, &norm_linked, None) {
+  let base_priority = match obs.base_priority {
+    | Some(p) => p,
+    | None => PriorityTier::Normal,
+  };
+  let mut task = Task::new(new_task_key, &obs.linked_issues, obs.parent_issue, &obs.blocked_by_issues, base_priority);
+  if has_active_issue_conflict(pool, &task.linked_issues, None) {
     return Err(DomainError::IssueAlreadyOwned);
   }
   if let Some(pr) = obs.pr_number
@@ -413,16 +446,12 @@ pub fn apply_github_observation(
     return Err(DomainError::PrAlreadyLinked);
   }
 
-  let base_priority = match obs.base_priority {
-    | Some(p) => p,
-    | None => PriorityTier::Normal,
-  };
-  let mut task = Task::new(new_task_key, norm_linked, obs.parent_issue, norm_blocked, base_priority);
   if let Some(pr) = obs.pr_number {
     task.pr_number = Some(pr);
     task.pr_updated_at = Some(obs.github_updated_at);
   }
   task.last_github_updated_at = Some(obs.github_updated_at);
+  task.last_observed_github_state = Some(obs.observed_state);
   if obs.source == ObservationSource::Webhook {
     task.last_webhook_observed_at = Some(obs.fetch_started_at);
   }

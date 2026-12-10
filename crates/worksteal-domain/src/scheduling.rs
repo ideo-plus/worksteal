@@ -32,7 +32,7 @@ fn fault_worker_and_release(
 
   let attempts = pool.tasks[task_idx].retry.attempts.saturating_increment();
   pool.tasks[task_idx].retry.attempts = attempts;
-  if attempts.reached_limit(retry_cfg.limit) {
+  if attempts.reached_limit(retry_cfg.limit()) {
     pool.tasks[task_idx].state = TaskState::Escalated;
     pool.tasks[task_idx].retry.next_retry_at = None;
     let reason = EscalationReason::PoisonPill { attempts };
@@ -142,13 +142,14 @@ pub fn evaluate_heartbeat(
 
   let has_external_proc = (signal.has_worktree_process && hb_policy.extend_on_worktree_process)
     || (signal.has_heavy_queue_job && hb_policy.extend_on_heavy_queue);
-  if !has_external_proc && matches!(signal.orca_status, OrcaWorkerStatus::Idle | OrcaWorkerStatus::Completed) {
-    return Ok(evaluate_idle_or_completed_grace(pool, slot_idx, task_idx, lease, hb_policy, retry_policy, now));
-  }
-
+  // 無活動閾値超過は `Idle` / `Completed` 猶予より先に判定する（`REQ-WS-017` はいずれかの条件成立で失効）。
   let elapsed = now.saturating_elapsed_since(lease.effective_activity_at);
   if !has_external_proc && elapsed > hb_policy.total_inactivity_limit() {
     return Ok(fault_worker_and_release(pool, slot_idx, task_idx, lease, retry_policy, now));
+  }
+
+  if !has_external_proc && matches!(signal.orca_status, OrcaWorkerStatus::Idle | OrcaWorkerStatus::Completed) {
+    return Ok(evaluate_idle_or_completed_grace(pool, slot_idx, task_idx, lease, hb_policy, retry_policy, now));
   }
 
   Ok(TransitionOutcome::empty())
@@ -325,6 +326,20 @@ fn merge_outcomes(dst: &mut TransitionOutcome, src: TransitionOutcome) {
   }
 }
 
+/// 一括割当の途中で `EpochOverflow` が起きて確定済み割当の副作用を失わないよう、`Idle` ワーカー数分の世代番号を
+/// 事前に確保できるかを状態変更前に検証する。
+fn ensure_epochs_for_batch(pool: &RepoPool, next_epoch: FencingEpoch) -> Result<(), DomainError> {
+  let mut probe = next_epoch;
+  let mut i: usize = 0;
+  while i < pool.slots.len() {
+    if pool.slots[i].state == WorkerSlotState::Idle {
+      probe = probe.checked_next()?;
+    }
+    i += 1;
+  }
+  Ok(())
+}
+
 /// プール内の全 `Idle` ワーカーに対してスケジューリングおよびワークスティーリングを一括評価する。
 pub fn schedule_and_steal(
   pool: &mut RepoPool,
@@ -336,6 +351,7 @@ pub fn schedule_and_steal(
   if global_paused || pool.paused || !host_budget.allows_dispatch() {
     return Ok(TransitionOutcome::empty());
   }
+  ensure_epochs_for_batch(pool, *next_epoch)?;
 
   let mut total = TransitionOutcome::empty();
   let mut i: usize = 0;

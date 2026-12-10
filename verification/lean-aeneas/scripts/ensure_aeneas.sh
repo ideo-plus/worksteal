@@ -5,9 +5,20 @@ unset CDPATH
 LEAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 LINK_PATH="${LEAN_DIR}/.aeneas"
 
+# 実行ファイル（aeneas / charon）と Lean バックエンドが同一インストールに揃っていることを検証する。
+is_complete_install() {
+  [ -x "$1/aeneas" ] && [ -x "$1/charon" ] && [ -d "$1/backends/lean" ]
+}
+
 resolve_aeneas_dir() {
-  if [ -n "${AENEAS_DIR:-}" ] && [ -d "${AENEAS_DIR}/backends/lean" ]; then
-    (cd "${AENEAS_DIR}" && pwd -P)
+  if [ -n "${AENEAS_DIR:-}" ]; then
+    local explicit_dir
+    explicit_dir="$(cd "${AENEAS_DIR}" && pwd -P)"
+    if ! is_complete_install "${explicit_dir}"; then
+      echo "ERROR: AENEAS_DIR=${AENEAS_DIR} must contain executable aeneas, charon and backends/lean." >&2
+      return 1
+    fi
+    echo "${explicit_dir}"
     return 0
   fi
   if command -v aeneas >/dev/null 2>&1; then
@@ -15,7 +26,7 @@ resolve_aeneas_dir() {
     bin_path="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(command -v aeneas)")"
     local root_dir
     root_dir="$(dirname "${bin_path}")"
-    if [ -d "${root_dir}/backends/lean" ]; then
+    if is_complete_install "${root_dir}"; then
       echo "${root_dir}"
       return 0
     fi

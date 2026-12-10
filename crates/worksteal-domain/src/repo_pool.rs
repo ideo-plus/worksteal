@@ -2,8 +2,9 @@
 
 use alloc::vec::Vec;
 
+use crate::pool_queries::is_in_any_local_deque;
 use crate::{
-  DomainError, GlobalPriorityQueue, MaxWorkers, RepoKey, Task, TaskKey, TaskState, WorkerKey, WorkerSlot,
+  DomainError, GlobalPriorityQueue, MaxWorkers, PriorityTier, RepoKey, Task, TaskKey, TaskState, WorkerKey, WorkerSlot,
   WorkerSlotState,
 };
 
@@ -83,7 +84,8 @@ impl RepoPool {
     Err(DomainError::WorkerNotFound)
   }
 
-  /// 指定ワーカーの `LocalDeque` へタスクを投入する（タスク存在・`Queued`・非 `Faulted`・全スロット横断重複なしを検証）。
+  /// 指定ワーカーの `LocalDeque` へタスクを投入する（タスク存在・`Queued` または `Blocked`・非 `MergeQueueRecovery`・
+  /// 非 `Faulted`・全スロット横断重複なしを検証）。
   pub fn enqueue_local_task(&mut self, target_worker: WorkerKey, target_task: TaskKey) -> Result<(), DomainError> {
     let mut slot_idx: Option<usize> = None;
     let mut s: usize = 0;
@@ -111,23 +113,14 @@ impl RepoPool {
     let Some(found_task) = task_idx else {
       return Err(DomainError::TaskNotFound);
     };
-    if self.tasks[found_task].state != TaskState::Queued {
+    if !matches!(self.tasks[found_task].state, TaskState::Queued | TaskState::Blocked) {
       return Err(DomainError::InvalidStateTransition);
     }
-
-    let mut dup_found = false;
-    let mut i: usize = 0;
-    while i < self.slots.len() {
-      let mut j: usize = 0;
-      while j < self.slots[i].local_deque.entries.len() {
-        if self.slots[i].local_deque.entries[j] == target_task {
-          dup_found = true;
-        }
-        j += 1;
-      }
-      i += 1;
+    // `MergeQueueRecovery` はグローバルキュー上で最優先選択される必要があるため（`REQ-WS-013`）、ローカル配置を拒否する。
+    if self.tasks[found_task].effective_priority() == PriorityTier::MergeQueueRecovery {
+      return Err(DomainError::InvalidStateTransition);
     }
-    if dup_found {
+    if is_in_any_local_deque(self, target_task) {
       return Err(DomainError::DuplicateTaskKey);
     }
 

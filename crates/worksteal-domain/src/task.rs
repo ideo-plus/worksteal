@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::{IssueNumber, Lease, PrNumber, PriorityTier, RetryTracker, TaskKey, TaskState, TimestampSecs};
+use crate::issue_set::{filter_internal_blockers, normalize_issue_list};
+use crate::{
+  IssueNumber, Lease, ObservedGitHubState, PrNumber, PriorityTier, RetryTracker, TaskKey, TaskState, TimestampSecs,
+};
 
 /// ULID サロゲートキーで一意管理される純粋ドメインタスク。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,17 +44,24 @@ pub struct Task {
   pub last_webhook_observed_at: Option<TimestampSecs>,
   /// 最後に適用した GitHub 側の更新時刻。
   pub last_github_updated_at: Option<TimestampSecs>,
+  /// `last_github_updated_at` 時点で最後に適用した GitHub 観測状態（同一秒内の順位比較・脱落再送の冪等吸収用）。
+  pub last_observed_github_state: Option<ObservedGitHubState>,
 }
 
 impl Task {
-  /// 初期状態（依存空なら `Queued`、非空なら `Blocked`）のタスクを構築する。
+  /// 初期状態（外部依存空なら `Queued`、非空なら `Blocked`）のタスクを構築する。
+  ///
+  /// `linked_issues` は昇順正規化し、`blocked_by_issues` は自己依存（`linked_issues` 内包含）を除外して正規化してから
+  /// 初期状態を決定する。
   pub fn new(
     key: TaskKey,
-    linked_issues: Vec<IssueNumber>,
+    raw_linked_issues: &[IssueNumber],
     parent_issue: Option<IssueNumber>,
-    blocked_by_issues: Vec<IssueNumber>,
+    raw_blocked_by_issues: &[IssueNumber],
     priority: PriorityTier,
   ) -> Self {
+    let linked_issues = normalize_issue_list(raw_linked_issues);
+    let blocked_by_issues = filter_internal_blockers(&linked_issues, raw_blocked_by_issues);
     let state = if blocked_by_issues.is_empty() { TaskState::Queued } else { TaskState::Blocked };
     Self {
       key,
@@ -71,6 +81,7 @@ impl Task {
       retry: RetryTracker::new(),
       last_webhook_observed_at: None,
       last_github_updated_at: None,
+      last_observed_github_state: None,
     }
   }
 

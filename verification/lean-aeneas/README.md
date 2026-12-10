@@ -7,7 +7,7 @@
 - **ディレクトリ**：`verification/lean-aeneas/`（`verification/lean-veil/` とは完全分離）
 - **`lean-toolchain`**：`leanprover/lean4:v4.36.0`（Aeneas バックエンド準拠、`lean-veil` のツールチェインと独立）
 - **`lakefile.lean`**：Aeneas Lean ライブラリ（`.aeneas/backends/lean`）のみを参照し、`heavyQueueGuard` によりローカルでのキュー外 `lake build` を防止
-- **CI ジョブ**：`lean-veil` とは独立したジョブで実行
+- **CI ジョブ**：`lean-veil` とは独立したジョブで実行する。CI 必須ゲートへの組み込みは段 2c（Issue #15「ゼロゲート CI 統合」）で行い、段 2b 時点では下記 `verify.sh` を `heavy-queue run --kind lean` 経由でローカル実行して PR に証跡を記録する
 
 ## ゼロゲート 4 条件
 

@@ -26,7 +26,10 @@ fi
 
 bash "${LEAN_DIR}/scripts/ensure_aeneas.sh"
 AENEAS_ROOT="$(cd "${LEAN_DIR}/.aeneas" && pwd -P)"
+# lakefile.lean が読み込むバックエンドと同一インストールの実行ファイルを絶対パスで使う（charon-driver 解決用に PATH も先頭へ置く）。
 export PATH="${AENEAS_ROOT}:${PATH}"
+CHARON_BIN="${AENEAS_ROOT}/charon"
+AENEAS_BIN="${AENEAS_ROOT}/aeneas"
 
 OUT_DIR="${LEAN_DIR}/.extract"
 rm -rf "${OUT_DIR}"
@@ -35,11 +38,11 @@ mkdir -p "${OUT_DIR}"
 echo "==> [Charon] Extracting LLBC from crates/worksteal-domain"
 (
   cd "${DOMAIN_DIR}"
-  charon cargo --preset aeneas --dest-file "${OUT_DIR}/WorkstealDomain.llbc" -- --lib
+  "${CHARON_BIN}" cargo --preset aeneas --dest-file "${OUT_DIR}/WorkstealDomain.llbc" -- --lib
 )
 
 echo "==> [Aeneas] Translating LLBC to Lean 4"
-aeneas \
+"${AENEAS_BIN}" \
   -backend lean \
   -use-lean-modules false \
   -loops-to-rec \
@@ -54,10 +57,20 @@ if [ ! -f "${OUT_DIR}/WorkstealDomain.lean" ]; then
 fi
 
 if [ "${1:-}" = "--check" ]; then
-  echo "==> [Drift Check] Comparing freshly extracted WorkstealDomain.lean against committed copy"
-  diff -u "${LEAN_DIR}/WorkstealDomain.lean" "${OUT_DIR}/WorkstealDomain.lean"
+  echo "==> [Drift Check] Comparing freshly extracted WorkstealDomain.lean against the committed (HEAD) copy"
+  COMMITTED="${OUT_DIR}/WorkstealDomain.committed.lean"
+  git -C "${REPO_ROOT}" show "HEAD:verification/lean-aeneas/WorkstealDomain.lean" > "${COMMITTED}"
+  diff -u "${COMMITTED}" "${OUT_DIR}/WorkstealDomain.lean"
+  if ! git -C "${REPO_ROOT}" diff --quiet HEAD -- verification/lean-aeneas/WorkstealDomain.lean; then
+    echo "ERROR: working-tree WorkstealDomain.lean differs from HEAD; commit the regenerated model before verifying." >&2
+    exit 1
+  fi
   echo "Drift check passed: 0 differences."
 else
-  cp "${OUT_DIR}/WorkstealDomain.lean" "${LEAN_DIR}/WorkstealDomain.lean"
+  TMP_MODEL="$(mktemp "${LEAN_DIR}/.WorkstealDomain.lean.XXXXXX")"
+  trap 'rm -f "${TMP_MODEL}"' EXIT
+  cp "${OUT_DIR}/WorkstealDomain.lean" "${TMP_MODEL}"
+  mv -f "${TMP_MODEL}" "${LEAN_DIR}/WorkstealDomain.lean"
+  trap - EXIT
   echo "Updated ${LEAN_DIR}/WorkstealDomain.lean"
 fi

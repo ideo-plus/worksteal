@@ -65,6 +65,7 @@ fn assert_well_formed(pool: &RepoPool, next_epoch: FencingEpoch) {
   for (i, t1) in pool.tasks.iter().enumerate() {
     assert_eq!(t1.state == TaskState::Assigned, t1.active_lease.is_some());
     assert_eq!(t1.linked_issues, normalize_issue_list(&t1.linked_issues));
+    assert_eq!(t1.blocked_by_issues, normalize_issue_list(&t1.blocked_by_issues));
     assert!(!has_common_issue(&t1.linked_issues, &t1.blocked_by_issues));
     if let Some(lease) = t1.active_lease {
       assert!(lease.epoch < next_epoch);
@@ -915,7 +916,8 @@ fn rev14_007_enqueue_local_task_rejects_invalid_and_cross_slot_duplicates() {
 
   assert_eq!(pool.enqueue_local_task(worker(99), k_queued), Err(DomainError::WorkerNotFound));
   assert_eq!(pool.enqueue_local_task(worker(1), TaskKey::new(99, 99)), Err(DomainError::TaskNotFound));
-  assert_eq!(pool.enqueue_local_task(worker(1), k_blocked), Err(DomainError::InvalidStateTransition));
+  // 依存未解決の追撃タスクは `Blocked` のまま LocalDeque に在籍できるが、`Queued` になるまで割り当てられない。
+  pool.enqueue_local_task(worker(1), k_blocked).expect("blocked follow-up waits locally");
 
   pool.enqueue_local_task(worker(1), k_queued).expect("ok on w1");
   assert_eq!(pool.enqueue_local_task(worker(2), k_queued), Err(DomainError::DuplicateTaskKey));
@@ -924,4 +926,242 @@ fn rev14_007_enqueue_local_task_rejects_invalid_and_cross_slot_duplicates() {
   let k_queued2 = TaskKey::new(16, 3);
   enqueue_task(&mut pool, k_queued2, vec![issue(1203)], None, vec![], PriorityTier::Normal).expect("enq q2");
   assert_eq!(pool.enqueue_local_task(worker(2), k_queued2), Err(DomainError::InvalidStateTransition));
+}
+
+fn observation(
+  task_key: Option<TaskKey>,
+  linked: Vec<IssueNumber>,
+  blocked: Vec<IssueNumber>,
+  pr_number: Option<PrNumber>,
+  at: u64,
+  observed_state: ObservedGitHubState,
+) -> GitHubObservation {
+  GitHubObservation {
+    source: ObservationSource::Webhook,
+    task_key,
+    linked_issues: linked,
+    parent_issue: None,
+    base_priority: None,
+    blocked_by_issues: blocked,
+    closed_issues: vec![],
+    pr_number,
+    fetch_started_at: ts(at),
+    github_updated_at: ts(at),
+    delivery_id_hash: None,
+    observed_state,
+  }
+}
+
+fn single_worker_pool_with_pr_task(k: TaskKey, issue_no: u64, pr_no: u64) -> (RepoPool, FencingEpoch) {
+  let mut pool = RepoPool::new(repo(7), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let mut next_ep = epoch(1);
+  enqueue_task(&mut pool, k, vec![issue(issue_no)], None, vec![], PriorityTier::Normal).expect("enq");
+  link_pr_to_task(&mut pool, k, pr(pr_no)).expect("link");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(10)).expect("assign");
+  (pool, next_ep)
+}
+
+#[test]
+fn coderabbit_replayed_ejection_after_direct_reentry_is_ignored() {
+  let k = TaskKey::new(30, 1);
+  let (mut pool, next_ep) = single_worker_pool_with_pr_task(k, 3001, 3001);
+  let retry = RetryPolicy::new(RetryLimit::new(2).expect("limit"), vec![dur(30)]).expect("policy");
+  on_merge_queue_entered(&mut pool, pr(3001), ts(50)).expect("enter");
+
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(3001)), 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  apply_github_observation(&mut pool, TaskKey::new(30, 9), ejected.clone(), &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+  assert_eq!(pool.tasks[0].retry.attempts.get(), 1);
+
+  tick_cooldown(&mut pool, ts(200));
+  on_merge_queue_entered(&mut pool, pr(3001), ts(200)).expect("re-enter");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+
+  let replay =
+    apply_github_observation(&mut pool, TaskKey::new(30, 9), ejected, &retry, dur(120), ts(300)).expect("replay");
+  assert_eq!(replay.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  assert_eq!(pool.tasks[0].retry.attempts.get(), 1);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn coderabbit_same_second_queue_entry_replay_after_ejection_keeps_replacement_lease() {
+  let k = TaskKey::new(31, 1);
+  let (mut pool, mut next_ep) = single_worker_pool_with_pr_task(k, 3101, 3101);
+  let retry = default_retry_policy();
+  let in_mq = observation(Some(k), vec![], vec![], Some(pr(3101)), 100, ObservedGitHubState::InMergeQueue);
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(3101)), 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  apply_github_observation(&mut pool, TaskKey::new(31, 9), in_mq.clone(), &retry, dur(120), ts(100)).expect("in mq");
+  apply_github_observation(&mut pool, TaskKey::new(31, 9), ejected.clone(), &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+
+  tick_cooldown(&mut pool, ts(1000));
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("reassign");
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+  let lease = pool.tasks[0].active_lease;
+
+  for obs in [in_mq, ejected] {
+    let out =
+      apply_github_observation(&mut pool, TaskKey::new(31, 9), obs, &retry, dur(120), ts(1100)).expect("replay");
+    assert_eq!(out.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  }
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+  assert_eq!(pool.tasks[0].active_lease, lease);
+  assert_eq!(pool.tasks[0].retry.attempts.get(), 1);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn coderabbit_ejection_snapshot_blockers_survive_cooldown() {
+  let k = TaskKey::new(32, 1);
+  let (mut pool, mut next_ep) = single_worker_pool_with_pr_task(k, 3201, 3201);
+  let retry = default_retry_policy();
+  on_merge_queue_entered(&mut pool, pr(3201), ts(50)).expect("enter");
+  let ejected = observation(
+    Some(k),
+    vec![],
+    vec![issue(9901)],
+    Some(pr(3201)),
+    100,
+    ObservedGitHubState::Ejected(EjectionReason::MergeConflict),
+  );
+  apply_github_observation(&mut pool, TaskKey::new(32, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![issue(9901)]);
+
+  tick_cooldown(&mut pool, ts(1000));
+  assert_eq!(pool.tasks[0].state, TaskState::Blocked);
+  let out = schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("schedule");
+  assert!(out.effects.is_empty());
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn coderabbit_local_deque_keeps_blocked_follow_up_and_rejects_merge_queue_recovery() {
+  let mut pool = RepoPool::new(repo(8), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  pool.register_worker(worker(2)).expect("w2");
+  let retry = default_retry_policy();
+
+  let k_follow = TaskKey::new(33, 1);
+  enqueue_task(&mut pool, k_follow, vec![issue(3301)], None, vec![issue(9902)], PriorityTier::Normal).expect("enq");
+  pool.enqueue_local_task(worker(1), k_follow).expect("blocked follow-up placed locally");
+  let unblock = observation(Some(k_follow), vec![], vec![], None, 100, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(33, 9), unblock, &retry, dur(120), ts(100)).expect("unblock");
+  assert_eq!(pool.tasks[0].state, TaskState::Queued);
+  assert!(!pool.global_queue.entries.contains(&k_follow));
+  assert_eq!(pool.slots[0].local_deque.entries, vec![k_follow]);
+
+  let k_mqr = TaskKey::new(33, 2);
+  enqueue_task(&mut pool, k_mqr, vec![issue(3302)], None, vec![], PriorityTier::Normal).expect("enq mqr");
+  link_pr_to_task(&mut pool, k_mqr, pr(3302)).expect("link");
+  on_merge_queue_entered(&mut pool, pr(3302), ts(100)).expect("enter");
+  on_merge_queue_ejected(&mut pool, pr(3302), EjectionReason::CiFailed, &retry, ts(100)).expect("eject");
+  tick_cooldown(&mut pool, ts(1000));
+  assert_eq!(pool.tasks[1].effective_priority(), PriorityTier::MergeQueueRecovery);
+  assert_eq!(pool.enqueue_local_task(worker(2), k_mqr), Err(DomainError::InvalidStateTransition));
+  assert!(pool.global_queue.entries.contains(&k_mqr));
+}
+
+#[test]
+fn coderabbit_relinking_pr_drops_previous_pr_observation_metadata() {
+  let mut pool = RepoPool::new(repo(9), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(34, 1);
+  enqueue_task(&mut pool, k, vec![issue(3401)], None, vec![], PriorityTier::Normal).expect("enq");
+  let first = observation(Some(k), vec![], vec![], Some(pr(3401)), 200, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(34, 9), first, &retry, dur(120), ts(200)).expect("pr1");
+  assert_eq!(pool.tasks[0].pr_updated_at, Some(ts(200)));
+
+  link_pr_to_task(&mut pool, k, pr(3401)).expect("same pr relink");
+  assert_eq!(pool.tasks[0].last_github_updated_at, Some(ts(200)));
+
+  link_pr_to_task(&mut pool, k, pr(3402)).expect("replace pr");
+  assert_eq!(pool.tasks[0].pr_updated_at, None);
+  assert_eq!(pool.tasks[0].last_github_updated_at, None);
+  let stale_out = promote_stale_prs(&mut pool, dur(3600), ts(3701));
+  assert!(stale_out.events.is_empty());
+
+  let second = observation(Some(k), vec![], vec![], Some(pr(3402)), 100, ObservedGitHubState::Open);
+  let out = apply_github_observation(&mut pool, TaskKey::new(34, 9), second, &retry, dur(120), ts(300)).expect("pr2");
+  assert!(!out.events.contains(&DomainEvent::ObservationIgnored { task_key: Some(k) }));
+  assert_eq!(pool.tasks[0].pr_updated_at, Some(ts(100)));
+}
+
+#[test]
+fn coderabbit_task_new_normalizes_issue_sets_before_initial_state() {
+  let task = worksteal_domain::Task::new(
+    TaskKey::new(35, 1),
+    &[issue(9), issue(1), issue(9)],
+    None,
+    &[issue(1), issue(50), issue(20)],
+    PriorityTier::Normal,
+  );
+  assert_eq!(task.linked_issues, vec![issue(1), issue(9)]);
+  assert_eq!(task.blocked_by_issues, vec![issue(20), issue(50)]);
+  assert_eq!(task.state, TaskState::Blocked);
+
+  let internal_only =
+    worksteal_domain::Task::new(TaskKey::new(35, 2), &[issue(1)], None, &[issue(1)], PriorityTier::Normal);
+  assert!(internal_only.blocked_by_issues.is_empty());
+  assert_eq!(internal_only.state, TaskState::Queued);
+}
+
+#[test]
+fn coderabbit_inactivity_expiry_precedes_idle_grace() {
+  let mut pool = RepoPool::new(repo(10), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let retry = default_retry_policy();
+  let hb = HeartbeatPolicy::default_policy();
+  let mut next_ep = epoch(1);
+  let k = TaskKey::new(36, 1);
+  enqueue_task(&mut pool, k, vec![issue(3601)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("assign");
+
+  let idle = CompositeHeartbeatSignal {
+    orca_status: OrcaWorkerStatus::Idle,
+    has_worktree_process: false,
+    has_heavy_queue_job: false,
+  };
+  let out = evaluate_heartbeat(&mut pool, worker(1), idle, &hb, &retry, ts(2021)).expect("hb");
+  assert!(out.events.contains(&DomainEvent::WorkerFaulted { worker_key: worker(1), task_key: k }));
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Faulted);
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+}
+
+#[test]
+fn coderabbit_batch_epoch_overflow_rejects_before_committing_any_assignment() {
+  let mut pool = RepoPool::new(repo(11), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  pool.register_worker(worker(2)).expect("w2");
+  enqueue_task(&mut pool, TaskKey::new(37, 1), vec![issue(3701)], None, vec![], PriorityTier::Normal).expect("enq1");
+  enqueue_task(&mut pool, TaskKey::new(37, 2), vec![issue(3702)], None, vec![], PriorityTier::Normal).expect("enq2");
+  let snap = pool.clone();
+  let mut next_ep = epoch(u64::MAX - 1);
+  assert_eq!(
+    schedule_and_steal(&mut pool, &healthy_budget(), false, &mut next_ep, ts(100)),
+    Err(DomainError::EpochOverflow)
+  );
+  assert_eq!(pool, snap);
+  assert_eq!(next_ep, epoch(u64::MAX - 1));
+}
+
+#[test]
+fn coderabbit_add_pool_rejects_leases_not_below_next_epoch() {
+  let mut pool = RepoPool::new(repo(12), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let mut issued = epoch(5);
+  enqueue_task(&mut pool, TaskKey::new(38, 1), vec![issue(3801)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut issued, ts(10)).expect("assign epoch 5");
+
+  let mut behind = SchedulerState::new(healthy_budget(), epoch(5));
+  assert_eq!(behind.add_pool(pool.clone()), Err(DomainError::StaleEpoch));
+  assert!(behind.pools.is_empty());
+
+  let mut restored = SchedulerState::new(healthy_budget(), issued);
+  restored.add_pool(pool).expect("restored high-water mark admits pool");
 }
