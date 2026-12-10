@@ -2183,3 +2183,45 @@ fn is_well_formed_matches_assert_well_formed_on_single_field_corruptions() {
   assert!(is_well_formed(&done, next_ep));
   assert!(assert_well_formed_holds(&done, next_ep));
 }
+
+fn in_any_local_deque(pool: &RepoPool, key: TaskKey) -> bool {
+  pool.slots.iter().any(|s| s.local_deque.entries.contains(&key))
+}
+
+#[test]
+fn recover_escalated_task_keeps_local_deque_membership_without_global_duplicate() {
+  let mut pool = RepoPool::new(repo(62), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let next_ep = epoch(1);
+  let k = TaskKey::new(62, 1);
+  enqueue_task(&mut pool, k, vec![issue(6201)], None, vec![], PriorityTier::Normal).expect("enq");
+  pool.enqueue_local_task(worker(1), k).expect("local");
+  assert!(!pool.global_queue.entries.contains(&k));
+
+  escalate_task(&mut pool, k, ExternalEscalationCause::UnpushedDiffUnsafe).expect("escalate");
+  assert!(in_any_local_deque(&pool, k));
+  recover_escalated_task(&mut pool, k).expect("recover");
+  assert_eq!(pool.tasks[0].state, TaskState::Queued);
+  assert!(in_any_local_deque(&pool, k));
+  assert!(!pool.global_queue.entries.contains(&k), "recovered task must not sit in both queues");
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn complete_escalated_task_removes_task_from_local_deques() {
+  let mut pool = RepoPool::new(repo(63), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let next_ep = epoch(1);
+  let k = TaskKey::new(63, 1);
+  enqueue_task(&mut pool, k, vec![issue(6301)], None, vec![], PriorityTier::Normal).expect("enq");
+  pool.enqueue_local_task(worker(1), k).expect("local");
+
+  escalate_task(&mut pool, k, ExternalEscalationCause::RestrictedAction(RestrictedAction::DesignApproval))
+    .expect("escalate");
+  assert!(in_any_local_deque(&pool, k));
+  complete_escalated_task(&mut pool, k).expect("complete");
+  assert_eq!(pool.tasks[0].state, TaskState::Completed);
+  assert!(!in_any_local_deque(&pool, k));
+  assert!(!pool.global_queue.entries.contains(&k));
+  assert_well_formed(&pool, next_ep);
+}

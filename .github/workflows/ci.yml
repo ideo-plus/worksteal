@@ -92,10 +92,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           QE_VERSION: ${{ steps.qe.outputs.version }}
+          # QE_ASSET と QE_SHA256 はこの版と x64 ランナーに固定した値である。Quint の版上げやランナー変更の際は 3 つとも更新する。
+          QE_EXPECTED_VERSION: v0.8.0
           QE_ASSET: quint_evaluator-x86_64-unknown-linux-gnu.tar.gz
           QE_SHA256: 774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51
         run: |
           set -euo pipefail
+          if [ "${QE_VERSION}" != "${QE_EXPECTED_VERSION}" ]; then
+            echo "::error::Pinned Quint requires Rust evaluator ${QE_VERSION}, but this step pins ${QE_EXPECTED_VERSION}. Update QE_EXPECTED_VERSION, QE_ASSET and QE_SHA256 in .github/workflows/ci.yml."
+            exit 1
+          fi
+          if [ "${RUNNER_ARCH}" != "X64" ]; then
+            echo "::error::QE_ASSET is the x86_64 Linux evaluator, but the runner architecture is ${RUNNER_ARCH}. Update QE_ASSET and QE_SHA256 in .github/workflows/ci.yml."
+            exit 1
+          fi
           dir="${HOME}/.quint/rust-evaluator-${QE_VERSION}"
           tmp="$(mktemp -d)"
           gh release download "evaluator/${QE_VERSION}" -R quint-co/quint -p "${QE_ASSET}" -D "${tmp}"

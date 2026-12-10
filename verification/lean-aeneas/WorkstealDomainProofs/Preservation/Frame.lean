@@ -146,4 +146,25 @@ theorem wf_reprioritize_task {p p' : repo_pool.RepoPool} {e : fencing_epoch.Fenc
     rw [← hx.2]
     exact (CoreEq.trans ⟨tasksCore_set (fun _ => rfl), rfl, rfl⟩ hc).wf h
 
+theorem requeue_runnable_task_core (p : repo_pool.RepoPool) (i : Usize) {p'}
+    (hx : pool_queries.requeue_runnable_task p i = ok p') : CoreEq p p' := by
+  unfold pool_queries.requeue_runnable_task at hx
+  pidx hx as hi
+  pstep hx as pt hpt
+  pstep hx as b hb
+  split at hx
+  · pstep hx as p1 hp1
+    have hc := remove_from_all_local_deques_core p _ hp1
+    pstep hx as g hg
+    simp only [ok_eq_ok_iff] at hx; subst hx
+    exact ⟨hc.tasks, hc.slots, hc.mw⟩
+  · pstep hx as b1 hb1
+    split at hx
+    · simp only [ok_eq_ok_iff] at hx; subst hx; exact CoreEq.refl _
+    · pstep hx as p1 hp1
+      have hc := remove_from_all_local_deques_core p _ hp1
+      pstep hx as g hg
+      simp only [ok_eq_ok_iff] at hx; subst hx
+      exact ⟨hc.tasks, hc.slots, hc.mw⟩
+
 end WorkstealDomainProofs

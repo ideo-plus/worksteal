@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::issue_set::{all_issues_closed, collect_unclosed_issues};
 use crate::pool_queries::{
   find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key, option_pr_eq,
-  promote_local_recovery_to_global, release_worker_slot,
+  promote_local_recovery_to_global, release_worker_slot, remove_from_all_local_deques, requeue_runnable_task,
 };
 use crate::{
   DomainEffect, DomainError, DomainEvent, DurationSecs, EscalationReason, ExternalEscalationCause, IssueNumber,
@@ -189,7 +189,8 @@ pub fn recover_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<
     if pool.tasks[task_idx].blocked_by_issues.is_empty() { TaskState::Queued } else { TaskState::Blocked };
   pool.tasks[task_idx].state = next_state;
   if next_state == TaskState::Queued {
-    pool.global_queue.push_unique(task_key);
+    // `escalate_task` が `LocalDeque` に残したタスクは、`GlobalPriorityQueue` と二重在籍させない。
+    requeue_runnable_task(pool, task_idx);
   }
 
   let mut outcome = TransitionOutcome::empty();
@@ -201,7 +202,8 @@ pub fn recover_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<
 ///
 /// 検査順は `TaskNotFound` → `InvalidStateTransition`（`Completed` / `Escalated`）とし、すべて状態を変更する前に判定する。
 /// 受理時は有効リースを外して担当スロットを `Idle` へ戻し（`InterruptWorker` を発行）、`global_queue` から除く。
-/// `attempts` と `next_epoch` は変えず、`LocalDeque` にある場合は残す（選択対象外の状態なので割り当てられない）。
+/// `attempts` と `next_epoch` は変えず、`LocalDeque` にある場合は残す（選択対象外の状態なので割り当てられない。復帰時は
+/// `requeue_runnable_task` で `LocalDeque` 在籍のまま再投入し、完了時は `LocalDeque` から除く）。
 pub fn escalate_task(
   pool: &mut RepoPool,
   task_key: TaskKey,
@@ -241,6 +243,8 @@ pub fn escalate_task(
 }
 
 /// `Escalated` 状態のタスクを担当中将の明示指示で `Completed` へ完了させ、`attempts` を `0` へリセットする。
+///
+/// `GlobalPriorityQueue` とすべての `LocalDeque` から除く（`Completed` のタスクをキューへ残さない）。
 pub fn complete_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<TransitionOutcome, DomainError> {
   let Some(task_idx) = find_task_index(pool, task_key) else {
     return Err(DomainError::TaskNotFound);
@@ -252,6 +256,7 @@ pub fn complete_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result
   pool.tasks[task_idx].retry.reset();
   pool.tasks[task_idx].unclosed_issue_notified = false;
   pool.global_queue.remove_key(task_key);
+  remove_from_all_local_deques(pool, task_key);
 
   let mut outcome = TransitionOutcome::empty();
   outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: TaskState::Escalated, to: TaskState::Completed });

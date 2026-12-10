@@ -87,8 +87,10 @@ theorem wf_complete_escalated_task {p p' : repo_pool.RepoPool} {e : fencing_epoc
       have hst := state_of_ne_false hb hne
       pmut hx; pmut hx; pstep hx as rt hrt; pmut hx
       pstep hx as gq hgq
+      pstep hx as pool1 hp1
       pfinish hx
       obtain ⟨-, rfl⟩ := hx
+      refine (remove_from_all_local_deques_core _ _ hp1).wf ?_
       wf_weak_close h hi
 
 end WorkstealDomainProofs

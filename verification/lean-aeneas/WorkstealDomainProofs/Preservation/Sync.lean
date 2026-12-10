@@ -186,27 +186,6 @@ theorem vec_set_self {α : Type} (v : alloc.vec.Vec α) (i : Usize) (hi : i.val 
   have : (v.set i v.val[i.val]).val = v.val := by simp [alloc.vec.Vec.set_val_eq]
   exact alloc.vec.Vec.ext _ _ this
 
-theorem requeue_runnable_task_core (p : repo_pool.RepoPool) (i : Usize) {p'}
-    (hx : pool_queries.requeue_runnable_task p i = ok p') : CoreEq p p' := by
-  unfold pool_queries.requeue_runnable_task at hx
-  pidx hx as hi
-  pstep hx as pt hpt
-  pstep hx as b hb
-  split at hx
-  · pstep hx as p1 hp1
-    have hc := remove_from_all_local_deques_core p _ hp1
-    pstep hx as g hg
-    simp only [ok_eq_ok_iff] at hx; subst hx
-    exact ⟨hc.tasks, hc.slots, hc.mw⟩
-  · pstep hx as b1 hb1
-    split at hx
-    · simp only [ok_eq_ok_iff] at hx; subst hx; exact CoreEq.refl _
-    · pstep hx as p1 hp1
-      have hc := remove_from_all_local_deques_core p _ hp1
-      pstep hx as g hg
-      simp only [ok_eq_ok_iff] at hx; subst hx
-      exact ⟨hc.tasks, hc.slots, hc.mw⟩
-
 theorem vec_is_empty_false {α : Type} {v : alloc.vec.Vec α} {b : Bool} (hb : alloc.vec.Vec.is_empty v = ok b)
     (hne : ¬ b = true) : v.val ≠ [] := by
   unfold alloc.vec.Vec.is_empty at hb

@@ -310,10 +310,15 @@ theorem recover_escalated_task_kf {p p' : repo_pool.RepoPool} {k r}
     · pmut hx; pstep hx as rt hrt; pidx hx as hi2; pstep hx as b1 hb1
       pstep hx as ns hns
       pmut hx; pstep hx as b2 hb2
-      pstep hx as ⟨gpq, v1⟩ hgv
+      pstep hx as pool1 hp1
       pfinish hx
       obtain ⟨-, rfl⟩ := hx
-      exact ⟨rfl, rfl⟩
+      split at hp1
+      · have hk := requeue_runnable_task_kf hp1
+        exact hk
+      · simp only [ok_eq_ok_iff] at hp1
+        subst hp1
+        exact ⟨rfl, rfl⟩
 
 theorem escalate_task_kf {p p' : repo_pool.RepoPool} {k c r}
     (hx : task_ops.escalate_task p k c = ok (r, p')) : KeyFrame p p' := by
@@ -362,9 +367,11 @@ theorem complete_escalated_task_kf {p p' : repo_pool.RepoPool} {k r}
     · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact ⟨rfl, rfl⟩
     · pmut hx; pmut hx; pstep hx as rt hrt; pmut hx
       pstep hx as gq hgq
+      pstep hx as pool1 hp1
       pfinish hx
       obtain ⟨-, rfl⟩ := hx
-      exact ⟨rfl, rfl⟩
+      have hk := remove_from_all_local_deques_kf hp1
+      exact hk
 
 /-- タスク列を走査するループは、各歩で `{ pool with global_queue := _, tasks := _ }` を次に渡し、終わりにその欄を
 返す。したがってスロット列とリポジトリキーは元のまま。 -/
