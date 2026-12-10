@@ -1,0 +1,223 @@
+//! 1 つの YAML 写像を既知キーの一覧に照らして読み、違反を文脈へ積む読み取り器。
+//!
+//! 各読み取りメソッドは、違反なら `None` を返して違反を記録し、成功なら正規化値を記録する。
+//! 省略されたフィールドには既定値を適用し、その既定値も正規化値として記録する。
+
+mod list_fields;
+
+use super::scalar_lexeme::{self, IntegerLexeme};
+use super::validation_context::ValidationContext;
+use super::yaml_node::{YamlNode, YamlScalar};
+use super::{ConfigErrorCode, FieldPath};
+
+/// 整数フィールドの範囲と既定値（`None` は必須）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IntSpec {
+  pub(crate) min: u64,
+  pub(crate) max: u64,
+  pub(crate) default: Option<u64>,
+}
+
+/// 写像の読み取り器。省略・null の節は空の写像として扱う。
+pub(crate) struct MappingReader<'n> {
+  entries: &'n [(String, YamlNode)],
+  path: FieldPath,
+}
+
+impl<'n> MappingReader<'n> {
+  /// `node` を写像として開き、`allowed` にないキーを `UnknownField` として報告する。
+  pub(crate) fn open(
+    ctx: &mut ValidationContext<'_>,
+    node: Option<&'n YamlNode>,
+    path: FieldPath,
+    allowed: &[&str],
+  ) -> Self {
+    let entries: &'n [(String, YamlNode)] = match node {
+      | Some(YamlNode::Mapping(entries)) => entries,
+      | None => &[],
+      | Some(YamlNode::Scalar(scalar)) if scalar.is_null() => &[],
+      | Some(other) => {
+        ctx.reject(
+          ConfigErrorCode::TypeMismatch,
+          path.clone(),
+          format!("expected a mapping, found {}", other.kind_name()),
+        );
+        &[]
+      },
+    };
+    for (key, _) in entries {
+      if !allowed.contains(&key.as_str()) {
+        ctx.reject(ConfigErrorCode::UnknownField, path.key(key), format!("unknown field `{key}`"));
+      }
+    }
+    Self { entries, path }
+  }
+
+  /// 子の節 `key` を写像として開く。
+  pub(crate) fn section(&self, ctx: &mut ValidationContext<'_>, key: &str, allowed: &[&str]) -> Self {
+    Self::open(ctx, self.child(key), self.path.key(key), allowed)
+  }
+
+  /// キー `key` の値ノードを返す。
+  pub(crate) fn child(&self, key: &str) -> Option<&'n YamlNode> {
+    self.entries.iter().find(|(k, _)| k == key).map(|(_, node)| node)
+  }
+
+  /// キー `key` のフィールドパスを返す。
+  pub(crate) fn path(&self, key: &str) -> FieldPath {
+    self.path.key(key)
+  }
+
+  /// スカラーを取り出す。省略は `Ok(None)`、スカラー以外・null は型不一致として `Err(())`。
+  fn scalar(&self, ctx: &mut ValidationContext<'_>, key: &str, expected: &str) -> Result<Option<&'n YamlScalar>, ()> {
+    match self.child(key) {
+      | None => Ok(None),
+      | Some(YamlNode::Scalar(scalar)) if !scalar.is_null() => Ok(Some(scalar)),
+      | Some(other) => {
+        ctx.reject(
+          ConfigErrorCode::TypeMismatch,
+          self.path(key),
+          format!("expected {expected}, found {}", other.kind_name()),
+        );
+        Err(())
+      },
+    }
+  }
+
+  fn missing(&self, ctx: &mut ValidationContext<'_>, key: &str) {
+    ctx.reject(ConfigErrorCode::MissingField, self.path(key), format!("required field `{key}` is missing"));
+  }
+
+  /// 範囲つき 10 進整数を読む。
+  pub(crate) fn integer(&self, ctx: &mut ValidationContext<'_>, key: &str, spec: IntSpec) -> Option<u64> {
+    let path = self.path(key);
+    let value = match self.scalar(ctx, key, "an integer").ok()? {
+      | None => {
+        let Some(default) = spec.default else {
+          self.missing(ctx, key);
+          return None;
+        };
+        default
+      },
+      | Some(scalar) => checked_integer(ctx, &path, scalar, spec)?,
+    };
+    ctx.record(&path, value.to_string());
+    Some(value)
+  }
+
+  /// 真偽値を読む（`yes`・`1`・`"true"` は型不一致）。
+  pub(crate) fn boolean(&self, ctx: &mut ValidationContext<'_>, key: &str, default: bool) -> Option<bool> {
+    let value = match self.scalar(ctx, key, "a boolean").ok()? {
+      | None => default,
+      | Some(scalar) => {
+        let Some(value) = scalar_lexeme::boolean(scalar) else {
+          ctx.reject(
+            ConfigErrorCode::TypeMismatch,
+            self.path(key),
+            format!("expected true or false, found `{}`", scalar.text),
+          );
+          return None;
+        };
+        value
+      },
+    };
+    ctx.record(&self.path(key), value.to_string());
+    Some(value)
+  }
+
+  /// 文字列を読む。`default` が `None` なら必須。空文字は `allow_empty` が偽なら拒否、NUL は常に拒否する。
+  pub(crate) fn text(
+    &self,
+    ctx: &mut ValidationContext<'_>,
+    key: &str,
+    default: Option<&str>,
+    allow_empty: bool,
+  ) -> Option<String> {
+    match self.optional_text(ctx, key, allow_empty)? {
+      | Some(value) => Some(value),
+      | None => {
+        let Some(default) = default else {
+          self.missing(ctx, key);
+          return None;
+        };
+        ctx.record(&self.path(key), format!("{default:?}"));
+        Some(default.to_string())
+      },
+    }
+  }
+
+  /// 任意の文字列を読む。外側の `None` は違反、内側の `None` は省略を表す。
+  pub(crate) fn optional_text(
+    &self,
+    ctx: &mut ValidationContext<'_>,
+    key: &str,
+    allow_empty: bool,
+  ) -> Option<Option<String>> {
+    let Some(scalar) = self.scalar(ctx, key, "a string").ok()? else { return Some(None) };
+    let value = string_value(ctx, &self.path(key), scalar, allow_empty)?;
+    ctx.record(&self.path(key), format!("{value:?}"));
+    Some(Some(value))
+  }
+
+  /// 列挙値を読む。
+  pub(crate) fn choice<T: Copy + PartialEq>(
+    &self,
+    ctx: &mut ValidationContext<'_>,
+    key: &str,
+    default: T,
+    choices: &[(&str, T)],
+  ) -> Option<T> {
+    let Some(scalar) = self.scalar(ctx, key, "a string").ok()? else {
+      let name = choices.iter().find(|(_, v)| *v == default).map_or("", |(n, _)| *n);
+      ctx.record(&self.path(key), name.to_string());
+      return Some(default);
+    };
+    let Some((name, value)) = choices.iter().find(|(name, _)| *name == scalar.text) else {
+      let names: Vec<&str> = choices.iter().map(|(name, _)| *name).collect();
+      let message = format!("`{}` is not one of {}", scalar.text, names.join(", "));
+      ctx.reject(ConfigErrorCode::InvalidEnum, self.path(key), message);
+      return None;
+    };
+    ctx.record(&self.path(key), (*name).to_string());
+    Some(*value)
+  }
+}
+
+fn checked_integer(
+  ctx: &mut ValidationContext<'_>,
+  path: &FieldPath,
+  scalar: &YamlScalar,
+  spec: IntSpec,
+) -> Option<u64> {
+  let range = format!("{}..={}", spec.min, spec.max);
+  match scalar_lexeme::integer(scalar) {
+    | IntegerLexeme::NonNegative(v) if (spec.min..=spec.max).contains(&v) => Some(v),
+    | IntegerLexeme::NotInteger => {
+      ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), format!("expected an integer, found `{}`", scalar.text));
+      None
+    },
+    | _ => {
+      ctx.reject(ConfigErrorCode::OutOfRange, path.clone(), format!("`{}` is outside {range}", scalar.text));
+      None
+    },
+  }
+}
+
+/// 引用の有無にかかわらず文字列として受け付ける。ただし引用なしの真偽値・整数・小数は型不一致とする。
+pub(crate) fn string_value(
+  ctx: &mut ValidationContext<'_>,
+  path: &FieldPath,
+  scalar: &YamlScalar,
+  allow_empty: bool,
+) -> Option<String> {
+  let numeric = super::decimal_permille::decimal_to_permille(scalar).is_ok();
+  if scalar.plain && (scalar_lexeme::boolean(scalar).is_some() || numeric) {
+    ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), format!("expected a string, found `{}`", scalar.text));
+    return None;
+  }
+  if (!allow_empty && scalar.text.is_empty()) || scalar.text.contains('\0') {
+    ctx.reject(ConfigErrorCode::InvalidFormat, path.clone(), "string must be non-empty and must not contain NUL");
+    return None;
+  }
+  Some(scalar.text.clone())
+}

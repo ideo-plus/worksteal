@@ -109,7 +109,7 @@
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
-| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、`forbidden_models` パターンに一致するモデル混入（`Err(ConfigError::ForbiddenModel)`） | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].forbidden_models` | string[] | 任意 | `[]` | 任意の拒否パターン配列（大文字小文字無視グロブ照合。`[]` や任意パターンの指定を許可し、特定モデル名のハードコードは行わない） | 空文字列要素、不正なグロブ構文 | `REQ-WS-031` |
 | `repositories[].heartbeat.inactivity_timeout_sec` | integer | 任意 | `900` | `60..=7200`（既定 15 分） | `59` 以下、`7201` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.grace_period_sec` | integer | 任意 | `120` | `0..=1800`（既定 2 分） | 負数、`1801` 以上 | `REQ-WS-017` |
@@ -130,6 +130,14 @@
 | `repositories[].escalation.channel` | string | 任意 | `"orca-mail"` | `"orca-mail"` \| `"stdout"` | 列挙外文字列 | `REQ-WS-026` |
 | `repositories[].escalation.include_diff_summary` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-023`, `REQ-WS-026` |
 
+### 2.8 `orca`（Orca ワーカー起動）
+
+`orca` 節は任意である。省略した場合はすべて既定値を適用する。
+
+| フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `orca.start_gate_command` | string | 任意 | なし（ゲートなし） | 非空のコマンドパス。設定時は、エポック発行前（`schedule_next` の前）にリポジトリ単位で起動可否を判定し、終了コード 0 以外はすべて「拒否」として扱う | 空文字、NUL 文字混入、非文字列 | `REQ-WS-001`, `REQ-WS-007` |
+
 ---
 
 ## 3. 起動時および再読込時のエラー仕様
@@ -137,7 +145,7 @@
 ### 3.1 起動時（Fail-First）
 - `worksteal` は起動処理の最前段（SQLite オープン、Webhook ポートバインド、および Orca ワーカー操作のすべてより前）で `worksteal.yaml` をパース・検証する（`REQ-WS-031`）。
 - 1 件でも違反がある場合、以下の構造化エラーを標準エラーへ出力し、終了コード `2`（設定エラー）で即座に終了する。
-  - エラーコード（例：`CFG_UNKNOWN_FIELD`、`CFG_FORBIDDEN_MODEL`、`CFG_OUT_OF_RANGE`、`CFG_DUPLICATE_REPO`）
+  - エラーコード（例：`CFG_UNKNOWN_FIELD`、`CFG_FORBIDDEN_MODEL`、`CFG_OUT_OF_RANGE`、`CFG_DUPLICATE_REPO`。全一覧は §3.3）
   - 違反フィールドパス（例：`repositories[0].allowed_models[1]`）
   - 違反理由と期待される制約
 - 複数違反がある場合は可能な限り全違反を一覧出力し、運用者が 1 回で修正できるようにする。
@@ -146,9 +154,48 @@
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
 - さらに再読込固有の不変条件検査として、以下を区分して評価する。
   - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`issue_close_verify_grace_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
-  - **再読込拒否・デーモン再起動必須フィールド**：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更、`Busy` ワーカーが残存するリポジトリの削除、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
+  - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.dry_run`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
+  - **`Busy` 数との照合で拒否する変更**：`Busy` ワーカーが残存するリポジトリの削除（`CFG_REPO_REMOVAL_BUSY`）、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
+  - リポジトリは `repo`（`owner/repo`）で新旧を対応付ける。記述順の入れ替えだけでは差分にならない。
 - 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える。
 - 検証に失敗した場合は、新設定を破棄して現行の有効設定を完全に維持し、構造化エラーログ、`worksteal_config_reload_failures_total` メトリクス加算、および運用アラートを発行する。
+
+
+### 3.3 エラーコード一覧
+
+`worksteal-runtime` の `ConfigErrorCode` と 1 対 1 に対応する。起動時はすべて終了コード `2` で終了する。
+
+| エラーコード | 段階 | 発生条件 |
+| --- | --- | --- |
+| `CFG_SYNTAX` | 事前走査 | YAML 構文エラー、UTF-8 でない入力、空文書（空白・コメントのみを含む）、複数文書、ルートが写像でない、写像キーがスカラーでない |
+| `CFG_TOO_LARGE` | 事前走査 | 入力が 1 MiB（1,048,576 バイト）を超える、またはノード数が 10,000 を超える |
+| `CFG_ALIAS_FORBIDDEN` | 事前走査 | アンカー（`&a`）またはエイリアス（`*a`）を 1 つでも含む（Billion Laughs を展開前に拒否する） |
+| `CFG_TAG_FORBIDDEN` | 事前走査 | YAML タグ（`!!str`、`!foo` など）を含む |
+| `CFG_DEPTH_EXCEEDED` | 事前走査 | 写像・配列のネスト深さが 32 を超える |
+| `CFG_DUPLICATE_KEY` | 事前走査 | 同一写像内でキーが重複する（パーサの後勝ちによる黙殺を防ぐ。最初の出現で検証を続ける） |
+| `CFG_UNKNOWN_FIELD` | 型付き検証 | スキーマにない未知キー（`deny_unknown_fields` 相当） |
+| `CFG_MISSING_FIELD` | 型付き検証 | 必須フィールド、または条件付必須フィールド（`webhook.secret_env`、`polling.token_env`）の欠落 |
+| `CFG_TYPE_MISMATCH` | 型付き検証 | 型不一致。引用付きスカラーは常に文字列、引用なしの `yes`・`on`・`1` は真偽値にならず、`"10"` は整数にならない。文字列欄の引用なし数値・真偽値、null も型不一致とする |
+| `CFG_OUT_OF_RANGE` | 型付き検証 | 数値の範囲外（負数・ゼロを含む）。`schema_version` の `1` 以外、小数の `.nan`・`.inf`・負数も含む |
+| `CFG_INVALID_ENUM` | 型付き検証 | 列挙外の文字列 |
+| `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、無効な IP アドレス、小数第 4 位以下の桁・指数表記 |
+| `CFG_FORBIDDEN_VALUE` | 型付き検証 | `storage.wal_mode: false`、`storage.sqlite_path: ":memory:"`、非ループバックの `webhook.bind_addr` |
+| `CFG_EMPTY_COLLECTION` | 型付き検証 | `repositories`・`allowed_agents`・`allowed_models`・`retry.backoff_secs` が空配列 |
+| `CFG_INCONSISTENT` | 項目間検証 | `polling.timeout_sec >= interval_sec`、`backoff_max_sec < backoff_initial_sec`、`backoff_secs` の減少・長さ不足（`< max_attempts - 1`）、`webhook.enabled` と `polling.enabled` の同時無効化 |
+| `CFG_PORT_CONFLICT` | 項目間検証 | `webhook.port == metrics.port`（パスは `metrics.port`） |
+| `CFG_DUPLICATE_REPO` | 項目間検証 | `repositories[].repo` の重複（パスは 2 件目以降） |
+| `CFG_DUPLICATE_ORCA_REPO_ID` | 項目間検証 | `repositories[].orca_repo_id` の重複 |
+| `CFG_DUPLICATE_CLONE_PATH` | 項目間検証 | 字句的に正規化（重複 `/`・`.`・`..`・末尾 `/` を畳む。ファイルシステムは参照しない）した `local_clone_path` の重複 |
+| `CFG_INVALID_GLOB` | 項目間検証 | `forbidden_models` の構文違反（閉じない `[`、空の `[]`・`[!]`、末尾の `\`、逆転した範囲、空パターン） |
+| `CFG_FORBIDDEN_MODEL` | 項目間検証 | `allowed_models[j]` が `forbidden_models` のいずれかのパターンに大文字小文字無視で一致する（パスは `repositories[i].allowed_models[j]`） |
+| `CFG_ENV_VAR_UNSET` | 項目間検証 | 必須の `secret_env`・`token_env` が参照する環境変数が未設定または空 |
+| `CFG_RESTART_REQUIRED` | 再読込 | §3.2 の再起動必須フィールドの変更 |
+| `CFG_REPO_REMOVAL_BUSY` | 再読込 | `Busy` ワーカーが残存するリポジトリの削除 |
+| `CFG_SHRINK_BELOW_BUSY` | 再読込 | `new_max_workers < current_busy_count` となる枠縮小 |
+
+事前走査の違反のうち `CFG_DUPLICATE_KEY` 以外は、最初の 1 件を検出した時点で走査を止めて単独で報告する（展開や後続の検証を行わない）。1 行に 256 段を超えるフロー形式の入れ子は、深さを数える前に YAML スキャナが拒否するため `CFG_SYNTAX` となる。
+
+`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
 
 ---
 
@@ -158,13 +205,13 @@
 
 | テストクラス | テスト入力パターン | 期待する不変条件 |
 | --- | --- | --- |
-| 構文破損 YAML | 未閉鎖クォート、不正インデント、バイナリゴミ、空ファイル、巨大ファイル（>1 MiB） | パニックせず必ず `Err(ConfigError::Syntax)` を返す |
-| アンカー爆弾（Billion Laughs） | 再帰・指数展開 YAML エイリアス／アンカー | メモリ枯渇・ハングせずノード数／深度上限で即座に拒否する |
-| 未知キー混入 | ルート・各セクション・`repositories[]` 内のランダム未知キー | `deny_unknown_fields` により必ず `Err(ConfigError::UnknownField)` で拒否する |
+| 構文破損 YAML | 未閉鎖クォート、不正インデント、バイナリゴミ、空ファイル、巨大ファイル（>1 MiB） | パニックせず必ず `Err` を返す。構文破損は `CFG_SYNTAX`、巨大ファイルは読み込む前に `CFG_TOO_LARGE` |
+| アンカー爆弾（Billion Laughs） | 再帰・指数展開 YAML エイリアス／アンカー | メモリ枯渇・ハングせず、最初のアンカーで `CFG_ALIAS_FORBIDDEN`、深さ・ノード数上限で `CFG_DEPTH_EXCEEDED`・`CFG_TOO_LARGE` として即座に拒否する |
+| 未知キー混入 | ルート・各セクション・`repositories[]` 内のランダム未知キー | `deny_unknown_fields` により必ず `CFG_UNKNOWN_FIELD` で拒否する |
 | 型不一致 | 整数欄に文字列／真偽値／配列、真偽値欄に `"yes"`/`1` 等 | 暗黙変換を行わず型エラーで拒否する |
 | 負数・ゼロ・範囲外 | `max_workers=0`, `inactivity_timeout_sec=-1`, `max_kern_num_files_ratio=0.0 / 1.2 / NaN / Inf` | 範囲制約違反として拒否する |
 | 上限逆転 | `polling.timeout_sec >= polling.interval_sec`、`backoff_max_sec < backoff_initial_sec`、非単調 `backoff_secs` | 論理整合エラーで拒否する |
-| 禁止モデル交差 | 任意の `forbidden_models` パターン（例：`["*high*", "*xhigh*"]` 等）と交差するモデル名を `allowed_models` へ投入（大文字小文字混在含む） | 必ず `Err(ConfigError::ForbiddenModel)` で拒否する（`forbidden_models: []` 時は拒否しない） |
+| 禁止モデル交差 | 任意の `forbidden_models` パターン（例：`["*high*", "*xhigh*"]` 等）と交差するモデル名を `allowed_models` へ投入（大文字小文字混在含む） | 必ず `CFG_FORBIDDEN_MODEL` で拒否する（`forbidden_models: []` 時は拒否しない） |
 | バインドアドレス不正 | `webhook.bind_addr: "0.0.0.0"`（非ループバック）、`metrics.bind_addr: "not-an-ip"`（無効 IP） | `webhook.bind_addr` はループバック違反、`metrics.bind_addr` は無効 IP として拒否する（`metrics.bind_addr` の有効 LAN IP や `"0.0.0.0"` は許可） |
 | 重複リポジトリ・重複パス・ポート衝突 | 同一 `owner/repo`・同一 `orca_repo_id`・同一 `local_clone_path` の重複登録、`webhook.port == metrics.port` | 一意性違反で拒否する |
 | 空配列・空バックオフ・バックオフ長不足 | `repositories: []`, `allowed_models: []`, `retry.backoff_secs: []`, `backoff_secs.len() < max_attempts - 1` | 空集合・長さ不足違反で拒否する |

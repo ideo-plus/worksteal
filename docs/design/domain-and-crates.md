@@ -78,7 +78,7 @@ flowchart TB
 - `TaskUlid`（26 文字・Crockford Base32 文字集合・先頭文字 `'0'..='7'` の 128 bit 範囲を厳格検証＋PBT、`Clock`＋単調乱数生成器で生成した正規化大文字 ULID 文字列 ⇔ `TaskKey { hi: u64, lo: u64 }`）
 - `RepoId`（`owner/repo` 形式検証）⇔ `RepoKey(u32)`
 - `WorkerId`（1〜128 文字 ASCII 識別子検証）⇔ `WorkerKey(u32)`
-- `ModelName`（リポジトリ設定の `forbidden_models` パターン［任意・既定 `[]`］と `allowed_models` が大文字小文字無視グロブ照合で交差する場合に `Err(ConfigError::ForbiddenModel)` で拒否する汎用検証。特定モデル名のハードコードは行わない）
+- `ModelName`（リポジトリ設定の `forbidden_models` パターン［任意・既定 `[]`］と `allowed_models` が大文字小文字無視グロブ照合で交差する場合に `CFG_FORBIDDEN_MODEL` で拒否する汎用検証。特定モデル名のハードコードは行わない）
 
 ### 2.3 集約・エンティティ・状態機械
 
