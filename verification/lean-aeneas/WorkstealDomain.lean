@@ -231,27 +231,27 @@ def attempt_count.AttemptCount.Insts.CoreCmpOrd : core.cmp.Ord
 }
 
 /-- [worksteal_domain::attempt_count::{worksteal_domain::attempt_count::AttemptCount}::zero]:
-    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 14:2-16:3
+    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 11:2-13:3
     Visibility: public -/
 def attempt_count.AttemptCount.zero : Result attempt_count.AttemptCount := do
   ok 0#u8
 
 /-- [worksteal_domain::attempt_count::{worksteal_domain::attempt_count::AttemptCount}::new]:
-    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 19:2-21:3
+    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 16:2-18:3
     Visibility: public -/
 def attempt_count.AttemptCount.new
   (raw : Std.U8) : Result attempt_count.AttemptCount := do
   ok raw
 
 /-- [worksteal_domain::attempt_count::{worksteal_domain::attempt_count::AttemptCount}::get]:
-    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 24:2-26:3
+    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 21:2-23:3
     Visibility: public -/
 def attempt_count.AttemptCount.get
   (self : attempt_count.AttemptCount) : Result Std.U8 := do
   ok self
 
 /-- [worksteal_domain::attempt_count::{worksteal_domain::attempt_count::AttemptCount}::saturating_increment]:
-    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 29:2-31:3
+    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 26:2-28:3
     Visibility: public -/
 def attempt_count.AttemptCount.saturating_increment
   (self : attempt_count.AttemptCount) : Result attempt_count.AttemptCount := do
@@ -272,7 +272,7 @@ def retry_limit.RetryLimit.get
   ok self
 
 /-- [worksteal_domain::attempt_count::{worksteal_domain::attempt_count::AttemptCount}::reached_limit]:
-    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 34:2-36:3
+    Source: 'crates/worksteal-domain/src/attempt_count.rs', lines 31:2-33:3
     Visibility: public -/
 def attempt_count.AttemptCount.reached_limit
   (self : attempt_count.AttemptCount) (limit : retry_limit.RetryLimit) :
@@ -909,7 +909,7 @@ structure global_priority_queue.GlobalPriorityQueue where
   entries : alloc.vec.Vec task_key.TaskKey
 
 /-- [worksteal_domain::repo_pool::RepoPool]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 9:0-22:1
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 12:0-25:1
     Visibility: public -/
 structure repo_pool.RepoPool where
   repo_key : repo_key.RepoKey
@@ -920,7 +920,7 @@ structure repo_pool.RepoPool where
   paused : Bool
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::busy_count]: loop 0:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 41:4-46:5
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 44:4-49:5
     Visibility: public -/
 @[rust_loop]
 def repo_pool.RepoPool.busy_count_loop
@@ -948,7 +948,7 @@ def repo_pool.RepoPool.busy_count_loop
 partial_fixpoint
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::busy_count]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 38:2-48:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 41:2-51:3
     Visibility: public -/
 @[reducible]
 def repo_pool.RepoPool.busy_count
@@ -999,62 +999,121 @@ def decision.validate_max_workers_reload
       domain_error.DomainError.MaxWorkersShrinkBelowBusy)
   else ok (core.result.Result.Ok ())
 
-/-- [worksteal_domain::worker_slot_state::{impl core::clone::Clone for worksteal_domain::worker_slot_state::WorkerSlotState}::clone]:
-    Source: 'crates/worksteal-domain/src/worker_slot_state.rs', lines 4:16-4:21
-    Visibility: public -/
-def worker_slot_state.WorkerSlotState.Insts.CoreCloneClone.clone
-  (self : worker_slot_state.WorkerSlotState) :
-  Result worker_slot_state.WorkerSlotState
+/-- [worksteal_domain::decision::duplicate_worker_slot]: loop 0:
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 56:2-59:3 -/
+@[rust_loop]
+def decision.duplicate_worker_slot_loop
+  (slot : worker_slot.WorkerSlot) (entries : alloc.vec.Vec task_key.TaskKey)
+  (i : Std.Usize) :
+  Result (worker_key.WorkerKey × worker_slot_state.WorkerSlotState × (Option
+    task_key.TaskKey) × (alloc.vec.Vec task_key.TaskKey))
   := do
-  ok self
+  let i1 := alloc.vec.Vec.len slot.local_deque.entries
+  if i < i1
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        task_key.TaskKey) slot.local_deque.entries i
+    let entries1 ← alloc.vec.Vec.push entries tk
+    let i2 ← i + 1#usize
+    decision.duplicate_worker_slot_loop slot entries1 i2
+  else ok (slot.worker_key, slot.state, slot.current_task, entries)
+partial_fixpoint
 
-/-- [worksteal_domain::worker_key::{impl core::clone::Clone for worksteal_domain::worker_key::WorkerKey}::clone]:
-    Source: 'crates/worksteal-domain/src/worker_key.rs', lines 6:16-6:21
+/-- [worksteal_domain::decision::duplicate_worker_slot]:
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 53:0-66:1 -/
+def decision.duplicate_worker_slot
+  (slot : worker_slot.WorkerSlot) : Result worker_slot.WorkerSlot := do
+  let (wk, wss, o, entries) ←
+    decision.duplicate_worker_slot_loop slot (alloc.vec.Vec.new
+      task_key.TaskKey) 0#usize
+  ok
+    {
+      worker_key := wk,
+      state := wss,
+      current_task := o,
+      local_deque := { entries }
+    }
+
+/-- [worksteal_domain::local_deque::{worksteal_domain::local_deque::LocalDeque}::drain_all]: loop 0:
+    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 60:4-63:5
     Visibility: public -/
-def worker_key.WorkerKey.Insts.CoreCloneClone.clone
-  (self : worker_key.WorkerKey) : Result worker_key.WorkerKey := do
-  ok self
+@[rust_loop]
+def local_deque.LocalDeque.drain_all_loop
+  (self : local_deque.LocalDeque) (drained : alloc.vec.Vec task_key.TaskKey)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec task_key.TaskKey)
+  := do
+  let i1 := alloc.vec.Vec.len self.entries
+  if i < i1
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        task_key.TaskKey) self.entries i
+    let drained1 ← alloc.vec.Vec.push drained tk
+    let i2 ← i + 1#usize
+    local_deque.LocalDeque.drain_all_loop self drained1 i2
+  else ok drained
+partial_fixpoint
 
-/-- [worksteal_domain::task_key::{impl core::clone::Clone for worksteal_domain::task_key::TaskKey}::clone]:
-    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:16-4:21
+/-- [worksteal_domain::local_deque::{worksteal_domain::local_deque::LocalDeque}::drain_all]:
+    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 57:2-66:3
     Visibility: public -/
-def task_key.TaskKey.Insts.CoreCloneClone.clone
-  (self : task_key.TaskKey) : Result task_key.TaskKey := do
-  ok self
+def local_deque.LocalDeque.drain_all
+  (self : local_deque.LocalDeque) :
+  Result ((alloc.vec.Vec task_key.TaskKey) × local_deque.LocalDeque)
+  := do
+  let drained ←
+    local_deque.LocalDeque.drain_all_loop self (alloc.vec.Vec.new
+      task_key.TaskKey) 0#usize
+  ok (drained, { entries := (alloc.vec.Vec.new task_key.TaskKey) })
 
-/-- Trait implementation: [worksteal_domain::task_key::{impl core::clone::Clone for worksteal_domain::task_key::TaskKey}]
-    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:16-4:21 -/
-@[reducible]
-def task_key.TaskKey.Insts.CoreCloneClone : core.clone.Clone task_key.TaskKey
-  := {
-  clone := task_key.TaskKey.Insts.CoreCloneClone.clone
-}
-
-/-- [worksteal_domain::local_deque::{impl core::clone::Clone for worksteal_domain::local_deque::LocalDeque}::clone]:
-    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 8:16-8:21
+/-- [worksteal_domain::task_key::{impl core::cmp::PartialEq<worksteal_domain::task_key::TaskKey> for worksteal_domain::task_key::TaskKey}::eq]:
+    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:29-4:38
     Visibility: public -/
-def local_deque.LocalDeque.Insts.CoreCloneClone.clone
-  (self : local_deque.LocalDeque) : Result local_deque.LocalDeque := do
+def task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq
+  (self : task_key.TaskKey) (other : task_key.TaskKey) : Result Bool := do
+  if self.hi = other.hi
+  then ok (self.lo = other.lo)
+  else ok false
+
+/-- [worksteal_domain::global_priority_queue::{worksteal_domain::global_priority_queue::GlobalPriorityQueue}::push_unique]: loop 0:
+    Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 33:4-40:3
+    Visibility: public -/
+@[rust_loop]
+def global_priority_queue.GlobalPriorityQueue.push_unique_loop
+  (self : global_priority_queue.GlobalPriorityQueue) (key : task_key.TaskKey)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec task_key.TaskKey)
+  := do
+  let i1 := alloc.vec.Vec.len self.entries
+  if i < i1
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        task_key.TaskKey) self.entries i
+    let b ← task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq tk key
+    if b
+    then ok self.entries
+    else
+      let i2 ← i + 1#usize
+      global_priority_queue.GlobalPriorityQueue.push_unique_loop self key i2
+  else alloc.vec.Vec.push self.entries key
+partial_fixpoint
+
+/-- [worksteal_domain::global_priority_queue::{worksteal_domain::global_priority_queue::GlobalPriorityQueue}::push_unique]:
+    Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 31:2-40:3
+    Visibility: public -/
+def global_priority_queue.GlobalPriorityQueue.push_unique
+  (self : global_priority_queue.GlobalPriorityQueue) (key : task_key.TaskKey) :
+  Result global_priority_queue.GlobalPriorityQueue
+  := do
   let v ←
-    alloc.vec.CloneVec.clone task_key.TaskKey.Insts.CoreCloneClone self.entries
+    global_priority_queue.GlobalPriorityQueue.push_unique_loop self key 0#usize
   ok { entries := v }
 
-/-- [worksteal_domain::worker_slot::{impl core::clone::Clone for worksteal_domain::worker_slot::WorkerSlot}::clone]:
-    Source: 'crates/worksteal-domain/src/worker_slot.rs', lines 6:16-6:21
-    Visibility: public -/
-def worker_slot.WorkerSlot.Insts.CoreCloneClone.clone
-  (self : worker_slot.WorkerSlot) : Result worker_slot.WorkerSlot := do
-  let wk ← worker_key.WorkerKey.Insts.CoreCloneClone.clone self.worker_key
-  let wss ←
-    worker_slot_state.WorkerSlotState.Insts.CoreCloneClone.clone self.state
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      task_key.TaskKey.Insts.CoreCloneClone self.current_task
-  let ld ← local_deque.LocalDeque.Insts.CoreCloneClone.clone self.local_deque
-  ok { worker_key := wk, state := wss, current_task := o, local_deque := ld }
-
 /-- [worksteal_domain::decision::apply_max_workers_reload]: loop 0:
-    Source: 'crates/worksteal-domain/src/decision.rs', lines 60:4-66:5
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 77:4-83:5
     Visibility: public -/
 @[rust_loop]
 def decision.apply_max_workers_reload_loop0
@@ -1078,7 +1137,7 @@ def decision.apply_max_workers_reload_loop0
       if is_busy
       then
         do
-        let ws1 ← worker_slot.WorkerSlot.Insts.CoreCloneClone.clone ws
+        let ws1 ← decision.duplicate_worker_slot ws
         alloc.vec.Vec.push kept ws1
       else ok kept
     let i2 ← i + 1#usize
@@ -1086,45 +1145,77 @@ def decision.apply_max_workers_reload_loop0
   else ok kept
 partial_fixpoint
 
+/-- [worksteal_domain::decision::apply_max_workers_reload]: loop 2:
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 93:10-96:11
+    Visibility: public -/
+@[rust_loop]
+def decision.apply_max_workers_reload_loop1_loop0
+  (gpq : global_priority_queue.GlobalPriorityQueue)
+  (drained : alloc.vec.Vec task_key.TaskKey) (k : Std.Usize) :
+  Result global_priority_queue.GlobalPriorityQueue
+  := do
+  let i := alloc.vec.Vec.len drained
+  if k < i
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        task_key.TaskKey) drained k
+    let gpq1 ← global_priority_queue.GlobalPriorityQueue.push_unique gpq tk
+    let k1 ← k + 1#usize
+    decision.apply_max_workers_reload_loop1_loop0 gpq1 drained k1
+  else ok gpq
+partial_fixpoint
+
 /-- [worksteal_domain::decision::apply_max_workers_reload]: loop 1:
-    Source: 'crates/worksteal-domain/src/decision.rs', lines 68:4-74:5
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 85:4-100:5
     Visibility: public -/
 @[rust_loop]
 def decision.apply_max_workers_reload_loop1
-  (v : alloc.vec.Vec worker_slot.WorkerSlot) (limit : Std.Usize)
+  (v : alloc.vec.Vec worker_slot.WorkerSlot)
+  (gpq : global_priority_queue.GlobalPriorityQueue) (limit : Std.Usize)
   (kept : alloc.vec.Vec worker_slot.WorkerSlot) (j : Std.Usize) :
-  Result (alloc.vec.Vec worker_slot.WorkerSlot)
+  Result (global_priority_queue.GlobalPriorityQueue × (alloc.vec.Vec
+    worker_slot.WorkerSlot))
   := do
   let i := alloc.vec.Vec.len v
   if j < i
   then
-    let i1 := alloc.vec.Vec.len kept
-    if i1 < limit
+    let ws ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) v j
+    let is_busy ←
+      match ws.state with
+      | worker_slot_state.WorkerSlotState.Idle => ok false
+      | worker_slot_state.WorkerSlotState.Busy => ok true
+      | worker_slot_state.WorkerSlotState.Draining => ok true
+      | worker_slot_state.WorkerSlotState.Faulted => ok false
+    if is_busy
     then
-      let ws ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-          worker_slot.WorkerSlot) v j
-      let is_busy ←
-        match ws.state with
-        | worker_slot_state.WorkerSlotState.Idle => ok false
-        | worker_slot_state.WorkerSlotState.Busy => ok true
-        | worker_slot_state.WorkerSlotState.Draining => ok true
-        | worker_slot_state.WorkerSlotState.Faulted => ok false
-      let kept1 ←
-        if is_busy
-        then ok kept
-        else
-          do
-          let ws1 ← worker_slot.WorkerSlot.Insts.CoreCloneClone.clone ws
-          alloc.vec.Vec.push kept ws1
       let j1 ← j + 1#usize
-      decision.apply_max_workers_reload_loop1 v limit kept1 j1
-    else ok kept
-  else ok kept
+      decision.apply_max_workers_reload_loop1 v gpq limit kept j1
+    else
+      let i1 := alloc.vec.Vec.len kept
+      if i1 < limit
+      then
+        let ws1 ← decision.duplicate_worker_slot ws
+        let kept1 ← alloc.vec.Vec.push kept ws1
+        let j1 ← j + 1#usize
+        decision.apply_max_workers_reload_loop1 v gpq limit kept1 j1
+      else
+        let (ws1, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            worker_slot.WorkerSlot) v j
+        let (drained, ld) ← local_deque.LocalDeque.drain_all ws1.local_deque
+        let v1 := index_mut_back { ws1 with local_deque := ld }
+        let gpq1 ←
+          decision.apply_max_workers_reload_loop1_loop0 gpq drained 0#usize
+        let j1 ← j + 1#usize
+        decision.apply_max_workers_reload_loop1 v1 gpq1 limit kept j1
+  else ok (gpq, kept)
 partial_fixpoint
 
 /-- [worksteal_domain::decision::apply_max_workers_reload]:
-    Source: 'crates/worksteal-domain/src/decision.rs', lines 54:0-79:1
+    Source: 'crates/worksteal-domain/src/decision.rs', lines 71:0-105:1
     Visibility: public -/
 def decision.apply_max_workers_reload
   (pool : repo_pool.RepoPool) (new_max_workers : max_workers.MaxWorkers) :
@@ -1142,10 +1233,15 @@ def decision.apply_max_workers_reload
       let kept ←
         decision.apply_max_workers_reload_loop0 pool.slots (alloc.vec.Vec.new
           worker_slot.WorkerSlot) 0#usize
-      let kept1 ←
-        decision.apply_max_workers_reload_loop1 pool.slots limit kept 0#usize
+      let (gpq, kept1) ←
+        decision.apply_max_workers_reload_loop1 pool.slots pool.global_queue
+          limit kept 0#usize
       ok (core.result.Result.Ok (),
-        { pool with max_workers := new_max_workers, slots := kept1 })
+        {
+          pool
+            with
+            max_workers := new_max_workers, slots := kept1, global_queue := gpq
+        })
     else
       ok (core.result.Result.Ok (),
         { pool with max_workers := new_max_workers })
@@ -1376,6 +1472,20 @@ def domain_effect.DomainEffect.Insts.CoreFmtDebug : core.fmt.Debug
   fmt := domain_effect.DomainEffect.Insts.CoreFmtDebug.fmt
 }
 
+/-- [worksteal_domain::worker_key::{impl core::clone::Clone for worksteal_domain::worker_key::WorkerKey}::clone]:
+    Source: 'crates/worksteal-domain/src/worker_key.rs', lines 6:16-6:21
+    Visibility: public -/
+def worker_key.WorkerKey.Insts.CoreCloneClone.clone
+  (self : worker_key.WorkerKey) : Result worker_key.WorkerKey := do
+  ok self
+
+/-- [worksteal_domain::task_key::{impl core::clone::Clone for worksteal_domain::task_key::TaskKey}::clone]:
+    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:16-4:21
+    Visibility: public -/
+def task_key.TaskKey.Insts.CoreCloneClone.clone
+  (self : task_key.TaskKey) : Result task_key.TaskKey := do
+  ok self
+
 /-- [worksteal_domain::pr_number::{impl core::clone::Clone for worksteal_domain::pr_number::PrNumber}::clone]:
     Source: 'crates/worksteal-domain/src/pr_number.rs', lines 6:16-6:21
     Visibility: public -/
@@ -1482,15 +1592,6 @@ impl_def worker_key.WorkerKey.Insts.CoreCmpPartialEqWorkerKey :
   ne := core.cmp.PartialEq.ne.trait_default
     worker_key.WorkerKey.Insts.CoreCmpPartialEqWorkerKey
 }
-
-/-- [worksteal_domain::task_key::{impl core::cmp::PartialEq<worksteal_domain::task_key::TaskKey> for worksteal_domain::task_key::TaskKey}::eq]:
-    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:29-4:38
-    Visibility: public -/
-def task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq
-  (self : task_key.TaskKey) (other : task_key.TaskKey) : Result Bool := do
-  if self.hi = other.hi
-  then ok (self.lo = other.lo)
-  else ok false
 
 /-- Trait implementation: [worksteal_domain::task_key::{impl core::cmp::PartialEq<worksteal_domain::task_key::TaskKey> for worksteal_domain::task_key::TaskKey}]
     Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:29-4:38 -/
@@ -1739,6 +1840,44 @@ def domain_effect.DomainEffect.Insts.CoreCmpEq : core.cmp.Eq
   assert_fields_are_eq :=
     domain_effect.DomainEffect.Insts.CoreCmpEq.assert_fields_are_eq
 }
+
+/-- [worksteal_domain::domain_effect::{worksteal_domain::domain_effect::DomainEffect}::duplicate]: loop 0:
+    Source: 'crates/worksteal-domain/src/domain_effect.rs', lines 66:8-69:9
+    Visibility: public -/
+@[rust_loop]
+def domain_effect.DomainEffect.duplicate_loop
+  (unclosed_issues : alloc.vec.Vec issue_number.IssueNumber)
+  (copied : alloc.vec.Vec issue_number.IssueNumber) (i : Std.Usize) :
+  Result (alloc.vec.Vec issue_number.IssueNumber)
+  := do
+  let i1 := alloc.vec.Vec.len unclosed_issues
+  if i < i1
+  then
+    let «in» ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        issue_number.IssueNumber) unclosed_issues i
+    let copied1 ← alloc.vec.Vec.push copied «in»
+    let i2 ← i + 1#usize
+    domain_effect.DomainEffect.duplicate_loop unclosed_issues copied1 i2
+  else ok copied
+partial_fixpoint
+
+/-- [worksteal_domain::domain_effect::{worksteal_domain::domain_effect::DomainEffect}::duplicate]:
+    Source: 'crates/worksteal-domain/src/domain_effect.rs', lines 52:2-73:3
+    Visibility: public -/
+def domain_effect.DomainEffect.duplicate
+  (self : domain_effect.DomainEffect) : Result domain_effect.DomainEffect := do
+  match self with
+  | domain_effect.DomainEffect.SpawnWorker _ _ _ => ok self
+  | domain_effect.DomainEffect.ResumeWorker _ _ _ => ok self
+  | domain_effect.DomainEffect.InterruptWorker _ _ _ => ok self
+  | domain_effect.DomainEffect.NotifyLieutenant task_key pr_number reason
+    unclosed_issues =>
+    let copied ←
+      domain_effect.DomainEffect.duplicate_loop unclosed_issues
+        (alloc.vec.Vec.new issue_number.IssueNumber) 0#usize
+    ok (domain_effect.DomainEffect.NotifyLieutenant task_key pr_number reason
+      copied)
 
 /-- [worksteal_domain::domain_error::{impl core::fmt::Debug for worksteal_domain::domain_error::DomainError}::fmt]:
     Source: 'crates/worksteal-domain/src/domain_error.rs', lines 4:9-4:14
@@ -3014,7 +3153,7 @@ def retry_tracker.RetryTracker.reset
   ok { attempts := ac, next_retry_at := none }
 
 /-- [worksteal_domain::pool_queries::find_slot_index]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 35:2-42:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 43:2-50:1
     Visibility: public -/
 @[rust_loop]
 def pool_queries.find_slot_index_loop
@@ -3040,7 +3179,7 @@ def pool_queries.find_slot_index_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::find_slot_index]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 33:0-42:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 41:0-50:1
     Visibility: public -/
 @[reducible]
 def pool_queries.find_slot_index
@@ -3050,7 +3189,7 @@ def pool_queries.find_slot_index
   pool_queries.find_slot_index_loop pool target_worker 0#usize
 
 /-- [worksteal_domain::pool_queries::release_worker_slot]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 85:0-90:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 93:0-98:1
     Visibility: public -/
 def pool_queries.release_worker_slot
   (pool : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey) :
@@ -3768,6 +3907,14 @@ def timestamp_secs.TimestampSecs.Insts.CoreCloneClone.clone
   := do
   ok self
 
+/-- Trait implementation: [worksteal_domain::task_key::{impl core::clone::Clone for worksteal_domain::task_key::TaskKey}]
+    Source: 'crates/worksteal-domain/src/task_key.rs', lines 4:16-4:21 -/
+@[reducible]
+def task_key.TaskKey.Insts.CoreCloneClone : core.clone.Clone task_key.TaskKey
+  := {
+  clone := task_key.TaskKey.Insts.CoreCloneClone.clone
+}
+
 /-- [worksteal_domain::priority_tier::{impl core::clone::Clone for worksteal_domain::priority_tier::PriorityTier}::clone]:
     Source: 'crates/worksteal-domain/src/priority_tier.rs', lines 4:16-4:21
     Visibility: public -/
@@ -4334,41 +4481,6 @@ def global_priority_queue.GlobalPriorityQueue.len
   (self : global_priority_queue.GlobalPriorityQueue) : Result Std.Usize := do
   ok (alloc.vec.Vec.len self.entries)
 
-/-- [worksteal_domain::global_priority_queue::{worksteal_domain::global_priority_queue::GlobalPriorityQueue}::push_unique]: loop 0:
-    Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 33:4-40:3
-    Visibility: public -/
-@[rust_loop]
-def global_priority_queue.GlobalPriorityQueue.push_unique_loop
-  (self : global_priority_queue.GlobalPriorityQueue) (key : task_key.TaskKey)
-  (i : Std.Usize) :
-  Result (alloc.vec.Vec task_key.TaskKey)
-  := do
-  let i1 := alloc.vec.Vec.len self.entries
-  if i < i1
-  then
-    let tk ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        task_key.TaskKey) self.entries i
-    let b ← task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq tk key
-    if b
-    then ok self.entries
-    else
-      let i2 ← i + 1#usize
-      global_priority_queue.GlobalPriorityQueue.push_unique_loop self key i2
-  else alloc.vec.Vec.push self.entries key
-partial_fixpoint
-
-/-- [worksteal_domain::global_priority_queue::{worksteal_domain::global_priority_queue::GlobalPriorityQueue}::push_unique]:
-    Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 31:2-40:3
-    Visibility: public -/
-def global_priority_queue.GlobalPriorityQueue.push_unique
-  (self : global_priority_queue.GlobalPriorityQueue) (key : task_key.TaskKey) :
-  Result global_priority_queue.GlobalPriorityQueue
-  := do
-  let v ←
-    global_priority_queue.GlobalPriorityQueue.push_unique_loop self key 0#usize
-  ok { entries := v }
-
 /-- [worksteal_domain::global_priority_queue::{impl core::default::Default for worksteal_domain::global_priority_queue::GlobalPriorityQueue}::default]:
     Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 58:2-60:3
     Visibility: public -/
@@ -4905,6 +5017,15 @@ def local_deque.LocalDeque.Insts.CoreFmtDebug : core.fmt.Debug
   fmt := local_deque.LocalDeque.Insts.CoreFmtDebug.fmt
 }
 
+/-- [worksteal_domain::local_deque::{impl core::clone::Clone for worksteal_domain::local_deque::LocalDeque}::clone]:
+    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 8:16-8:21
+    Visibility: public -/
+def local_deque.LocalDeque.Insts.CoreCloneClone.clone
+  (self : local_deque.LocalDeque) : Result local_deque.LocalDeque := do
+  let v ←
+    alloc.vec.CloneVec.clone task_key.TaskKey.Insts.CoreCloneClone self.entries
+  ok { entries := v }
+
 /-- Trait implementation: [worksteal_domain::local_deque::{impl core::clone::Clone for worksteal_domain::local_deque::LocalDeque}]
     Source: 'crates/worksteal-domain/src/local_deque.rs', lines 8:16-8:21 -/
 @[reducible]
@@ -5047,39 +5168,6 @@ def local_deque.LocalDeque.remove_key
     local_deque.LocalDeque.remove_key_loop self key (alloc.vec.Vec.new
       task_key.TaskKey) 0#usize
   ok { entries := next }
-
-/-- [worksteal_domain::local_deque::{worksteal_domain::local_deque::LocalDeque}::drain_all]: loop 0:
-    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 60:4-63:5
-    Visibility: public -/
-@[rust_loop]
-def local_deque.LocalDeque.drain_all_loop
-  (self : local_deque.LocalDeque) (drained : alloc.vec.Vec task_key.TaskKey)
-  (i : Std.Usize) :
-  Result (alloc.vec.Vec task_key.TaskKey)
-  := do
-  let i1 := alloc.vec.Vec.len self.entries
-  if i < i1
-  then
-    let tk ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-        task_key.TaskKey) self.entries i
-    let drained1 ← alloc.vec.Vec.push drained tk
-    let i2 ← i + 1#usize
-    local_deque.LocalDeque.drain_all_loop self drained1 i2
-  else ok drained
-partial_fixpoint
-
-/-- [worksteal_domain::local_deque::{worksteal_domain::local_deque::LocalDeque}::drain_all]:
-    Source: 'crates/worksteal-domain/src/local_deque.rs', lines 57:2-66:3
-    Visibility: public -/
-def local_deque.LocalDeque.drain_all
-  (self : local_deque.LocalDeque) :
-  Result ((alloc.vec.Vec task_key.TaskKey) × local_deque.LocalDeque)
-  := do
-  let drained ←
-    local_deque.LocalDeque.drain_all_loop self (alloc.vec.Vec.new
-      task_key.TaskKey) 0#usize
-  ok (drained, { entries := (alloc.vec.Vec.new task_key.TaskKey) })
 
 /-- [worksteal_domain::local_deque::{impl core::default::Default for worksteal_domain::local_deque::LocalDeque}::default]:
     Source: 'crates/worksteal-domain/src/local_deque.rs', lines 70:2-72:3
@@ -5319,7 +5407,7 @@ def merge_queue.task_monotonic_rank
   | task_state.TaskState.Escalated => ok 0#u8
 
 /-- [worksteal_domain::pool_queries::spill_local_deque_to_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 96:2-99:3
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 104:2-107:3
     Visibility: public -/
 @[rust_loop]
 def pool_queries.spill_local_deque_to_global_loop
@@ -5340,7 +5428,7 @@ def pool_queries.spill_local_deque_to_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::spill_local_deque_to_global]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 93:0-100:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 101:0-108:1
     Visibility: public -/
 def pool_queries.spill_local_deque_to_global
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) :
@@ -5442,7 +5530,7 @@ def merge_queue.transition_task_to_merge_queue
     ok ({ pool1 with global_queue := gpq, tasks := v1 }, outcome1)
 
 /-- [worksteal_domain::merge_queue::transition_task_to_merged]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 65:0-97:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 65:0-98:1 -/
 def merge_queue.transition_task_to_merged
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (closed_issues : Slice issue_number.IssueNumber)
@@ -5521,7 +5609,11 @@ def merge_queue.transition_task_to_merged
           let (t4, index_mut_back1) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
               task.Task) v task_idx
-          ok (index_mut_back1 { t4 with pr_merged_at := (some now) })
+          let v2 := index_mut_back1 { t4 with pr_merged_at := (some now) }
+          let (t5, index_mut_back2) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              task.Task) v2 task_idx
+          ok (index_mut_back2 { t5 with unclosed_issue_notified := false })
         else ok v
       let outcome1 ←
         transition_outcome.TransitionOutcome.push_event outcome
@@ -5588,7 +5680,7 @@ def retry_policy.RetryPolicy.backoff_for_attempt
           duration_secs.DurationSecs) self.backoff_secs i3
 
 /-- [worksteal_domain::merge_queue::apply_ejection_to_task]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 99:0-151:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 100:0-152:1 -/
 def merge_queue.apply_ejection_to_task
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (target_pr : pr_number.PrNumber) (reason : ejection_reason.EjectionReason)
@@ -5709,8 +5801,26 @@ def task.Task.is_active (self : task.Task) : Result Bool := do
     | task_state.TaskState.Escalated => ok false
   ok (¬ b)
 
+/-- [worksteal_domain::pr_number::{worksteal_domain::pr_number::PrNumber}::get]:
+    Source: 'crates/worksteal-domain/src/pr_number.rs', lines 19:2-21:3
+    Visibility: public -/
+def pr_number.PrNumber.get (self : pr_number.PrNumber) : Result Std.U64 := do
+  ok self
+
+/-- [worksteal_domain::pool_queries::option_pr_eq]:
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 21:0-26:1
+    Visibility: public -/
+def pool_queries.option_pr_eq
+  (a : Option pr_number.PrNumber) (b : pr_number.PrNumber) : Result Bool := do
+  match a with
+  | none => ok false
+  | some p =>
+    let i ← pr_number.PrNumber.get p
+    let i1 ← pr_number.PrNumber.get b
+    ok (i = i1)
+
 /-- [worksteal_domain::pool_queries::find_active_task_index_by_pr]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 23:2-30:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 31:2-38:1
     Visibility: public -/
 @[rust_loop]
 def pool_queries.find_active_task_index_by_pr_loop
@@ -5727,10 +5837,7 @@ def pool_queries.find_active_task_index_by_pr_loop
     let b ← task.Task.is_active t
     if b
     then
-      let b1 ←
-        core.option.Option.Insts.CoreCmpPartialEqOption.eq
-          pr_number.PrNumber.Insts.CoreCmpPartialEqPrNumber t.pr_number (some
-          target_pr)
+      let b1 ← pool_queries.option_pr_eq t.pr_number target_pr
       if b1
       then ok (some i)
       else
@@ -5743,7 +5850,7 @@ def pool_queries.find_active_task_index_by_pr_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::find_active_task_index_by_pr]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 21:0-30:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 29:0-38:1
     Visibility: public -/
 @[reducible]
 def pool_queries.find_active_task_index_by_pr
@@ -5753,7 +5860,7 @@ def pool_queries.find_active_task_index_by_pr
   pool_queries.find_active_task_index_by_pr_loop pool target_pr 0#usize
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_entered]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 154:0-165:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 155:0-166:1
     Visibility: public -/
 def merge_queue.on_merge_queue_entered
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5772,7 +5879,7 @@ def merge_queue.on_merge_queue_entered
     ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_merged]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 168:0-180:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 169:0-181:1
     Visibility: public -/
 def merge_queue.on_merge_queue_merged
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5793,7 +5900,7 @@ def merge_queue.on_merge_queue_merged
     ok (core.result.Result.Ok outcome1, pool1)
 
 /-- [worksteal_domain::merge_queue::on_merge_queue_ejected]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 183:0-199:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 184:0-200:1
     Visibility: public -/
 def merge_queue.on_merge_queue_ejected
   (pool : repo_pool.RepoPool) (pr_number : pr_number.PrNumber)
@@ -5838,7 +5945,7 @@ def observed_github_state.ObservedGitHubState.monotonic_rank
   | observed_github_state.ObservedGitHubState.Ejected _ => ok 1#u8
 
 /-- [worksteal_domain::merge_queue::is_stale_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 201:0-220:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 202:0-221:1 -/
 def merge_queue.is_stale_observation
   (task : task.Task) (obs : github_observation.GitHubObservation) :
   Result Bool
@@ -5969,7 +6076,7 @@ def merge_queue.is_stale_observation
         else ok false
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 0:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 224:2-227:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 225:2-228:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -5990,7 +6097,7 @@ def merge_queue.append_outcome_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]: loop 1:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 229:2-232:3 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 230:2-233:3 -/
 @[rust_loop]
 def merge_queue.append_outcome_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -6003,7 +6110,7 @@ def merge_queue.append_outcome_loop1
     let de ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
         domain_effect.DomainEffect) v j
-    let de1 ← domain_effect.DomainEffect.Insts.CoreCloneClone.clone de
+    let de1 ← domain_effect.DomainEffect.duplicate de
     let dst1 ← transition_outcome.TransitionOutcome.push_effect dst de1
     let j1 ← j + 1#usize
     merge_queue.append_outcome_loop1 dst1 v j1
@@ -6011,7 +6118,7 @@ def merge_queue.append_outcome_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::merge_queue::append_outcome]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 222:0-233:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 223:0-234:1 -/
 def merge_queue.append_outcome
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -6113,7 +6220,7 @@ def task_ops.verify_merged_issue_closures
         else ok (core.result.Result.Ok outcome, pool)
 
 /-- [worksteal_domain::merge_queue::apply_observed_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 235:0-279:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 236:0-280:1 -/
 def merge_queue.apply_observed_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6273,7 +6380,7 @@ def task.Task.effective_priority
        | some ov1 => ok ov1
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 281:0-325:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 282:0-326:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6345,14 +6452,11 @@ def merge_queue.update_existing_task_metadata
       let t2 ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
           v2 task_idx
-      let b3 ←
-        core.cmp.PartialEq.ne.trait_default
-          (core.option.Option.Insts.CoreCmpPartialEqOption
-          pr_number.PrNumber.Insts.CoreCmpPartialEqPrNumber) t2.pr_number
-          obs.pr_number
+      let b3 ← pool_queries.option_pr_eq t2.pr_number pr
       let (v4, outcome2) ←
         if b3
-        then
+        then ok (v2, outcome)
+        else
           do
           let (t3, index_mut_back1) ←
             alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
@@ -6362,7 +6466,6 @@ def merge_queue.update_existing_task_metadata
               (domain_event.DomainEvent.PrLinked t.key pr)
           let v5 := index_mut_back1 { t3 with pr_number := obs.pr_number }
           ok (v5, outcome3)
-        else ok (v2, outcome)
       let (t3, index_mut_back1) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v4 task_idx
@@ -6406,7 +6509,7 @@ def merge_queue.update_existing_task_metadata
       else ok ({ pool with tasks := v3 }, outcome1)
 
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 327:0-345:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 328:0-352:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6416,37 +6519,74 @@ def merge_queue.sync_task_blocked_state
   let t ←
     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
       pool.tasks task_idx
-  let s := alloc.vec.Vec.deref t.linked_issues
-  let s1 := alloc.vec.Vec.deref obs.blocked_by_issues
-  let next_blocked ← issue_set.filter_internal_blockers s s1
-  let (t1, index_mut_back) ←
-    alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
-      pool.tasks task_idx
-  let v := index_mut_back { t1 with blocked_by_issues := next_blocked }
-  let t2 ←
-    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v
-      task_idx
   let b ←
-    task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
-      task_state.TaskState.Blocked
+    match t.state with
+    | task_state.TaskState.Blocked => ok false
+    | task_state.TaskState.Queued => ok false
+    | task_state.TaskState.Assigned => ok true
+    | task_state.TaskState.InMergeQueue => ok true
+    | task_state.TaskState.AwaitingIssueClose => ok true
+    | task_state.TaskState.Cooldown => ok false
+    | task_state.TaskState.Completed => ok true
+    | task_state.TaskState.Escalated => ok false
   if b
-  then
-    let b1 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+  then ok (pool, outcome)
+  else
+    let s := alloc.vec.Vec.deref t.linked_issues
+    let s1 := alloc.vec.Vec.deref obs.blocked_by_issues
+    let next_blocked ← issue_set.filter_internal_blockers s s1
+    let (t1, index_mut_back) ←
+      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice task.Task)
+        pool.tasks task_idx
+    let v := index_mut_back { t1 with blocked_by_issues := next_blocked }
+    let t2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v
+        task_idx
+    let b1 ←
+      task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
+        task_state.TaskState.Blocked
     if b1
     then
-      let (t3, index_mut_back1) ←
-        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-          task.Task) v task_idx
-      let gpq ←
-        global_priority_queue.GlobalPriorityQueue.push_unique pool.global_queue
-          t.key
-      let outcome1 ←
-        transition_outcome.TransitionOutcome.push_event outcome
-          (domain_event.DomainEvent.TaskStateChanged t.key
-          task_state.TaskState.Blocked task_state.TaskState.Queued)
-      let v1 :=
-        index_mut_back1 { t3 with state := task_state.TaskState.Queued }
-      ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
+      let b2 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+      if b2
+      then
+        let (t3, index_mut_back1) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            task.Task) v task_idx
+        let gpq ←
+          global_priority_queue.GlobalPriorityQueue.push_unique
+            pool.global_queue t.key
+        let outcome1 ←
+          transition_outcome.TransitionOutcome.push_event outcome
+            (domain_event.DomainEvent.TaskStateChanged t.key
+            task_state.TaskState.Blocked task_state.TaskState.Queued)
+        let v1 :=
+          index_mut_back1 { t3 with state := task_state.TaskState.Queued }
+        ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
+      else
+        let b3 ←
+          task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
+            task_state.TaskState.Queued
+        if b3
+        then
+          let b4 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+          if b4
+          then ok ({ pool with tasks := v }, outcome)
+          else
+            let (t3, index_mut_back1) ←
+              alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                task.Task) v task_idx
+            let gpq ←
+              global_priority_queue.GlobalPriorityQueue.remove_key
+                pool.global_queue t.key
+            let outcome1 ←
+              transition_outcome.TransitionOutcome.push_event outcome
+                (domain_event.DomainEvent.TaskStateChanged t.key
+                task_state.TaskState.Queued task_state.TaskState.Blocked)
+            let v1 :=
+              index_mut_back1 { t3 with state := task_state.TaskState.Blocked }
+            ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
+        else ok ({ pool with tasks := v }, outcome)
     else
       let b2 ←
         task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
@@ -6471,33 +6611,9 @@ def merge_queue.sync_task_blocked_state
             index_mut_back1 { t3 with state := task_state.TaskState.Blocked }
           ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
       else ok ({ pool with tasks := v }, outcome)
-  else
-    let b1 ←
-      task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
-        task_state.TaskState.Queued
-    if b1
-    then
-      let b2 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
-      if b2
-      then ok ({ pool with tasks := v }, outcome)
-      else
-        let (t3, index_mut_back1) ←
-          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-            task.Task) v task_idx
-        let gpq ←
-          global_priority_queue.GlobalPriorityQueue.remove_key
-            pool.global_queue t.key
-        let outcome1 ←
-          transition_outcome.TransitionOutcome.push_event outcome
-            (domain_event.DomainEvent.TaskStateChanged t.key
-            task_state.TaskState.Queued task_state.TaskState.Blocked)
-        let v1 :=
-          index_mut_back1 { t3 with state := task_state.TaskState.Blocked }
-        ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
-    else ok ({ pool with tasks := v }, outcome)
 
 /-- [worksteal_domain::pool_queries::has_active_pr_conflict]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 71:2-82:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 79:2-90:1
     Visibility: public -/
 @[rust_loop]
 def pool_queries.has_active_pr_conflict_loop
@@ -6523,10 +6639,7 @@ def pool_queries.has_active_pr_conflict_loop
       let b ← task.Task.is_active t
       if b
       then
-        let b1 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            pr_number.PrNumber.Insts.CoreCmpPartialEqPrNumber t.pr_number (some
-            target_pr)
+        let b1 ← pool_queries.option_pr_eq t.pr_number target_pr
         if b1
         then ok true
         else
@@ -6539,7 +6652,7 @@ def pool_queries.has_active_pr_conflict_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::has_active_pr_conflict]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 69:0-82:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 77:0-90:1
     Visibility: public -/
 @[reducible]
 def pool_queries.has_active_pr_conflict
@@ -6550,7 +6663,7 @@ def pool_queries.has_active_pr_conflict
   pool_queries.has_active_pr_conflict_loop pool target_pr ignore_idx 0#usize
 
 /-- [worksteal_domain::pool_queries::has_active_issue_conflict]: loop 0:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 55:2-66:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 63:2-74:1
     Visibility: public -/
 @[rust_loop]
 def pool_queries.has_active_issue_conflict_loop
@@ -6593,7 +6706,7 @@ def pool_queries.has_active_issue_conflict_loop
 partial_fixpoint
 
 /-- [worksteal_domain::pool_queries::has_active_issue_conflict]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 50:0-66:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 58:0-74:1
     Visibility: public -/
 def pool_queries.has_active_issue_conflict
   (pool : repo_pool.RepoPool) (linked_issues : Slice issue_number.IssueNumber)
@@ -6608,7 +6721,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 347:0-377:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 354:0-384:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6630,71 +6743,27 @@ def merge_queue.apply_observation_to_existing
         (domain_event.DomainEvent.ObservationIgnored (some t.key))
     ok (core.result.Result.Ok outcome1, pool)
   else
-    let b1 ← alloc.vec.Vec.is_empty obs.linked_issues
-    let norm_linked ←
-      if b1
-      then ok (alloc.vec.Vec.new issue_number.IssueNumber)
-      else
-        let s := alloc.vec.Vec.deref obs.linked_issues
-        issue_set.normalize_issue_list s
-    let b2 ← alloc.vec.Vec.is_empty norm_linked
-    if b2
+    let b1 ←
+      task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t.state
+        task_state.TaskState.Completed
+    if b1
     then
-      match obs.pr_number with
-      | none =>
-        let outcome ← transition_outcome.TransitionOutcome.empty
-        let (pool1, outcome1) ←
-          merge_queue.update_existing_task_metadata pool task_idx obs
-            norm_linked outcome
-        let (pool2, outcome2) ←
-          merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
-        let (r, pool3, outcome3) ←
-          merge_queue.apply_observed_state pool2 task_idx obs retry_policy
-            issue_close_verify_grace_sec now outcome2
-        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-        match cf with
-        | core.ops.control_flow.ControlFlow.Continue _ =>
-          ok (core.result.Result.Ok outcome3, pool3)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r1 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              transition_outcome.TransitionOutcome (core.convert.FromSame
-              domain_error.DomainError) residual
-          ok (r1, pool3)
-      | some pr =>
-        let b3 ← pool_queries.has_active_pr_conflict pool pr (some task_idx)
-        if b3
-        then
-          ok (core.result.Result.Err domain_error.DomainError.PrAlreadyLinked,
-            pool)
-        else
-          let outcome ← transition_outcome.TransitionOutcome.empty
-          let (pool1, outcome1) ←
-            merge_queue.update_existing_task_metadata pool task_idx obs
-              norm_linked outcome
-          let (pool2, outcome2) ←
-            merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
-          let (r, pool3, outcome3) ←
-            merge_queue.apply_observed_state pool2 task_idx obs retry_policy
-              issue_close_verify_grace_sec now outcome2
-          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            ok (core.result.Result.Ok outcome3, pool3)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r1 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                transition_outcome.TransitionOutcome (core.convert.FromSame
-                domain_error.DomainError) residual
-            ok (r1, pool3)
+      let outcome ← transition_outcome.TransitionOutcome.empty
+      let outcome1 ←
+        transition_outcome.TransitionOutcome.push_event outcome
+          (domain_event.DomainEvent.ObservationIgnored (some t.key))
+      ok (core.result.Result.Ok outcome1, pool)
     else
-      let s := alloc.vec.Vec.deref norm_linked
-      let b3 ← pool_queries.has_active_issue_conflict pool s (some task_idx)
+      let b2 ← alloc.vec.Vec.is_empty obs.linked_issues
+      let norm_linked ←
+        if b2
+        then ok (alloc.vec.Vec.new issue_number.IssueNumber)
+        else
+          let s := alloc.vec.Vec.deref obs.linked_issues
+          issue_set.normalize_issue_list s
+      let b3 ← alloc.vec.Vec.is_empty norm_linked
       if b3
       then
-        ok (core.result.Result.Err domain_error.DomainError.IssueAlreadyOwned,
-          pool)
-      else
         match obs.pr_number with
         | none =>
           let outcome ← transition_outcome.TransitionOutcome.empty
@@ -6743,6 +6812,63 @@ def merge_queue.apply_observation_to_existing
                   transition_outcome.TransitionOutcome (core.convert.FromSame
                   domain_error.DomainError) residual
               ok (r1, pool3)
+      else
+        let s := alloc.vec.Vec.deref norm_linked
+        let b4 ←
+          pool_queries.has_active_issue_conflict pool s (some task_idx)
+        if b4
+        then
+          ok (core.result.Result.Err
+            domain_error.DomainError.IssueAlreadyOwned, pool)
+        else
+          match obs.pr_number with
+          | none =>
+            let outcome ← transition_outcome.TransitionOutcome.empty
+            let (pool1, outcome1) ←
+              merge_queue.update_existing_task_metadata pool task_idx obs
+                norm_linked outcome
+            let (pool2, outcome2) ←
+              merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
+            let (r, pool3, outcome3) ←
+              merge_queue.apply_observed_state pool2 task_idx obs retry_policy
+                issue_close_verify_grace_sec now outcome2
+            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+            match cf with
+            | core.ops.control_flow.ControlFlow.Continue _ =>
+              ok (core.result.Result.Ok outcome3, pool3)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r1 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  transition_outcome.TransitionOutcome (core.convert.FromSame
+                  domain_error.DomainError) residual
+              ok (r1, pool3)
+          | some pr =>
+            let b5 ←
+              pool_queries.has_active_pr_conflict pool pr (some task_idx)
+            if b5
+            then
+              ok (core.result.Result.Err
+                domain_error.DomainError.PrAlreadyLinked, pool)
+            else
+              let outcome ← transition_outcome.TransitionOutcome.empty
+              let (pool1, outcome1) ←
+                merge_queue.update_existing_task_metadata pool task_idx obs
+                  norm_linked outcome
+              let (pool2, outcome2) ←
+                merge_queue.sync_task_blocked_state pool1 task_idx obs outcome1
+              let (r, pool3, outcome3) ←
+                merge_queue.apply_observed_state pool2 task_idx obs
+                  retry_policy issue_close_verify_grace_sec now outcome2
+              let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+              match cf with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                ok (core.result.Result.Ok outcome3, pool3)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r1 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    transition_outcome.TransitionOutcome (core.convert.FromSame
+                    domain_error.DomainError) residual
+                ok (r1, pool3)
 
 /-- [worksteal_domain::retry_tracker::{worksteal_domain::retry_tracker::RetryTracker}::new]:
     Source: 'crates/worksteal-domain/src/retry_tracker.rs', lines 16:2-18:3
@@ -6790,7 +6916,7 @@ def task.Task.new
     }
 
 /-- [worksteal_domain::pool_queries::has_duplicate_task_key]:
-    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 45:0-47:1
+    Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 53:0-55:1
     Visibility: public -/
 def pool_queries.has_duplicate_task_key
   (pool : repo_pool.RepoPool) (target_task : task_key.TaskKey) :
@@ -6800,7 +6926,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 380:0-437:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 387:0-444:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
@@ -7316,12 +7442,6 @@ def pr_number.PrNumber.new
   then ok (core.result.Result.Err domain_error.DomainError.ZeroIdentifier)
   else ok (core.result.Result.Ok raw)
 
-/-- [worksteal_domain::pr_number::{worksteal_domain::pr_number::PrNumber}::get]:
-    Source: 'crates/worksteal-domain/src/pr_number.rs', lines 19:2-21:3
-    Visibility: public -/
-def pr_number.PrNumber.get (self : pr_number.PrNumber) : Result Std.U64 := do
-  ok self
-
 /-- Trait implementation: [worksteal_domain::priority_tier::{impl core::marker::Copy for worksteal_domain::priority_tier::PriorityTier}]
     Source: 'crates/worksteal-domain/src/priority_tier.rs', lines 4:23-4:27 -/
 @[reducible]
@@ -7676,7 +7796,7 @@ def task.Task.Insts.CoreFmtDebug : core.fmt.Debug task.Task := {
 }
 
 /-- [worksteal_domain::repo_pool::{impl core::fmt::Debug for worksteal_domain::repo_pool::RepoPool}::fmt]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:9-8:14
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:9-11:14
     Visibility: public -/
 def repo_pool.RepoPool.Insts.CoreFmtDebug.fmt
   (self : repo_pool.RepoPool) (f : core.fmt.Formatter) :
@@ -7700,12 +7820,35 @@ def repo_pool.RepoPool.Insts.CoreFmtDebug.fmt
     "RepoPool repo_key max_workers slots global_queue tasks paused") s
 
 /-- Trait implementation: [worksteal_domain::repo_pool::{impl core::fmt::Debug for worksteal_domain::repo_pool::RepoPool}]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:9-8:14 -/
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:9-11:14 -/
 @[reducible]
 def repo_pool.RepoPool.Insts.CoreFmtDebug : core.fmt.Debug repo_pool.RepoPool
   := {
   fmt := repo_pool.RepoPool.Insts.CoreFmtDebug.fmt
 }
+
+/-- [worksteal_domain::worker_slot_state::{impl core::clone::Clone for worksteal_domain::worker_slot_state::WorkerSlotState}::clone]:
+    Source: 'crates/worksteal-domain/src/worker_slot_state.rs', lines 4:16-4:21
+    Visibility: public -/
+def worker_slot_state.WorkerSlotState.Insts.CoreCloneClone.clone
+  (self : worker_slot_state.WorkerSlotState) :
+  Result worker_slot_state.WorkerSlotState
+  := do
+  ok self
+
+/-- [worksteal_domain::worker_slot::{impl core::clone::Clone for worksteal_domain::worker_slot::WorkerSlot}::clone]:
+    Source: 'crates/worksteal-domain/src/worker_slot.rs', lines 6:16-6:21
+    Visibility: public -/
+def worker_slot.WorkerSlot.Insts.CoreCloneClone.clone
+  (self : worker_slot.WorkerSlot) : Result worker_slot.WorkerSlot := do
+  let wk ← worker_key.WorkerKey.Insts.CoreCloneClone.clone self.worker_key
+  let wss ←
+    worker_slot_state.WorkerSlotState.Insts.CoreCloneClone.clone self.state
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      task_key.TaskKey.Insts.CoreCloneClone self.current_task
+  let ld ← local_deque.LocalDeque.Insts.CoreCloneClone.clone self.local_deque
+  ok { worker_key := wk, state := wss, current_task := o, local_deque := ld }
 
 /-- Trait implementation: [worksteal_domain::worker_slot::{impl core::clone::Clone for worksteal_domain::worker_slot::WorkerSlot}]
     Source: 'crates/worksteal-domain/src/worker_slot.rs', lines 6:16-6:21 -/
@@ -7812,7 +7955,7 @@ def task.Task.Insts.CoreCloneClone : core.clone.Clone task.Task := {
 }
 
 /-- [worksteal_domain::repo_pool::{impl core::clone::Clone for worksteal_domain::repo_pool::RepoPool}::clone]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:16-8:21
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:16-11:21
     Visibility: public -/
 def repo_pool.RepoPool.Insts.CoreCloneClone.clone
   (self : repo_pool.RepoPool) : Result repo_pool.RepoPool := do
@@ -7837,7 +7980,7 @@ def repo_pool.RepoPool.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [worksteal_domain::repo_pool::{impl core::clone::Clone for worksteal_domain::repo_pool::RepoPool}]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:16-8:21 -/
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:16-11:21 -/
 @[reducible]
 def repo_pool.RepoPool.Insts.CoreCloneClone : core.clone.Clone
   repo_pool.RepoPool := {
@@ -8017,7 +8160,7 @@ impl_def task.Task.Insts.CoreCmpPartialEqTask : core.cmp.PartialEq task.Task
 }
 
 /-- [worksteal_domain::repo_pool::{impl core::cmp::PartialEq<worksteal_domain::repo_pool::RepoPool> for worksteal_domain::repo_pool::RepoPool}::eq]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:23-8:32
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:23-11:32
     Visibility: public -/
 def repo_pool.RepoPool.Insts.CoreCmpPartialEqRepoPool.eq
   (self : repo_pool.RepoPool) (other : repo_pool.RepoPool) : Result Bool := do
@@ -8053,7 +8196,7 @@ def repo_pool.RepoPool.Insts.CoreCmpPartialEqRepoPool.eq
   else ok false
 
 /-- Trait implementation: [worksteal_domain::repo_pool::{impl core::cmp::PartialEq<worksteal_domain::repo_pool::RepoPool> for worksteal_domain::repo_pool::RepoPool}]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:23-8:32 -/
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:23-11:32 -/
 @[reducible]
 impl_def repo_pool.RepoPool.Insts.CoreCmpPartialEqRepoPool : core.cmp.PartialEq
   repo_pool.RepoPool repo_pool.RepoPool := {
@@ -8063,21 +8206,21 @@ impl_def repo_pool.RepoPool.Insts.CoreCmpPartialEqRepoPool : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [worksteal_domain::repo_pool::{impl core::marker::StructuralPartialEq for worksteal_domain::repo_pool::RepoPool}]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:23-8:32 -/
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:23-11:32 -/
 @[reducible]
 def repo_pool.RepoPool.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq repo_pool.RepoPool := {
 }
 
 /-- [worksteal_domain::repo_pool::{impl core::cmp::Eq for worksteal_domain::repo_pool::RepoPool}::assert_fields_are_eq]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:34-8:36
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:34-11:36
     Visibility: public -/
 def repo_pool.RepoPool.Insts.CoreCmpEq.assert_fields_are_eq
   (self : repo_pool.RepoPool) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [worksteal_domain::repo_pool::{impl core::cmp::Eq for worksteal_domain::repo_pool::RepoPool}]
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 8:34-8:36 -/
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 11:34-11:36 -/
 @[reducible]
 def repo_pool.RepoPool.Insts.CoreCmpEq : core.cmp.Eq repo_pool.RepoPool := {
   partialEqInst := repo_pool.RepoPool.Insts.CoreCmpPartialEqRepoPool
@@ -8086,7 +8229,7 @@ def repo_pool.RepoPool.Insts.CoreCmpEq : core.cmp.Eq repo_pool.RepoPool := {
 }
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::new]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 26:2-35:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 29:2-38:3
     Visibility: public -/
 def repo_pool.RepoPool.new
   (repo_key : repo_key.RepoKey) (max_workers : max_workers.MaxWorkers) :
@@ -8118,7 +8261,7 @@ def worker_slot.WorkerSlot.new
     }
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::register_worker]: loop 0:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 56:4-64:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 59:4-67:3
     Visibility: public -/
 @[rust_loop]
 def repo_pool.RepoPool.register_worker_loop
@@ -8150,7 +8293,7 @@ def repo_pool.RepoPool.register_worker_loop
 partial_fixpoint
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::register_worker]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 51:2-64:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 54:2-67:3
     Visibility: public -/
 def repo_pool.RepoPool.register_worker
   (self : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey) :
@@ -8182,7 +8325,7 @@ impl_def
 }
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::recover_faulted_worker]: loop 0:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 69:4-81:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 72:4-84:3
     Visibility: public -/
 @[rust_loop]
 def repo_pool.RepoPool.recover_faulted_worker_loop
@@ -8237,7 +8380,7 @@ def repo_pool.RepoPool.recover_faulted_worker_loop
 partial_fixpoint
 
 /-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::recover_faulted_worker]:
-    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 67:2-81:3
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 70:2-84:3
     Visibility: public -/
 def repo_pool.RepoPool.recover_faulted_worker
   (self : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey) :
@@ -8255,6 +8398,219 @@ def repo_pool.RepoPool.recover_faulted_worker
       tasks := v1,
       paused := b
     })
+
+/-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::enqueue_local_task]: loop 0:
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 90:4-95:5
+    Visibility: public -/
+@[rust_loop]
+def repo_pool.RepoPool.enqueue_local_task_loop0
+  (self : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey)
+  (slot_idx : Option Std.Usize) (s : Std.Usize) :
+  Result (repo_key.RepoKey × max_workers.MaxWorkers × (alloc.vec.Vec
+    worker_slot.WorkerSlot) × global_priority_queue.GlobalPriorityQueue ×
+    (alloc.vec.Vec task.Task) × Bool × (Option Std.Usize))
+  := do
+  let i := alloc.vec.Vec.len self.slots
+  if s < i
+  then
+    let ws ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) self.slots s
+    let b ←
+      worker_key.WorkerKey.Insts.CoreCmpPartialEqWorkerKey.eq ws.worker_key
+        target_worker
+    let slot_idx1 ← if b
+                      then ok (some s)
+                      else ok slot_idx
+    let s1 ← s + 1#usize
+    repo_pool.RepoPool.enqueue_local_task_loop0 self target_worker slot_idx1 s1
+  else
+    ok (self.repo_key, self.max_workers, self.slots, self.global_queue,
+      self.tasks, self.paused, slot_idx)
+partial_fixpoint
+
+/-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::enqueue_local_task]: loop 1:
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 105:4-110:5
+    Visibility: public -/
+@[rust_loop]
+def repo_pool.RepoPool.enqueue_local_task_loop1
+  (v : alloc.vec.Vec task.Task) (target_task : task_key.TaskKey)
+  (task_idx : Option Std.Usize) (t : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  let i := alloc.vec.Vec.len v
+  if t < i
+  then
+    let t1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v t
+    let b ←
+      task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq t1.key target_task
+    let task_idx1 ← if b
+                      then ok (some t)
+                      else ok task_idx
+    let t2 ← t + 1#usize
+    repo_pool.RepoPool.enqueue_local_task_loop1 v target_task task_idx1 t2
+  else ok task_idx
+partial_fixpoint
+
+/-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::enqueue_local_task]: loop 3:
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 122:6-127:7
+    Visibility: public -/
+@[rust_loop]
+def repo_pool.RepoPool.enqueue_local_task_loop2_loop0
+  (v : alloc.vec.Vec worker_slot.WorkerSlot) (target_task : task_key.TaskKey)
+  (dup_found : Bool) (i : Std.Usize) (j : Std.Usize) :
+  Result Bool
+  := do
+  let ws ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      worker_slot.WorkerSlot) v i
+  let i1 := alloc.vec.Vec.len ws.local_deque.entries
+  if j < i1
+  then
+    let tk ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        task_key.TaskKey) ws.local_deque.entries j
+    let b ← task_key.TaskKey.Insts.CoreCmpPartialEqTaskKey.eq tk target_task
+    let dup_found1 ← if b
+                       then ok true
+                       else ok dup_found
+    let j1 ← j + 1#usize
+    repo_pool.RepoPool.enqueue_local_task_loop2_loop0 v target_task dup_found1
+      i j1
+  else ok dup_found
+partial_fixpoint
+
+/-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::enqueue_local_task]: loop 2:
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 120:4-129:5
+    Visibility: public -/
+@[rust_loop]
+def repo_pool.RepoPool.enqueue_local_task_loop2
+  (v : alloc.vec.Vec worker_slot.WorkerSlot) (target_task : task_key.TaskKey)
+  (dup_found : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let dup_found1 ←
+      repo_pool.RepoPool.enqueue_local_task_loop2_loop0 v target_task dup_found
+        i 0#usize
+    let i2 ← i + 1#usize
+    repo_pool.RepoPool.enqueue_local_task_loop2 v target_task dup_found1 i2
+  else ok dup_found
+partial_fixpoint
+
+/-- [worksteal_domain::repo_pool::{worksteal_domain::repo_pool::RepoPool}::enqueue_local_task]:
+    Source: 'crates/worksteal-domain/src/repo_pool.rs', lines 87:2-137:3
+    Visibility: public -/
+def repo_pool.RepoPool.enqueue_local_task
+  (self : repo_pool.RepoPool) (target_worker : worker_key.WorkerKey)
+  (target_task : task_key.TaskKey) :
+  Result ((core.result.Result Unit domain_error.DomainError) ×
+    repo_pool.RepoPool)
+  := do
+  let (rk, mw, v, gpq, v1, b, slot_idx) ←
+    repo_pool.RepoPool.enqueue_local_task_loop0 self target_worker none 0#usize
+  match slot_idx with
+  | none =>
+    ok (core.result.Result.Err domain_error.DomainError.WorkerNotFound,
+      {
+        repo_key := rk,
+        max_workers := mw,
+        slots := v,
+        global_queue := gpq,
+        tasks := v1,
+        paused := b
+      })
+  | some target_slot =>
+    let ws ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        worker_slot.WorkerSlot) v target_slot
+    let b1 ←
+      worker_slot_state.WorkerSlotState.Insts.CoreCmpPartialEqWorkerSlotState.eq
+        ws.state worker_slot_state.WorkerSlotState.Faulted
+    if b1
+    then
+      ok (core.result.Result.Err
+        domain_error.DomainError.InvalidStateTransition,
+        {
+          repo_key := rk,
+          max_workers := mw,
+          slots := v,
+          global_queue := gpq,
+          tasks := v1,
+          paused := b
+        })
+    else
+      let task_idx ←
+        repo_pool.RepoPool.enqueue_local_task_loop1 v1 target_task none 0#usize
+      match task_idx with
+      | none =>
+        ok (core.result.Result.Err domain_error.DomainError.TaskNotFound,
+          {
+            repo_key := rk,
+            max_workers := mw,
+            slots := v,
+            global_queue := gpq,
+            tasks := v1,
+            paused := b
+          })
+      | some found_task =>
+        let t ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
+            v1 found_task
+        let b2 ←
+          core.cmp.PartialEq.ne.trait_default
+            task_state.TaskState.Insts.CoreCmpPartialEqTaskState t.state
+            task_state.TaskState.Queued
+        if b2
+        then
+          ok (core.result.Result.Err
+            domain_error.DomainError.InvalidStateTransition,
+            {
+              repo_key := rk,
+              max_workers := mw,
+              slots := v,
+              global_queue := gpq,
+              tasks := v1,
+              paused := b
+            })
+        else
+          let dup_found ←
+            repo_pool.RepoPool.enqueue_local_task_loop2 v target_task false
+              0#usize
+          if dup_found
+          then
+            ok (core.result.Result.Err
+              domain_error.DomainError.DuplicateTaskKey,
+              {
+                repo_key := rk,
+                max_workers := mw,
+                slots := v,
+                global_queue := gpq,
+                tasks := v1,
+                paused := b
+              })
+          else
+            let gpq1 ←
+              global_priority_queue.GlobalPriorityQueue.remove_key gpq
+                target_task
+            let (ws1, index_mut_back) ←
+              alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                worker_slot.WorkerSlot) v target_slot
+            let ld ←
+              local_deque.LocalDeque.push_unique ws1.local_deque target_task
+            let v2 := index_mut_back { ws1 with local_deque := ld }
+            ok (core.result.Result.Ok (),
+              {
+                repo_key := rk,
+                max_workers := mw,
+                slots := v2,
+                global_queue := gpq1,
+                tasks := v1,
+                paused := b
+              })
 
 /-- [worksteal_domain::requested_action::{impl core::fmt::Debug for worksteal_domain::requested_action::RequestedAction}::fmt]:
     Source: 'crates/worksteal-domain/src/requested_action.rs', lines 6:9-6:14
@@ -9267,7 +9623,7 @@ def timestamp_secs.TimestampSecs.saturating_elapsed_since
   duration_secs.DurationSecs.new i
 
 /-- [worksteal_domain::scheduling::evaluate_heartbeat]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 100:0-154:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 100:0-155:1
     Visibility: public -/
 def scheduling.evaluate_heartbeat
   (pool : repo_pool.RepoPool) (worker_key : worker_key.WorkerKey)
@@ -9357,10 +9713,22 @@ def scheduling.evaluate_heartbeat
                     }
                 ok (core.result.Result.Ok outcome1, { pool with tasks := v })
               else
-                let has_external_proc ←
+                let (hb_policy1, has_external_proc) ←
                   if signal.has_worktree_process
-                  then ok true
-                  else ok signal.has_heavy_queue_job
+                  then
+                    do
+                    let b3 ←
+                      if hb_policy.extend_on_worktree_process
+                      then ok true
+                      else
+                        if signal.has_heavy_queue_job
+                        then ok hb_policy.extend_on_heavy_queue
+                        else ok false
+                    ok (hb_policy, b3)
+                  else
+                    if signal.has_heavy_queue_job
+                    then ok (hb_policy, hb_policy.extend_on_heavy_queue)
+                    else ok (hb_policy, false)
                 if has_external_proc
                 then
                   let elapsed ←
@@ -9373,7 +9741,7 @@ def scheduling.evaluate_heartbeat
                   else
                     let ds ←
                       heartbeat_policy.HeartbeatPolicy.total_inactivity_limit
-                        hb_policy
+                        hb_policy1
                     let b3 ←
                       core.cmp.PartialOrd.gt.trait_default
                         duration_secs.DurationSecs.Insts.CoreCmpPartialOrdDurationSecs
@@ -9400,7 +9768,7 @@ def scheduling.evaluate_heartbeat
                   then
                     let («to», pool1) ←
                       scheduling.evaluate_idle_or_completed_grace pool slot_idx
-                        task_idx lease hb_policy retry_policy now
+                        task_idx lease hb_policy1 retry_policy now
                     ok (core.result.Result.Ok «to», pool1)
                   else
                     let elapsed ←
@@ -9413,7 +9781,7 @@ def scheduling.evaluate_heartbeat
                     else
                       let ds ←
                         heartbeat_policy.HeartbeatPolicy.total_inactivity_limit
-                          hb_policy
+                          hb_policy1
                       let b4 ←
                         core.cmp.PartialOrd.gt.trait_default
                           duration_secs.DurationSecs.Insts.CoreCmpPartialOrdDurationSecs
@@ -9456,7 +9824,7 @@ def task.Task.is_schedulable (self : task.Task) : Result Bool := do
   else ok false
 
 /-- [worksteal_domain::scheduling::pick_merge_queue_recovery_from_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 158:2-169:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 159:2-170:1 -/
 @[rust_loop]
 def scheduling.pick_merge_queue_recovery_from_global_loop
   (pool : repo_pool.RepoPool) (i : Std.Usize) : Result (Option Std.Usize) := do
@@ -9494,14 +9862,14 @@ def scheduling.pick_merge_queue_recovery_from_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_merge_queue_recovery_from_global]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 156:0-169:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 157:0-170:1 -/
 @[reducible]
 def scheduling.pick_merge_queue_recovery_from_global
   (pool : repo_pool.RepoPool) : Result (Option Std.Usize) := do
   scheduling.pick_merge_queue_recovery_from_global_loop pool 0#usize
 
 /-- [worksteal_domain::scheduling::pick_from_local_deque]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 173:2-183:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 174:2-184:1 -/
 @[rust_loop]
 def scheduling.pick_from_local_deque_loop
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) (i : Std.Usize) :
@@ -9535,7 +9903,7 @@ def scheduling.pick_from_local_deque_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_from_local_deque]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 171:0-183:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 172:0-184:1 -/
 @[reducible]
 def scheduling.pick_from_local_deque
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) :
@@ -9544,7 +9912,7 @@ def scheduling.pick_from_local_deque
   scheduling.pick_from_local_deque_loop pool slot_idx 0#usize
 
 /-- [worksteal_domain::scheduling::pick_best_from_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 189:2-201:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 190:2-202:3 -/
 @[rust_loop]
 def scheduling.pick_best_from_global_loop
   (pool : repo_pool.RepoPool) (best_idx : Option Std.Usize)
@@ -9581,14 +9949,14 @@ def scheduling.pick_best_from_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_best_from_global]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 185:0-203:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 186:0-204:1 -/
 @[reducible]
 def scheduling.pick_best_from_global
   (pool : repo_pool.RepoPool) : Result (Option Std.Usize) := do
   scheduling.pick_best_from_global_loop pool none 255#u8 0#usize
 
 /-- [worksteal_domain::scheduling::assign_task_to_slot]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 223:2-226:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 224:2-227:3 -/
 @[rust_loop]
 def scheduling.assign_task_to_slot_loop
   (v : alloc.vec.Vec worker_slot.WorkerSlot) (task_key : task_key.TaskKey)
@@ -9609,7 +9977,7 @@ def scheduling.assign_task_to_slot_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::assign_task_to_slot]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 205:0-242:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 206:0-243:1 -/
 def scheduling.assign_task_to_slot
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) (task_idx : Std.Usize)
   (next_epoch : fencing_epoch.FencingEpoch)
@@ -9689,7 +10057,7 @@ def scheduling.assign_task_to_slot
     ok (r1, pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::schedule_next]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 245:0-275:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 246:0-276:1
     Visibility: public -/
 def scheduling.schedule_next
   (pool : repo_pool.RepoPool) (worker_key : worker_key.WorkerKey)
@@ -9760,7 +10128,7 @@ def scheduling.schedule_next
         ok (core.result.Result.Ok «to», pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::steal_task]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 298:2-306:3
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 299:2-307:3
     Visibility: public -/
 @[rust_loop]
 def scheduling.steal_task_loop
@@ -9798,7 +10166,7 @@ def scheduling.steal_task_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::steal_task]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 278:0-312:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 279:0-313:1
     Visibility: public -/
 def scheduling.steal_task
   (pool : repo_pool.RepoPool) (thief_worker_key : worker_key.WorkerKey)
@@ -9863,7 +10231,7 @@ def scheduling.steal_task
         ok (core.result.Result.Ok «to», pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::merge_outcomes]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 316:2-319:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 317:2-320:3 -/
 @[rust_loop]
 def scheduling.merge_outcomes_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -9884,7 +10252,7 @@ def scheduling.merge_outcomes_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::merge_outcomes]: loop 1:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 321:2-324:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 322:2-325:3 -/
 @[rust_loop]
 def scheduling.merge_outcomes_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -9897,7 +10265,7 @@ def scheduling.merge_outcomes_loop1
     let de ←
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
         domain_effect.DomainEffect) v j
-    let de1 ← domain_effect.DomainEffect.Insts.CoreCloneClone.clone de
+    let de1 ← domain_effect.DomainEffect.duplicate de
     let dst1 ← transition_outcome.TransitionOutcome.push_effect dst de1
     let j1 ← j + 1#usize
     scheduling.merge_outcomes_loop1 dst1 v j1
@@ -9905,7 +10273,7 @@ def scheduling.merge_outcomes_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::merge_outcomes]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 314:0-325:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 315:0-326:1 -/
 def scheduling.merge_outcomes
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -9915,7 +10283,7 @@ def scheduling.merge_outcomes
   scheduling.merge_outcomes_loop1 dst1 v 0#usize
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 341:2-358:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 342:2-359:1
     Visibility: public -/
 @[rust_loop]
 def scheduling.schedule_and_steal_loop
@@ -9996,7 +10364,7 @@ def scheduling.schedule_and_steal_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 328:0-358:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 329:0-359:1
     Visibility: public -/
 def scheduling.schedule_and_steal
   (pool : repo_pool.RepoPool)

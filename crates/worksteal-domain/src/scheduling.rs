@@ -140,7 +140,8 @@ pub fn evaluate_heartbeat(
     return Ok(outcome);
   }
 
-  let has_external_proc = signal.has_worktree_process || signal.has_heavy_queue_job;
+  let has_external_proc = (signal.has_worktree_process && hb_policy.extend_on_worktree_process)
+    || (signal.has_heavy_queue_job && hb_policy.extend_on_heavy_queue);
   if !has_external_proc && matches!(signal.orca_status, OrcaWorkerStatus::Idle | OrcaWorkerStatus::Completed) {
     return Ok(evaluate_idle_or_completed_grace(pool, slot_idx, task_idx, lease, hb_policy, retry_policy, now));
   }
@@ -319,7 +320,7 @@ fn merge_outcomes(dst: &mut TransitionOutcome, src: TransitionOutcome) {
   }
   let mut j: usize = 0;
   while j < src.effects.len() {
-    dst.push_effect(src.effects[j].clone());
+    dst.push_effect(src.effects[j].duplicate());
     j += 1;
   }
 }

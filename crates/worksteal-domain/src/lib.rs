@@ -62,7 +62,7 @@ mod worktree_handover_decision;
 mod worktree_policy;
 mod worktree_state;
 
-pub use attempt_count::{AttemptCount, RetryCount};
+pub use attempt_count::AttemptCount;
 pub use authority_decision::AuthorityDecision;
 pub use composite_heartbeat_signal::CompositeHeartbeatSignal;
 pub use decision::{

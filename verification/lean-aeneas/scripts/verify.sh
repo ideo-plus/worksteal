@@ -24,23 +24,58 @@ fi
 
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
 
-echo "==> [1/4] Drift check (Charon + Aeneas re-extraction)"
+echo "==> [1/5] Drift check (Charon + Aeneas re-extraction)"
 bash "${LEAN_DIR}/scripts/extract.sh" --check
 
-echo "==> [2/4] lake build (0 warnings, 0 errors)"
+echo "==> [2/5] Core function uninterpreted-axiom reference zero gate"
+python3 - "${LEAN_DIR}/WorkstealDomain.lean" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+axiom_names = re.findall(r"^axiom\s+([A-Za-z0-9_.]+)", text, re.M)
+needles = sorted(set(axiom_names + [
+    "CoreCmpPartialEqOption",
+    "CoreCloneClone",
+    "CoreFmtDebug",
+    "CoreCmpPartialEqBool",
+]))
+blocks = re.split(r"\n(?=/--)", text)
+violations = []
+for block in blocks:
+    m = re.search(r"^def\s+([A-Za-z0-9_.]+)", block, re.M)
+    if not m:
+        continue
+    fn_name = m.group(1)
+    if ".Insts." in fn_name:
+        continue
+    hits = [n for n in needles if n in block]
+    if hits:
+        violations.append((fn_name, hits))
+
+if violations:
+    print("ERROR: Core functions reference uninterpreted axioms:", file=sys.stderr)
+    for fn_name, hits in violations:
+        print(f"  - {fn_name}: {hits}", file=sys.stderr)
+    sys.exit(1)
+print(f"Core axiom reference check passed: 0 references across non-Insts definitions (checked {len(needles)} needles).")
+PY
+
+echo "==> [3/5] lake build (0 warnings, 0 errors)"
 (
   cd "${LEAN_DIR}"
   lake build
 )
 
-echo "==> [3/4] sorry / admit zero gate"
+echo "==> [4/5] sorry / admit zero gate"
 if grep -rnE '\b(sorry|admit)\b' "${LEAN_DIR}/WorkstealDomainProofs.lean" "${LEAN_DIR}/WorkstealDomainProofs" 2>/dev/null; then
   echo "ERROR: sorry or admit found in Lean 4 proof files." >&2
   exit 1
 fi
 echo "sorry/admit check passed: 0 occurrences."
 
-echo "==> [4/4] Standard 3 axioms audit (#print axioms)"
+echo "==> [5/5] Standard 3 axioms audit (#print axioms)"
 AXIOM_OUT="$(
   cd "${LEAN_DIR}"
   lake env lean "${LEAN_DIR}/Axioms.lean" 2>&1

@@ -46,3 +46,29 @@ pub enum DomainEffect {
     unclosed_issues: Vec<IssueNumber>,
   },
 }
+
+impl DomainEffect {
+  /// `Option::clone` の未解釈公理に依存せず明示的ループで複製する。
+  pub fn duplicate(&self) -> Self {
+    match self {
+      | Self::SpawnWorker { worker_key, task_key, epoch } => {
+        Self::SpawnWorker { worker_key: *worker_key, task_key: *task_key, epoch: *epoch }
+      },
+      | Self::ResumeWorker { worker_key, task_key, epoch } => {
+        Self::ResumeWorker { worker_key: *worker_key, task_key: *task_key, epoch: *epoch }
+      },
+      | Self::InterruptWorker { worker_key, task_key, stale_epoch } => {
+        Self::InterruptWorker { worker_key: *worker_key, task_key: *task_key, stale_epoch: *stale_epoch }
+      },
+      | Self::NotifyLieutenant { task_key, pr_number, reason, unclosed_issues } => {
+        let mut copied: Vec<IssueNumber> = Vec::new();
+        let mut i: usize = 0;
+        while i < unclosed_issues.len() {
+          copied.push(unclosed_issues[i]);
+          i += 1;
+        }
+        Self::NotifyLieutenant { task_key: *task_key, pr_number: *pr_number, reason: *reason, unclosed_issues: copied }
+      },
+    }
+  }
+}

@@ -584,3 +584,344 @@ fn worktree_handover_restricted_actions_exclusion_stale_pr_and_reload() {
   assert_eq!(pool.slots.len(), 2);
   assert_well_formed(&pool, next_ep);
 }
+
+#[test]
+fn rev14_002_reload_shrink_spills_dropped_slot_local_deque_to_global_queue() {
+  let mut pool = RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  pool.register_worker(worker(2)).expect("w2");
+
+  let k1 = TaskKey::new(10, 1);
+  let k_local = TaskKey::new(10, 2);
+  enqueue_task(&mut pool, k1, vec![issue(601)], None, vec![], PriorityTier::Normal).expect("enq k1");
+  enqueue_task(&mut pool, k_local, vec![issue(602)], None, vec![], PriorityTier::Normal).expect("enq k_local");
+
+  // Assign k1 to worker 1, put k_local on worker 2's LocalDeque via enqueue_local_task
+  let mut next_ep = epoch(1);
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(100)).expect("assign w1");
+  pool.enqueue_local_task(worker(2), k_local).expect("enqueue local on w2");
+  assert_eq!(pool.slots[1].local_deque.len(), 1);
+  assert!(pool.global_queue.is_empty());
+
+  // Shrink max_workers from 2 to 1: worker 2 is dropped and k_local must spill to global_queue
+  apply_max_workers_reload(&mut pool, MaxWorkers::new(1).expect("1")).expect("shrink to 1");
+  assert_eq!(pool.slots.len(), 1);
+  assert_eq!(pool.global_queue.entries, vec![k_local]);
+
+  // Complete k1 on worker 1, then worker 1 picks up spilled k_local
+  verify_fencing_and_complete(&mut pool, k1, epoch(1), &[issue(601)], ts(200)).expect("complete k1");
+  let next_out = schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(210)).expect("sched");
+  assert!(next_out.events.contains(&DomainEvent::TaskAssigned {
+    task_key: k_local,
+    worker_key: worker(1),
+    epoch: epoch(2),
+  }));
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn rev14_003_observation_protects_assigned_and_completed_tasks() {
+  let mut pool = RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let retry = default_retry_policy();
+  let mut next_ep = epoch(1);
+
+  let k1 = TaskKey::new(11, 1);
+  enqueue_task(&mut pool, k1, vec![issue(701)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(100)).expect("assign");
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+
+  // Retroactive blocker observation while Assigned must NOT corrupt blocked_by_issues
+  apply_github_observation(
+    &mut pool,
+    TaskKey::new(11, 2),
+    GitHubObservation {
+      source: ObservationSource::Webhook,
+      task_key: Some(k1),
+      linked_issues: vec![issue(701)],
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: vec![issue(999)],
+      closed_issues: vec![],
+      pr_number: Some(pr(701)),
+      fetch_started_at: ts(110),
+      github_updated_at: ts(110),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::Open,
+    },
+    &retry,
+    dur(120),
+    ts(110),
+  )
+  .expect("obs while assigned");
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+  assert!(pool.tasks[0].blocked_by_issues.is_empty());
+
+  // Complete task, then later observation must be ignored without mutating Completed task
+  verify_fencing_and_complete(&mut pool, k1, epoch(1), &[issue(701)], ts(150)).expect("complete");
+  let snap = pool.tasks[0].clone();
+  let ign = apply_github_observation(
+    &mut pool,
+    TaskKey::new(11, 3),
+    GitHubObservation {
+      source: ObservationSource::Webhook,
+      task_key: Some(k1),
+      linked_issues: vec![issue(701), issue(702)],
+      parent_issue: Some(issue(700)),
+      base_priority: Some(PriorityTier::BugFirst),
+      blocked_by_issues: vec![issue(999)],
+      closed_issues: vec![],
+      pr_number: Some(pr(799)),
+      fetch_started_at: ts(200),
+      github_updated_at: ts(200),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::Open,
+    },
+    &retry,
+    dur(120),
+    ts(200),
+  )
+  .expect("ignored after completed");
+  assert_eq!(ign.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k1) }]);
+  assert_eq!(pool.tasks[0], snap);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn rev14_005_boundary_inactivity_errored_dynamic_block_reuse_priority_monotonic_and_overflow() {
+  let retry = default_retry_policy();
+  let mut hb = HeartbeatPolicy::default_policy();
+
+  // 1. Inactivity boundary: elapsed == 1020s survives, 1021s faults; plus Errored fast-fail; plus REV14-006 extend flag
+  let mut pool = RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  pool.register_worker(worker(2)).expect("w2");
+  let mut next_ep = epoch(1);
+  let k1 = TaskKey::new(12, 1);
+  let k2 = TaskKey::new(12, 2);
+  enqueue_task(&mut pool, k1, vec![issue(801)], None, vec![], PriorityTier::Normal).expect("enq k1");
+  enqueue_task(&mut pool, k2, vec![issue(802)], None, vec![], PriorityTier::Normal).expect("enq k2");
+  schedule_and_steal(&mut pool, &healthy_budget(), false, &mut next_ep, ts(1000)).expect("assign 2");
+
+  // Disable extend_on_worktree_process to verify REV14-006 respects policy flags
+  hb.extend_on_worktree_process = false;
+  let survive = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Working,
+      has_worktree_process: true,
+      has_heavy_queue_job: false,
+    },
+    &hb,
+    &retry,
+    ts(2020),
+  )
+  .expect("1020s survives");
+  assert!(survive.events.is_empty());
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Busy);
+
+  let fault = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Working,
+      has_worktree_process: true,
+      has_heavy_queue_job: false,
+    },
+    &hb,
+    &retry,
+    ts(2021),
+  )
+  .expect("1021s faults when extend flag disabled");
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Faulted);
+  assert!(!fault.effects.is_empty());
+
+  // OrcaWorkerStatus::Errored fast-fails immediately
+  let err_fault = evaluate_heartbeat(
+    &mut pool,
+    worker(2),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Errored,
+      has_worktree_process: true,
+      has_heavy_queue_job: true,
+    },
+    &hb,
+    &retry,
+    ts(1001),
+  )
+  .expect("errored fast-fail");
+  assert_eq!(pool.slots[1].state, WorkerSlotState::Faulted);
+  assert!(!err_fault.effects.is_empty());
+
+  // 2. Dynamic Queued -> Blocked -> Queued via apply_github_observation
+  let mut pool2 = RepoPool::new(repo(2), MaxWorkers::new(2).expect("mw"));
+  pool2.register_worker(worker(1)).expect("w1");
+  let kb = TaskKey::new(13, 1);
+  enqueue_task(&mut pool2, kb, vec![issue(901)], None, vec![], PriorityTier::Normal).expect("enq kb");
+  assert_eq!(pool2.tasks[0].state, TaskState::Queued);
+
+  apply_github_observation(
+    &mut pool2,
+    TaskKey::new(13, 2),
+    GitHubObservation {
+      source: ObservationSource::GraphQlPoll,
+      task_key: Some(kb),
+      linked_issues: vec![issue(901)],
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: vec![issue(950)],
+      closed_issues: vec![],
+      pr_number: None,
+      fetch_started_at: ts(100),
+      github_updated_at: ts(100),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::Open,
+    },
+    &retry,
+    dur(120),
+    ts(100),
+  )
+  .expect("queued -> blocked");
+  assert_eq!(pool2.tasks[0].state, TaskState::Blocked);
+
+  apply_github_observation(
+    &mut pool2,
+    TaskKey::new(13, 3),
+    GitHubObservation {
+      source: ObservationSource::GraphQlPoll,
+      task_key: Some(kb),
+      linked_issues: vec![issue(901)],
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: vec![],
+      closed_issues: vec![],
+      pr_number: Some(pr(901)),
+      fetch_started_at: ts(110),
+      github_updated_at: ts(110),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::Open,
+    },
+    &retry,
+    dur(120),
+    ts(110),
+  )
+  .expect("blocked -> queued");
+  assert_eq!(pool2.tasks[0].state, TaskState::Queued);
+
+  // 5. Same-second collision monotonic rank: InMergeQueue ignores backward Open at same github_updated_at
+  apply_github_observation(
+    &mut pool2,
+    TaskKey::new(13, 4),
+    GitHubObservation {
+      source: ObservationSource::Webhook,
+      task_key: Some(kb),
+      linked_issues: vec![issue(901)],
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: vec![],
+      closed_issues: vec![],
+      pr_number: Some(pr(901)),
+      fetch_started_at: ts(120),
+      github_updated_at: ts(120),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::InMergeQueue,
+    },
+    &retry,
+    dur(120),
+    ts(120),
+  )
+  .expect("enter mq");
+  assert_eq!(pool2.tasks[0].state, TaskState::InMergeQueue);
+
+  let backward = apply_github_observation(
+    &mut pool2,
+    TaskKey::new(13, 5),
+    GitHubObservation {
+      source: ObservationSource::Webhook,
+      task_key: Some(kb),
+      linked_issues: vec![issue(901)],
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: vec![],
+      closed_issues: vec![],
+      pr_number: Some(pr(901)),
+      fetch_started_at: ts(120),
+      github_updated_at: ts(120),
+      delivery_id_hash: None,
+      observed_state: ObservedGitHubState::Open,
+    },
+    &retry,
+    dur(120),
+    ts(120),
+  )
+  .expect("backward ignored");
+  assert_eq!(backward.events, vec![DomainEvent::ObservationIgnored { task_key: Some(kb) }]);
+  assert_eq!(pool2.tasks[0].state, TaskState::InMergeQueue);
+
+  // 3. After Completed, same IssueNumber and PrNumber can be reassigned to a new task
+  on_merge_queue_merged(&mut pool2, pr(901), &[issue(901)], ts(130)).expect("merge complete");
+  assert_eq!(pool2.tasks[0].state, TaskState::Completed);
+  let kb_new = TaskKey::new(13, 6);
+  enqueue_task(&mut pool2, kb_new, vec![issue(901)], None, vec![], PriorityTier::Normal).expect("reuse issue");
+  link_pr_to_task(&mut pool2, kb_new, pr(901)).expect("reuse pr");
+
+  // 4. GlobalPriorityQueue MergeQueueRecovery preempts worker's own LocalDeque
+  let mut pool3 = RepoPool::new(repo(3), MaxWorkers::new(2).expect("mw"));
+  pool3.register_worker(worker(1)).expect("w1");
+  let k_loc = TaskKey::new(14, 1);
+  let k_mqr = TaskKey::new(14, 2);
+  enqueue_task(&mut pool3, k_loc, vec![issue(1001)], None, vec![], PriorityTier::BugFirst).expect("enq loc");
+  enqueue_task(&mut pool3, k_mqr, vec![issue(1002)], None, vec![], PriorityTier::MergeQueueRecovery).expect("enq mqr");
+  pool3.enqueue_local_task(worker(1), k_loc).expect("local enqueue");
+  let mut ep3 = epoch(1);
+  let picked = schedule_next(&mut pool3, worker(1), &healthy_budget(), false, &mut ep3, ts(500)).expect("pick mqr");
+  assert!(picked.events.contains(&DomainEvent::TaskAssigned {
+    task_key: k_mqr,
+    worker_key: worker(1),
+    epoch: epoch(1),
+  }));
+
+  // 6. Epoch overflow leaves state unchanged; TimestampSecs::MAX saturates in verify_merged_issue_closures
+  let mut max_ep = epoch(u64::MAX);
+  let mut pool4 = RepoPool::new(repo(4), MaxWorkers::new(1).expect("mw"));
+  pool4.register_worker(worker(1)).expect("w1");
+  let ko = TaskKey::new(15, 1);
+  enqueue_task(&mut pool4, ko, vec![issue(1101)], None, vec![], PriorityTier::Normal).expect("enq ko");
+  let snap4 = pool4.clone();
+  assert_eq!(
+    schedule_next(&mut pool4, worker(1), &healthy_budget(), false, &mut max_ep, ts(100)),
+    Err(DomainError::EpochOverflow)
+  );
+  assert_eq!(pool4, snap4);
+
+  link_pr_to_task(&mut pool4, ko, pr(1101)).expect("link pr");
+  on_merge_queue_entered(&mut pool4, pr(1101), ts(u64::MAX)).expect("enter mq");
+  on_merge_queue_merged(&mut pool4, pr(1101), &[], ts(u64::MAX)).expect("merged at u64::MAX");
+  let sat_out = verify_merged_issue_closures(&mut pool4, ko, &[], dur(120), ts(u64::MAX)).expect("saturated grace");
+  assert_eq!(sat_out.effects.len(), 1);
+}
+
+#[test]
+fn rev14_007_enqueue_local_task_rejects_invalid_and_cross_slot_duplicates() {
+  let mut pool = RepoPool::new(repo(5), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  pool.register_worker(worker(2)).expect("w2");
+
+  let k_queued = TaskKey::new(16, 1);
+  let k_blocked = TaskKey::new(16, 2);
+  enqueue_task(&mut pool, k_queued, vec![issue(1201)], None, vec![], PriorityTier::Normal).expect("enq q");
+  enqueue_task(&mut pool, k_blocked, vec![issue(1202)], None, vec![issue(9999)], PriorityTier::Normal).expect("enq b");
+
+  assert_eq!(pool.enqueue_local_task(worker(99), k_queued), Err(DomainError::WorkerNotFound));
+  assert_eq!(pool.enqueue_local_task(worker(1), TaskKey::new(99, 99)), Err(DomainError::TaskNotFound));
+  assert_eq!(pool.enqueue_local_task(worker(1), k_blocked), Err(DomainError::InvalidStateTransition));
+
+  pool.enqueue_local_task(worker(1), k_queued).expect("ok on w1");
+  assert_eq!(pool.enqueue_local_task(worker(2), k_queued), Err(DomainError::DuplicateTaskKey));
+
+  pool.slots[1].state = WorkerSlotState::Faulted;
+  let k_queued2 = TaskKey::new(16, 3);
+  enqueue_task(&mut pool, k_queued2, vec![issue(1203)], None, vec![], PriorityTier::Normal).expect("enq q2");
+  assert_eq!(pool.enqueue_local_task(worker(2), k_queued2), Err(DomainError::InvalidStateTransition));
+}

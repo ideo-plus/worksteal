@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::issue_set::{all_issues_closed, filter_internal_blockers, normalize_issue_list};
 use crate::pool_queries::{
   find_active_task_index_by_pr, find_slot_index, find_task_index, has_active_issue_conflict, has_active_pr_conflict,
-  has_duplicate_task_key, release_worker_slot, spill_local_deque_to_global,
+  has_duplicate_task_key, option_pr_eq, release_worker_slot, spill_local_deque_to_global,
 };
 use crate::task_ops::verify_merged_issue_closures;
 use crate::{
@@ -91,6 +91,7 @@ fn transition_task_to_merged(
     pool.tasks[task_idx].state = TaskState::AwaitingIssueClose;
     if pool.tasks[task_idx].pr_merged_at.is_none() {
       pool.tasks[task_idx].pr_merged_at = Some(now);
+      pool.tasks[task_idx].unclosed_issue_notified = false;
     }
     outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: prev_state, to: TaskState::AwaitingIssueClose });
   }
@@ -227,7 +228,7 @@ fn append_outcome(dst: &mut TransitionOutcome, src: TransitionOutcome) {
   }
   let mut j: usize = 0;
   while j < src.effects.len() {
-    dst.push_effect(src.effects[j].clone());
+    dst.push_effect(src.effects[j].duplicate());
     j += 1;
   }
 }
@@ -308,7 +309,7 @@ fn update_existing_task_metadata(
     pool.tasks[task_idx].parent_issue = obs.parent_issue;
   }
   if let Some(pr) = obs.pr_number {
-    if pool.tasks[task_idx].pr_number != Some(pr) {
+    if !option_pr_eq(pool.tasks[task_idx].pr_number, pr) {
       pool.tasks[task_idx].pr_number = Some(pr);
       outcome.push_event(DomainEvent::PrLinked { task_key, pr_number: pr });
     }
@@ -330,6 +331,12 @@ fn sync_task_blocked_state(
   obs: &GitHubObservation,
   outcome: &mut TransitionOutcome,
 ) {
+  if matches!(
+    pool.tasks[task_idx].state,
+    TaskState::Assigned | TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed
+  ) {
+    return;
+  }
   let task_key = pool.tasks[task_idx].key;
   let next_blocked = filter_internal_blockers(&pool.tasks[task_idx].linked_issues, &obs.blocked_by_issues);
   pool.tasks[task_idx].blocked_by_issues = next_blocked;
@@ -353,7 +360,7 @@ fn apply_observation_to_existing(
   now: TimestampSecs,
 ) -> Result<TransitionOutcome, DomainError> {
   let task_key = pool.tasks[task_idx].key;
-  if is_stale_observation(&pool.tasks[task_idx], obs) {
+  if is_stale_observation(&pool.tasks[task_idx], obs) || pool.tasks[task_idx].state == TaskState::Completed {
     let mut outcome = TransitionOutcome::empty();
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return Ok(outcome);

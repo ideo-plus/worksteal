@@ -6,9 +6,6 @@ use crate::RetryLimit;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AttemptCount(u8);
 
-/// `AttemptCount` の互換別名。
-pub type RetryCount = AttemptCount;
-
 impl AttemptCount {
   /// 初期値 `0` を返す。
   pub const fn zero() -> Self {

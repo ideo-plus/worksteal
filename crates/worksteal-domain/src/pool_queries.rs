@@ -17,11 +17,19 @@ pub fn find_task_index(pool: &RepoPool, target_task: TaskKey) -> Option<usize> {
   None
 }
 
+/// `Option<PrNumber>` と `PrNumber` の等価性を未解釈 `Option::eq` 公理なしで判定する。
+pub const fn option_pr_eq(a: Option<PrNumber>, b: PrNumber) -> bool {
+  match a {
+    | Some(p) => p.get() == b.get(),
+    | None => false,
+  }
+}
+
 /// `PrNumber` に紐付くアクティブタスクのインデックスを検索する。
 pub fn find_active_task_index_by_pr(pool: &RepoPool, target_pr: PrNumber) -> Option<usize> {
   let mut i: usize = 0;
   while i < pool.tasks.len() {
-    if pool.tasks[i].is_active() && pool.tasks[i].pr_number == Some(target_pr) {
+    if pool.tasks[i].is_active() && option_pr_eq(pool.tasks[i].pr_number, target_pr) {
       return Some(i);
     }
     i += 1;
@@ -73,7 +81,7 @@ pub fn has_active_pr_conflict(pool: &RepoPool, target_pr: PrNumber, ignore_idx: 
       | Some(idx) => idx == i,
       | None => false,
     };
-    if !skip && pool.tasks[i].is_active() && pool.tasks[i].pr_number == Some(target_pr) {
+    if !skip && pool.tasks[i].is_active() && option_pr_eq(pool.tasks[i].pr_number, target_pr) {
       return true;
     }
     i += 1;

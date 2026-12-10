@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::{DomainError, GlobalPriorityQueue, MaxWorkers, RepoKey, Task, WorkerKey, WorkerSlot, WorkerSlotState};
+use crate::{
+  DomainError, GlobalPriorityQueue, MaxWorkers, RepoKey, Task, TaskKey, TaskState, WorkerKey, WorkerSlot,
+  WorkerSlotState,
+};
 
 /// 1 リポジトリのワーカープール・キュー・タスク集合を隔離管理する集約。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,5 +81,58 @@ impl RepoPool {
       i += 1;
     }
     Err(DomainError::WorkerNotFound)
+  }
+
+  /// 指定ワーカーの `LocalDeque` へタスクを投入する（タスク存在・`Queued`・非 `Faulted`・全スロット横断重複なしを検証）。
+  pub fn enqueue_local_task(&mut self, target_worker: WorkerKey, target_task: TaskKey) -> Result<(), DomainError> {
+    let mut slot_idx: Option<usize> = None;
+    let mut s: usize = 0;
+    while s < self.slots.len() {
+      if self.slots[s].worker_key == target_worker {
+        slot_idx = Some(s);
+      }
+      s += 1;
+    }
+    let Some(target_slot) = slot_idx else {
+      return Err(DomainError::WorkerNotFound);
+    };
+    if self.slots[target_slot].state == WorkerSlotState::Faulted {
+      return Err(DomainError::InvalidStateTransition);
+    }
+
+    let mut task_idx: Option<usize> = None;
+    let mut t: usize = 0;
+    while t < self.tasks.len() {
+      if self.tasks[t].key == target_task {
+        task_idx = Some(t);
+      }
+      t += 1;
+    }
+    let Some(found_task) = task_idx else {
+      return Err(DomainError::TaskNotFound);
+    };
+    if self.tasks[found_task].state != TaskState::Queued {
+      return Err(DomainError::InvalidStateTransition);
+    }
+
+    let mut dup_found = false;
+    let mut i: usize = 0;
+    while i < self.slots.len() {
+      let mut j: usize = 0;
+      while j < self.slots[i].local_deque.entries.len() {
+        if self.slots[i].local_deque.entries[j] == target_task {
+          dup_found = true;
+        }
+        j += 1;
+      }
+      i += 1;
+    }
+    if dup_found {
+      return Err(DomainError::DuplicateTaskKey);
+    }
+
+    self.global_queue.remove_key(target_task);
+    self.slots[target_slot].local_deque.push_unique(target_task);
+    Ok(())
   }
 }

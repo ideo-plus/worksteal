@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use crate::{
-  AuthorityDecision, DomainError, MaxWorkers, RepoPool, RequestedAction, RestrictedAction, WorkerSlot, WorkerSlotState,
-  WorktreeHandoverDecision, WorktreePolicy, WorktreeState,
+  AuthorityDecision, DomainError, LocalDeque, MaxWorkers, RepoPool, RequestedAction, RestrictedAction, TaskKey,
+  WorkerSlot, WorkerSlotState, WorktreeHandoverDecision, WorktreePolicy, WorktreeState,
 };
 
 /// 作業ツリー状態・ポリシー・安全条件 4 件の充足結果から引き継ぎ方針を決定する。
@@ -50,7 +50,24 @@ pub fn validate_max_workers_reload(pool: &RepoPool, new_max_workers: MaxWorkers)
   Ok(())
 }
 
+fn duplicate_worker_slot(slot: &WorkerSlot) -> WorkerSlot {
+  let mut entries: Vec<TaskKey> = Vec::new();
+  let mut i: usize = 0;
+  while i < slot.local_deque.entries.len() {
+    entries.push(slot.local_deque.entries[i]);
+    i += 1;
+  }
+  WorkerSlot {
+    worker_key: slot.worker_key,
+    state: slot.state,
+    current_task: slot.current_task,
+    local_deque: LocalDeque { entries },
+  }
+}
+
 /// `validate_max_workers_reload` を検証したうえで `max_workers` を更新し、超過した非稼働スロットを整理する。
+///
+/// 枠縮小で削除される非稼働スロットの `local_deque` 残タスクは `global_queue` へ退避する。
 pub fn apply_max_workers_reload(pool: &mut RepoPool, new_max_workers: MaxWorkers) -> Result<(), DomainError> {
   validate_max_workers_reload(pool, new_max_workers)?;
   let limit = new_max_workers.as_usize();
@@ -60,15 +77,24 @@ pub fn apply_max_workers_reload(pool: &mut RepoPool, new_max_workers: MaxWorkers
     while i < pool.slots.len() {
       let is_busy = matches!(pool.slots[i].state, WorkerSlotState::Busy | WorkerSlotState::Draining);
       if is_busy {
-        kept.push(pool.slots[i].clone());
+        kept.push(duplicate_worker_slot(&pool.slots[i]));
       }
       i += 1;
     }
     let mut j: usize = 0;
-    while j < pool.slots.len() && kept.len() < limit {
+    while j < pool.slots.len() {
       let is_busy = matches!(pool.slots[j].state, WorkerSlotState::Busy | WorkerSlotState::Draining);
       if !is_busy {
-        kept.push(pool.slots[j].clone());
+        if kept.len() < limit {
+          kept.push(duplicate_worker_slot(&pool.slots[j]));
+        } else {
+          let drained = pool.slots[j].local_deque.drain_all();
+          let mut k: usize = 0;
+          while k < drained.len() {
+            pool.global_queue.push_unique(drained[k]);
+            k += 1;
+          }
+        }
       }
       j += 1;
     }
