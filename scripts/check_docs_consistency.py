@@ -19,16 +19,17 @@ import argparse
 import sys
 from pathlib import Path
 
-from docs_consistency import (
-    check_bidirectional_traceability,
-    check_config_schema_yaml,
-    check_markdown_links,
-    parse_and_check_features,
-    parse_srs,
-)
-
 
 def main(argv: list[str] | None = None) -> int:
+    sys.dont_write_bytecode = True
+    from docs_consistency import (
+        check_bidirectional_traceability,
+        check_config_schema_yaml,
+        check_markdown_links,
+        parse_and_check_features,
+        parse_srs,
+    )
+
     parser = argparse.ArgumentParser(
         description="Check worksteal documentation and spec consistency."
     )
