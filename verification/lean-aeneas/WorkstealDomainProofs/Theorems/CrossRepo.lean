@@ -1,4 +1,5 @@
 import WorkstealDomainProofs.Scheduler.WellFormed
+import WorkstealDomainProofs.Theorems.WorkerCap
 
 /-! 定理 2 (ii)：他リポジトリのワーカーは越境割当されない（`REQ-WS-005`、`REQ-WS-006`）。
 
@@ -139,12 +140,14 @@ theorem schedulerWellFormed_register_worker {σ σ' : scheduler_state.SchedulerS
       rw [map_set_of_eq _ _ _ _ (fun _ => register_worker_rk hreg)]
       exact h.repo_keys_nodup
 
+/-- `add_pool` は `SchedulerWellFormed` を保つ。取り込んだプールの `WellFormed` は `is_well_formed` の検査結果から
+導く（`is_well_formed_sound`）ので、前提には置かない。 -/
 theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {p : repo_pool.RepoPool} {r}
-    (h : SchedulerWellFormed σ) (hp : WellFormed p σ.next_epoch)
+    (h : SchedulerWellFormed σ)
     (hx : scheduler_state.SchedulerState.add_pool σ p = ok (r, σ')) : SchedulerWellFormed σ' := by
   unfold scheduler_state.SchedulerState.add_pool at hx
   pstep hx as ⟨v, ghb, gb, fe, pool1, dup⟩ hx0
-  have hx0' := spec_of_eq_ok (add_pool_loop0_spec σ p 0#usize false) hx0
+  have hx0' := spec_of_eq_ok (add_pool_loop_spec σ p 0#usize false) hx0
   simp only [Prod.mk.injEq] at hx0'
   obtain ⟨hv, hg, hgb, hfe, hpp, hdp⟩ := hx0'
   subst hv hg hgb hfe hdp
@@ -162,11 +165,20 @@ theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {
   split at hx
   · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
   rename_i hbf
-  pstep hx as ⟨r1, v1⟩ hl
+  pstep hx as b2 hb2
+  split at hx
+  · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
+  pstep hx as b3 hb3
+  split at hx
+  swap
+  · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
+  rename_i hb3t
+  subst hb3t
+  have hp := is_well_formed_sound hb3
+  pstep hx as v1 hv1
   simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
   obtain ⟨-, rfl⟩ := hx
-  rcases add_pool_loop1_ok _ _ _ _ hl with rfl | hv
-  · exact h
+  have hv := vec_push_eq_ok hv1
   · have hdis : ∀ q ∈ σ.pools.val, (wks q).Disjoint (wks p) := by
       intro q hq w hw1 hw2
       apply hbf
@@ -196,16 +208,106 @@ theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {
       obtain ⟨q, hq, rfl⟩ := List.mem_map.mp ha
       exact hfresh q hq
 
+/-- `set_host_budget` はプール列と `next_epoch` を変えないので、`SchedulerWellFormed` を保つ。 -/
+theorem schedulerWellFormed_set_host_budget {σ σ' : scheduler_state.SchedulerState} {hb}
+    (h : SchedulerWellFormed σ) (hx : scheduler_state.SchedulerState.set_host_budget σ hb = ok σ') :
+    SchedulerWellFormed σ' := by
+  unfold scheduler_state.SchedulerState.set_host_budget at hx
+  simp only [ok_eq_ok_iff] at hx
+  subst hx
+  exact ⟨h.pools_wf, h.cross, h.repo_keys_nodup⟩
+
+/-- `remove_pool` の再構築ループ：残したプールの列は元の列の部分列である。 -/
+theorem remove_pool_loop_ok (L : List repo_pool.RepoPool) (v : alloc.vec.Vec repo_pool.RepoPool) (idx : Usize)
+    (kept : alloc.vec.Vec repo_pool.RepoPool) (removed : Option repo_pool.RepoPool) (i : Usize)
+    (hlen : v.val.length = L.length)
+    (hsame : ∀ j (hj : j < v.val.length) (hjL : j < L.length), i.val ≤ j → v.val[j] = L[j])
+    (hk : kept.val.Sublist (L.take i.val)) {kept' removed'}
+    (hx : scheduler_state.SchedulerState.remove_pool_loop v idx kept removed i = ok (kept', removed')) :
+    kept'.val.Sublist L := by
+  unfold scheduler_state.SchedulerState.remove_pool_loop at hx
+  dsimp only at hx
+  split at hx
+  · rename_i hlt
+    have hlt' : i.val < v.val.length := by scalar_tac
+    have hltL : i.val < L.length := by omega
+    pidx hx as hi
+    pstep hx as ph hph
+    pmut hx
+    simp only [core.mem.replace, Aeneas.Std.uncurry_apply_pair] at hx
+    have hvi : v.val[i.val] = L[i.val] := hsame i.val hlt' hltL (Nat.le_refl _)
+    have htake : L.take (i.val + 1) = L.take i.val ++ [L[i.val]] := by
+      rw [List.take_add_one, List.getElem?_eq_getElem hltL]; rfl
+    pstep hx as ⟨v1, kept1, removed1⟩ hb
+    pstep hx as i2 hi2
+    have hi2' := usize_add_one_eq_ok hi2
+    have hsame' : ∀ j (hj : j < (v.set i ph).val.length) (hjL : j < L.length), i2.val ≤ j →
+        (v.set i ph).val[j] = L[j] := by
+      intro j hj hjL hij
+      have hne : i.val ≠ j := by omega
+      simp only [alloc.vec.Vec.set_val_eq] at hj ⊢
+      rw [List.getElem_set_ne hne]
+      exact hsame j (by simpa using hj) hjL (by omega)
+    have hlen' : (v.set i ph).val.length = L.length := by simp [alloc.vec.Vec.set_val_eq, hlen]
+    split at hb
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hb
+      obtain ⟨rfl, rfl, rfl⟩ := hb
+      refine remove_pool_loop_ok L _ idx kept _ i2 hlen' hsame' ?_ hx
+      rw [hi2', htake]
+      exact hk.trans (List.sublist_append_left _ _)
+    · pstep hb as k1 hk1
+      simp only [ok_eq_ok_iff, Prod.mk.injEq] at hb
+      obtain ⟨rfl, rfl, rfl⟩ := hb
+      refine remove_pool_loop_ok L _ idx k1 removed i2 hlen' hsame' ?_ hx
+      rw [vec_push_eq_ok hk1, hi2', htake, hvi]
+      exact hk.append (List.Sublist.refl _)
+  · rename_i hge
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    obtain ⟨rfl, -⟩ := hx
+    have hle : L.length ≤ i.val := by scalar_tac
+    rwa [List.take_of_length_le hle] at hk
+termination_by L.length - i.val
+decreasing_by all_goals scalar_tac
+
+/-- プール列を部分列へ置き換えても、`SchedulerWellFormed` は保たれる。 -/
+theorem schedulerWellFormed_sublist {σ : scheduler_state.SchedulerState} (h : SchedulerWellFormed σ)
+    {kept : alloc.vec.Vec repo_pool.RepoPool} (hsub : kept.val.Sublist σ.pools.val) :
+    SchedulerWellFormed { σ with pools := kept } :=
+  ⟨fun q hq => h.pools_wf q (hsub.subset hq), List.Pairwise.sublist hsub h.cross,
+    List.Nodup.sublist (hsub.map _) h.repo_keys_nodup⟩
+
+/-- `remove_pool` は `SchedulerWellFormed` を保つ（残すプールは元の列の部分列）。 -/
+theorem schedulerWellFormed_remove_pool {σ σ' : scheduler_state.SchedulerState} {rk r}
+    (h : SchedulerWellFormed σ) (hx : scheduler_state.SchedulerState.remove_pool σ rk = ok (r, σ')) :
+    SchedulerWellFormed σ' := by
+  unfold scheduler_state.SchedulerState.remove_pool at hx
+  pstep hx as o ho
+  cases o with
+  | none => simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
+  | some idx =>
+    simp only at hx
+    pidx hx as hi
+    pstep hx as n hn
+    split at hx
+    · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
+    · pstep hx as ⟨kept, removed⟩ hl
+      have hsub := remove_pool_loop_ok σ.pools.val σ.pools idx _ none 0#usize rfl (fun _ _ _ _ => rfl)
+        (by simp) hl
+      split at hx <;> simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx <;> obtain ⟨-, rfl⟩ := hx <;>
+        exact schedulerWellFormed_sublist h hsub
+
 theorem schedulerWellFormed_step {σ σ' : scheduler_state.SchedulerState} (h : SchedulerWellFormed σ)
     (hs : SchedStep σ σ') : SchedulerWellFormed σ' := by
   cases hs with
-  | add_pool hx hp => exact schedulerWellFormed_add_pool h hp hx
+  | add_pool hx => exact schedulerWellFormed_add_pool h hx
   | set_global_paused hx =>
     unfold scheduler_state.SchedulerState.set_global_paused at hx
     simp only [ok_eq_ok_iff] at hx
     subst hx
     exact ⟨h.pools_wf, h.cross, h.repo_keys_nodup⟩
+  | set_host_budget hx => exact schedulerWellFormed_set_host_budget h hx
   | register_worker hx => exact schedulerWellFormed_register_worker h hx
+  | remove_pool hx => exact schedulerWellFormed_remove_pool h hx
   | pool hi hs => exact schedulerWellFormed_pool h hi hs
 
 /-- 到達可能な `SchedulerState` はすべて `SchedulerWellFormed` を満たす。 -/
@@ -243,7 +345,7 @@ theorem add_pool_rejects_cross_pool_worker (σ : scheduler_state.SchedulerState)
     (hdup : ∃ s ∈ p.slots.val, s.worker_key ∈ allWorkerKeys σ) :
     scheduler_state.SchedulerState.add_pool σ p ⦃ r σ' => r = .Err .DuplicateWorkerKey ∧ σ' = σ ⦄ := by
   unfold scheduler_state.SchedulerState.add_pool
-  step with add_pool_loop0_spec as ⟨x, hx⟩
+  step with add_pool_loop_spec as ⟨x, hx⟩
   subst_vars
   split
   · rename_i hc
@@ -296,5 +398,75 @@ theorem scheduler_register_worker_rejects_duplicate (σ : scheduler_state.Schedu
     step with has_worker_key_spec as ⟨b, hb⟩
     have hbt : b = true := by rw [hb]; exact anyHasW_iff.mpr (mem_allWorkerKeys.mp hw)
     simp [hbt]
+
+/-- 拒否（全正当性）：未登録のリポジトリの削除は、必ず `Err RepoNotFound` を返し、状態を変えない。 -/
+theorem remove_pool_rejects_not_found (σ : scheduler_state.SchedulerState) (rk : repo_key.RepoKey)
+    (hnone : ∀ q ∈ σ.pools.val, q.repo_key ≠ rk) :
+    scheduler_state.SchedulerState.remove_pool σ rk ⦃ r σ' => r = .Err .RepoNotFound ∧ σ' = σ ⦄ := by
+  unfold scheduler_state.SchedulerState.remove_pool
+  step with find_pool_index_spec as ⟨o, ho⟩
+  have : σ.pools.val.findIdx? (fun q => decide (q.repo_key = rk)) = none := by
+    rw [List.findIdx?_eq_none_iff]
+    intro q hq
+    simpa using hnone q hq
+  rw [this] at ho
+  cases o with
+  | none => simp
+  | some _ => simp at ho
+
+/-- 拒否（全正当性）：稼働ワーカー（`Busy` / `Draining`）が残るリポジトリの削除は、必ず `Err RepoHasBusyWorkers` を
+返し、状態を変えない。 -/
+theorem remove_pool_rejects_busy (σ : scheduler_state.SchedulerState) (rk : repo_key.RepoKey)
+    (hex : ∃ q ∈ σ.pools.val, q.repo_key = rk) (hbusy : ∀ q ∈ σ.pools.val, q.repo_key = rk → 0 < busyN q) :
+    scheduler_state.SchedulerState.remove_pool σ rk ⦃ r σ' => r = .Err .RepoHasBusyWorkers ∧ σ' = σ ⦄ := by
+  unfold scheduler_state.SchedulerState.remove_pool
+  step with find_pool_index_spec as ⟨o, ho⟩
+  cases o with
+  | none =>
+    obtain ⟨q, hq, hqk⟩ := hex
+    simp only [Option.map_none] at ho
+    have := List.findIdx?_eq_none_iff.mp ho.symm q hq
+    simp [hqk] at this
+  | some idx =>
+    simp only [Option.map_some] at ho
+    obtain ⟨hidx, hk, -⟩ := List.findIdx?_eq_some_iff_getElem.mp ho.symm
+    simp only
+    step as ⟨q, hq⟩
+    step with busy_count_spec as ⟨n, hn⟩
+    have hpos : 0 < n.val := by
+      rw [hn, hq]
+      exact hbusy _ (List.getElem_mem hidx) (by simpa using hk)
+    have hgt : n > 0#usize := by scalar_tac
+    simp [hgt]
+
+/-- 拒否（全正当性、G4）：`RepoKey`・`WorkerKey`・有効リースの epoch の検査を通るが `is_well_formed` が `false` を返す
+プールは、必ず `Err PoolNotWellFormed` で拒否され、状態を変えない。 -/
+theorem add_pool_rejects_ill_formed (σ : scheduler_state.SchedulerState) (p : repo_pool.RepoPool)
+    (hrk : ∀ q ∈ σ.pools.val, q.repo_key ≠ p.repo_key)
+    (hw : ∀ s ∈ p.slots.val, s.worker_key ∉ allWorkerKeys σ)
+    (hep : ∀ t ∈ p.tasks.val, ∀ l, t.active_lease = some l → l.epoch.val < σ.next_epoch.val)
+    (hill : well_formedness.is_well_formed p σ.next_epoch = ok false) :
+    scheduler_state.SchedulerState.add_pool σ p ⦃ r σ' => r = .Err .PoolNotWellFormed ∧ σ' = σ ⦄ := by
+  unfold scheduler_state.SchedulerState.add_pool
+  step with add_pool_loop_spec as ⟨x, hx⟩
+  subst_vars
+  split
+  · rename_i hc
+    exfalso
+    simp only [Bool.false_or, List.any_eq_true, decide_eq_true_eq] at hc
+    obtain ⟨q, hq, hqk⟩ := hc
+    exact hrk q (by simpa using hq) hqk
+  step with shares_worker_key_spec as ⟨b, hb⟩
+  have hbf : b = false := by
+    rw [hb]
+    simp only [List.any_eq_false]
+    intro s hs hcontra
+    exact hw s hs (mem_allWorkerKeys.mpr (anyHasW_iff.mp hcontra))
+  subst hbf
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  step with has_lease_not_below_loop_false _ _ 0#usize hep as ⟨b2, hb2⟩
+  subst hb2
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  simp [hill]
 
 end WorkstealDomainProofs

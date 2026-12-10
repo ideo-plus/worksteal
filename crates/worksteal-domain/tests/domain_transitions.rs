@@ -2,17 +2,18 @@
 
 use worksteal_domain::{
   AttemptCount, AuthorityDecision, CompositeHeartbeatSignal, DomainEffect, DomainError, DomainEvent, DurationSecs,
-  EjectionReason, EscalationReason, FencingEpoch, GitHubObservation, GlobalHostBudget, HeartbeatPolicy, IssueNumber,
-  MaxWorkers, ObservationSource, ObservedGitHubState, OrcaWorkerStatus, Permille, PrNumber, PriorityTier, RepoKey,
-  RepoPool, RequestedAction, RestrictedAction, RetryLimit, RetryPolicy, SchedulerState, SlotLimit, TaskKey, TaskState,
-  TimestampSecs, WorkerKey, WorkerSlotState, WorktreeHandoverDecision, WorktreePolicy, WorktreeState,
-  all_issues_closed, apply_github_observation, apply_max_workers_reload, check_action_authority,
-  check_restricted_action, complete_awaiting_task_manually, decide_worktree_handover, enqueue_task, evaluate_heartbeat,
-  exclude_task, filter_internal_blockers, has_common_issue, link_pr_to_task, normalize_issue_list,
-  on_merge_queue_ejected, on_merge_queue_entered, on_merge_queue_merged, pause_repo, promote_stale_prs,
-  recover_escalated_task, reprioritize_task, resume_repo, schedule_and_steal, schedule_next, steal_task, tick_cooldown,
-  unexclude_task, validate_max_workers_reload, verify_fencing, verify_fencing_and_complete,
-  verify_fencing_and_update_status, verify_merged_issue_closures,
+  EjectionReason, EscalationReason, ExternalEscalationCause, FencingEpoch, GitHubObservation, GlobalHostBudget,
+  HeartbeatPolicy, IssueNumber, MaxWorkers, ObservationSource, ObservedGitHubState, OrcaWorkerStatus, Permille,
+  PrNumber, PriorityTier, RepoKey, RepoPool, RequestedAction, RestrictedAction, RetryLimit, RetryPolicy,
+  SchedulerState, SlotLimit, TaskKey, TaskState, TimestampSecs, WorkerKey, WorkerSlotState, WorktreeHandoverDecision,
+  WorktreePolicy, WorktreeState, all_issues_closed, apply_github_observation, apply_max_workers_reload,
+  check_action_authority, check_restricted_action, complete_awaiting_task_manually, complete_escalated_task,
+  decide_worktree_handover, enqueue_task, escalate_task, evaluate_heartbeat, exclude_task, filter_internal_blockers,
+  has_common_issue, is_well_formed, link_pr_to_task, normalize_issue_list, on_merge_queue_ejected,
+  on_merge_queue_entered, on_merge_queue_merged, pause_repo, promote_stale_prs, recover_escalated_task,
+  reprioritize_task, resume_repo, schedule_and_steal, schedule_next, steal_task, tick_cooldown, unexclude_task,
+  validate_max_workers_reload, verify_fencing, verify_fencing_and_complete, verify_fencing_and_update_status,
+  verify_merged_issue_closures,
 };
 
 fn issue(n: u64) -> IssueNumber {
@@ -410,7 +411,8 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
     vec![DomainEvent::LeaseExtended { task_key: k1, worker_key: worker(1), effective_activity_at: ts(1800) }]
   );
 
-  // Idle without external process arms grace_deadline (+120s = 1920), then faults at 1920
+  // Idle without external process arms grace_deadline (+120s = 1920); the lease survives exactly at 1920 (Quint
+  // `heartbeatExpireLease` uses a strict `>`), then faults at 1921
   let arm = evaluate_heartbeat(
     &mut pool,
     worker(1),
@@ -429,7 +431,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
     vec![DomainEvent::GraceDeadlineArmed { task_key: k1, worker_key: worker(1), deadline: ts(1920) }]
   );
 
-  let fault = evaluate_heartbeat(
+  let at_deadline = evaluate_heartbeat(
     &mut pool,
     worker(1),
     CompositeHeartbeatSignal {
@@ -440,6 +442,23 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
     &hb,
     &retry,
     ts(1920),
+  )
+  .expect("grace boundary");
+  assert!(at_deadline.events.is_empty() && at_deadline.effects.is_empty());
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Busy);
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+
+  let fault = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Idle,
+      has_worktree_process: false,
+      has_heavy_queue_job: false,
+    },
+    &hb,
+    &retry,
+    ts(1921),
   )
   .expect("fault after grace");
   assert_eq!(pool.slots[0].state, WorkerSlotState::Faulted);
@@ -1729,6 +1748,14 @@ fn well_formed_is_preserved_by_random_public_transitions() {
           } else {
             verify_merged_issue_closures(&mut pool, key, &closed, dur(60), at)
           };
+          let _ = match rng.next(4) {
+            | 0 => {
+              escalate_task(&mut pool, key, ExternalEscalationCause::RestrictedAction(RestrictedAction::ForcePush))
+            },
+            | 1 => escalate_task(&mut pool, key, ExternalEscalationCause::UnpushedDiffUnsafe),
+            | 2 => complete_escalated_task(&mut pool, key),
+            | _ => Ok(worksteal_domain::TransitionOutcome::empty()),
+          };
         },
         | 14 => {
           let raw = 1 + u16::try_from(rng.next(3)).expect("max workers");
@@ -1745,6 +1772,7 @@ fn well_formed_is_preserved_by_random_public_transitions() {
         },
       }
       assert_well_formed(&pool, next_ep);
+      assert!(is_well_formed(&pool, next_ep), "is_well_formed disagrees with assert_well_formed");
       for t in &pool.tasks {
         if !seen_states.contains(&t.state) {
           seen_states.push(t.state);
@@ -1804,4 +1832,354 @@ fn merge_queue_blockers_return_when_internalized_issue_becomes_external_again() 
   tick_cooldown(&mut pool, ts(10_000));
   assert_eq!(pool.tasks[0].state, TaskState::Blocked);
   assert_well_formed(&pool, epoch(1));
+}
+
+// ---- 段 2 追補（G1・Q3・G7・G2・G3・G4）の回帰テスト ----
+
+fn worker_idle() -> CompositeHeartbeatSignal {
+  CompositeHeartbeatSignal {
+    orca_status: OrcaWorkerStatus::Idle,
+    has_worktree_process: false,
+    has_heavy_queue_job: false,
+  }
+}
+
+/// 稼働ワーカー 2 本（各 1 タスク担当）、`Blocked` 1 件、`Queued` 1 件を持つ整合したプール。
+fn rich_pool() -> (RepoPool, FencingEpoch) {
+  let mut pool = RepoPool::new(repo(60), MaxWorkers::new(3).expect("mw"));
+  for w in 1..=3_u32 {
+    pool.register_worker(worker(w)).expect("register");
+  }
+  let mut next_ep = epoch(1);
+  enqueue_task(&mut pool, TaskKey::new(60, 1), vec![issue(1)], None, vec![], PriorityTier::Normal).expect("a");
+  enqueue_task(&mut pool, TaskKey::new(60, 2), vec![issue(2)], None, vec![], PriorityTier::Normal).expect("b");
+  link_pr_to_task(&mut pool, TaskKey::new(60, 1), pr(10)).expect("pr a");
+  link_pr_to_task(&mut pool, TaskKey::new(60, 2), pr(20)).expect("pr b");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(10)).expect("assign 1");
+  schedule_next(&mut pool, worker(2), &healthy_budget(), false, &mut next_ep, ts(10)).expect("assign 2");
+  enqueue_task(&mut pool, TaskKey::new(60, 3), vec![issue(3)], None, vec![issue(9)], PriorityTier::Normal).expect("c");
+  enqueue_task(&mut pool, TaskKey::new(60, 4), vec![issue(4), issue(5)], None, vec![], PriorityTier::Normal)
+    .expect("d");
+  (pool, next_ep)
+}
+
+fn task_idx(pool: &RepoPool, key: TaskKey) -> usize {
+  pool.tasks.iter().position(|t| t.key == key).expect("task exists")
+}
+
+fn assigned_to(pool: &RepoPool, w: WorkerKey) -> TaskKey {
+  pool.slots.iter().find(|s| s.worker_key == w).and_then(|s| s.current_task).expect("slot is busy")
+}
+
+#[test]
+fn escalate_task_rejects_missing_and_terminal_tasks_without_mutation() {
+  let (mut pool, _) = rich_pool();
+  let cause = ExternalEscalationCause::RestrictedAction(RestrictedAction::DesignApproval);
+  let before = pool.clone();
+  assert_eq!(escalate_task(&mut pool, TaskKey::new(99, 99), cause), Err(DomainError::TaskNotFound));
+  assert_eq!(pool, before);
+
+  let done = TaskKey::new(60, 4);
+  let idx = task_idx(&pool, done);
+  pool.tasks[idx].state = TaskState::Completed;
+  pool.global_queue.remove_key(done);
+  let before = pool.clone();
+  assert_eq!(escalate_task(&mut pool, done, cause), Err(DomainError::InvalidStateTransition));
+  assert_eq!(pool, before);
+
+  let k = TaskKey::new(60, 3);
+  escalate_task(&mut pool, k, ExternalEscalationCause::UnpushedDiffUnsafe).expect("blocked task escalates");
+  let before = pool.clone();
+  assert_eq!(escalate_task(&mut pool, k, cause), Err(DomainError::InvalidStateTransition));
+  assert_eq!(pool, before);
+}
+
+#[test]
+fn escalate_task_releases_lease_interrupts_worker_and_notifies_lieutenant() {
+  let (mut pool, next_ep) = rich_pool();
+  let k = assigned_to(&pool, worker(1));
+  let idx = task_idx(&pool, k);
+  let lease = pool.tasks[idx].active_lease.expect("lease");
+  let attempts = pool.tasks[idx].retry.attempts;
+  let pr_no = pool.tasks[idx].pr_number;
+
+  let out = escalate_task(&mut pool, k, ExternalEscalationCause::RestrictedAction(RestrictedAction::ForcePush))
+    .expect("escalate");
+  let reason = EscalationReason::RestrictedAction(RestrictedAction::ForcePush);
+  assert_eq!(
+    out.events,
+    vec![
+      DomainEvent::TaskStateChanged { task_key: k, from: TaskState::Assigned, to: TaskState::Escalated },
+      DomainEvent::TaskEscalated { task_key: k, reason },
+    ]
+  );
+  assert_eq!(
+    out.effects,
+    vec![
+      DomainEffect::InterruptWorker { worker_key: worker(1), task_key: k, stale_epoch: lease.epoch },
+      DomainEffect::NotifyLieutenant { task_key: k, pr_number: pr_no, reason, unclosed_issues: vec![] },
+    ]
+  );
+  assert_eq!(pool.tasks[idx].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[idx].active_lease, None);
+  assert_eq!(pool.tasks[idx].retry.attempts, attempts);
+  assert_eq!(pool.tasks[idx].retry.next_retry_at, None);
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Idle);
+  assert_eq!(pool.slots[0].current_task, None);
+  assert!(!pool.global_queue.entries.contains(&k));
+  assert_well_formed(&pool, next_ep);
+  assert!(is_well_formed(&pool, next_ep));
+}
+
+#[test]
+fn escalate_task_keeps_local_deque_entry_but_never_schedules_until_recovered() {
+  let mut pool = RepoPool::new(repo(61), MaxWorkers::new(1).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let mut next_ep = epoch(1);
+  let k = TaskKey::new(61, 1);
+  enqueue_task(&mut pool, k, vec![issue(6101)], None, vec![], PriorityTier::Normal).expect("enq");
+  pool.enqueue_local_task(worker(1), k).expect("local");
+  pool.global_queue.push_unique(k);
+
+  let out = escalate_task(&mut pool, k, ExternalEscalationCause::UnpushedDiffUnsafe).expect("escalate");
+  assert_eq!(
+    out.effects,
+    vec![DomainEffect::NotifyLieutenant {
+      task_key: k,
+      pr_number: None,
+      reason: EscalationReason::UnpushedDiffUnsafe,
+      unclosed_issues: vec![],
+    }]
+  );
+  assert!(pool.slots[0].local_deque.entries.contains(&k));
+  assert!(!pool.global_queue.entries.contains(&k));
+  assert_well_formed(&pool, next_ep);
+
+  let none = schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(10)).expect("schedule");
+  assert!(none.effects.is_empty());
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+
+  recover_escalated_task(&mut pool, k).expect("recover");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(20)).expect("schedule again");
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn escalate_task_from_cooldown_clears_retry_deadline() {
+  let (mut pool, next_ep) = rich_pool();
+  let k = assigned_to(&pool, worker(2));
+  let retry = default_retry_policy();
+  let hb = HeartbeatPolicy::default_policy();
+  evaluate_heartbeat(&mut pool, worker(2), worker_idle(), &hb, &retry, ts(100)).expect("arm");
+  evaluate_heartbeat(&mut pool, worker(2), worker_idle(), &hb, &retry, ts(100_000)).expect("expire");
+  let idx = task_idx(&pool, k);
+  assert_eq!(pool.tasks[idx].state, TaskState::Cooldown);
+  assert!(pool.tasks[idx].retry.next_retry_at.is_some());
+
+  escalate_task(&mut pool, k, ExternalEscalationCause::UnpushedDiffUnsafe).expect("escalate");
+  assert_eq!(pool.tasks[idx].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[idx].retry.next_retry_at, None);
+  assert_eq!(pool.tasks[idx].retry.attempts.get(), 1);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn complete_escalated_task_releases_issue_ownership() {
+  let (mut pool, next_ep) = rich_pool();
+  let k = TaskKey::new(60, 4);
+  let before = pool.clone();
+  assert_eq!(complete_escalated_task(&mut pool, TaskKey::new(99, 1)), Err(DomainError::TaskNotFound));
+  assert_eq!(complete_escalated_task(&mut pool, k), Err(DomainError::InvalidStateTransition));
+  assert_eq!(pool, before);
+
+  escalate_task(&mut pool, k, ExternalEscalationCause::RestrictedAction(RestrictedAction::ExternalRepoOperation))
+    .expect("escalate");
+  assert_eq!(
+    enqueue_task(&mut pool, TaskKey::new(60, 5), vec![issue(5)], None, vec![], PriorityTier::Normal),
+    Err(DomainError::IssueAlreadyOwned)
+  );
+  let idx = task_idx(&pool, k);
+  pool.tasks[idx].retry.attempts = AttemptCount::new(2);
+  pool.tasks[idx].unclosed_issue_notified = true;
+
+  let out = complete_escalated_task(&mut pool, k).expect("complete");
+  assert_eq!(
+    out.events,
+    vec![DomainEvent::TaskStateChanged { task_key: k, from: TaskState::Escalated, to: TaskState::Completed }]
+  );
+  assert!(out.effects.is_empty());
+  assert_eq!(pool.tasks[idx].state, TaskState::Completed);
+  assert_eq!(pool.tasks[idx].retry.attempts.get(), 0);
+  assert!(!pool.tasks[idx].unclosed_issue_notified);
+  assert!(!pool.global_queue.entries.contains(&k));
+  enqueue_task(&mut pool, TaskKey::new(60, 5), vec![issue(5)], None, vec![], PriorityTier::Normal)
+    .expect("issue is free after completion");
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn escalated_task_ignores_merge_queue_and_merge_observations() {
+  let (mut pool, next_ep) = rich_pool();
+  let k = assigned_to(&pool, worker(1));
+  let idx = task_idx(&pool, k);
+  let pr_no = pool.tasks[idx].pr_number.expect("pr");
+  escalate_task(&mut pool, k, ExternalEscalationCause::RestrictedAction(RestrictedAction::BranchProtectionChange))
+    .expect("escalate");
+  let retry = default_retry_policy();
+
+  let before = pool.clone();
+  let entered = on_merge_queue_entered(&mut pool, pr_no, ts(500)).expect("entered");
+  assert_eq!(entered.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool, before);
+  let merged = on_merge_queue_merged(&mut pool, pr_no, &[issue(1)], ts(501)).expect("merged");
+  assert_eq!(merged.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+  assert_eq!(pool, before);
+  assert_eq!(
+    on_merge_queue_ejected(&mut pool, pr_no, EjectionReason::CiFailed, &retry, ts(502)),
+    Err(DomainError::InvalidStateTransition)
+  );
+  assert_eq!(pool, before);
+
+  for state in [
+    ObservedGitHubState::InMergeQueue,
+    ObservedGitHubState::Merged,
+    ObservedGitHubState::Ejected(EjectionReason::CiFailed),
+  ] {
+    let mut obs = observation(Some(k), vec![], vec![], Some(pr_no), 600, state);
+    obs.closed_issues = vec![issue(1)];
+    let out = apply_github_observation(&mut pool, TaskKey::new(99, 9), obs, &retry, dur(60), ts(600)).expect("obs");
+    assert_eq!(out.events, vec![DomainEvent::ObservationIgnored { task_key: Some(k) }]);
+    assert_eq!(pool, before);
+  }
+
+  // `Open` は主状態を動かさずメタデータだけを更新する。
+  let open = observation(Some(k), vec![], vec![], Some(pr_no), 700, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(99, 9), open, &retry, dur(60), ts(700)).expect("open");
+  assert_eq!(pool.tasks[idx].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[idx].active_lease, None);
+  assert_well_formed(&pool, next_ep);
+}
+
+#[test]
+fn scheduler_set_host_budget_replaces_budget_only() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(3));
+  sched.add_pool(pool_with_worker(1, 1)).expect("add");
+  let before = sched.clone();
+  let mut tight = healthy_budget();
+  tight.active_lean_builds = 1;
+  sched.set_host_budget(tight);
+  assert_eq!(sched.host_budget, tight);
+  assert_eq!(sched.pools, before.pools);
+  assert_eq!(sched.next_epoch, before.next_epoch);
+  assert_eq!(sched.global_paused, before.global_paused);
+}
+
+#[test]
+fn scheduler_remove_pool_checks_existence_then_busy_workers() {
+  let (busy_pool, next_ep) = rich_pool();
+  let mut sched = SchedulerState::new(healthy_budget(), next_ep);
+  sched.add_pool(pool_with_worker(1, 11)).expect("add 1");
+  sched.add_pool(busy_pool).expect("add busy");
+  sched.add_pool(pool_with_worker(2, 12)).expect("add 2");
+  let before = sched.clone();
+
+  assert_eq!(sched.remove_pool(repo(99)), Err(DomainError::RepoNotFound));
+  assert_eq!(sched, before);
+  assert_eq!(sched.remove_pool(repo(60)), Err(DomainError::RepoHasBusyWorkers));
+  assert_eq!(sched, before);
+
+  let removed = sched.remove_pool(repo(1)).expect("remove idle repo");
+  assert_eq!(removed, before.pools[0]);
+  assert_eq!(sched.pools, vec![before.pools[1].clone(), before.pools[2].clone()]);
+  assert_eq!(sched.next_epoch, before.next_epoch);
+  sched.add_pool(pool_with_worker(1, 11)).expect("removed worker key is free again");
+}
+
+#[test]
+fn add_pool_rejects_ill_formed_pool_after_earlier_checks() {
+  let (pool, next_ep) = rich_pool();
+  let mut broken = pool.clone();
+  broken.tasks[3].linked_issues = vec![issue(5), issue(4)];
+  let mut sched = SchedulerState::new(healthy_budget(), next_ep);
+  assert_eq!(sched.add_pool(broken.clone()), Err(DomainError::PoolNotWellFormed));
+  assert!(sched.pools.is_empty());
+
+  // 既存の検査（`StaleEpoch` → `DuplicateWorkerKey` → `DuplicateRepoKey`）が先に判定される。
+  let mut behind = SchedulerState::new(healthy_budget(), epoch(1));
+  assert_eq!(behind.add_pool(broken.clone()), Err(DomainError::StaleEpoch));
+  sched.add_pool(pool_with_worker(9, 1)).expect("other repo with worker 1");
+  assert_eq!(sched.add_pool(broken.clone()), Err(DomainError::DuplicateWorkerKey));
+  let mut same_repo = SchedulerState::new(healthy_budget(), next_ep);
+  same_repo.add_pool(RepoPool::new(repo(60), MaxWorkers::new(1).expect("mw"))).expect("repo 60");
+  assert_eq!(same_repo.add_pool(broken), Err(DomainError::DuplicateRepoKey));
+
+  let mut fresh = SchedulerState::new(healthy_budget(), next_ep);
+  fresh.add_pool(pool).expect("well-formed pool is admitted");
+}
+
+fn assert_well_formed_holds(pool: &RepoPool, next_epoch: FencingEpoch) -> bool {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_well_formed(pool, next_epoch))).is_ok()
+}
+
+#[test]
+fn is_well_formed_matches_assert_well_formed_on_single_field_corruptions() {
+  let (base, next_ep) = rich_pool();
+  assert!(is_well_formed(&base, next_ep));
+  assert!(assert_well_formed_holds(&base, next_ep));
+  let a = task_idx(&base, assigned_to(&base, worker(1)));
+  let b = task_idx(&base, assigned_to(&base, worker(2)));
+  let blocked = task_idx(&base, TaskKey::new(60, 3));
+  let queued = task_idx(&base, TaskKey::new(60, 4));
+
+  type Corruption = fn(&mut RepoPool, usize, usize, usize, usize);
+  let corruptions: Vec<(&str, Corruption)> = vec![
+    ("task_keys_nodup", |p, a, b, _, _| p.tasks[b].key = p.tasks[a].key),
+    ("worker_keys_nodup", |p, _, _, _, _| p.slots[2].worker_key = p.slots[0].worker_key),
+    ("slots_le_cap", |p, _, _, _, _| p.max_workers = MaxWorkers::new(2).expect("mw")),
+    ("assigned_iff_lease (Assigned without lease)", |p, _, _, _, q| p.tasks[q].state = TaskState::Assigned),
+    ("assigned_iff_lease (lease without Assigned)", |p, a, _, _, q| {
+      p.tasks[q].active_lease = p.tasks[a].active_lease;
+    }),
+    ("lease_to_slot (task key)", |p, a, b, _, _| {
+      let other = p.tasks[b].key;
+      if let Some(l) = p.tasks[a].active_lease.as_mut() {
+        l.task_key = other;
+      }
+    }),
+    ("lease_to_slot (slot not leased)", |p, _, _, _, _| p.slots[0].state = WorkerSlotState::Faulted),
+    ("slot_to_lease", |p, _, _, _, q| p.slots[2].current_task = Some(p.tasks[q].key)),
+    ("leased_has_task", |p, _, _, _, _| p.slots[2].state = WorkerSlotState::Busy),
+    ("epochs_lt_next", |p, a, _, _, _| {
+      if let Some(l) = p.tasks[a].active_lease.as_mut() {
+        l.epoch = FencingEpoch::new(1_000).expect("epoch");
+      }
+    }),
+    ("epochs_nodup", |p, a, b, _, _| {
+      let ea = p.tasks[a].active_lease.map(|l| l.epoch).expect("lease");
+      if let Some(l) = p.tasks[b].active_lease.as_mut() {
+        l.epoch = ea;
+      }
+    }),
+    ("linked_sorted", |p, _, _, _, q| p.tasks[q].linked_issues = vec![issue(5), issue(4)]),
+    ("blocked_sorted", |p, _, _, c, _| p.tasks[c].blocked_by_issues = vec![issue(9), issue(9)]),
+    ("blocked_disj_linked", |p, _, _, c, _| p.tasks[c].blocked_by_issues = vec![issue(3)]),
+    ("assigned_unblocked", |p, a, _, _, _| p.tasks[a].blocked_by_issues = vec![issue(9)]),
+    ("issue_disjoint", |p, _, _, _, q| p.tasks[q].linked_issues = vec![issue(3), issue(5)]),
+    ("pr_unique", |p, a, _, _, q| p.tasks[q].pr_number = p.tasks[a].pr_number),
+  ];
+  for (name, corrupt) in corruptions {
+    let mut pool = base.clone();
+    corrupt(&mut pool, a, b, blocked, queued);
+    assert!(!is_well_formed(&pool, next_ep), "is_well_formed accepted a pool breaking {name}");
+    assert!(!assert_well_formed_holds(&pool, next_ep), "assert_well_formed accepted a pool breaking {name}");
+  }
+
+  // `Completed` のタスクは Issue 排他・PR 一意の対象外（両者とも受理する）。
+  let mut done = base.clone();
+  done.tasks[queued].state = TaskState::Completed;
+  done.tasks[queued].linked_issues = vec![issue(3), issue(5)];
+  done.tasks[queued].pr_number = done.tasks[a].pr_number;
+  assert!(is_well_formed(&done, next_ep));
+  assert!(assert_well_formed_holds(&done, next_ep));
 }

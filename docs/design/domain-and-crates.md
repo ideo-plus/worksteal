@@ -113,6 +113,8 @@ flowchart TB
 - **`Lease`**：`worker_key: WorkerKey`、`task_key: TaskKey`、`epoch: FencingEpoch`、`effective_activity_at: TimestampSecs`、`grace_deadline: Option<TimestampSecs>`。
 - **`RetryTracker`**：`attempts: AttemptCount`、`next_retry_at: Option<TimestampSecs>`（`limit` と `backoff_secs` はリポジトリ単位の `&RetryPolicy` として外部から渡す）。`attempts` は正常完了（`Completed`）または担当中将による手動復帰時に `0` へリセットし、失敗加算時は `saturating_add(1)` を用いる。
 - **`RetryPolicy`**（リポジトリ単位）：`limit: RetryLimit`、`backoff_secs: Vec<DurationSecs>`（`backoff_secs.len() >= limit - 1`）。
+- **`ExternalEscalationCause`**：Shell が外部の判定から持ち込む `Escalated` の原因（`RestrictedAction(RestrictedAction)` / `UnpushedDiffUnsafe`）。`escalate_task` は `EscalationReason` を直接受け取らず、この型から写すことで、ポイズンピル（`PoisonPill`）や閉じ漏れ（`UnclosedIssuesAfterMerge`）を Shell が偽造できないようにする。
+- **`DomainError` の `SchedulerState` 層の変種**：`RepoHasBusyWorkers`（`Busy` ワーカーが残存するリポジトリの削除要求）と `PoolNotWellFormed`（`add_pool` で取り込むプールが `WellFormed` を満たさない）。
 - **`GlobalHostBudget`**：`kern_num_files_ratio_permille: Permille`、`max_kern_num_files_permille: Permille`、`active_lean_builds: u16`、`max_lean_builds: u16`、`active_apalache_runs: u16`、`max_apalache_runs: u16`。いずれか 1 つでも上限到達時は全リポジトリ横断で新規タスク割当および新規ワーカー起動を抑止する（`REQ-WS-007`）。
 
 #### `LocalDeque` のライフサイクル規則
@@ -144,7 +146,7 @@ flowchart TB
 | `Assigned` | PR マージ直接観測（`GitHubObservation`） | 観測 `pr_number` 一致、未クローズの `linked_issues` が 1 件以上残存 | `AwaitingIssueClose` | リース解放（`WorkerSlot` → `Idle`）、`pr_merged_at = Some(now)`、`unclosed_issue_notified = false` |
 | `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown` | `InterruptWorker`（旧ワーカー）、バックオフ設定（`backoff_secs[attempts - 1]`） |
 | `Assigned` | 失敗 / ハートビート失効 / fast-fail | `attempts.saturating_add(1) >= retry_policy.limit` | `Escalated` | `InterruptWorker`、`NotifyLieutenant` |
-| `Assigned` | 禁止操作 5 領域要求 / 引き継ぎ不能未 push 差分 | 無条件 | `Escalated` | `NotifyLieutenant`（原因サマリ） |
+| `Completed`・`Escalated` 以外の全状態 | 禁止操作 5 領域要求 / 引き継ぎ不能未 push 差分（`escalate_task`） | 無条件 | `Escalated` | `InterruptWorker`（有効リースがある場合。リースを外し担当スロットを `Idle` へ戻す）、`NotifyLieutenant`（原因サマリ）。`attempts` と `next_epoch` は変えず、`next_retry_at = None`、`GlobalPriorityQueue` から除く（`LocalDeque` には残すが選択対象外） |
 | `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致、`linked_issues` 空または全件 `CLOSED` | `Completed` | `attempts = 0` リセット |
 | `InMergeQueue` | Merge Queue マージ完了観測 | 観測 `pr_number` 一致、未クローズの `linked_issues` が 1 件以上残存 | `AwaitingIssueClose` | `pr_merged_at = Some(now)`、`unclosed_issue_notified = false` |
 | `InMergeQueue` | Merge Queue 脱落・エラー観測 | `attempts.saturating_add(1) < retry_policy.limit` | `Cooldown`（解除後 `Queued`・`MergeQueueRecovery`） | バックオフ設定（即時再試行設定時は `Queued`） |
@@ -154,6 +156,9 @@ flowchart TB
 | `AwaitingIssueClose` | 担当中将による手動完了指示（`complete_awaiting_task_manually`） | なし | `Completed` | `attempts = 0` リセット、`unclosed_issue_notified = false` |
 | `Cooldown` | 時刻進行（`tick_cooldown`: `now >= next_retry_at`） | `blocked_by_issues.is_empty()` / 非空 | `Queued` / `Blocked` | なし |
 | `Escalated` | 担当中将による手動復帰指示（`recover_escalated_task`） | なし | `Queued` / `Blocked` | `attempts = 0` リセット |
+| `Escalated` | 担当中将による手動完了指示（`complete_escalated_task`） | なし | `Completed` | `attempts = 0` リセット、`unclosed_issue_notified = false`、`GlobalPriorityQueue` から除く |
+
+`Escalated` のタスクは GitHub 観測で動かさない。Merge Queue 投入（`on_merge_queue_entered` と `InMergeQueue` 観測）とマージ（`on_merge_queue_merged` と `Merged` 観測）は `ObservationIgnored` として破棄し、プールを変更しない（Quint の `noRestrictedAutoActionInv` と整合）。PR が人の手でマージされた `Escalated` タスクは、担当中将が `complete_escalated_task` で閉じる。`Open` 観測によるメタデータ・依存の同期は主状態を変えないので従来どおり適用する。
 
 #### `WorkerSlotState` 状態遷移表
 
@@ -168,7 +173,7 @@ flowchart TB
 #### 複合ハートビート評価規則（`REQ-WS-015`〜`REQ-WS-017`）
 1. **fast-fail（即時 `Faulted`）**：`OrcaWorkerStatus::QuotaPaused`（429 含む）または `Errored` を観測したとき、経過時間にかかわらず即座に `Faulted` とする。
 2. **活動前進によるリース延長**：`OrcaWorkerStatus::Working` かつ作業ツリー内プロセス実行（`extend_on_worktree_process`）または `heavy-queue` 実行（`extend_on_heavy_queue`）を観測したティックでは、`Lease.effective_activity_at = now` へ前進更新し、`grace_deadline = None` としてリースを延長する。これにより長時間ビルド終了直後の誤失効を防ぐ。
-3. **`Idle` / `Completed` 放置対策**：`Busy` 中に `OrcaWorkerStatus::Idle` または `Completed` かつ作業ツリー内プロセス・`heavy-queue` なしを観測した場合、`grace_deadline` が未設定なら `now + grace_period_sec` を設定し（即時リコンシリエーションで完了が確認できた場合は `Completed` へ遷移）、`grace_deadline` 超過後も未完了であれば `Faulted` と判定する。
+3. **`Idle` / `Completed` 放置対策**：`Busy` 中に `OrcaWorkerStatus::Idle` または `Completed` かつ作業ツリー内プロセス・`heavy-queue` なしを観測した場合、`grace_deadline` が未設定なら `now + grace_period_sec` を設定し（即時リコンシリエーションで完了が確認できた場合は `Completed` へ遷移）、`grace_deadline` 超過後（`now > grace_deadline`。ちょうど期限の時刻では失効させない）も未完了であれば `Faulted` と判定する。
 4. **無活動タイムアウト**：外部プロセスなしの無活動経過時間 `now - effective_activity_at` が `inactivity_timeout_sec + grace_period_sec` を超過したときリース失効とし、`Faulted` へ遷移させる。
 
 #### Webhook と定期 GraphQL ポーリングの統一観測と競合解決（`REQ-WS-010`）
@@ -333,6 +338,22 @@ pub fn recover_escalated_task(
     task_key: TaskKey,
 ) -> Result<TransitionOutcome, DomainError>;
 
+/// `TaskNotFound` → `InvalidStateTransition`（`Completed` / `Escalated`）の順に、状態を変える前に検査する。
+pub fn escalate_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+    cause: ExternalEscalationCause,
+) -> Result<TransitionOutcome, DomainError>;
+
+/// `TaskNotFound` → `InvalidStateTransition`（`Escalated` 以外）の順に、状態を変える前に検査する。
+pub fn complete_escalated_task(
+    pool: &mut RepoPool,
+    task_key: TaskKey,
+) -> Result<TransitionOutcome, DomainError>;
+
+/// `WellFormed(pool, next_epoch)` の 15 条件（Lean の `structure WellFormed` のフィールドと 1 対 1）を判定する。
+pub fn is_well_formed(pool: &RepoPool, next_epoch: FencingEpoch) -> bool;
+
 pub fn exclude_task(
     pool: &mut RepoPool,
     task_key: TaskKey,
@@ -352,10 +373,15 @@ pub fn reprioritize_task(
 ) -> Result<TransitionOutcome, DomainError>;
 
 impl SchedulerState {
-    /// `RepoKey` 重複 → プール間の `WorkerKey` 重複 → 有効リースの epoch の順に検査し、状態を変える前に拒否する。
+    /// `RepoKey` 重複 → プール間の `WorkerKey` 重複 → 有効リースの epoch → `is_well_formed` の順に検査し、
+    /// 状態を変える前に拒否する。
     pub fn add_pool(&mut self, pool: RepoPool) -> Result<(), DomainError>;
     /// 未登録リポジトリ → プール間の `WorkerKey` 重複 → プール内の検査の順に検査してから登録する。
     pub fn register_worker(&mut self, target_repo: RepoKey, target_worker: WorkerKey) -> Result<(), DomainError>;
+    /// 未登録リポジトリ（`RepoNotFound`）→ 稼働ワーカーの残存（`RepoHasBusyWorkers`）の順に検査し、プールを外して返す。
+    pub fn remove_pool(&mut self, target_repo: RepoKey) -> Result<RepoPool, DomainError>;
+    /// 全リポジトリ横断のホスト資源予算を更新する。
+    pub const fn set_host_budget(&mut self, budget: GlobalHostBudget);
 }
 
 pub fn set_pool_paused(
@@ -380,8 +406,10 @@ pub fn check_action_authority(
 - **PR 一意性拒否規則**：`link_pr_to_task` および `apply_github_observation` による PR 紐付けにおいて、指定された `PrNumber` が既存の別アクティブ（`state != TaskState::Completed`）タスクの `pr_number` と重複する場合、状態 `RepoPool` を一切変更せず `Err(DomainError::PrAlreadyLinked)` を返して安全に拒否する（`REQ-WS-034`）。
 - **`enqueue_task` の初期依存取得と `pr_merged_at` 時刻基準**：`worksteal-runtime` は `enqueue_task` 呼び出し前に GitHub から対象 `linked_issues` の初期 `blocked_by_issues` を取得して渡す（取得不能時は安全側で投入を拒否するか、初回同期完了まで `Blocked` とする）。また `pr_merged_at` にはローカル `Clock` 基準の観測時刻 `now` を記録し、猶予経過判定は `now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` で行う。
 - **Aeneas 適合集合ヘルパ分離**：`normalize_issue_list`（挿入ソート＋隣接重複除去）、`has_common_issue`（2 ポインタ走査）、`filter_internal_blockers`、`all_issues_closed` は不変スライス上の明示的インデックス `while` ループで実装し、`pool.tasks.push(...)` より前の読み取り専用フェーズで `DuplicateTaskKey`・`IssueAlreadyOwned`・`PrAlreadyLinked` の全排他性検査を完了させる。
-- `set_pool_paused` および `SchedulerState::set_global_paused` は即時 `pause`/`resume` を純粋状態へ反映する（`REQ-WS-003`）。
-- **`WorkerKey` のプール間一意性**：`SchedulerState::add_pool` は、取り込むプールのワーカーが既存のプールに登録済みなら `Err(DomainError::DuplicateWorkerKey)` で拒否する（検査順は `DuplicateRepoKey` → `DuplicateWorkerKey` → `StaleEpoch`）。`SchedulerState::register_worker` は、未登録の `RepoKey` を `Err(DomainError::RepoNotFound)`、いずれかのプールに登録済みの `WorkerKey` を `Err(DomainError::DuplicateWorkerKey)` で拒否してから、`RepoPool::register_worker`（容量と自プール内の重複を検査）へ委ねる。Shell は `SchedulerState` が管理するプールへのワーカー登録をこの関数で行い、`RepoPool::register_worker` を直接呼ばない（定理 2 の越境割当なし、`REQ-WS-005`・`REQ-WS-006`）。Quint 仕様ではワーカーの所属リポジトリが `workerRepo` で固定され、プール間の重複が構成上起きないため、`SchedulerState::register_worker` に対応する action は置かない。
+- `set_pool_paused` および `SchedulerState::set_global_paused` は即時 `pause`/`resume` を純粋状態へ反映する（`REQ-WS-003`）。`SchedulerState::set_host_budget` はホスト資源予算の観測値を反映する（`REQ-WS-007`）。
+- **`escalate_task` の受理範囲**：`Completed`・`Escalated` 以外の全状態を受け付ける（Quint の `requestRestrictedAction` のガードと同じ）。有効リースがあれば外して担当スロットを `Idle` へ戻し、旧ワーカーへ `InterruptWorker` を出す（`REQ-WS-025` の「一切実行しない」）。`NotifyLieutenant` は常に出す（`REQ-WS-026`）。
+- **`SchedulerState::remove_pool`**：`Busy`（稼働中 `Draining` を含む）ワーカーが残るリポジトリの削除を `Err(DomainError::RepoHasBusyWorkers)` で拒否する（config-schema §3.2）。`WellFormed` により、稼働スロットがなければ `Assigned` のタスクもない。
+- **`WorkerKey` のプール間一意性**：`SchedulerState::add_pool` は、取り込むプールのワーカーが既存のプールに登録済みなら `Err(DomainError::DuplicateWorkerKey)` で拒否する（検査順は `DuplicateRepoKey` → `DuplicateWorkerKey` → `StaleEpoch` → `PoolNotWellFormed`）。取り込むプールが `WellFormed` を満たさなければ `is_well_formed` の判定で `Err(DomainError::PoolNotWellFormed)` を返す。永続化からの復元（hydrate）は、永続化済みの `next_epoch` で `SchedulerState::new` を作り、プールごとに `add_pool` を呼ぶ経路だけで行う。`SchedulerState::register_worker` は、未登録の `RepoKey` を `Err(DomainError::RepoNotFound)`、いずれかのプールに登録済みの `WorkerKey` を `Err(DomainError::DuplicateWorkerKey)` で拒否してから、`RepoPool::register_worker`（容量と自プール内の重複を検査）へ委ねる。Shell は `SchedulerState` が管理するプールへのワーカー登録をこの関数で行い、`RepoPool::register_worker` を直接呼ばない（定理 2 の越境割当なし、`REQ-WS-005`・`REQ-WS-006`）。Quint 仕様ではワーカーの所属リポジトリが `workerRepo` で固定され、プール間の重複が構成上起きないため、`SchedulerState::register_worker` に対応する action は置かない。
 
 ---
 
@@ -414,13 +442,14 @@ pub fn check_action_authority(
 | `issue_disjointness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` の `t1.linked_issues` と `t2.linked_issues` は共通の `IssueNumber` を持たず、衝突する登録・`enqueue_task`・同期は必ず `Err(DomainError::IssueAlreadyOwned)` を返して状態を変更しない。 | `REQ-WS-034` |
 | `pr_uniqueness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` が同一の `PrNumber` を保持することはなく、衝突する PR 紐付け・同期は必ず `Err(DomainError::PrAlreadyLinked)` を返して状態を変更しない。 | `REQ-WS-034` |
 
-#### 証明した主張の形と分担（段 2c-2：#21 / 段 2c-3：#22）
+#### 証明した主張の形と分担（段 2c-2：#21 / 段 2c-3：#22 / 段 2 追補：#26）
 
 - **保存と拒否で正当性の強さが異なる。** 遷移による `WellFormed` の保存は「遷移が `ok` で返ったならば」の部分正当性で示す。遷移は `global_queue`・`local_deque`・タスク列へ `Vec.push` し、その長さの上界は `WellFormed` の外にあるためである。拒否（`stale_epoch_rejected`、`IssueAlreadyOwned`・`PrAlreadyLinked` の拒否）は全正当性で示し、「必ず `Err` を返し、プールを変更しない」までを主張する。拒否はプールへの `push` より前に決まり、途中の `Task::new`・正規化は失敗しないためである。
-- **既存タスクへの観測の無視 3 分岐。** `apply_github_observation` で既存タスクへの観測が古い（`is_stale_observation`）、対象タスクが `Completed`、観測の状態が適用できない（`is_lifecycle_inapplicable`）のいずれかなら、`Err` ではなく `Ok(ObservationIgnored)` を返してプールを変更しない。既存タスクへの観測の拒否定理は、この無視（Lean 名 `IgnoredOutcome`）を結論に含む。
+- **既存タスクへの観測の無視 3 分岐。** `apply_github_observation` で既存タスクへの観測が古い（`is_stale_observation`）、対象タスクが `Completed`、観測の状態が適用できない（`is_lifecycle_inapplicable`。`Escalated` への `InMergeQueue`・`Merged` を含む）のいずれかなら、`Err` ではなく `Ok(ObservationIgnored)` を返してプールを変更しない。既存タスクへの観測の拒否定理は、この無視（Lean 名 `IgnoredOutcome`）を結論に含む。
 - **観測での検査の優先順位。** 観測（新規作成・既存タスク）では、Issue 衝突の検査が PR 衝突の検査より先に走る。PR が衝突する観測の拒否定理は「`Err(IssueAlreadyOwned)` または `Err(PrAlreadyLinked)`」の選言を結論とし、Issue 衝突がないと仮定すると、新規作成では必ず `Err(PrAlreadyLinked)` を返し、既存タスクでは `Err(PrAlreadyLinked)` か、古い観測・`Completed`・適用不能のときの `Ok(ObservationIgnored)` を返す（`pr_uniqueness_rejects_observation_new_exact` / `_existing_exact`）。`link_pr_to_task` は常に `Err(PrAlreadyLinked)` で拒否する。
 - **#21 と #22 の分担。** #21 は、公開 27 遷移のうち複合 3 遷移を除く 24 遷移での `WellFormed` 保存（`wellFormed_basicStep`）、定理 6 の 24 遷移での保存と拒否側（投入・観測）、定理 4 の遷移形と割当経路、定理 7 の保存・受理側・拒否側（紐付け・観測）を証明した。#22 は、複合 3 遷移（`apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat`）での保存、公開 27 遷移の成功ステップ `Step` と到達可能性 `Reachable` による「任意の到達可能状態」の主張（`reachable_wellFormed` と定理 1・2 (i)・4・6・7 の `*_reachable`）、定理 2 (ii) の越境割当なし（`SchedulerState` 層）、定理 5 のハートビート経路と公開入口を証明した。
-- **到達可能性の前提。** `Reachable` は、`RepoPool::new` から公開 27 遷移の成功ステップだけで到達できる状態である。Shell が 27 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えないことを前提とする（強制は段 3 の境界検査で扱う）。`next_epoch` は全プールで共有されるため、ほかのプールの割当で `next_epoch` が進むこと（`bump`）も到達可能性に含め、`WellFormed` が `next_epoch` の増加で保たれることを示した（`wellFormed_mono_epoch`）。`SchedulerState` 層の到達可能性 `SchedReachable` は、`add_pool`（取り込むプールの `WellFormed` を境界の前提とする）・`set_global_paused`・`register_worker` と、プール単位の遷移の持ち上げからなる。持ち上げる遷移は、公開 27 遷移から `RepoPool::register_worker` だけを関数の同一性で除いた 26 遷移（`PoolStep`）であり、26 遷移が新しい `WorkerKey` を持ち込まずリポジトリキーを変えないことは `poolStep_noNewWorkers`・`poolStep_keys` で機械証明した。`SchedulerWellFormed` は、各プールの `WellFormed`、プール間のワーカーキーの素性、`RepoKey` の一意性からなる。
+- **#26（段 2 追補）。** 公開遷移に `escalate_task`・`complete_escalated_task` を加え（公開 29 遷移＝基本 26 遷移＋複合 3 遷移）、`Escalated` を GitHub 観測で動かさない変更（`escalated_ignores_observation`）、`SchedulerState` 層の `set_host_budget`・`remove_pool`、`add_pool` の `is_well_formed` 検査（`is_well_formed_sound`・`add_pool_rejects_ill_formed`）を証明した。`escalate_task` は拒否 2 本と受理（`restricted_action_escalated`：`Escalated`・リースなし・`NotifyLieutenant` の生成）を全正当性で示した。
+- **到達可能性の前提。** `Reachable` は、`RepoPool::new` から公開 29 遷移の成功ステップだけで到達できる状態である。Shell が 29 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えないことを前提とする（強制は段 3 の境界検査で扱う）。`next_epoch` は全プールで共有されるため、ほかのプールの割当で `next_epoch` が進むこと（`bump`）も到達可能性に含め、`WellFormed` が `next_epoch` の増加で保たれることを示した（`wellFormed_mono_epoch`）。`SchedulerState` 層の到達可能性 `SchedReachable` は、`add_pool`・`set_global_paused`・`set_host_budget`・`register_worker`・`remove_pool` と、プール単位の遷移の持ち上げからなる。`add_pool` は取り込むプールを `is_well_formed` で検査し、`true` を返したならば `WellFormed` であること（`is_well_formed_sound`）から、取り込んだプールの `WellFormed` を前提に置かずに導く。永続化からの復元（hydrate）は「永続化済みの `next_epoch` で `SchedulerState::new` → プールごとに `add_pool`」とするため、復元した状態は `SchedReachable` に入り、プール単位の `Reachable` の基底を変える必要はない。持ち上げる遷移は、公開 29 遷移から `RepoPool::register_worker` だけを関数の同一性で除いた 28 遷移（`PoolStep`）であり、28 遷移が新しい `WorkerKey` を持ち込まずリポジトリキーを変えないことは `poolStep_noNewWorkers`・`poolStep_keys` で機械証明した。`SchedulerWellFormed` は、各プールの `WellFormed`、プール間のワーカーキーの素性、`RepoKey` の一意性からなる。
 - **定理 5 の形。** Merge Queue 脱落の失敗遷移 `apply_ejection_to_task` と公開入口 `on_merge_queue_ejected` は全正当性で示した。ハートビート側の失敗遷移 `fault_worker_and_release` は上限判定の前に deque を `global_queue` へ移す（`push`）ため、全正当性は `global_queue` と担当スロットの deque の長さの和が `Usize.max` 未満という容量仮定の下で示し、仮定なしでは「`ok` で返ったならば」の部分正当性で示した。公開入口 `evaluate_heartbeat`（担当タスクのリースが失効した場合）と `apply_github_observation`（既存の `InMergeQueue` のタスクへの `Ejected` 観測で、タスクが `InMergeQueue` を離れた場合）も部分正当性で示した。いずれも上限に達していれば `Escalated` となり、`NotifyLieutenant` が生成される。
 
 ### 3.2 CI ゼロゲート（Lean 4 / Aeneas）

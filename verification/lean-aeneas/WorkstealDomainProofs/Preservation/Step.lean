@@ -6,13 +6,14 @@ import WorkstealDomainProofs.Preservation.Release
 import WorkstealDomainProofs.Preservation.Assign
 import WorkstealDomainProofs.Preservation.Reload
 import WorkstealDomainProofs.Preservation.Enqueue
+import WorkstealDomainProofs.Preservation.Escalate
 
-/-! 基本遷移（公開 27 遷移のうち複合 3 遷移を除く 24 遷移）の成功ステップと、その `WellFormed` 保存。
+/-! 基本遷移（公開 29 遷移のうち複合 3 遷移を除く 26 遷移）の成功ステップと、その `WellFormed` 保存。
 
 `next_epoch` を進めるのは `schedule_next` と `steal_task` だけである。複合 3 遷移（`apply_github_observation`・
 `schedule_and_steal`・`evaluate_heartbeat`）と到達可能性は #22 で扱う。
 
-前提：Shell は公開 27 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えない。「公開 27 遷移」は
+前提：Shell は公開 29 遷移以外で `RepoPool` のフィールド（Rust 上すべて `pub`）を直接書き換えない。「公開 29 遷移」は
 この前提の下での数え方であり、#22 の `Reachable` の定義で前提として明記し、段 3 の境界検査で強制するかを決める。 -/
 
 open Aeneas Aeneas.Std Result
@@ -39,6 +40,8 @@ inductive BasicStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo
   | complete_awaiting_task_manually {p p' e k r} :
       task_ops.complete_awaiting_task_manually p k = ok (r, p') → BasicStep p e p' e
   | recover_escalated_task {p p' e k r} : task_ops.recover_escalated_task p k = ok (r, p') → BasicStep p e p' e
+  | escalate_task {p p' e k c r} : task_ops.escalate_task p k c = ok (r, p') → BasicStep p e p' e
+  | complete_escalated_task {p p' e k r} : task_ops.complete_escalated_task p k = ok (r, p') → BasicStep p e p' e
   | verify_merged_issue_closures {p p' e k closed g now r} :
       task_ops.verify_merged_issue_closures p k closed g now = ok (r, p') → BasicStep p e p' e
   | tick_cooldown {p p' e now o} : task_ops.tick_cooldown p now = ok (o, p') → BasicStep p e p' e
@@ -65,7 +68,7 @@ inductive BasicStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo
   | apply_max_workers_reload {p p' e m r} :
       decision.apply_max_workers_reload p m = ok (r, p') → BasicStep p e p' e
 
-/-- 24 の基本遷移はすべて `WellFormed` を保存する。 -/
+/-- 26 の基本遷移はすべて `WellFormed` を保存する。 -/
 theorem wellFormed_basicStep {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
     (h : WellFormed p e) (hs : BasicStep p e p' e') : WellFormed p' e' := by
   cases hs with
@@ -79,6 +82,8 @@ theorem wellFormed_basicStep {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.F
   | resume_repo hx => exact wf_resume_repo h hx
   | complete_awaiting_task_manually hx => exact wf_complete_awaiting_task_manually h hx
   | recover_escalated_task hx => exact wf_recover_escalated_task h hx
+  | escalate_task hx => exact wf_escalate_task h hx
+  | complete_escalated_task hx => exact wf_complete_escalated_task h hx
   | verify_merged_issue_closures hx => exact wf_verify_merged_issue_closures h hx
   | tick_cooldown hx => exact wf_tick_cooldown h hx
   | promote_stale_prs hx => exact wf_promote_stale_prs h hx

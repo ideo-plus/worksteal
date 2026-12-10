@@ -1,4 +1,5 @@
 import WorkstealDomainProofs.Preservation.Keys
+import WorkstealDomainProofs.Spec.WellFormedCheck
 
 /-! `SchedulerState` 層：プールをまたぐ `WorkerKey` の一意性と、その到達可能性。
 
@@ -7,12 +8,14 @@ import WorkstealDomainProofs.Preservation.Keys
 
 前提（Shell の規約）：
 - `SchedulerState` が管理するプールへのワーカー登録は `SchedulerState::register_worker` を通す。`SchedStep.pool` は、
-  公開 27 遷移から `RepoPool::register_worker` を除いた 26 遷移（`PoolStep`、関数の同一性で分ける）の持ち上げである。
-  26 遷移が新しい `WorkerKey` を持ち込まずリポジトリキーを変えないことは `poolStep_keys`（`Preservation/Keys.lean`）で
+  公開 29 遷移から `RepoPool::register_worker` を除いた 28 遷移（`PoolStep`、関数の同一性で分ける）の持ち上げである。
+  28 遷移が新しい `WorkerKey` を持ち込まずリポジトリキーを変えないことは `poolStep_keys`（`Preservation/Keys.lean`）で
   機械証明している。
-- `add_pool` で取り込むプールは `WellFormed` である（`add_pool` はリースの epoch しか検査しない。取り込むプールの
-  整合性は Shell の復元処理の責務）。
-- Shell は公開遷移以外で `SchedulerState` と `RepoPool` のフィールドを書き換えない。 -/
+- Shell は公開遷移以外で `SchedulerState` と `RepoPool` のフィールドを書き換えない。
+
+`add_pool` は取り込むプールを `is_well_formed` で検査するので、取り込んだプールの `WellFormed` は
+`is_well_formed_sound` から導く（`SchedStep.add_pool` は前提を持たない）。永続化からの復元（hydrate）は
+「永続化済みの `next_epoch` で `SchedulerState::new` → プールごとに `add_pool`」とし、復元した状態は `SchedReachable` に入る。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
@@ -33,13 +36,14 @@ theorem mem_allWorkerKeys {σ : scheduler_state.SchedulerState} {w : worker_key.
     w ∈ allWorkerKeys σ ↔ ∃ q ∈ σ.pools.val, w ∈ wks q := by
   simp [allWorkerKeys, List.mem_flatMap]
 
-/-- `SchedulerState` の遷移（公開 3 関数と、プール単位の遷移の持ち上げ）。 -/
+/-- `SchedulerState` の遷移（公開 5 関数と、プール単位の遷移の持ち上げ）。 -/
 inductive SchedStep : scheduler_state.SchedulerState → scheduler_state.SchedulerState → Prop
-  | add_pool {σ σ' p r} : scheduler_state.SchedulerState.add_pool σ p = ok (r, σ') →
-      WellFormed p σ.next_epoch → SchedStep σ σ'
+  | add_pool {σ σ' p r} : scheduler_state.SchedulerState.add_pool σ p = ok (r, σ') → SchedStep σ σ'
   | set_global_paused {σ σ' b} : scheduler_state.SchedulerState.set_global_paused σ b = ok σ' → SchedStep σ σ'
+  | set_host_budget {σ σ' hb} : scheduler_state.SchedulerState.set_host_budget σ hb = ok σ' → SchedStep σ σ'
   | register_worker {σ σ' rk w r} : scheduler_state.SchedulerState.register_worker σ rk w = ok (r, σ') →
       SchedStep σ σ'
+  | remove_pool {σ σ' rk r} : scheduler_state.SchedulerState.remove_pool σ rk = ok (r, σ') → SchedStep σ σ'
   | pool {σ : scheduler_state.SchedulerState} {i : Usize} (hi : i.val < σ.pools.val.length)
       {p' : repo_pool.RepoPool} {e' : fencing_epoch.FencingEpoch} :
       PoolStep σ.pools.val[i.val] σ.next_epoch p' e' →
@@ -175,11 +179,11 @@ theorem shares_worker_key_spec (σ : scheduler_state.SchedulerState) (p : repo_p
   step with shares_worker_key_loop_spec as ⟨b, hb⟩
   simpa using hb
 
-theorem add_pool_loop0_spec (σ : scheduler_state.SchedulerState) (p : repo_pool.RepoPool) (i : Usize) (dup : Bool) :
-    scheduler_state.SchedulerState.add_pool_loop0 σ p i dup ⦃ x =>
+theorem add_pool_loop_spec (σ : scheduler_state.SchedulerState) (p : repo_pool.RepoPool) (i : Usize) (dup : Bool) :
+    scheduler_state.SchedulerState.add_pool_loop σ p i dup ⦃ x =>
       x = (σ.pools, σ.host_budget, σ.global_paused, σ.next_epoch, p,
         dup || (σ.pools.val.drop i.val).any fun q => decide (q.repo_key = p.repo_key)) ⦄ := by
-  unfold scheduler_state.SchedulerState.add_pool_loop0
+  unfold scheduler_state.SchedulerState.add_pool_loop
   by_cases hlt : i.val < σ.pools.val.length
   · have hc : i < alloc.vec.Vec.len σ.pools := by scalar_tac
     simp only [hc, ↓reduceIte]
@@ -191,13 +195,13 @@ theorem add_pool_loop0_spec (σ : scheduler_state.SchedulerState) (p : repo_pool
     split
     · rename_i hk
       step as ⟨i2, hi2⟩
-      step with add_pool_loop0_spec σ p i2 _ as ⟨x, hx⟩
+      step with add_pool_loop_spec σ p i2 _ as ⟨x, hx⟩
       rw [hx, hdrop, hi2]
       simp at hk
       simp [hk]
     · rename_i hk
       step as ⟨i2, hi2⟩
-      step with add_pool_loop0_spec σ p i2 _ as ⟨x, hx⟩
+      step with add_pool_loop_spec σ p i2 _ as ⟨x, hx⟩
       rw [hx, hdrop, hi2]
       simp at hk
       simp [hk]
@@ -208,33 +212,31 @@ theorem add_pool_loop0_spec (σ : scheduler_state.SchedulerState) (p : repo_pool
 termination_by σ.pools.val.length - i.val
 decreasing_by all_goals scalar_tac
 
-/-- epoch 検査ループ：成功なら末尾に追加し、失敗ならプール列を変えない。 -/
-theorem add_pool_loop1_ok (v : alloc.vec.Vec repo_pool.RepoPool) (fe : fencing_epoch.FencingEpoch)
-    (p : repo_pool.RepoPool) (t : Usize) {r v'}
-    (hx : scheduler_state.SchedulerState.add_pool_loop1 v fe p t = ok (r, v')) :
-    v' = v ∨ v'.val = v.val ++ [p] := by
-  unfold scheduler_state.SchedulerState.add_pool_loop1 at hx
-  dsimp only at hx
-  split at hx
-  · pidx hx as hti
-    split at hx
-    · pstep hx as t2 ht2
-      have := uadd_eq_ok ht2
-      exact add_pool_loop1_ok v fe p t2 hx
-    · pstep hx as a ha
-      pstep hx as b hb
-      split at hx
-      · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        exact Or.inl hx.2.symm
-      · pstep hx as t2 ht2
-        have := uadd_eq_ok ht2
-        exact add_pool_loop1_ok v fe p t2 hx
-  · pstep hx as v1 hv1
-    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-    obtain ⟨-, rfl⟩ := hx
-    exact Or.inr (vec_push_eq_ok hv1)
+/-- 有効リースの epoch 検査：すべての有効リースが `e` より古ければ、必ず `false` を返す。 -/
+theorem has_lease_not_below_loop_false (p : repo_pool.RepoPool) (e : fencing_epoch.FencingEpoch) (t : Usize)
+    (hall : ∀ x ∈ p.tasks.val, ∀ l, x.active_lease = some l → l.epoch.val < e.val) :
+    scheduler_state.has_lease_not_below_loop p e t ⦃ b => b = false ⦄ := by
+  unfold scheduler_state.has_lease_not_below_loop
+  by_cases hlt : t.val < p.tasks.val.length
+  · have hc : t < alloc.vec.Vec.len p.tasks := by scalar_tac
+    simp only [hc, ↓reduceIte]
+    step as ⟨x, hx⟩
+    split
+    · step as ⟨t2, ht2⟩
+      exact has_lease_not_below_loop_false p e t2 hall
+    · rename_i l hl
+      have hlt2 := hall x (by rw [hx]; exact List.getElem_mem hlt) l hl
+      simp only [fencing_epoch.FencingEpoch.get, bind_ok]
+      split
+      · rename_i hge
+        exfalso
+        scalar_tac
+      · step as ⟨t2, ht2⟩
+        exact has_lease_not_below_loop_false p e t2 hall
+  · have hc : ¬ t < alloc.vec.Vec.len p.tasks := by scalar_tac
+    simp [hc]
 termination_by p.tasks.val.length - t.val
-decreasing_by all_goals scalar_tac
+decreasing_by all_goals scalar_decr_tac
 
 theorem find_pool_index_loop_spec (σ : scheduler_state.SchedulerState) (rk : repo_key.RepoKey) (i : Usize) :
     scheduler_state.SchedulerState.find_pool_index_loop σ rk i ⦃ o =>

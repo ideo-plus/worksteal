@@ -35,4 +35,8 @@ pub enum DomainError {
   MaxWorkersShrinkBelowBusy,
   /// リトライポリシーのバックオフ配列が不正（長さ不足・ゼロ秒・非単調）である。
   InvalidRetryPolicy,
+  /// `Busy`（または稼働中 `Draining`）ワーカーが残存するリポジトリプールの削除が要求された。
+  RepoHasBusyWorkers,
+  /// 取り込むリポジトリプールが整合条件 `WellFormed` を満たさない。
+  PoolNotWellFormed,
 }

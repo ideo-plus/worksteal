@@ -20,6 +20,7 @@ mod domain_event;
 mod duration_secs;
 mod ejection_reason;
 mod escalation_reason;
+mod external_escalation_cause;
 mod fencing;
 mod fencing_epoch;
 mod github_observation;
@@ -55,6 +56,7 @@ mod task_ops;
 mod task_state;
 mod timestamp_secs;
 mod transition_outcome;
+mod well_formedness;
 mod worker_key;
 mod worker_slot;
 mod worker_slot_state;
@@ -75,6 +77,7 @@ pub use domain_event::DomainEvent;
 pub use duration_secs::DurationSecs;
 pub use ejection_reason::EjectionReason;
 pub use escalation_reason::EscalationReason;
+pub use external_escalation_cause::ExternalEscalationCause;
 pub use fencing::{verify_fencing, verify_fencing_and_complete, verify_fencing_and_update_status};
 pub use fencing_epoch::FencingEpoch;
 pub use github_observation::GitHubObservation;
@@ -111,13 +114,14 @@ pub use slot_limit::SlotLimit;
 pub use task::Task;
 pub use task_key::TaskKey;
 pub use task_ops::{
-  complete_awaiting_task_manually, enqueue_task, exclude_task, link_pr_to_task, pause_repo, promote_stale_prs,
-  recover_escalated_task, reprioritize_task, resume_repo, set_pool_paused, tick_cooldown, unexclude_task,
-  verify_merged_issue_closures,
+  complete_awaiting_task_manually, complete_escalated_task, enqueue_task, escalate_task, exclude_task, link_pr_to_task,
+  pause_repo, promote_stale_prs, recover_escalated_task, reprioritize_task, resume_repo, set_pool_paused,
+  tick_cooldown, unexclude_task, verify_merged_issue_closures,
 };
 pub use task_state::TaskState;
 pub use timestamp_secs::TimestampSecs;
 pub use transition_outcome::TransitionOutcome;
+pub use well_formedness::is_well_formed;
 pub use worker_key::WorkerKey;
 pub use worker_slot::WorkerSlot;
 pub use worker_slot_state::WorkerSlotState;

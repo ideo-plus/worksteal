@@ -5,11 +5,11 @@ use alloc::vec::Vec;
 use crate::issue_set::{all_issues_closed, collect_unclosed_issues};
 use crate::pool_queries::{
   find_task_index, has_active_issue_conflict, has_active_pr_conflict, has_duplicate_task_key, option_pr_eq,
-  promote_local_recovery_to_global,
+  promote_local_recovery_to_global, release_worker_slot,
 };
 use crate::{
-  DomainEffect, DomainError, DomainEvent, DurationSecs, EscalationReason, IssueNumber, PrNumber, PriorityTier,
-  RepoPool, Task, TaskKey, TaskState, TimestampSecs, TransitionOutcome, WorkerSlotState,
+  DomainEffect, DomainError, DomainEvent, DurationSecs, EscalationReason, ExternalEscalationCause, IssueNumber,
+  PrNumber, PriorityTier, RepoPool, Task, TaskKey, TaskState, TimestampSecs, TransitionOutcome, WorkerSlotState,
 };
 
 /// 複数 Issue 束ね投入およびローカルタスク投入を行う。
@@ -194,6 +194,67 @@ pub fn recover_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<
 
   let mut outcome = TransitionOutcome::empty();
   outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: TaskState::Escalated, to: next_state });
+  Ok(outcome)
+}
+
+/// 外部の判定（禁止操作の要求・引き継ぎ不能な未 push 差分）でタスクを `Escalated` へ倒し、担当中将へ通知する。
+///
+/// 検査順は `TaskNotFound` → `InvalidStateTransition`（`Completed` / `Escalated`）とし、すべて状態を変更する前に判定する。
+/// 受理時は有効リースを外して担当スロットを `Idle` へ戻し（`InterruptWorker` を発行）、`global_queue` から除く。
+/// `attempts` と `next_epoch` は変えず、`LocalDeque` にある場合は残す（選択対象外の状態なので割り当てられない）。
+pub fn escalate_task(
+  pool: &mut RepoPool,
+  task_key: TaskKey,
+  cause: ExternalEscalationCause,
+) -> Result<TransitionOutcome, DomainError> {
+  let Some(task_idx) = find_task_index(pool, task_key) else {
+    return Err(DomainError::TaskNotFound);
+  };
+  let prev_state = pool.tasks[task_idx].state;
+  if matches!(prev_state, TaskState::Completed | TaskState::Escalated) {
+    return Err(DomainError::InvalidStateTransition);
+  }
+  let reason = cause.escalation_reason();
+  let mut outcome = TransitionOutcome::empty();
+  if let Some(lease) = pool.tasks[task_idx].active_lease {
+    pool.tasks[task_idx].active_lease = None;
+    release_worker_slot(pool, lease.worker_key);
+    outcome.push_effect(DomainEffect::InterruptWorker {
+      worker_key: lease.worker_key,
+      task_key,
+      stale_epoch: lease.epoch,
+    });
+  }
+  pool.global_queue.remove_key(task_key);
+  pool.tasks[task_idx].state = TaskState::Escalated;
+  pool.tasks[task_idx].retry.next_retry_at = None;
+
+  outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: prev_state, to: TaskState::Escalated });
+  outcome.push_event(DomainEvent::TaskEscalated { task_key, reason });
+  outcome.push_effect(DomainEffect::NotifyLieutenant {
+    task_key,
+    pr_number: pool.tasks[task_idx].pr_number,
+    reason,
+    unclosed_issues: Vec::new(),
+  });
+  Ok(outcome)
+}
+
+/// `Escalated` 状態のタスクを担当中将の明示指示で `Completed` へ完了させ、`attempts` を `0` へリセットする。
+pub fn complete_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<TransitionOutcome, DomainError> {
+  let Some(task_idx) = find_task_index(pool, task_key) else {
+    return Err(DomainError::TaskNotFound);
+  };
+  if pool.tasks[task_idx].state != TaskState::Escalated {
+    return Err(DomainError::InvalidStateTransition);
+  }
+  pool.tasks[task_idx].state = TaskState::Completed;
+  pool.tasks[task_idx].retry.reset();
+  pool.tasks[task_idx].unclosed_issue_notified = false;
+  pool.global_queue.remove_key(task_key);
+
+  let mut outcome = TransitionOutcome::empty();
+  outcome.push_event(DomainEvent::TaskStateChanged { task_key, from: TaskState::Escalated, to: TaskState::Completed });
   Ok(outcome)
 }
 

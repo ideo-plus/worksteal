@@ -43,7 +43,11 @@ fn transition_task_to_merge_queue(
 ) -> bool {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  if matches!(prev_state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed) {
+  // `Escalated` は担当中将の手動解決まで GitHub 観測で動かさない。
+  if matches!(
+    prev_state,
+    TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed | TaskState::Escalated
+  ) {
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return false;
   }
@@ -75,7 +79,8 @@ fn transition_task_to_merged(
 ) {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  if prev_state == TaskState::Completed {
+  // `Escalated` は担当中将の手動解決（`complete_escalated_task` など）まで GitHub 観測で動かさない。
+  if matches!(prev_state, TaskState::Completed | TaskState::Escalated) {
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return;
   }
@@ -275,16 +280,20 @@ fn is_stale_observation(task: &Task, obs: &GitHubObservation) -> bool {
   }
 }
 
-/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済みへの
-/// `InMergeQueue`）かを判定する。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
+/// 現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済み・
+/// `Escalated` への `InMergeQueue`、`Escalated` への `Merged`）かを判定する。こうした観測はメタデータ・各ウォーターマークを一切変更せずに破棄し、
 /// 無視した観測が後続の正当な観測を古いものとして巻き添えで破棄しないようにする。
 fn is_lifecycle_inapplicable(target: &Task, observed: ObservedGitHubState) -> bool {
   match observed {
     | ObservedGitHubState::Ejected(_) => target.state != TaskState::InMergeQueue,
     | ObservedGitHubState::InMergeQueue => {
-      matches!(target.state, TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed)
+      matches!(
+        target.state,
+        TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed | TaskState::Escalated
+      )
     },
-    | ObservedGitHubState::Open | ObservedGitHubState::Merged => false,
+    | ObservedGitHubState::Merged => target.state == TaskState::Escalated,
+    | ObservedGitHubState::Open => false,
   }
 }
 

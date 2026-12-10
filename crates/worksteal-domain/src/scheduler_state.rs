@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{DomainError, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool, WorkerKey};
+use crate::{DomainError, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool, WorkerKey, is_well_formed};
 
 /// 複数 `RepoPool`・グローバルホスト資源予算・単調増加 `next_epoch` を保持するルート集約。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,11 +26,12 @@ impl SchedulerState {
   /// `RepoKey` の重複を拒否して新しい `RepoPool` を登録する。
   ///
   /// 検査順は `DuplicateRepoKey` → `DuplicateWorkerKey`（取り込むプールのワーカーが既存プールに登録済み）→
-  /// `StaleEpoch` とし、すべて状態を変更する前に判定する。
+  /// `StaleEpoch` → `PoolNotWellFormed` とし、すべて状態を変更する前に判定する。
   ///
   /// 取り込むプールの有効リースはすべて `next_epoch` より厳密に小さい世代でなければならず（不変条件 5）、違反時は
   /// `StaleEpoch` で拒否する。解放済みリースを含む発行済み世代の最大値は、呼び出し側が永続化済みの
-  /// `scheduler_meta.next_epoch` を `SchedulerState::new` へ復元することで保証する。
+  /// `scheduler_meta.next_epoch` を `SchedulerState::new` へ復元することで保証する。残りの整合条件は
+  /// `is_well_formed` で検査し、違反時は `PoolNotWellFormed` で拒否する（永続化からの復元もこの関数を通す）。
   pub fn add_pool(&mut self, pool: RepoPool) -> Result<(), DomainError> {
     let mut i: usize = 0;
     let mut duplicate = false;
@@ -46,17 +47,49 @@ impl SchedulerState {
     if self.shares_worker_key(&pool) {
       return Err(DomainError::DuplicateWorkerKey);
     }
-    let mut t: usize = 0;
-    while t < pool.tasks.len() {
-      if let Some(lease) = pool.tasks[t].active_lease
-        && lease.epoch.get() >= self.next_epoch.get()
-      {
-        return Err(DomainError::StaleEpoch);
-      }
-      t += 1;
+    if has_lease_not_below(&pool, self.next_epoch) {
+      return Err(DomainError::StaleEpoch);
+    }
+    if !is_well_formed(&pool, self.next_epoch) {
+      return Err(DomainError::PoolNotWellFormed);
     }
     self.pools.push(pool);
     Ok(())
+  }
+
+  /// `target_repo` のプールを外して返す。
+  ///
+  /// 検査順は `RepoNotFound` → `RepoHasBusyWorkers`（稼働ワーカーが残存する）とし、すべて状態を変更する前に判定する。
+  pub fn remove_pool(&mut self, target_repo: RepoKey) -> Result<RepoPool, DomainError> {
+    let Some(target_idx) = self.find_pool_index(target_repo) else {
+      return Err(DomainError::RepoNotFound);
+    };
+    if self.pools[target_idx].busy_count() > 0 {
+      return Err(DomainError::RepoHasBusyWorkers);
+    }
+    let mut kept: Vec<RepoPool> = Vec::new();
+    let mut removed: Option<RepoPool> = None;
+    let mut i: usize = 0;
+    while i < self.pools.len() {
+      let placeholder = RepoPool::new(self.pools[i].repo_key, self.pools[i].max_workers);
+      let taken = core::mem::replace(&mut self.pools[i], placeholder);
+      if i == target_idx {
+        removed = Some(taken);
+      } else {
+        kept.push(taken);
+      }
+      i += 1;
+    }
+    self.pools = kept;
+    match removed {
+      | Some(pool) => Ok(pool),
+      | None => Err(DomainError::RepoNotFound),
+    }
+  }
+
+  /// 全リポジトリ横断のホスト資源予算を更新する。
+  pub const fn set_host_budget(&mut self, budget: GlobalHostBudget) {
+    self.host_budget = budget;
   }
 
   /// デーモン全体の `pause` / `resume` 状態を更新する。
@@ -113,6 +146,20 @@ impl SchedulerState {
     }
     None
   }
+}
+
+/// プールに `next_epoch` 以上の世代の有効リースがあるかを判定する。
+fn has_lease_not_below(pool: &RepoPool, next_epoch: FencingEpoch) -> bool {
+  let mut t: usize = 0;
+  while t < pool.tasks.len() {
+    if let Some(lease) = pool.tasks[t].active_lease
+      && lease.epoch.get() >= next_epoch.get()
+    {
+      return true;
+    }
+    t += 1;
+  }
+  false
 }
 
 /// プールに `WorkerKey` のスロットがあるかを判定する。
