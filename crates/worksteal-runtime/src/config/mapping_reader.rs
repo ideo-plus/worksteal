@@ -18,31 +18,29 @@ pub(crate) struct IntSpec {
   pub(crate) default: Option<u64>,
 }
 
-/// 写像の読み取り器。省略・null の節は空の写像として扱う。
+/// 写像の読み取り器。写像でなかった場合は無効状態になり、子フィールドの欠落を報告しない。
 pub(crate) struct MappingReader<'n> {
   entries: &'n [(String, YamlNode)],
   path: FieldPath,
+  valid: bool,
 }
 
 impl<'n> MappingReader<'n> {
   /// `node` を写像として開き、`allowed` にないキーを `UnknownField` として報告する。
+  /// 省略（`None`）は空の写像として扱い、null を含むそれ以外の非写像は型不一致とする。
   pub(crate) fn open(
     ctx: &mut ValidationContext<'_>,
     node: Option<&'n YamlNode>,
     path: FieldPath,
     allowed: &[&str],
   ) -> Self {
-    let entries: &'n [(String, YamlNode)] = match node {
-      | Some(YamlNode::Mapping(entries)) => entries,
-      | None => &[],
-      | Some(YamlNode::Scalar(scalar)) if scalar.is_null() => &[],
+    let (entries, valid): (&'n [(String, YamlNode)], bool) = match node {
+      | Some(YamlNode::Mapping(entries)) => (entries, true),
+      | None => (&[], true),
       | Some(other) => {
-        ctx.reject(
-          ConfigErrorCode::TypeMismatch,
-          path.clone(),
-          format!("expected a mapping, found {}", other.kind_name()),
-        );
-        &[]
+        let message = format!("expected a mapping, found {}", other.kind_name());
+        ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), message);
+        (&[], false)
       },
     };
     for (key, _) in entries {
@@ -50,12 +48,14 @@ impl<'n> MappingReader<'n> {
         ctx.reject(ConfigErrorCode::UnknownField, path.key(key), format!("unknown field `{key}`"));
       }
     }
-    Self { entries, path }
+    Self { entries, path, valid }
   }
 
-  /// 子の節 `key` を写像として開く。
+  /// 子の節 `key` を写像として開く。値が null の節（`daemon:` だけの行）は省略と同じに扱う。
   pub(crate) fn section(&self, ctx: &mut ValidationContext<'_>, key: &str, allowed: &[&str]) -> Self {
-    Self::open(ctx, self.child(key), self.path.key(key), allowed)
+    let node = self.child(key).filter(|node| !matches!(node, YamlNode::Scalar(scalar) if scalar.is_null()));
+    let child = Self::open(ctx, node, self.path.key(key), allowed);
+    Self { valid: self.valid && child.valid, ..child }
   }
 
   /// キー `key` の値ノードを返す。
@@ -84,8 +84,11 @@ impl<'n> MappingReader<'n> {
     }
   }
 
-  fn missing(&self, ctx: &mut ValidationContext<'_>, key: &str) {
-    ctx.reject(ConfigErrorCode::MissingField, self.path(key), format!("required field `{key}` is missing"));
+  /// 必須フィールド `key` の欠落を報告する。無効状態（親が写像でなかった）では原因の型不一致だけを残す。
+  pub(crate) fn missing(&self, ctx: &mut ValidationContext<'_>, key: &str) {
+    if self.valid {
+      ctx.reject(ConfigErrorCode::MissingField, self.path(key), format!("required field `{key}` is missing"));
+    }
   }
 
   /// 範囲つき 10 進整数を読む。
@@ -210,9 +213,8 @@ pub(crate) fn string_value(
   scalar: &YamlScalar,
   allow_empty: bool,
 ) -> Option<String> {
-  let numeric = super::decimal_permille::decimal_to_permille(scalar).is_ok();
-  if scalar.plain && (scalar_lexeme::boolean(scalar).is_some() || numeric) {
-    ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), format!("expected a string, found `{}`", scalar.text));
+  if let Some(kind) = scalar_lexeme::non_string_kind(scalar) {
+    ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), format!("expected a string, found a plain {kind}"));
     return None;
   }
   if (!allow_empty && scalar.text.is_empty()) || scalar.text.contains('\0') {

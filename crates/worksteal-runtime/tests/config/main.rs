@@ -3,4 +3,5 @@
 mod fixtures;
 mod properties_input;
 mod properties_semantic;
+mod review_regressions;
 mod scenarios;

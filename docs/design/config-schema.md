@@ -38,7 +38,7 @@
 
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `global_limits.max_kern_num_files_ratio` | number | 任意 | `0.50` | `0.05 <= x <= 0.80`、小数第 3 位以内（境界で厳密に `Permille = round(x * 1000)` の `50..=800` へ変換） | `NaN`、`Inf`、`< 0.05`、`> 0.80`、小数第 4 位以下あり、非数値 | `REQ-WS-007` |
+| `global_limits.max_kern_num_files_ratio` | number | 任意 | `0.50` | `0.05 <= x <= 0.80`、小数第 3 位以内（境界で厳密に `Permille = round(x * 1000)` の `50..=800` へ変換。小数第 4 位以降の桁は末尾ゼロ（`0.5000`）も含めて拒否する） | `NaN`、`Inf`、`< 0.05`、`> 0.80`、小数第 4 位以下あり、非数値 | `REQ-WS-007` |
 | `global_limits.max_concurrent_lean_builds` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
 | `global_limits.max_concurrent_apalache_runs` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
 | `global_limits.heavy_queue.enabled` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-007`, `REQ-WS-015` |
@@ -61,7 +61,7 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `webhook.enabled` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-010` |
-| `webhook.bind_addr` | string | 任意 | `"127.0.0.1"` | ループバック IP（`127.0.0.1` または `::1`）のみ許可 | `0.0.0.0` や非ループバック IP（既定拒否） | `REQ-WS-010` |
+| `webhook.bind_addr` | string | 任意 | `"127.0.0.1"` | ループバック IP（IPv4 `127.0.0.0/8` または IPv6 `::1`）のみ許可。IPv4 射影アドレス（`::ffff:127.0.0.1`）は拒否する | `0.0.0.0` や非ループバック IP（既定拒否） | `REQ-WS-010` |
 | `webhook.port` | integer | 任意 | `18765` | `1024..=65535`（`metrics.port` と重複不可） | `1023` 以下、`65536` 以上、ポート衝突 | `REQ-WS-010` |
 | `webhook.secret_env` | string | 条件付必須 | なし | `enabled=true` のとき `[A-Z_][A-Z0-9_]*` 形式の環境変数名 | 環境変数名形式違反、生のシークレット直書き、未設定環境変数 | `REQ-WS-010` |
 | `webhook.max_body_bytes` | integer | 任意 | `1048576` | `1024..=10485760`（1 KiB〜10 MiB） | 範囲外 | `REQ-WS-010` |
@@ -105,12 +105,12 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス、正規化後の配列内一意 | 空文字、NUL 文字混入、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス、字句的に正規化した値で保持し配列内一意 | 空文字、NUL 文字混入、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
-| `repositories[].allowed_models` | string[] | 必須 | なし | 1 件以上、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].forbidden_models` | string[] | 任意 | `[]` | 任意の拒否パターン配列（大文字小文字無視グロブ照合。`[]` や任意パターンの指定を許可し、特定モデル名のハードコードは行わない） | 空文字列要素、不正なグロブ構文 | `REQ-WS-031` |
+| `repositories[].allowed_models` | string[] | 必須 | なし | 1〜64 件、各要素 256 バイト以下、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`）、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].forbidden_models` | string[] | 任意 | `[]` | 任意の拒否パターン配列（大文字小文字無視グロブ照合。`[]` や任意パターンの指定を許可し、特定モデル名のハードコードは行わない）。64 件以下、各要素 256 バイト以下（照合は `O(パターン長 × モデル名長)` のため上限で最悪時間を抑える） | 空文字列要素、不正なグロブ構文、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`） | `REQ-WS-031` |
 | `repositories[].heartbeat.inactivity_timeout_sec` | integer | 任意 | `900` | `60..=7200`（既定 15 分） | `59` 以下、`7201` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.grace_period_sec` | integer | 任意 | `120` | `0..=1800`（既定 2 分） | 負数、`1801` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.fast_fail_on_quota_429` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-016` |
@@ -175,10 +175,10 @@
 | `CFG_DUPLICATE_KEY` | 事前走査 | 同一写像内でキーが重複する（パーサの後勝ちによる黙殺を防ぐ。最初の出現で検証を続ける） |
 | `CFG_UNKNOWN_FIELD` | 型付き検証 | スキーマにない未知キー（`deny_unknown_fields` 相当） |
 | `CFG_MISSING_FIELD` | 型付き検証 | 必須フィールド、または条件付必須フィールド（`webhook.secret_env`、`polling.token_env`）の欠落 |
-| `CFG_TYPE_MISMATCH` | 型付き検証 | 型不一致。引用付きスカラーは常に文字列、引用なしの `yes`・`on`・`1` は真偽値にならず、`"10"` は整数にならない。文字列欄の引用なし数値・真偽値、null も型不一致とする |
-| `CFG_OUT_OF_RANGE` | 型付き検証 | 数値の範囲外（負数・ゼロを含む）。`schema_version` の `1` 以外、小数の `.nan`・`.inf`・負数も含む |
+| `CFG_TYPE_MISMATCH` | 型付き検証 | 型不一致。引用付きスカラーは常に文字列、引用なしの `yes`・`on`・`1` は真偽値にならず、`"10"` は整数にならない。文字列欄・文字列配列要素に書いた引用なしの YAML 1.2 コアスキーマ数値（`-5`・`1e3`・`.inf`・`0x1F`・`0o17` など）・真偽値・null も型不一致とする。小数欄でコアスキーマの数値でない字句（`0.5e` など）も型不一致とする。メッセージには値そのものを含めない（`found a plain number` など） |
+| `CFG_OUT_OF_RANGE` | 型付き検証 | 数値の範囲外（負数・ゼロを含む）。`schema_version` の `1` 以外、小数の `.nan`・`.inf`・負数も含む。`allowed_models`・`forbidden_models` の件数（64 超）と要素長（256 バイト超）も含む |
 | `CFG_INVALID_ENUM` | 型付き検証 | 列挙外の文字列 |
-| `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、無効な IP アドレス、小数第 4 位以下の桁・指数表記 |
+| `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、無効な IP アドレス、小数第 4 位以降の桁（末尾ゼロを含む）・指数表記・`0x`/`0o` 表記 |
 | `CFG_FORBIDDEN_VALUE` | 型付き検証 | `storage.wal_mode: false`、`storage.sqlite_path: ":memory:"`、非ループバックの `webhook.bind_addr` |
 | `CFG_EMPTY_COLLECTION` | 型付き検証 | `repositories`・`allowed_agents`・`allowed_models`・`retry.backoff_secs` が空配列 |
 | `CFG_INCONSISTENT` | 項目間検証 | `polling.timeout_sec >= interval_sec`、`backoff_max_sec < backoff_initial_sec`、`backoff_secs` の減少・長さ不足（`< max_attempts - 1`）、`webhook.enabled` と `polling.enabled` の同時無効化 |
@@ -195,7 +195,9 @@
 
 事前走査の違反のうち `CFG_DUPLICATE_KEY` 以外は、最初の 1 件を検出した時点で走査を止めて単独で報告する（展開や後続の検証を行わない）。1 行に 256 段を超えるフロー形式の入れ子は、深さを数える前に YAML スキャナが拒否するため `CFG_SYNTAX` となる。
 
-`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
+節の値が写像でない場合（`daemon: 5`、`repositories: [foo]`）は `CFG_TYPE_MISMATCH` だけを報告し、その配下の `CFG_MISSING_FIELD` は派生させない。値が null の節（`daemon:` だけの行）は省略と同じに扱うが、配列要素の null（`repositories: [~]`）は `CFG_TYPE_MISMATCH` とする。
+
+`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は字句的に正規化したパスで記録するので、意味が同じ字句の違いはハッシュも再読込の差分も変えない。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
 
 ---
 
@@ -205,7 +207,7 @@
 
 | テストクラス | テスト入力パターン | 期待する不変条件 |
 | --- | --- | --- |
-| 構文破損 YAML | 未閉鎖クォート、不正インデント、バイナリゴミ、空ファイル、巨大ファイル（>1 MiB） | パニックせず必ず `Err` を返す。構文破損は `CFG_SYNTAX`、巨大ファイルは読み込む前に `CFG_TOO_LARGE` |
+| 構文破損 YAML | 未閉鎖クォート、不正インデント、バイナリゴミ、空ファイル、巨大ファイル（>1 MiB） | パニックせず必ず `Err` を返す。構文破損は `CFG_SYNTAX`、巨大ファイルはパース前に `CFG_TOO_LARGE`（ファイルを有界に読み込むこと自体は 3c のローダの責務） |
 | アンカー爆弾（Billion Laughs） | 再帰・指数展開 YAML エイリアス／アンカー | メモリ枯渇・ハングせず、最初のアンカーで `CFG_ALIAS_FORBIDDEN`、深さ・ノード数上限で `CFG_DEPTH_EXCEEDED`・`CFG_TOO_LARGE` として即座に拒否する |
 | 未知キー混入 | ルート・各セクション・`repositories[]` 内のランダム未知キー | `deny_unknown_fields` により必ず `CFG_UNKNOWN_FIELD` で拒否する |
 | 型不一致 | 整数欄に文字列／真偽値／配列、真偽値欄に `"yes"`/`1` 等 | 暗黙変換を行わず型エラーで拒否する |

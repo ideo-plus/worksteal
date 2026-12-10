@@ -35,7 +35,7 @@ impl<'n> MappingReader<'n> {
     let values = match self.sequence(ctx, key).ok()? {
       | None => {
         let Some(default) = default else {
-          ctx.reject(ConfigErrorCode::MissingField, path, format!("required field `{key}` is missing"));
+          self.missing(ctx, key);
           return None;
         };
         default.iter().map(|s| (*s).to_string()).collect()

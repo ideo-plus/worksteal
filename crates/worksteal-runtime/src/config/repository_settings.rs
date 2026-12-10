@@ -3,7 +3,9 @@
 use worksteal_domain::{DurationSecs, HeartbeatPolicy, MaxWorkers, RetryPolicy};
 
 use super::mapping_reader::{IntSpec, MappingReader};
+use super::repository_models::read_models;
 use super::repository_policies::{read_heartbeat, read_retry};
+use super::repository_set::normalize_path;
 use super::validation_context::ValidationContext;
 use super::yaml_node::YamlNode;
 use super::{ConfigErrorCode, EscalationSettings, FieldPath, ModelGlob, PrioritySettings, WorktreeSettings};
@@ -34,7 +36,7 @@ pub struct RepositorySettings {
   pub repo: String,
   /// Orca の Repo UUID（配列内一意、再読込不可）。
   pub orca_repo_id: String,
-  /// ローカル主クローンのパス（正規化後に配列内一意、再読込不可）。
+  /// ローカル主クローンのパス（字句的に正規化済み、配列内一意、再読込不可）。
   pub local_clone_path: String,
   /// 担当中将の識別子。
   pub lieutenant_bot: String,
@@ -109,7 +111,11 @@ fn read_identity(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> O
   let orca_repo_id = repo
     .text(ctx, "orca_repo_id", None, false)
     .filter(|id| check_format(ctx, repo, "orca_repo_id", !id.chars().any(char::is_whitespace)));
-  let local_clone_path = repo.text(ctx, "local_clone_path", None, false);
+  let local_clone_path = repo.text(ctx, "local_clone_path", None, false).map(|raw| {
+    let normalized = normalize_path(&raw);
+    ctx.normalize(&repo.path("local_clone_path"), format!("{normalized:?}"));
+    normalized
+  });
   let lieutenant_bot = repo.text(ctx, "lieutenant_bot", None, false);
   Some(Identity {
     repo: name?,
@@ -117,17 +123,6 @@ fn read_identity(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> O
     local_clone_path: local_clone_path?,
     lieutenant_bot: lieutenant_bot?,
   })
-}
-
-type Models = (Vec<String>, Vec<String>, Vec<ModelGlob>);
-
-fn read_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Option<Models> {
-  let allowed_agents = repo.text_list(ctx, "allowed_agents", None, 1);
-  let allowed_models = repo.text_list(ctx, "allowed_models", None, 1);
-  let forbidden_models = read_forbidden_models(ctx, repo);
-  let (allowed_models, forbidden_models) = (allowed_models?, forbidden_models?);
-  models_permitted(ctx, repo, &allowed_models, &forbidden_models).then_some(())?;
-  Some((allowed_agents?, allowed_models, forbidden_models))
 }
 
 fn check_format(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key: &str, valid: bool) -> bool {
@@ -144,35 +139,4 @@ fn check_format(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key: 
 fn is_owner_repo(name: &str) -> bool {
   let part_ok = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
   name.split_once('/').is_some_and(|(owner, repo)| part_ok(owner) && part_ok(repo))
-}
-
-fn read_forbidden_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Option<Vec<ModelGlob>> {
-  let patterns = repo.text_list(ctx, "forbidden_models", Some(&[]), 0)?;
-  let path = repo.path("forbidden_models");
-  let mut globs = Vec::with_capacity(patterns.len());
-  for (i, pattern) in patterns.iter().enumerate() {
-    match ModelGlob::parse(pattern) {
-      | Ok(glob) => globs.push(glob),
-      | Err(reason) => ctx.reject(ConfigErrorCode::InvalidGlob, path.index(i), format!("`{pattern}`: {reason}")),
-    }
-  }
-  (globs.len() == patterns.len()).then_some(globs)
-}
-
-fn models_permitted(
-  ctx: &mut ValidationContext<'_>,
-  repo: &MappingReader<'_>,
-  allowed: &[String],
-  forbidden: &[ModelGlob],
-) -> bool {
-  let path = repo.path("allowed_models");
-  let mut permitted = true;
-  for (j, model) in allowed.iter().enumerate() {
-    if let Some(glob) = forbidden.iter().find(|glob| glob.matches(model)) {
-      permitted = false;
-      let message = format!("model `{model}` matches forbidden pattern `{glob}`");
-      ctx.reject(ConfigErrorCode::ForbiddenModel, path.index(j), message);
-    }
-  }
-  permitted
 }

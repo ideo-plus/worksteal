@@ -50,6 +50,25 @@ const SECTIONS: &[&str] = &[
 ];
 const REPO_SECTIONS: &[&str] = &["", "heartbeat.", "retry.", "worktree.", "priority.", "escalation."];
 
+const STRING_FIELDS: &[&str] =
+  &["daemon.work_dir", "storage.sqlite_path", "webhook.orca_forward_source", "metrics.path", "orca.start_gate_command"];
+const REPO_STRING_FIELDS: &[&str] =
+  &["lieutenant_bot", "orca_repo_id", "local_clone_path", "worktree.child_worktree_prefix", "escalation.target_bot"];
+const REPO_STRING_LISTS: &[&str] = &["allowed_agents", "allowed_models", "priority.bug_first_labels"];
+
+/// YAML 1.2 コアスキーマで int または float に解決される字句。
+fn core_number() -> impl Strategy<Value = String> {
+  prop_oneof![
+    "[-+]?[0-9]{1,24}",
+    "[-+]?[0-9]{1,6}\\.[0-9]{0,8}",
+    "[-+]?\\.[0-9]{1,6}",
+    "[-+]?[0-9]{1,4}(\\.[0-9]{1,3})?[eE][-+]?[0-9]{1,3}",
+    "0x[0-9a-fA-F]{1,8}",
+    "0o[0-7]{1,8}",
+    prop::sample::select(&[".inf", "-.inf", "+.INF", ".nan", ".NaN"][..]).prop_map(str::to_string),
+  ]
+}
+
 fn unknown_key() -> impl Strategy<Value = String> {
   "zz_[a-z_]{1,10}"
 }
@@ -132,6 +151,20 @@ proptest! {
     let yaml = ConfigDoc::valid(1).repo(0, repo_field.0, int_value).render();
     assert_rejects(&yaml, Code::TypeMismatch, &format!("repositories[0].{}", repo_field.0));
     assert_rejects(&ConfigDoc::valid(1).top(bool_field, bool_value).render(), Code::TypeMismatch, bool_field);
+  }
+
+  #[test]
+  fn pbt_class_04_plain_numbers_in_string_fields_are_never_strings(
+    number in core_number(),
+    field in prop::sample::select(STRING_FIELDS),
+    repo_field in prop::sample::select(REPO_STRING_FIELDS),
+    list in prop::sample::select(REPO_STRING_LISTS),
+  ) {
+    assert_rejects(&ConfigDoc::valid(1).top(field, &number).render(), Code::TypeMismatch, field);
+    let yaml = ConfigDoc::valid(1).repo(0, repo_field, &number).render();
+    assert_rejects(&yaml, Code::TypeMismatch, &format!("repositories[0].{repo_field}"));
+    let yaml = ConfigDoc::valid(1).repo(0, list, &format!("[{number}]")).render();
+    assert_rejects(&yaml, Code::TypeMismatch, &format!("repositories[0].{list}[0]"));
   }
 
   #[test]

@@ -1,6 +1,7 @@
 //! 小数リテラルの元の字句を浮動小数点を経由せずに千分率へ変換する。
 
 use super::ConfigErrorCode;
+use super::scalar_lexeme::is_core_number;
 use super::yaml_node::YamlScalar;
 
 /// 千分率へ変換できる小数の最大桁数（小数第 3 位）。
@@ -8,15 +9,19 @@ const MAX_FRACTION_DIGITS: usize = 3;
 
 /// 引用なし数値字句を千分率（`round(x * 1000)` と一致する整数）へ変換する。
 ///
-/// 小数第 4 位以下の桁・指数表記は `InvalidFormat`、`.nan`・`.inf`・負数・巨大値は `OutOfRange`、
-/// 数値でない字句や引用付きスカラーは `TypeMismatch` を返す。範囲 `50..=800` の判定は呼び出し側が行う。
+/// 小数第 4 位以降の桁（末尾ゼロを含む）・指数表記・`0x`/`0o` 表記は `InvalidFormat`、
+/// `.nan`・`.inf`・負数・巨大値は `OutOfRange`、YAML 1.2 コアスキーマの数値でない字句や引用付きスカラーは
+/// `TypeMismatch` を返す。範囲 `50..=800` の判定は呼び出し側が行う。
 pub(crate) fn decimal_to_permille(scalar: &YamlScalar) -> Result<u64, ConfigErrorCode> {
-  if !scalar.plain {
+  let text = scalar.text.as_str();
+  if !scalar.plain || !is_core_number(text) {
     return Err(ConfigErrorCode::TypeMismatch);
   }
-  let text = scalar.text.as_str();
   if is_special_float(text) {
     return Err(ConfigErrorCode::OutOfRange);
+  }
+  if text.starts_with("0x") || text.starts_with("0o") {
+    return Err(ConfigErrorCode::InvalidFormat);
   }
   let (negative, body) = match text.as_bytes().first() {
     | Some(b'-') => (true, &text[1..]),
@@ -92,6 +97,9 @@ mod tests {
     assert_eq!(decimal_to_permille(&plain("0.5001")), Err(ConfigErrorCode::InvalidFormat));
     assert_eq!(decimal_to_permille(&plain("5e-1")), Err(ConfigErrorCode::InvalidFormat));
     assert_eq!(decimal_to_permille(&plain("half")), Err(ConfigErrorCode::TypeMismatch));
+    assert_eq!(decimal_to_permille(&plain("0.5e")), Err(ConfigErrorCode::TypeMismatch));
+    assert_eq!(decimal_to_permille(&plain("0.5000")), Err(ConfigErrorCode::InvalidFormat));
+    assert_eq!(decimal_to_permille(&plain("0x1F")), Err(ConfigErrorCode::InvalidFormat));
     assert_eq!(decimal_to_permille(&plain(".")), Err(ConfigErrorCode::TypeMismatch));
     let quoted = YamlScalar { text: "0.5".to_string(), plain: false };
     assert_eq!(decimal_to_permille(&quoted), Err(ConfigErrorCode::TypeMismatch));

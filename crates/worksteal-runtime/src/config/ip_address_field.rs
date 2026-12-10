@@ -6,7 +6,8 @@ use super::ConfigErrorCode;
 use super::mapping_reader::MappingReader;
 use super::validation_context::ValidationContext;
 
-/// `key` を IPv4 / IPv6 アドレスとして読む。`loopback_only` なら非ループバックを `ForbiddenValue` で拒否する。
+/// `key` を IPv4 / IPv6 アドレスとして読み、正規形（`IpAddr` の表示形式）で記録する。
+/// `loopback_only` なら `127.0.0.0/8` と `::1` 以外（IPv4 射影アドレスを含む）を `ForbiddenValue` で拒否する。
 pub(crate) fn read_ip_address(
   ctx: &mut ValidationContext<'_>,
   section: &MappingReader<'_>,
@@ -18,6 +19,7 @@ pub(crate) fn read_ip_address(
     ctx.reject(ConfigErrorCode::InvalidFormat, section.path(key), format!("`{raw}` is not a valid IP address"));
     return None;
   };
+  ctx.normalize(&section.path(key), format!("{:?}", addr.to_string()));
   if loopback_only && !addr.is_loopback() {
     ctx.reject(ConfigErrorCode::ForbiddenValue, section.path(key), format!("`{raw}` is not a loopback address"));
     return None;

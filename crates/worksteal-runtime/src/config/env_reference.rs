@@ -15,11 +15,7 @@ pub(crate) fn read_env_reference(
   let path = section.path(key);
   let Some(raw) = section.optional_text(ctx, key, false)? else {
     if required {
-      ctx.reject(
-        ConfigErrorCode::MissingField,
-        path,
-        format!("`{key}` is required and must name an environment variable"),
-      );
+      section.missing(ctx, key);
       return None;
     }
     return Some(None);

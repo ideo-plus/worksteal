@@ -29,6 +29,7 @@ mod polling_settings;
 mod priority_settings;
 mod process_env;
 mod reload_plan;
+mod repository_models;
 mod repository_policies;
 mod repository_set;
 mod repository_settings;

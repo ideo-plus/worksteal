@@ -62,6 +62,10 @@ proptest! {
     prop_assert!(load(&ConfigDoc::valid(1).top("metrics.bind_addr", &ip).render()).is_ok());
     prop_assert!(load(&ConfigDoc::valid(1).top("metrics.bind_addr", "0.0.0.0").render()).is_ok());
     prop_assert!(load(&ConfigDoc::valid(1).top("webhook.bind_addr", "\"::1\"").render()).is_ok());
+    let loopback = format!("127.{}.{}.{}", octets.1, octets.2, octets.3);
+    prop_assert!(load(&ConfigDoc::valid(1).top("webhook.bind_addr", &loopback).render()).is_ok());
+    let mapped = format!("\"::ffff:127.{}.{}.{}\"", octets.1, octets.2, octets.3);
+    assert_rejects(&ConfigDoc::valid(1).top("webhook.bind_addr", &mapped).render(), Code::ForbiddenValue, "webhook.bind_addr");
     let junk = format!("\"{junk}\"");
     assert_rejects(&ConfigDoc::valid(1).top("metrics.bind_addr", &junk).render(), Code::InvalidFormat, "metrics.bind_addr");
   }

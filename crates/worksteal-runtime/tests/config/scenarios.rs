@@ -2,8 +2,7 @@
 
 use worksteal_domain::WorktreePolicy;
 use worksteal_runtime::{
-  ActiveConfig, ConfigErrorCode as Code, ConfigReport, DaemonMode, EscalationChannel, LogLevel, PollingAuthSource,
-  ReloadPlan,
+  ActiveConfig, ConfigErrorCode as Code, DaemonMode, EscalationChannel, LogLevel, PollingAuthSource, ReloadPlan,
 };
 
 use crate::fixtures::{ConfigDoc, FakeEnv, assert_rejects, load, rejected, schema_sample};
@@ -46,13 +45,10 @@ fn sc_022_valid_config_starts() {
   assert_eq!(config.orca().start_gate_command.as_deref(), Some("/usr/local/bin/claude-start-gate"));
 }
 
+// SC-023 の終了コード 2・stderr 出力、SC-025/036 のアラート・再読込失敗メトリクスは、
+// CLI とメトリクスを持つ 3c/3e の結合テストで検証する。3b は検証結果のコードとパスまでを確かめる。
 fn assert_fail_first(yaml: &str, code: Code, path: &str) {
-  let dir = tempfile::tempdir().expect("tempdir");
-  let db = dir.path().join("state.sqlite3");
-  let yaml = yaml.replace("/var/lib/worksteal/state.sqlite3", &db.display().to_string());
-  assert_rejects(&yaml, code, path);
-  assert_eq!(ConfigReport::EXIT_CODE, 2);
-  assert!(!db.exists(), "validation must not create the SQLite file");
+  assert_rejects(yaml, code, path);
 }
 
 #[test]

@@ -29,6 +29,48 @@ pub(crate) fn boolean(scalar: &YamlScalar) -> Option<bool> {
   }
 }
 
+/// 引用なしスカラーが YAML 1.2 コアスキーマで文字列以外へ解決される場合、その種別名を返す。
+pub(crate) fn non_string_kind(scalar: &YamlScalar) -> Option<&'static str> {
+  if scalar.is_null() {
+    Some("null")
+  } else if boolean(scalar).is_some() {
+    Some("boolean")
+  } else if scalar.plain && is_core_number(&scalar.text) {
+    Some("number")
+  } else {
+    None
+  }
+}
+
+/// コアスキーマの int（10 進・`0o`・`0x`）または float（`.inf`・`.nan` を含む）の字句かを返す。
+pub(crate) fn is_core_number(text: &str) -> bool {
+  let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+  if let Some(octal) = text.strip_prefix("0o") {
+    return digits(octal, 8);
+  }
+  if let Some(hex) = text.strip_prefix("0x") {
+    return digits(hex, 16);
+  }
+  if matches!(text, ".nan" | ".NaN" | ".NAN") {
+    return true;
+  }
+  let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+  if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
+    return true;
+  }
+  let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+    | Some(pos) => (&unsigned[..pos], Some(&unsigned[pos + 1..])),
+    | None => (unsigned, None),
+  };
+  let mantissa_ok = match mantissa.split_once('.') {
+    | Some(("", fraction)) => digits(fraction, 10),
+    | Some((whole, fraction)) => digits(whole, 10) && (fraction.is_empty() || digits(fraction, 10)),
+    | None => digits(mantissa, 10),
+  };
+  let exponent_ok = exponent.is_none_or(|e| digits(e.strip_prefix(['-', '+']).unwrap_or(e), 10));
+  mantissa_ok && exponent_ok
+}
+
 /// 引用なしの `[-+]?[0-9]+` を 10 進整数として読む。
 pub(crate) fn integer(scalar: &YamlScalar) -> IntegerLexeme {
   if !scalar.plain {
@@ -49,5 +91,23 @@ pub(crate) fn integer(scalar: &YamlScalar) -> IntegerLexeme {
     | (true, _) => IntegerLexeme::Negative,
     | (false, Some(v)) => IntegerLexeme::NonNegative(v),
     | (false, None) => IntegerLexeme::Overflow,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::is_core_number;
+
+  #[test]
+  fn recognizes_yaml_1_2_core_numbers_only() {
+    for number in
+      ["5", "-5", "+5", "1e3", "1.2345", "5.", ".5", "-.inf", ".NaN", "0x1F", "0o17", "1E-3", "99999999999999999999"]
+    {
+      assert!(is_core_number(number), "{number}");
+    }
+    for text in ["", ".", "-", "0.5e", "1e+", "0x", "0o8", "+0x1F", ".nan5", "1.2.3", "127.0.0.1", "a1", "1_000", "e3"]
+    {
+      assert!(!is_core_number(text), "{text}");
+    }
   }
 }

@@ -35,9 +35,7 @@ pub(crate) fn read_repositories(
   let unique = [
     check_unique(ctx, &valid, "repo", ConfigErrorCode::DuplicateRepo, |r| r.repo.clone()),
     check_unique(ctx, &valid, "orca_repo_id", ConfigErrorCode::DuplicateOrcaRepoId, |r| r.orca_repo_id.clone()),
-    check_unique(ctx, &valid, "local_clone_path", ConfigErrorCode::DuplicateClonePath, |r| {
-      normalize_path(&r.local_clone_path)
-    }),
+    check_unique(ctx, &valid, "local_clone_path", ConfigErrorCode::DuplicateClonePath, |r| r.local_clone_path.clone()),
   ];
   let repos: Vec<RepositorySettings> = parsed.into_iter().collect::<Option<_>>()?;
   unique.iter().all(|ok| *ok).then_some(repos)

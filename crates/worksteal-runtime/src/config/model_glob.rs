@@ -155,6 +155,16 @@ mod tests {
   }
 
   #[test]
+  fn worst_case_pair_at_the_size_bound_stays_fast() {
+    let pattern = glob(&format!("*{}b", "a".repeat(254)));
+    let candidate = "a".repeat(256);
+    let started = std::time::Instant::now();
+    assert!(!pattern.matches(&candidate));
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(50), "256 x 256 worst case took {elapsed:?}");
+  }
+
+  #[test]
   fn rejects_malformed_patterns() {
     for bad in ["", "[abc", "[]", "[!]", "abc\\", "[z-a]", "[a-"] {
       assert!(ModelGlob::parse(bad).is_err(), "{bad} must be rejected");

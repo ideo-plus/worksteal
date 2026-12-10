@@ -24,6 +24,13 @@ impl<'e> ValidationContext<'e> {
     self.canonical.push((path.as_str().to_string(), value));
   }
 
+  /// 直前に記録した `path` の正規化値を、意味が同じ字句どうしで一致する正規形に置き換える。
+  pub(crate) fn normalize(&mut self, path: &FieldPath, value: String) {
+    if let Some(entry) = self.canonical.iter_mut().rev().find(|(recorded, _)| recorded == path.as_str()) {
+      entry.1 = value;
+    }
+  }
+
   pub(crate) fn env(&self) -> &'e dyn EnvLookup {
     self.env
   }
