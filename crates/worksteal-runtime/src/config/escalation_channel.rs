@@ -1,0 +1,15 @@
+//! 担当中将への通知経路（`escalation.channel`）。
+
+/// 担当中将への通知経路（`escalation.channel`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationChannel {
+  /// Orca のメールで通知する。
+  OrcaMail,
+  /// 標準出力へ書く。
+  Stdout,
+}
+
+impl EscalationChannel {
+  /// YAML 上の綴りと値の対応表。
+  pub(crate) const CHOICES: &[(&str, Self)] = &[("orca-mail", Self::OrcaMail), ("stdout", Self::Stdout)];
+}
