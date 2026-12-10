@@ -42,6 +42,17 @@ pub(crate) fn non_string_kind(scalar: &YamlScalar) -> Option<&'static str> {
   }
 }
 
+/// 違反メッセージに使うスカラーの種別名（値そのものは含めない）。
+pub(crate) fn kind_name(scalar: &YamlScalar) -> &'static str {
+  match non_string_kind(scalar) {
+    | Some("null") => "null",
+    | Some("boolean") => "a plain boolean",
+    | Some(_) => "a plain number",
+    | None if scalar.plain => "a plain string",
+    | None => "a quoted string",
+  }
+}
+
 /// コアスキーマの int（10 進・`0o`・`0x`）または float（`.inf`・`.nan` を含む）の字句かを返す。
 pub(crate) fn is_core_number(text: &str) -> bool {
   let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));

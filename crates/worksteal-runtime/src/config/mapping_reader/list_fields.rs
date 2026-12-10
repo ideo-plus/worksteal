@@ -31,6 +31,18 @@ impl<'n> MappingReader<'n> {
     default: Option<&[&str]>,
     min_len: usize,
   ) -> Option<Vec<String>> {
+    self.text_list_with(ctx, key, default, min_len, false)
+  }
+
+  /// `text_list` と同じだが、`allow_empty_elements` が真なら空文字の要素を呼び出し側の検証へ渡す。
+  pub(crate) fn text_list_with(
+    &self,
+    ctx: &mut ValidationContext<'_>,
+    key: &str,
+    default: Option<&[&str]>,
+    min_len: usize,
+    allow_empty_elements: bool,
+  ) -> Option<Vec<String>> {
     let path = self.path(key);
     let values = match self.sequence(ctx, key).ok()? {
       | None => {
@@ -45,9 +57,11 @@ impl<'n> MappingReader<'n> {
         let mut valid = true;
         for (i, item) in items.iter().enumerate() {
           match item {
-            | YamlNode::Scalar(scalar) if !scalar.is_null() => match string_value(ctx, &path.index(i), scalar, false) {
-              | Some(value) => values.push(value),
-              | None => valid = false,
+            | YamlNode::Scalar(scalar) if !scalar.is_null() => {
+              match string_value(ctx, &path.index(i), scalar, allow_empty_elements) {
+                | Some(value) => values.push(value),
+                | None => valid = false,
+              }
             },
             | other => {
               valid = false;
@@ -126,7 +140,7 @@ impl<'n> MappingReader<'n> {
           let code = other.err().unwrap_or(ConfigErrorCode::OutOfRange);
           let bounds =
             format!("{}.{:03}..={}.{:03}", spec.min / 1000, spec.min % 1000, spec.max / 1000, spec.max % 1000);
-          let message = format!("`{}` must be a decimal with at most 3 fraction digits in {bounds}", scalar.text);
+          let message = format!("expected a decimal with at most 3 fraction digits in {bounds}");
           ctx.reject(code, path, message);
           return None;
         },

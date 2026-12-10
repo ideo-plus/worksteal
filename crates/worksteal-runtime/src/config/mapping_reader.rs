@@ -117,7 +117,7 @@ impl<'n> MappingReader<'n> {
           ctx.reject(
             ConfigErrorCode::TypeMismatch,
             self.path(key),
-            format!("expected true or false, found `{}`", scalar.text),
+            format!("expected true or false, found {}", scalar_lexeme::kind_name(scalar)),
           );
           return None;
         };
@@ -181,7 +181,7 @@ impl<'n> MappingReader<'n> {
     }
     let Some((name, value)) = choices.iter().find(|(name, _)| *name == scalar.text) else {
       let names: Vec<&str> = choices.iter().map(|(name, _)| *name).collect();
-      let message = format!("`{}` is not one of {}", scalar.text, names.join(", "));
+      let message = format!("value is not one of {}", names.join(", "));
       ctx.reject(ConfigErrorCode::InvalidEnum, self.path(key), message);
       return None;
     };
@@ -200,11 +200,15 @@ fn checked_integer(
   match scalar_lexeme::integer(scalar) {
     | IntegerLexeme::NonNegative(v) if (spec.min..=spec.max).contains(&v) => Some(v),
     | IntegerLexeme::NotInteger => {
-      ctx.reject(ConfigErrorCode::TypeMismatch, path.clone(), format!("expected an integer, found `{}`", scalar.text));
+      ctx.reject(
+        ConfigErrorCode::TypeMismatch,
+        path.clone(),
+        format!("expected an integer, found {}", scalar_lexeme::kind_name(scalar)),
+      );
       None
     },
     | _ => {
-      ctx.reject(ConfigErrorCode::OutOfRange, path.clone(), format!("`{}` is outside {range}", scalar.text));
+      ctx.reject(ConfigErrorCode::OutOfRange, path.clone(), format!("value is outside {range}"));
       None
     },
   }

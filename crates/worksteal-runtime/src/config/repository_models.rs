@@ -20,8 +20,12 @@ pub(crate) fn read_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<
   let allowed_models =
     repo.text_list(ctx, "allowed_models", None, 1).filter(|m| within_bounds(ctx, repo, "allowed_models", m));
   let forbidden_models = read_forbidden_models(ctx, repo);
-  let (allowed_models, forbidden_models) = (allowed_models?, forbidden_models?);
-  models_permitted(ctx, repo, &allowed_models, &forbidden_models).then_some(())?;
+  let permitted = match (&allowed_models, &forbidden_models) {
+    | (Some(allowed), Some((globs, _))) => models_permitted(ctx, repo, allowed, globs),
+    | _ => true,
+  };
+  let (allowed_models, (forbidden_models, all_globs_valid)) = (allowed_models?, forbidden_models?);
+  (permitted && all_globs_valid).then_some(())?;
   Some((allowed_agents?, allowed_models, forbidden_models))
 }
 
@@ -43,8 +47,10 @@ fn within_bounds(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key:
   within
 }
 
-fn read_forbidden_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Option<Vec<ModelGlob>> {
-  let patterns = repo.text_list(ctx, "forbidden_models", Some(&[]), 0)?;
+/// 禁止パターンを解析し、`(解析できたグロブ, 全件が有効か)` を返す。不正なグロブがあっても、
+/// 残りのグロブで `allowed_models` との照合を続けられるようにする。
+fn read_forbidden_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Option<(Vec<ModelGlob>, bool)> {
+  let patterns = repo.text_list_with(ctx, "forbidden_models", Some(&[]), 0, true)?;
   if !within_bounds(ctx, repo, "forbidden_models", &patterns) {
     return None;
   }
@@ -56,7 +62,8 @@ fn read_forbidden_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'
       | Err(reason) => ctx.reject(ConfigErrorCode::InvalidGlob, path.index(i), format!("`{pattern}`: {reason}")),
     }
   }
-  (globs.len() == patterns.len()).then_some(globs)
+  let all_valid = globs.len() == patterns.len();
+  Some((globs, all_valid))
 }
 
 fn models_permitted(

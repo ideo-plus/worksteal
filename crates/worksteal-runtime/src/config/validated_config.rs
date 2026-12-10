@@ -46,7 +46,7 @@ impl ValidatedConfig {
     let metrics = MetricsSettings::read(&mut ctx, &reader);
     let orca = OrcaSettings::read(&mut ctx, &reader);
     let repositories = read_repositories(&mut ctx, &reader);
-    check_endpoints(&mut ctx, webhook.as_ref(), polling.as_ref(), metrics.as_ref());
+    check_endpoints(&mut ctx);
     let canonical = ctx.finish().map_err(ConfigReport::new)?;
     let (Some(_), Some(daemon), Some(global_limits), Some(storage), Some(webhook), Some(polling), Some(metrics)) =
       (schema, daemon, global_limits, storage, webhook, polling, metrics)
@@ -109,24 +109,21 @@ impl ValidatedConfig {
   }
 }
 
-fn check_endpoints(
-  ctx: &mut ValidationContext<'_>,
-  webhook: Option<&WebhookSettings>,
-  polling: Option<&PollingSettings>,
-  metrics: Option<&MetricsSettings>,
-) {
-  if let (Some(webhook), Some(metrics)) = (webhook, metrics)
-    && webhook.port == metrics.port
+/// 節の他のフィールドが不正でも、検証に合格した値どうしで節をまたぐ整合を検査する。
+fn check_endpoints(ctx: &mut ValidationContext<'_>) {
+  let field = |section: &str, key: &str| FieldPath::root().key(section).key(key);
+  let webhook_port = ctx.recorded(&field("webhook", "port")).map(str::to_string);
+  let metrics_port = ctx.recorded(&field("metrics", "port")).map(str::to_string);
+  if let (Some(webhook), Some(metrics)) = (webhook_port, metrics_port)
+    && webhook == metrics
   {
-    let message = format!("metrics.port {} collides with webhook.port", metrics.port);
-    ctx.reject(ConfigErrorCode::PortConflict, FieldPath::root().key("metrics").key("port"), message);
+    let message = format!("metrics.port {metrics} collides with webhook.port");
+    ctx.reject(ConfigErrorCode::PortConflict, field("metrics", "port"), message);
   }
-  if let (Some(webhook), Some(polling)) = (webhook, polling)
-    && !webhook.enabled
-    && !polling.enabled
-  {
+  let disabled = |ctx: &ValidationContext<'_>, section: &str| ctx.recorded(&field(section, "enabled")) == Some("false");
+  if disabled(ctx, "webhook") && disabled(ctx, "polling") {
     let message = "webhook and polling must not both be disabled; no GitHub observation path would remain";
-    ctx.reject(ConfigErrorCode::Inconsistent, FieldPath::root().key("polling").key("enabled"), message);
+    ctx.reject(ConfigErrorCode::Inconsistent, field("polling", "enabled"), message);
   }
 }
 

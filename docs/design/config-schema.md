@@ -185,7 +185,7 @@
 | `CFG_PORT_CONFLICT` | 項目間検証 | `webhook.port == metrics.port`（パスは `metrics.port`） |
 | `CFG_DUPLICATE_REPO` | 項目間検証 | `repositories[].repo` の重複（パスは 2 件目以降） |
 | `CFG_DUPLICATE_ORCA_REPO_ID` | 項目間検証 | `repositories[].orca_repo_id` の重複 |
-| `CFG_DUPLICATE_CLONE_PATH` | 項目間検証 | 字句的に正規化（重複 `/`・`.`・`..`・末尾 `/` を畳む。ファイルシステムは参照しない）した `local_clone_path` の重複 |
+| `CFG_DUPLICATE_CLONE_PATH` | 項目間検証 | 字句的に正規化（重複 `/`・`.`・`..`・末尾 `/` を畳み、絶対パスで根より上を指す `..` は捨てる。ファイルシステムは参照しない）した `local_clone_path` の重複 |
 | `CFG_INVALID_GLOB` | 項目間検証 | `forbidden_models` の構文違反（閉じない `[`、空の `[]`・`[!]`、末尾の `\`、逆転した範囲、空パターン） |
 | `CFG_FORBIDDEN_MODEL` | 項目間検証 | `allowed_models[j]` が `forbidden_models` のいずれかのパターンに大文字小文字無視で一致する（パスは `repositories[i].allowed_models[j]`） |
 | `CFG_ENV_VAR_UNSET` | 項目間検証 | 必須の `secret_env`・`token_env` が参照する環境変数が未設定または空 |
@@ -197,7 +197,7 @@
 
 節の値が写像でない場合（`daemon: 5`、`repositories: [foo]`）は `CFG_TYPE_MISMATCH` だけを報告し、その配下の `CFG_MISSING_FIELD` は派生させない。値が null の節（`daemon:` だけの行）は省略と同じに扱うが、配列要素の null（`repositories: [~]`）は `CFG_TYPE_MISMATCH` とする。
 
-`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は字句的に正規化したパスで記録する（保持値は記述どおり）ので、意味が同じ字句の違いはハッシュも再読込の差分も変えない。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
+`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は重複 `/`・`.`・末尾 `/` だけを畳んだパスで記録する（保持値は記述どおり）ので、これらの字句の違いはハッシュも再読込の差分も変えない。シンボリックリンクを越えると `..` の畳み込みは別の実体を指し得るので、`..` は畳まずに比べる。`..` が絡む差分は保守的に `CFG_RESTART_REQUIRED` となる。一意性検査（`CFG_DUPLICATE_CLONE_PATH`）だけは `..` も畳み、根より上を指す `..` は捨てる。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
 
 ---
 

@@ -45,18 +45,22 @@ impl PollingSettings {
     let kinds = [("gh_cli", AuthKind::GhCli), ("token_env", AuthKind::TokenEnv)];
     let kind = section.choice(ctx, "auth_source", AuthKind::GhCli, &kinds);
     let token_env = read_env_reference(ctx, &section, "token_env", kind == Some(AuthKind::TokenEnv));
-    let (interval, timeout, initial, max) = (interval?, timeout?, initial?, max?);
     let mut consistent = true;
-    if timeout >= interval {
+    if let (Some(timeout), Some(interval)) = (timeout, interval)
+      && timeout >= interval
+    {
       consistent = false;
       let message = format!("timeout_sec ({timeout}) must be less than interval_sec ({interval})");
       ctx.reject(ConfigErrorCode::Inconsistent, section.path("timeout_sec"), message);
     }
-    if max < initial {
+    if let (Some(initial), Some(max)) = (initial, max)
+      && max < initial
+    {
       consistent = false;
       let message = format!("backoff_max_sec ({max}) must be at least backoff_initial_sec ({initial})");
       ctx.reject(ConfigErrorCode::Inconsistent, section.path("backoff_max_sec"), message);
     }
+    let (interval, timeout, initial, max) = (interval?, timeout?, initial?, max?);
     let auth = match (kind?, token_env?) {
       | (AuthKind::TokenEnv, Some(name)) => PollingAuthSource::TokenEnv(name),
       | _ => PollingAuthSource::GhCli,

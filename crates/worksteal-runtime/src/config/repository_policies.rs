@@ -42,22 +42,23 @@ pub(crate) fn read_retry(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'
   let max_attempts = section.integer(ctx, "max_attempts", IntSpec { min: 1, max: 10, default: Some(3) });
   let element = IntSpec { min: 1, max: 86_400, default: None };
   let backoff = section.integer_list(ctx, "backoff_secs", DEFAULT_BACKOFF_SECS, element);
-  let (max_attempts, backoff) = (max_attempts?, backoff?);
+  let backoff = backoff?;
   let path = section.path("backoff_secs");
   let mut consistent = true;
-  let required = usize::try_from(max_attempts.saturating_sub(1)).ok()?;
-  if backoff.len() < required {
-    consistent = false;
-    let message =
-      format!("backoff_secs has {} element(s); max_attempts {max_attempts} needs at least {required}", backoff.len());
-    ctx.reject(ConfigErrorCode::Inconsistent, path.clone(), message);
-  }
   for (i, pair) in backoff.windows(2).enumerate() {
     if pair[1] < pair[0] {
       consistent = false;
       let message = format!("backoff_secs must be non-decreasing ({} < {})", pair[1], pair[0]);
       ctx.reject(ConfigErrorCode::Inconsistent, path.index(i + 1), message);
     }
+  }
+  let max_attempts = max_attempts?;
+  let required = usize::try_from(max_attempts.saturating_sub(1)).ok()?;
+  if backoff.len() < required {
+    consistent = false;
+    let message =
+      format!("backoff_secs has {} element(s); max_attempts {max_attempts} needs at least {required}", backoff.len());
+    ctx.reject(ConfigErrorCode::Inconsistent, path, message);
   }
   if !consistent {
     return None;

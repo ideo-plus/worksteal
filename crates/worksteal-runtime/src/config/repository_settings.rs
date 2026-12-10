@@ -65,25 +65,38 @@ pub struct RepositorySettings {
 }
 
 impl RepositorySettings {
-  pub(crate) fn read(ctx: &mut ValidationContext<'_>, node: &YamlNode, path: FieldPath) -> Option<Self> {
+  /// 1 件を読み、一意性検査に使う識別子（他のフィールドが不正でも取得できたもの）と検証結果を返す。
+  pub(crate) fn read(
+    ctx: &mut ValidationContext<'_>,
+    node: &YamlNode,
+    path: FieldPath,
+  ) -> (RepositoryIdentity, Option<Self>) {
     let repo = MappingReader::open(ctx, Some(node), path, KEYS);
     let identity = read_identity(ctx, &repo);
+    let keys = RepositoryIdentity {
+      repo: identity.repo.clone(),
+      orca_repo_id: identity.orca_repo_id.clone(),
+      clone_path: identity.local_clone_path.as_deref().map(|raw| normalize_path(raw, true)),
+    };
+    (keys, Self::assemble(ctx, &repo, identity))
+  }
+
+  fn assemble(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, identity: Identity) -> Option<Self> {
     let max_workers = repo.integer(ctx, "max_workers", IntSpec { min: 1, max: 64, default: None });
-    let models = read_models(ctx, &repo);
-    let heartbeat = read_heartbeat(ctx, &repo);
-    let retry = read_retry(ctx, &repo);
+    let models = read_models(ctx, repo);
+    let heartbeat = read_heartbeat(ctx, repo);
+    let retry = read_retry(ctx, repo);
     let stale = repo.integer(ctx, "stale_pr_threshold_sec", IntSpec { min: 300, max: 86_400, default: Some(3600) });
     let grace = repo.integer(ctx, "issue_close_verify_grace_sec", IntSpec { min: 0, max: 3600, default: Some(120) });
-    let worktree = WorktreeSettings::read(ctx, &repo);
-    let priority = PrioritySettings::read(ctx, &repo);
-    let lieutenant = identity.as_ref().map(|identity| identity.lieutenant_bot.as_str());
-    let escalation = EscalationSettings::read(ctx, &repo, lieutenant);
-    let (identity, (allowed_agents, allowed_models, forbidden_models)) = (identity?, models?);
+    let worktree = WorktreeSettings::read(ctx, repo);
+    let priority = PrioritySettings::read(ctx, repo);
+    let escalation = EscalationSettings::read(ctx, repo, identity.lieutenant_bot.as_deref());
+    let (allowed_agents, allowed_models, forbidden_models) = models?;
     Some(Self {
-      repo: identity.repo,
-      orca_repo_id: identity.orca_repo_id,
-      local_clone_path: identity.local_clone_path,
-      lieutenant_bot: identity.lieutenant_bot,
+      repo: identity.repo?,
+      orca_repo_id: identity.orca_repo_id?,
+      local_clone_path: identity.local_clone_path?,
+      lieutenant_bot: identity.lieutenant_bot?,
       max_workers: MaxWorkers::new(u16::try_from(max_workers?).ok()?).ok()?,
       allowed_agents,
       allowed_models,
@@ -99,32 +112,35 @@ impl RepositorySettings {
   }
 }
 
-struct Identity {
-  repo: String,
-  orca_repo_id: String,
-  local_clone_path: String,
-  lieutenant_bot: String,
+/// 一意性検査に使う識別子。違反があったフィールドは `None`。
+pub(crate) struct RepositoryIdentity {
+  pub(crate) repo: Option<String>,
+  pub(crate) orca_repo_id: Option<String>,
+  /// `..` まで畳んだ `local_clone_path`。
+  pub(crate) clone_path: Option<String>,
 }
 
-fn read_identity(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Option<Identity> {
+struct Identity {
+  repo: Option<String>,
+  orca_repo_id: Option<String>,
+  local_clone_path: Option<String>,
+  lieutenant_bot: Option<String>,
+}
+
+fn read_identity(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> Identity {
   let name = repo.text(ctx, "repo", None, false).filter(|name| check_format(ctx, repo, "repo", is_owner_repo(name)));
   let orca_repo_id = repo
     .text(ctx, "orca_repo_id", None, false)
     .filter(|id| check_format(ctx, repo, "orca_repo_id", !id.chars().any(char::is_whitespace)));
   let local_clone_path = repo.text(ctx, "local_clone_path", None, false).filter(|raw| {
-    let normalized = normalize_path(raw);
-    ctx.normalize(&repo.path("local_clone_path"), format!("{normalized:?}"));
-    let valid = !normalized.is_empty();
+    let conservative = normalize_path(raw, false);
+    ctx.normalize(&repo.path("local_clone_path"), format!("{conservative:?}"));
+    let valid = !normalize_path(raw, true).is_empty();
     check_format(ctx, repo, "local_clone_path", valid);
     valid
   });
   let lieutenant_bot = repo.text(ctx, "lieutenant_bot", None, false);
-  Some(Identity {
-    repo: name?,
-    orca_repo_id: orca_repo_id?,
-    local_clone_path: local_clone_path?,
-    lieutenant_bot: lieutenant_bot?,
-  })
+  Identity { repo: name, orca_repo_id, local_clone_path, lieutenant_bot }
 }
 
 fn check_format(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key: &str, valid: bool) -> bool {
