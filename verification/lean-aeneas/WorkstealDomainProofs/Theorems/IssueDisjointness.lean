@@ -2,7 +2,8 @@ import WorkstealDomainProofs.Theorems.Observation
 
 /-! 定理 6 `issue_disjointness_preserved`：異なるアクティブなタスクの `linked_issues` は交わらない（`REQ-WS-034`）。
 
-保存側は 24 の基本遷移について示す（`ok` で返ったステップについての部分正当性。複合 3 遷移を含む到達可能性は #22）。
+保存側は公開 27 遷移について示す（`ok` で返ったステップについての部分正当性。到達可能状態での主張は
+`issue_disjointness_reachable`）。
 拒否側は、新規投入と GitHub 観測（新規作成・既存タスク）について、衝突があれば必ず `Err IssueAlreadyOwned`
 （既存タスクでは古い観測・Completed・適用不能のときの無視を含む）を返し、プールを変更しないことを示す（全正当性）。
 拒否はプールへの `push` より前に決まり、途中の `Task::new`・正規化は失敗しない（`Spec/Total.lean`）。 -/
@@ -12,10 +13,10 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs
 
-/-- 定理 6（保存）：24 の基本遷移は Issue 排他性を保つ。 -/
+/-- 定理 6（保存）：公開 27 遷移は Issue 排他性を保つ。 -/
 theorem issue_disjointness_preserved {p p' : repo_pool.RepoPool} {e e' : fencing_epoch.FencingEpoch}
-    (h : WellFormed p e) (hs : BasicStep p e p' e') : IssueDisjoint p' :=
-  (wellFormed_basicStep h hs).issue_disjoint
+    (h : WellFormed p e) (hs : Step p e p' e') : IssueDisjoint p' :=
+  (wellFormed_step h hs).issue_disjoint
 
 
 theorem has_duplicate_false {p : repo_pool.RepoPool} {k : task_key.TaskKey} (hnew : findKey p.tasks.val k = none)

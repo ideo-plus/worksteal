@@ -72,8 +72,8 @@ theorem busy_count_spec (p : repo_pool.RepoPool) :
 
 /-- 枠上限厳守：`WellFormed` な状態では稼働中ワーカー数は `max_workers` 以下である。
 
-この定理は `WellFormed` を仮定した状態の性質である。基本 24 遷移での保存は `wellFormed_basicStep` で示した。
-全遷移で上限が保たれること（名前の `preserved`）は、#22 の複合 3 遷移と到達可能性の証明の完了に依存する。 -/
+この定理は `WellFormed` を仮定した状態の性質である。公開 27 遷移での保存は `wellFormed_step`、任意の到達可能状態での
+上限は `repo_worker_cap_reachable`（`Theorems/Reachable.lean`）で示した。 -/
 theorem repo_worker_cap_preserved {p : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch}
     (h : WellFormed p e) :
     repo_pool.RepoPool.busy_count p ⦃ n => n.val ≤ p.max_workers.val ⦄ := by

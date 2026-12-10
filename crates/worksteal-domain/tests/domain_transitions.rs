@@ -1189,6 +1189,142 @@ fn coderabbit_add_pool_rejects_leases_not_below_next_epoch() {
   restored.add_pool(pool).expect("restored high-water mark admits pool");
 }
 
+fn pool_with_worker(r: u32, w: u32) -> RepoPool {
+  let mut pool = RepoPool::new(repo(r), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(w)).expect("register");
+  pool
+}
+
+#[test]
+fn add_pool_rejects_worker_key_registered_in_another_pool() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  assert_eq!(sched.add_pool(pool_with_worker(2, 7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched.pools.len(), 1);
+  sched.add_pool(pool_with_worker(2, 8)).expect("distinct worker admits pool");
+  assert_eq!(sched.pools.len(), 2);
+}
+
+#[test]
+fn add_pool_checks_repo_key_before_worker_key() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  assert_eq!(sched.add_pool(pool_with_worker(1, 7)), Err(DomainError::DuplicateRepoKey));
+}
+
+#[test]
+fn scheduler_register_worker_rejects_cross_pool_duplicate() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"))).expect("add repo 1");
+  sched.add_pool(RepoPool::new(repo(2), MaxWorkers::new(2).expect("mw"))).expect("add repo 2");
+  sched.register_worker(repo(1), worker(7)).expect("register in repo 1");
+  let snap = sched.clone();
+  assert_eq!(sched.register_worker(repo(2), worker(7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched.register_worker(repo(1), worker(7)), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched, snap);
+  sched.register_worker(repo(2), worker(8)).expect("register in repo 2");
+  assert_eq!(sched.pools[1].slots.len(), 1);
+  assert_eq!(sched.pools[1].slots[0].worker_key, worker(8));
+}
+
+#[test]
+fn scheduler_register_worker_rejects_unknown_repo() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  let snap = sched.clone();
+  assert_eq!(sched.register_worker(repo(9), worker(7)), Err(DomainError::RepoNotFound));
+  assert_eq!(sched.register_worker(repo(9), worker(8)), Err(DomainError::RepoNotFound));
+  assert_eq!(sched, snap);
+}
+
+#[test]
+fn scheduler_register_worker_keeps_pool_capacity_check() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(RepoPool::new(repo(1), MaxWorkers::new(1).expect("mw"))).expect("add repo 1");
+  sched.register_worker(repo(1), worker(1)).expect("first worker");
+  assert_eq!(sched.register_worker(repo(1), worker(2)), Err(DomainError::WorkerCapacityExceeded));
+  assert_eq!(sched.pools[0].slots.len(), 1);
+}
+
+#[test]
+fn add_pool_reports_duplicate_worker_before_stale_epoch() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  let mut pool = pool_with_worker(2, 7);
+  let mut issued = epoch(5);
+  enqueue_task(&mut pool, TaskKey::new(52, 1), vec![issue(5201)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(7), &healthy_budget(), false, &mut issued, ts(10)).expect("assign epoch 5");
+  let snap = sched.clone();
+  assert_eq!(sched.add_pool(pool), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched, snap);
+}
+
+fn is_poison_pill_notify(effect: &DomainEffect, key: TaskKey, pr_no: PrNumber) -> bool {
+  matches!(
+    effect,
+    DomainEffect::NotifyLieutenant {
+      task_key,
+      pr_number: Some(linked),
+      reason: EscalationReason::PoisonPill { .. },
+      ..
+    } if *task_key == key && *linked == pr_no
+  )
+}
+
+#[test]
+fn heartbeat_fast_fail_at_retry_limit_escalates_and_notifies() {
+  let k = TaskKey::new(50, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5001, 5001);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  let out = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Errored,
+      has_worktree_process: false,
+      has_heavy_queue_job: false,
+    },
+    &HeartbeatPolicy::default_policy(),
+    &retry,
+    ts(20),
+  )
+  .expect("heartbeat");
+  assert!(pool.tasks[0].active_lease.is_none());
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5001))));
+}
+
+#[test]
+fn ejected_observation_at_retry_limit_escalates_and_notifies_with_task_pr() {
+  let k = TaskKey::new(51, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5101, 5101);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  on_merge_queue_entered(&mut pool, pr(5101), ts(50)).expect("enter");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(5101)), 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  let out =
+    apply_github_observation(&mut pool, TaskKey::new(51, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(5101)));
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5101))));
+}
+
+#[test]
+fn ejected_observation_without_payload_pr_uses_task_pr_and_escalates() {
+  let k = TaskKey::new(52, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5201, 5201);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  on_merge_queue_entered(&mut pool, pr(5201), ts(50)).expect("enter");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  let ejected = observation(Some(k), vec![], vec![], None, 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  let out =
+    apply_github_observation(&mut pool, TaskKey::new(52, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(5201)));
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5201))));
+}
+
 #[test]
 fn coderabbit_ignored_ejection_does_not_block_later_queue_entry_and_ejection() {
   let k = TaskKey::new(40, 1);

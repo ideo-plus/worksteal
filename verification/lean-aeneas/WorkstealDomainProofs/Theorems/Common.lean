@@ -1,4 +1,4 @@
-import WorkstealDomainProofs.Preservation.Step
+import WorkstealDomainProofs.Preservation.Reach
 import WorkstealDomainProofs.Spec.Outcome
 import WorkstealDomainProofs.Theorems.StaleEpoch
 
