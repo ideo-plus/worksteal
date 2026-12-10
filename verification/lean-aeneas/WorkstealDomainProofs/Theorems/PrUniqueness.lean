@@ -127,8 +127,8 @@ theorem pr_uniqueness_rejects_observation_existing (pool : repo_pool.RepoPool) (
         step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
         simp [hb6]
 
-/-- 定理 7（拒否・観測の既存タスク、鋭い形）：Issue 衝突がなければ、古い観測・Completed・適用不能のときの無視を除き、
-必ず `Err PrAlreadyLinked` を返す。どちらでもプールを変更しない（全正当性）。 -/
+/-- 定理 7（拒否・観測の既存タスク、鋭い形）：Issue 衝突がなければ、結果は `Err PrAlreadyLinked` か、古い観測・
+Completed・適用不能のときの無視（`IgnoredOutcome`）のどちらかである。どちらでもプールを変更しない（全正当性）。 -/
 theorem pr_uniqueness_rejects_observation_existing_exact (pool : repo_pool.RepoPool) (k ek : task_key.TaskKey)
     (j : Nat) (obs : github_observation.GitHubObservation) (rp g now) (pr : pr_number.PrNumber)
     (hkey : obs.task_key = some ek) (hj : findKey pool.tasks.val ek = some j)

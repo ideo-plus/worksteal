@@ -3,8 +3,11 @@ import WorkstealDomainProofs.Spec.PrConflict
 
 /-! `issue_set` の集合演算と Issue 衝突検査の仕様（成功時の値）。
 
-いずれも整列済み（狭義昇順）の入力を前提にする。`has_common_issue` の 2 ポインタ走査は、整列していない入力では
-共通要素を見落とすため、`WellFormed.linked_sorted` と `normalize_issue_list` の整列性を前提として渡す。 -/
+整列（狭義昇順）が要る入力は補題ごとに異なる。`contains_issue` は走査する列、`has_common_issue` の 2 ポインタ走査は
+両方の列の整列を前提にする（整列していないと共通要素を見落とす）。`filter_internal_blockers_loop_ok` が要るのは
+`linked` 側の整列だけで、依存側の列は整列していなくてもよい（結果は依存側の順序のまま `linked` の要素を除いた列）。
+公開関数 `filter_internal_blockers` は両方の列を正規化してからこのループを呼ぶ。整列の根拠は
+`WellFormed.linked_sorted` と `normalize_issue_list` の結果である。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
@@ -166,7 +169,7 @@ decreasing_by all_goals scalar_tac
 theorem vec_deref_val {α : Type} (v : alloc.vec.Vec α) : (alloc.vec.Vec.deref v).val = v.val := by
   simp [alloc.vec.Vec.deref]
 
-/-- 外部依存の抽出：整列済みの依存から、整列済みの `linked` に含まれるものを除く。 -/
+/-- 外部依存の抽出：依存の列から、整列済みの `linked` に含まれるものを除く（依存側の整列は前提にしない）。 -/
 theorem filter_internal_blockers_loop_ok (nl nb ext : alloc.vec.Vec issue_number.IssueNumber) (i : Usize) {out}
     (hl : SortedNodup (nv nl.val))
     (hext : nv ext.val = (nv (nb.val.take i.val)).filter (fun x => x ∉ nv nl.val))

@@ -5,7 +5,9 @@
 マスク後の全文に対して行い（複数行にまたがるコマンドも検出する）、一致位置から行番号を求める。
 
 生文字列（`r"..."`、`r#"..."#` など `#` の数で閉じる形）も中身を空白にする。linter 抑制・`warningAsError false`・
-`debug.skipKernelTC` はマスク前の全文にも照合し、補間文字列（`s!"{'"'}"` など）でマスクがずれても見逃さない。`--self-test` は、生文字列の直後に
+`debug.skipKernelTC` はマスク前の全文にも照合し、補間文字列（`s!"{'"'}"` など）でマスクがずれても見逃さない。
+引用識別子（`«…»`）は識別子として残し、中の `"` や `r#"` を文字列の開始と見なさない。オプション名の成分が `«…»` で
+引用されていても検出する。`--self-test` は、生文字列の直後に
 置いた linter 抑制などの正例を検出し、通常の文字列・コメント中の語を誤検知しないことを確かめる。
 
 終了コード：0 = 該当なし、1 = 禁止構文あり、2 = 検査不能（パスがない・読めない・対象 0 件・自己検査の失敗）。
@@ -27,14 +29,20 @@ FORBIDDEN = [
         "implemented_by/extern attribute",
         re.compile(r"(?<![\w.'])(implemented_by|extern)(?![\w'])"),
     ),
-    ("debug.skipKernelTC", re.compile(r"debug\.skipKernelTC")),
+    # 名前の成分は `«…»` で引用して書ける（`linter.«unusedVariables»` は `linter.unusedVariables` と同じ名前）。
+    (
+        "debug.skipKernelTC",
+        re.compile(r"(?:debug|«debug»)\.(?:skipKernelTC|«skipKernelTC»)"),
+    ),
     (
         "warningAsError false",
-        re.compile(r"set_option\s+warningAsError\s+false\b"),
+        re.compile(r"set_option\s+(?:warningAsError|«warningAsError»)\s+false\b"),
     ),
     (
         "linter suppression",
-        re.compile(r"set_option\s+linter\.[\w.]+\s+false\b"),
+        re.compile(
+            r"set_option\s+(?:linter|«linter»)(?:\.(?:[\w']+|«[^»]*»))+\s+false\b"
+        ),
     ),
 ]
 
@@ -70,6 +78,12 @@ def mask_comments_and_strings(text: str) -> str:
             while i < n and text[i] != "\n":
                 out.append(" ")
                 i += 1
+        elif c == "«":
+            # 引用識別子は `»` まで識別子として残す（中の `"` や `r#"` を文字列の開始と見なさない）。
+            end = text.find("»", i + 1)
+            stop = n if end == -1 else end + 1
+            out.append(text[i:stop])
+            i = stop
         elif (
             c == "r"
             and not (i > 0 and IDENT_CHAR.match(text[i - 1]))
@@ -145,6 +159,10 @@ SELF_TEST_POSITIVE = [
     'def s := "a\\"b"\naxiom bad : False',
     'def s := s!"{\'"\'}"\nset_option linter.unusedVariables false\ndef t := "x"',
     'def s := s!"{"\\""}"\nset_option linter.unusedVariables false\ndef t := "x"',
+    "set_option linter.«unusedVariables» false",
+    "set_option «linter».«unusedVariables» false in\ndef f (x : Nat) : Nat := 1",
+    'def «r#""» := 0\nopaque hidden : Nat := 0',
+    'def «a"b» := 0\naxiom bad : False',
 ]
 SELF_TEST_NEGATIVE = [
     'def s := r#"sorry"#',
@@ -153,6 +171,7 @@ SELF_TEST_NEGATIVE = [
     'def s := "admit native_decide"',
     "-- sorry\n/- axiom -/ def tr := 1",
     "def br := 2\ndef c := 'r'",
+    "def «weird name» := 0",
 ]
 
 

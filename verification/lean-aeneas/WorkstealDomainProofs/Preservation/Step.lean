@@ -20,7 +20,11 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs
 
-/-- 基本遷移の成功ステップ（`ok` で返った遷移だけを数える）。 -/
+/-- 基本遷移のステップ（Lean の評価が `ok` で返った遷移だけを数える）。
+
+`ok (r, p')` の `r` はドメインの結果で、`Err DuplicateTaskKey` のような内側のエラーで返ったステップも含む。
+したがって `BasicStep` は「Rust が操作を受理した」ことの証拠ではなく、受理・拒否を問わず遷移後のプール `p'` が
+`WellFormed` を保つことを述べるための関係である。 -/
 inductive BasicStep : repo_pool.RepoPool → fencing_epoch.FencingEpoch → repo_pool.RepoPool →
     fencing_epoch.FencingEpoch → Prop
   | enqueue_task {p p' e k l par b pri r} :
