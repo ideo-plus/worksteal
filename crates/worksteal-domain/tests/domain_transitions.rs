@@ -1247,6 +1247,70 @@ fn scheduler_register_worker_keeps_pool_capacity_check() {
 }
 
 #[test]
+fn add_pool_reports_duplicate_worker_before_stale_epoch() {
+  let mut sched = SchedulerState::new(healthy_budget(), epoch(1));
+  sched.add_pool(pool_with_worker(1, 7)).expect("add repo 1");
+  let mut pool = pool_with_worker(2, 7);
+  let mut issued = epoch(5);
+  enqueue_task(&mut pool, TaskKey::new(52, 1), vec![issue(5201)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(7), &healthy_budget(), false, &mut issued, ts(10)).expect("assign epoch 5");
+  let snap = sched.clone();
+  assert_eq!(sched.add_pool(pool), Err(DomainError::DuplicateWorkerKey));
+  assert_eq!(sched, snap);
+}
+
+fn is_poison_pill_notify(effect: &DomainEffect, key: TaskKey, pr_no: PrNumber) -> bool {
+  matches!(
+    effect,
+    DomainEffect::NotifyLieutenant {
+      task_key,
+      pr_number: Some(linked),
+      reason: EscalationReason::PoisonPill { .. },
+      ..
+    } if *task_key == key && *linked == pr_no
+  )
+}
+
+#[test]
+fn heartbeat_fast_fail_at_retry_limit_escalates_and_notifies() {
+  let k = TaskKey::new(50, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5001, 5001);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  let out = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal {
+      orca_status: OrcaWorkerStatus::Errored,
+      has_worktree_process: false,
+      has_heavy_queue_job: false,
+    },
+    &HeartbeatPolicy::default_policy(),
+    &retry,
+    ts(20),
+  )
+  .expect("heartbeat");
+  assert!(pool.tasks[0].active_lease.is_none());
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5001))));
+}
+
+#[test]
+fn ejected_observation_at_retry_limit_escalates_and_notifies_with_task_pr() {
+  let k = TaskKey::new(51, 1);
+  let (mut pool, _next_ep) = single_worker_pool_with_pr_task(k, 5101, 5101);
+  let retry = RetryPolicy::new(RetryLimit::new(1).expect("limit"), vec![dur(30)]).expect("policy");
+  on_merge_queue_entered(&mut pool, pr(5101), ts(50)).expect("enter");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+  let ejected =
+    observation(Some(k), vec![], vec![], Some(pr(5101)), 100, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  let out =
+    apply_github_observation(&mut pool, TaskKey::new(51, 9), ejected, &retry, dur(120), ts(100)).expect("eject");
+  assert_eq!(pool.tasks[0].state, TaskState::Escalated);
+  assert_eq!(pool.tasks[0].pr_number, Some(pr(5101)));
+  assert!(out.effects.iter().any(|e| is_poison_pill_notify(e, k, pr(5101))));
+}
+
+#[test]
 fn coderabbit_ignored_ejection_does_not_block_later_queue_entry_and_ejection() {
   let k = TaskKey::new(40, 1);
   let (mut pool, next_ep) = single_worker_pool_with_pr_task(k, 4001, 4001);
