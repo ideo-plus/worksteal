@@ -10,6 +10,15 @@ import WorkstealDomainProofs.Spec.Normalize
 import WorkstealDomainProofs.Invariant.WellFormed
 import WorkstealDomainProofs.Invariant.Core
 import WorkstealDomainProofs.Preservation.CoreUpdate
+import WorkstealDomainProofs.Preservation.Frame
+import WorkstealDomainProofs.Preservation.TaskOps
+import WorkstealDomainProofs.Preservation.Loops
+import WorkstealDomainProofs.Preservation.Pool
+import WorkstealDomainProofs.Preservation.Release
+import WorkstealDomainProofs.Preservation.Assign
+import WorkstealDomainProofs.Preservation.Reload
+import WorkstealDomainProofs.Preservation.Enqueue
+import WorkstealDomainProofs.Preservation.Step
 import WorkstealDomainProofs.Theorems.NoDoubleAssignment
 import WorkstealDomainProofs.Theorems.WorkerCap
 import WorkstealDomainProofs.Theorems.StaleEpoch
