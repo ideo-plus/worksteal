@@ -3,8 +3,8 @@ import WorkstealDomainProofs.Spec.VecOps
 
 /-! 失敗加算・上限判定・遷移結果（`TransitionOutcome`）への追記の仕様。
 
-定理 5 `poison_pill_escalated` の部品であり、失敗遷移 `apply_ejection_to_task` / `fault_worker_and_release` 本体の
-証明で使う。 -/
+定理 5 `poison_pill_escalated`（`apply_ejection_to_task`）の証明で使っている。ハートビート側の失敗遷移
+`fault_worker_and_release` の証明（#22）でも使う予定である。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
@@ -63,8 +63,9 @@ theorem poison_pill_escalated (pool : repo_pool.RepoPool) (ti : Std.Usize) (pr :
     (hev : out.events.val.length + 3 ≤ Usize.max) (hef : out.effects.val.length + 1 ≤ Usize.max) :
     merge_queue.apply_ejection_to_task pool ti pr reason rp now out ⦃ p' out' =>
       (∃ h : ti.val < p'.tasks.val.length, p'.tasks.val[ti.val].state = .Escalated) ∧
-      ∃ a, domain_effect.DomainEffect.NotifyLieutenant pool.tasks.val[ti.val].key (some pr)
-        (.PoisonPill a) (alloc.vec.Vec.new _) ∈ out'.effects.val ⦄ := by
+      ∃ a, a.val = min 255 (pool.tasks.val[ti.val].retry.attempts.val + 1) ∧
+        domain_effect.DomainEffect.NotifyLieutenant pool.tasks.val[ti.val].key (some pr)
+          (.PoisonPill a) (alloc.vec.Vec.new _) ∈ out'.effects.val ⦄ := by
   unfold merge_queue.apply_ejection_to_task
   step as ⟨t, ht⟩
   step as ⟨t1, back, ht1, hback⟩
@@ -98,7 +99,8 @@ theorem poison_pill_escalated (pool : repo_pool.RepoPool) (ti : Std.Usize) (pr :
   step as ⟨o4, ho4, ho4'⟩
   simp only [alloc.vec.Vec.set_val_eq, List.getElem_set_self] at ht5 ht6
   subst ht5 ht6
-  refine ⟨⟨by simp [alloc.vec.Vec.set_val_eq, hti], by simp [alloc.vec.Vec.set_val_eq]⟩, attempts, ?_⟩
+  refine ⟨⟨by simp [alloc.vec.Vec.set_val_eq, hti], by simp [alloc.vec.Vec.set_val_eq]⟩, attempts,
+    by simpa using hattempts, ?_⟩
   rw [ho4]
   simp
 

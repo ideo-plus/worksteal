@@ -29,9 +29,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # イベント種別ごとに系列を分け、連続返信の `pull_request_review_comment` が `pull_request` / `pull_request_review` の実行を取り消して `CANCELLED` を残さないようにする。
+  # イベント種別ごとに系列を分け、どの実行も取り消さない。ジョブは数秒の GraphQL 照会だけなので、取り消しで得るものは小さい。
+  # 取り消すと連続返信（同種別）でも `CANCELLED` が残り、必須チェックと Merge Queue を詰まらせる。
+  # 実行が並走して古い照会結果が後から確定しうるため、スレッド解決後は
+  # `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` を 1 回流して最新状態で再評価する。
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+  cancel-in-progress: false
 
 jobs:
   check-review-threads:

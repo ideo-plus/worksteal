@@ -47,7 +47,11 @@ if echo "${AUDIT_OUT}" | grep -q 'error'; then
   echo "ERROR: AxiomAudit reported a non-standard axiom or a missing required theorem." >&2
   exit 1
 fi
-for label in model proofs; do
+if ! echo "${AUDIT_OUT}" | grep -q '\[modules\] .*すべて監査対象の環境に含まれています'; then
+  echo "ERROR: AxiomAudit did not confirm that every proof file on disk is imported into the audited environment." >&2
+  exit 1
+fi
+for label in model:WorkstealDomain model:SynCheckJudge proofs; do
   if ! echo "${AUDIT_OUT}" | grep -q "\[${label}\] .*標準 3 公理のみ"; then
     echo "ERROR: AxiomAudit did not report the [${label}] audit result." >&2
     exit 1
@@ -60,8 +64,14 @@ PROOF_FILES=(
   "${LEAN_DIR}/SynCheckJudgeProofs.lean" "${LEAN_DIR}/SynCheckJudgeProofs"
   "${LEAN_DIR}/AxiomAudit.lean"
 )
-if grep -rnE '\b(sorry|admit|native_decide)\b|^[[:space:]]*(axiom|opaque)[[:space:]]|@\[(implemented_by|extern)|debug\.skipKernelTC|set_option[[:space:]]+warningAsError[[:space:]]+false' "${PROOF_FILES[@]}"; then
-  echo "ERROR: sorry/admit or a trust-escaping construct found in Lean 4 proof files." >&2
+# 手書き証明ファイルだけを対象にする（Aeneas の生成物 WorkstealDomain.lean / SynCheckJudge.lean は対象外）。
+FORBIDDEN_LEAN_RE='\b(sorry|admit|native_decide)\b'
+FORBIDDEN_LEAN_RE+='|^[[:space:]]*(@\[[^]]*\][[:space:]]*)?((private|protected|noncomputable|unsafe|partial)[[:space:]]+)*(axiom|opaque)\b'
+FORBIDDEN_LEAN_RE+='|@\[(implemented_by|extern)|debug\.skipKernelTC'
+FORBIDDEN_LEAN_RE+='|set_option[[:space:]]+warningAsError[[:space:]]+false'
+FORBIDDEN_LEAN_RE+='|set_option[[:space:]]+linter\.[^[:space:]]+[[:space:]]+false'
+if grep -rnE "${FORBIDDEN_LEAN_RE}" "${PROOF_FILES[@]}"; then
+  echo "ERROR: sorry/admit, an axiom/opaque declaration, a linter suppression or another trust-escaping construct found in Lean 4 proof files." >&2
   exit 1
 fi
 echo "sorry/admit check passed: 0 occurrences."

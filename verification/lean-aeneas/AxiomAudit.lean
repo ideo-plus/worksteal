@@ -5,13 +5,15 @@ import SynCheckJudgeProofs
 
 /-! 公理監査（ゼロゲート）。
 
-1. 推移的な未解釈公理参照 0：抽出モデル（`worksteal_domain` / `syn_check_judge`）の `.Insts.` 以外の全定義から
-   依存関係を推移的にたどり、標準 3 公理（`propext`・`Classical.choice`・`Quot.sound`）以外の公理
+0. 対象の網羅：証明ディレクトリ配下のディスク上の全 `.lean` ファイルが、この監査の環境に import されている
+   ことを検査する（ルートから import されないファイルの素通りを防ぐ）。
+1. 推移的な未解釈公理参照 0：抽出モデル（`WorkstealDomain` / `SynCheckJudge` モジュール）の `.Insts.` 以外の
+   全定義から依存関係を推移的にたどり、標準 3 公理（`propext`・`Classical.choice`・`Quot.sound`）以外の公理
    （Aeneas が生成した `axiom`、`sorryAx`、`Lean.ofReduceBool` など）に到達しないことを検査する。
-2. 証明の公理限定：証明名前空間の全定理について同じ検査を行い、必須定理がすべて存在することを確かめる
-   （改名・削除で監査をすり抜けることを防ぐ）。
+2. 証明の公理限定：証明モジュールで定義された全定数（`private` を含み、名前による除外なし）について同じ検査を
+   行い、公理宣言そのものも違反とする。必須定理がすべて存在することも確かめる（改名・削除による素通りを防ぐ）。
 
-手書きの `#print axioms` 一覧に頼らず、名前空間全体を走査する。 -/
+手書きの `#print axioms` 一覧に頼らず、定義モジュール単位で全体を走査する。 -/
 
 open Lean Elab Command
 
@@ -20,11 +22,11 @@ namespace AxiomAudit
 /-- 許可する公理（標準 3 公理）。 -/
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-/-- 抽出モデルの名前空間。 -/
-def modelPrefixes : List Name := [`worksteal_domain, `syn_check_judge]
+/-- 抽出モデルのモジュールと、起点数の下限（モジュールごとに独立に検査する）。 -/
+def modelModules : List (Name × Nat) := [(`WorkstealDomain, 1000), (`SynCheckJudge, 100)]
 
-/-- 証明の名前空間。 -/
-def proofPrefixes : List Name := [`WorkstealDomainProofs, `SynCheckJudgeProofs]
+/-- 手書き証明のモジュール接頭辞（ディスク上のディレクトリ名でもある）。 -/
+def proofModulePrefixes : List Name := [`WorkstealDomainProofs, `SynCheckJudgeProofs]
 
 /-- 存在を必須とする定理。 -/
 def requiredTheorems : List Name := [
@@ -42,6 +44,7 @@ def requiredTheorems : List Name := [
   `WorkstealDomainProofs.saturating_increment_spec,
   `WorkstealDomainProofs.poison_pill_escalated,
   `WorkstealDomainProofs.wellFormed_new,
+  `WorkstealDomainProofs.wellFormed_witness,
   `SynCheckJudgeProofs.Complexity.judge_complexity_spec,
   `SynCheckJudgeProofs.Complexity.judge_complexity_ok_iff,
   `SynCheckJudgeProofs.Complexity.judge_complexity_monotone_metrics,
@@ -83,19 +86,29 @@ partial def visit (env : Environment) (root : Name) (n : Name) : StateM State Un
       for c in info.ctors do visit env root c
   | none => pure ()
 
-/-- `prefixes` 配下の起点（`.Insts.` と公理宣言そのものを除く）を列挙する。 -/
-def roots (env : Environment) (prefixes : List Name) : Array Name := Id.run do
+/-- 定数を定義したモジュール名（現在のファイルで定義された定数は `none`）。 -/
+def moduleOf (env : Environment) (n : Name) : Option Name :=
+  (env.getModuleIdxFor? n).bind fun idx => env.header.moduleNames[idx.toNat]?
+
+/-- 指定モジュールで定義された起点を列挙する。`skipInsts` は抽出モデルにだけ使い、derive 由来の
+トレイト実装（`.Insts.`）と Aeneas が生成した公理宣言そのものを起点から外す（到達すれば検出される）。
+証明モジュールでは何も外さず、公理宣言は起点に含めて即座に違反とする。 -/
+def roots (env : Environment) (accept : Name → Bool) (skipInsts : Bool) : Array Name := Id.run do
   let mut out := #[]
   for (n, ci) in env.constants.toList do
-    if prefixes.any (·.isPrefixOf n) && !isInstsName n then
-      match ci with
-      | .axiomInfo _ => pure ()
-      | _ => out := out.push n
+    match moduleOf env n with
+    | some m =>
+      if accept m then
+        let isAxiom := match ci with
+          | .axiomInfo _ => true
+          | _ => false
+        if !(skipInsts && (isInstsName n || isAxiom)) then
+          out := out.push n
+    | none => pure ()
   return out
 
-def audit (label : String) (prefixes : List Name) (minRoots : Nat) : CommandElabM Unit := do
+def audit (label : String) (rs : Array Name) (minRoots : Nat) : CommandElabM Unit := do
   let env ← getEnv
-  let rs := roots env prefixes
   let (_, st) := (rs.forM fun r => visit env r r).run {}
   if rs.size < minRoots then
     logError m!"[{label}] 監査対象が {rs.size} 件しかありません（下限 {minRoots} 件）。空振りの可能性があります。"
@@ -105,11 +118,15 @@ def audit (label : String) (prefixes : List Name) (minRoots : Nat) : CommandElab
     for (ax, root) in st.found do
       logError m!"[{label}] 非標準公理 {ax} に {root} から到達しました。"
 
-/-- 推移的な未解釈公理参照 0 の検査（抽出モデル）。 -/
-elab "#audit_model_axioms" : command => audit "model" modelPrefixes 100
+/-- 推移的な未解釈公理参照 0 の検査（抽出モデル、モジュールごとに下限を検査）。 -/
+elab "#audit_model_axioms" : command => do
+  let env ← getEnv
+  for (m, minRoots) in modelModules do
+    audit s!"model:{m}" (roots env (· == m) true) minRoots
 
 /-- 証明の公理限定と必須定理の存在検査。必須定理は Lean 自身の `collectAxioms`（`#print axioms` と同じ走査）でも
-検査し、独自の走査と突き合わせる。 -/
+検査し、独自の走査と突き合わせる。証明モジュールで定義された定数は、名前空間・`private`・名前に関係なく
+すべて起点とする。 -/
 elab "#audit_proof_axioms" : command => do
   let env ← getEnv
   for n in requiredTheorems do
@@ -122,9 +139,40 @@ elab "#audit_proof_axioms" : command => do
       logInfo (s!"[print-axioms] {n} depends on axioms: {axs.toList}" : String)
     else
       logError m!"[print-axioms] {n} は非標準公理 {bad.toList} に依存しています。"
-  audit "proofs" proofPrefixes requiredTheorems.length
+  let isProofModule := fun (m : Name) => proofModulePrefixes.any (·.isPrefixOf m)
+  audit "proofs" (roots env isProofModule false) requiredTheorems.length
+
+/-- ディスク上の `.lean` ファイルをモジュール名へ写す（`Foo/Bar.lean` → `Foo.Bar`）。 -/
+def moduleNameOfPath (path : System.FilePath) : Name :=
+  let comps := (path.withExtension "").components.filter (fun c => c != "." && c != "")
+  comps.foldl (fun acc c => Name.str acc c) Name.anonymous
+
+/-- 証明ディレクトリ配下のディスク上の全 `.lean` ファイル（とルートファイル）が、監査対象の環境に
+import されていることを検査する。ルートから import されないファイルは監査を素通りするため、fail-closed で落とす。 -/
+elab "#audit_module_coverage" : command => do
+  let env ← getEnv
+  let imported : NameSet := env.header.moduleNames.foldl (fun acc m => acc.insert m) {}
+  let mut checked : Nat := 0
+  for root in proofModulePrefixes do
+    let rootFile : System.FilePath := s!"{root}.lean"
+    let dir : System.FilePath := root.toString
+    unless (← rootFile.pathExists) && (← dir.isDir) do
+      logError m!"[modules] {rootFile} または {dir}/ が見つかりません（カレントディレクトリが lean-aeneas ではない可能性）。"
+      continue
+    let files ← dir.walkDir
+    let leanFiles := (files.filter (·.extension == some "lean")).push rootFile
+    for f in leanFiles do
+      checked := checked + 1
+      let m := moduleNameOfPath f
+      unless imported.contains m do
+        logError m!"[modules] {f}（モジュール {m}）がルートから import されておらず、監査対象外です。"
+  if checked == 0 then
+    logError m!"[modules] 証明ファイルが 1 件も見つかりません。"
+  else
+    logInfo m!"[modules] 証明ファイル {checked} 件がすべて監査対象の環境に含まれています。"
 
 end AxiomAudit
 
+#audit_module_coverage
 #audit_model_axioms
 #audit_proof_axioms

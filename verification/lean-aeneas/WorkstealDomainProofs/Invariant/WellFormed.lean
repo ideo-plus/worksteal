@@ -100,4 +100,39 @@ theorem wellFormed_new (rk : repo_key.RepoKey) (mw : max_workers.MaxWorkers) (e 
   simp only [bind_ok, WP.spec_ok]
   constructor <;> simp [alloc.vec.Vec.new]
 
+/-- 証人用のタスクキー。 -/
+def witnessKey : task_key.TaskKey := { hi := 0#u64, lo := 1#u64 }
+
+/-- 証人用のリース（ワーカー 1、epoch 1）。 -/
+def witnessLease : lease.Lease :=
+  { worker_key := 1#u32, task_key := witnessKey, epoch := 1#u64, effective_activity_at := 0#u64,
+    grace_deadline := none }
+
+/-- 証人用の `Assigned` タスク（Issue 1 と PR 10 を持ち、未解決依存なし）。 -/
+def witnessTask : task.Task :=
+  { key := witnessKey, linked_issues := alloc.vec.Vec.from [1#u64] (by scalar_tac), parent_issue := none,
+    pr_number := some 10#u64, blocked_by_issues := alloc.vec.Vec.from [] (by scalar_tac),
+    state := .Assigned, priority := .Normal, override_priority := none, excluded_locally := false,
+    excluded_by_label := false, pr_updated_at := none, pr_merged_at := none, unclosed_issue_notified := false,
+    active_lease := some witnessLease, retry := { attempts := 0#u8, next_retry_at := none },
+    last_webhook_observed_at := none, last_github_updated_at := none, last_observed_github_state := none }
+
+/-- 証人用の稼働スロット（ワーカー 1 が `witnessTask` を担当）。 -/
+def witnessSlot : worker_slot.WorkerSlot :=
+  { worker_key := 1#u32, state := .Busy, current_task := some witnessKey,
+    local_deque := { entries := alloc.vec.Vec.from [] (by scalar_tac) } }
+
+/-- 証人用のプール（上限 2、稼働スロット 1、`Assigned` タスク 1）。 -/
+def witnessPool : repo_pool.RepoPool :=
+  { repo_key := 1#u32, max_workers := 2#u16, slots := alloc.vec.Vec.from [witnessSlot] (by scalar_tac),
+    global_queue := { entries := alloc.vec.Vec.from [] (by scalar_tac) },
+    tasks := alloc.vec.Vec.from [witnessTask] (by scalar_tac), paused := false }
+
+/-- 非空の証人：`Assigned` タスク・有効リース・稼働スロットを同時に持つプールで `WellFormed` が成り立つ
+（条件 3〜5 が同時に満たせることの証拠）。 -/
+theorem wellFormed_witness : WellFormed witnessPool 2#u64 := by
+  constructor <;>
+    simp [witnessPool, witnessTask, witnessSlot, witnessLease, witnessKey, alloc.vec.Vec.from_val, isLeased,
+      issuesN, SortedNodup]
+
 end WorkstealDomainProofs

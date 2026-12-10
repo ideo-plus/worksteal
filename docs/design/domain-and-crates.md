@@ -368,7 +368,7 @@ pub fn check_action_authority(
 ```
 
 - `verify_fencing` は完了報告・状態更新・push 入口の 3 経路で共通利用され、`active_lease == None` または `epoch` 不一致であれば必ず `Err(DomainError::StaleEpoch)` を返す（`REQ-WS-019`）。
-- **`TaskKey` 重複拒否規則（ULID 方式）**：`enqueue_task` および `apply_github_observation`（`obs.task_key == None` の新規タスク作成時）は、Shell が生成した ULID 由来の `new_task_key: TaskKey` を受け取り、`pool.tasks` 内に同一 `TaskKey` が既に存在する場合は状態 `RepoPool` を一切変更せず `Err(DomainError::DuplicateTaskKey)` で拒否する（中央シーケンスカウンタなしで `WellFormed(pool)` 条件 1 を帰納保存する）。
+- **`TaskKey` 重複拒否規則（ULID 方式）**：`enqueue_task` および `apply_github_observation`（`obs.task_key == None` の新規タスク作成時）は、Shell が生成した ULID 由来の `new_task_key: TaskKey` を受け取り、`pool.tasks` 内に同一 `TaskKey` が既に存在する場合は状態 `RepoPool` を一切変更せず `Err(DomainError::DuplicateTaskKey)` で拒否する（中央シーケンスカウンタなしで `WellFormed(pool, next_epoch)` 条件 1 を帰納保存する）。
 - **Issue 排他性拒否規則**：`enqueue_task` および `apply_github_observation` による新規タスク登録・同期において、対象の `linked_issues` に既存の別アクティブ（`state != TaskState::Completed`）タスクが保持する `IssueNumber` と重複する要素が 1 件でも含まれる場合、状態 `RepoPool` を一切変更せず `Err(DomainError::IssueAlreadyOwned)` を返して安全に拒否する（`REQ-WS-034`）。
 - **PR 一意性拒否規則**：`link_pr_to_task` および `apply_github_observation` による PR 紐付けにおいて、指定された `PrNumber` が既存の別アクティブ（`state != TaskState::Completed`）タスクの `pr_number` と重複する場合、状態 `RepoPool` を一切変更せず `Err(DomainError::PrAlreadyLinked)` を返して安全に拒否する（`REQ-WS-034`）。
 - **`enqueue_task` の初期依存取得と `pr_merged_at` 時刻基準**：`worksteal-runtime` は `enqueue_task` 呼び出し前に GitHub から対象 `linked_issues` の初期 `blocked_by_issues` を取得して渡す（取得不能時は安全側で投入を拒否するか、初回同期完了まで `Blocked` とする）。また `pr_merged_at` にはローカル `Clock` 基準の観測時刻 `now` を記録し、猶予経過判定は `now >= pr_merged_at.saturating_add(issue_close_verify_grace_sec)` で行う。
@@ -383,7 +383,7 @@ pub fn check_action_authority(
 
 `worksteal-domain` から Charon / Aeneas で抽出した Lean 4 関数に対し、まず構造的整合条件 `WellFormed(pool, next_epoch)` を定義し、初期状態で成立かつ全遷移関数が `WellFormed` を保存することを帰納証明の土台に据える（`REQ-WS-027`）。`next_epoch` は `SchedulerState` 側の値であるため、述語は `RepoPool` と `next_epoch` の 2 引数とする（Lean 定義：`verification/lean-aeneas/WorkstealDomainProofs/Invariant/WellFormed.lean`）。
 
-#### `WellFormed(pool)` の構成条件
+#### `WellFormed(pool, next_epoch)` の構成条件
 1. `pool.tasks` 内の全 `TaskKey` は互いに重複しない（新規タスク生成関数 `enqueue_task`・`apply_github_observation` が先頭の読み取り専用フェーズで `DuplicateTaskKey` を拒否するため、中央採番カウンタなしで帰納的に保存される）、`pool.slots` 内の `WorkerKey` は重複しない。
 2. `pool.slots.len() <= pool.max_workers`。
 3. 任意のタスク `t` について、`t.state == TaskState::Assigned` であることと `t.active_lease.is_some()` であることは同値である。
@@ -396,10 +396,10 @@ pub fn check_action_authority(
 
 #### 証明対象 7 定理
 
-| 定理名 | 数学的主張（`WellFormed(pool)` 前提） | 対応要求 |
+| 定理名 | 数学的主張（`WellFormed(pool, next_epoch)` 前提） | 対応要求 |
 | --- | --- | --- |
 | `no_double_assignment` | 任意の到達可能状態において、同一の `TaskKey` を `current_task` または有効な `Lease` として保持する `Busy` ワーカーは高々 1 つである（二重割当 0）。 | `REQ-WS-014` |
-| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。 | `REQ-WS-005`, `REQ-WS-006` |
+| `repo_worker_cap_preserved` | 任意の `RepoPool` において、`Busy` 状態のワーカー数は常に `pool.max_workers` 以下であり、他リポジトリのワーカーが越境割当されない（`reload` 時も `new_max_workers < current_busy_count` を拒否するため常時成立）。越境割当なしは、単一 `RepoPool` の遷移が自プールのスロットにしか割り当てないことに加え、`SchedulerState` 層でプールをまたぐ `WorkerKey` の一意性を要する（段 2c-3：#22 で扱う）。 | `REQ-WS-005`, `REQ-WS-006` |
 | `stale_epoch_rejected` | `task.active_lease != Some(l) || l.epoch != reported_epoch` である任意の完了報告・状態更新・push 検証（`verify_fencing*`）は必ず `Err(DomainError::StaleEpoch)` を返し、状態 `RepoPool` を一切変更しない。 | `REQ-WS-018`, `REQ-WS-019` |
 | `blocked_task_never_assigned` | `task.blocked_by_issues` に未解決の外部 `blocked by` 依存 Issue（GitHub 上で未 `CLOSED` かつ `task.linked_issues` 外）が 1 件以上存在する限り、当該タスクは `Assigned` 状態へ遷移しない。 | `REQ-WS-008`, `REQ-WS-035` |
 | `poison_pill_escalated` | `task.retry.attempts.saturating_add(1) >= retry_policy.limit` に到達した失敗遷移の後、当該タスクの状態は必ず `TaskState::Escalated` となり `NotifyLieutenant` 副作用が生成される。 | `REQ-WS-024` |
@@ -412,9 +412,9 @@ CI では以下の 5 指標すべてが **0** であることを必須ゲート�
 
 1. **生成物ドリフト = 0**：`worksteal-domain` と `tools/syn-check/judge` を Charon → Aeneas で再抽出した結果とコミット済み Lean ファイルの差分が 0。
 2. **`lake build` 警告 = 0**：全ライブラリでビルド警告をエラー扱いとし、警告 0 で通過。
-3. **推移的な未解釈公理参照 = 0**：抽出モデルの `.Insts.` 以外の全定義から依存を推移的にたどり、Aeneas が生成した `axiom`（`Option::eq` / `Option::clone` / `Debug` 等）を含む標準 3 公理以外へ到達しない（`AxiomAudit.lean`）。
-4. **`sorry` = 0**：証明ファイル群に `sorry` / `admit` および信頼を逃がす構文（`native_decide`、`axiom` 宣言等）が 0 件。
-5. **公理監査 = 標準 3 公理のみ**：証明名前空間の全定理の依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合であり、必須定理がすべて存在すること（手書きの `#print axioms` 一覧ではなく名前空間全体を走査する）。
+3. **推移的な未解釈公理参照 = 0**：証明ディレクトリ配下の全ファイルが監査対象に import されていることを確かめたうえで、抽出モデル（モジュールごとに起点数の下限あり）の `.Insts.` 以外の全定義から依存を推移的にたどり、Aeneas が生成した `axiom`（`Option::eq` / `Option::clone` / `Debug` 等）を含む標準 3 公理以外へ到達しない（`AxiomAudit.lean`）。
+4. **`sorry` = 0**：手書き証明ファイル群に `sorry` / `admit` および信頼を逃がす構文（`native_decide`、修飾子付きを含む `axiom` / `opaque` 宣言、`set_option linter.* false` 等）が 0 件。
+5. **公理監査 = 標準 3 公理のみ**：証明モジュールで定義された全定数（`private` を含み、名前による除外なし）の依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合であり、必須定理がすべて存在し、`Lean.collectAxioms`（`#print axioms` と同じ走査）でも同じ結果になること（手書きの `#print axioms` 一覧ではなく定義モジュール単位で全体を走査する）。
 
 ### 3.3 clean-room Quint 仕様汚染防止と Veil / Aeneas 環境分離
 

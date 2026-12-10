@@ -5,19 +5,19 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs.FencingEpoch
 
-/-- `FencingEpoch::new(0)` always rejects zero with `DomainError::ZeroIdentifier`. -/
+/-- `FencingEpoch::new(0)` は 0 を必ず `DomainError::ZeroIdentifier` で拒否する。 -/
 theorem fencing_epoch_new_zero_rejected :
     fencing_epoch.FencingEpoch.new 0#u64 =
       ok (core.result.Result.Err domain_error.DomainError.ZeroIdentifier) := by
   rfl
 
-/-- `FencingEpoch::new(raw)` succeeds whenever `raw != 0`. -/
+/-- `FencingEpoch::new(raw)` は `raw != 0` なら必ず成功する。 -/
 theorem fencing_epoch_new_positive (raw : Std.U64) (h : raw ≠ 0#u64) :
     fencing_epoch.FencingEpoch.new raw = ok (core.result.Result.Ok raw) := by
   unfold fencing_epoch.FencingEpoch.new
   simp [h]
 
-/-- `FencingEpoch::checked_next` either increments strictly or returns `EpochOverflow`. -/
+/-- `FencingEpoch::checked_next` は厳密に増加した値を返すか、`EpochOverflow` を返す。 -/
 theorem fencing_epoch_checked_next_monotonic (e : fencing_epoch.FencingEpoch) :
     (∃ next,
       fencing_epoch.FencingEpoch.checked_next e = ok (core.result.Result.Ok next) ∧

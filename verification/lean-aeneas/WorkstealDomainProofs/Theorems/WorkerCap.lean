@@ -70,7 +70,10 @@ theorem busy_count_spec (p : repo_pool.RepoPool) :
   step with busy_count_loop_spec as ⟨n, hn⟩
   simpa [busyN] using hn
 
-/-- 枠上限厳守：`WellFormed` な状態では稼働中ワーカー数は `max_workers` 以下である。 -/
+/-- 枠上限厳守：`WellFormed` な状態では稼働中ワーカー数は `max_workers` 以下である。
+
+この定理は `WellFormed` を仮定した状態の性質である。全遷移で上限が保たれること（名前の `preserved`）は、
+#21 / #22 の `WellFormed` 保存証明の完了に依存する。 -/
 theorem repo_worker_cap_preserved {p : repo_pool.RepoPool} {e : fencing_epoch.FencingEpoch}
     (h : WellFormed p e) :
     repo_pool.RepoPool.busy_count p ⦃ n => n.val ≤ p.max_workers.val ⦄ := by

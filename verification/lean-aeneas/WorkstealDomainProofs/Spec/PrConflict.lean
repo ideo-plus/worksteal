@@ -27,10 +27,6 @@ def prConflictFrom (pr : pr_number.PrNumber) (ign : Option Nat) : List task.Task
   | t :: ts, j =>
     (decide (ign ≠ some j) && isActive t.state && decide (t.pr_number = some pr)) || prConflictFrom pr ign ts (j + 1)
 
--- 生成コードの分岐数が場合ごとに異なるため、`<;>` で残余ゴールを一括処理する（この定理に限り様式リンタを外す）。
-set_option linter.unnecessarySeqFocus false in
-set_option linter.unusedTactic false in
-set_option linter.unreachableTactic false in
 theorem has_active_pr_conflict_loop_spec (pool : repo_pool.RepoPool) (pr : pr_number.PrNumber)
     (ign : Option Std.Usize) (i : Std.Usize) :
     pool_queries.has_active_pr_conflict_loop pool pr ign i ⦃ b =>
@@ -46,10 +42,10 @@ theorem has_active_pr_conflict_loop_spec (pool : repo_pool.RepoPool) (pr : pr_nu
     split
     · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
       step*
-      all_goals simp_all [prConflictFrom] <;> first | tauto | (intro h; simp_all)
+      all_goals simp_all [prConflictFrom]
     · simp only [bind_ok]
       step*
-      all_goals simp_all [prConflictFrom, UScalar.eq_equiv] <;> first | tauto | (intro h; simp_all)
+      all_goals simp_all [prConflictFrom, UScalar.eq_equiv]
   · have hc : ¬ i < alloc.vec.Vec.len pool.tasks := by scalar_tac
     simp only [hc, ↓reduceIte]
     have : pool.tasks.val.drop i.val = [] := List.drop_eq_nil_of_le (Nat.le_of_not_lt hlt)

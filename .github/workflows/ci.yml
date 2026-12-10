@@ -279,7 +279,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.pins.outputs.aeneas_dir }}
-          key: lean-aeneas-bin-${{ runner.os }}-${{ steps.pins.outputs.aeneas }}
+          key: lean-aeneas-bin-${{ runner.os }}-${{ steps.pins.outputs.aeneas }}-${{ hashFiles('verification/lean-aeneas/tool-assets.sha256') }}
 
       - name: Download Aeneas release
         if: steps.aeneas-cache.outputs.cache-hit != 'true'
@@ -292,6 +292,11 @@ jobs:
           work="$(mktemp -d)"
           gh release download "${AENEAS_VERSION}" -R AeneasVerif/aeneas -D "${work}" \
             -p aeneas-linux-x86_64.tar.gz -p lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz
+          # 展開前に、固定した SHA-256 と照合する（版名だけでなく内容を固定する）。
+          grep -E '  (aeneas-linux-x86_64|lean-build-aeneas-x86_64-unknown-linux-gnu)\.tar\.gz$' \
+            verification/lean-aeneas/tool-assets.sha256 > "${work}/assets.sha256"
+          test "$(wc -l < "${work}/assets.sha256")" -eq 2
+          (cd "${work}" && sha256sum -c assets.sha256)
           mkdir -p "${AENEAS_DIR}"
           tar -xzf "${work}/aeneas-linux-x86_64.tar.gz" -C "${AENEAS_DIR}"
           root="$(dirname "$(find "${AENEAS_DIR}" -maxdepth 2 -type f -name aeneas | head -n 1)")"
@@ -315,10 +320,18 @@ jobs:
             --component rustc-dev --component llvm-tools --component rust-src
 
       - name: Install elan (Lean toolchain manager)
+        env:
+          # elan v4.5.0 タグが指すコミット。タグの付け替えに影響されないよう、コミット SHA で取得する。
+          ELAN_COMMIT: 36ddaff586712bd1b667caf5ee2a55137eb5a89a
         run: |
           set -euo pipefail
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh \
-            | sh -s -- -y --default-toolchain none
+          work="$(mktemp -d)"
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_COMMIT}/elan-init.sh" -o "${work}/elan-init.sh"
+          grep -E '  elan-init\.sh$' verification/lean-aeneas/tool-assets.sha256 > "${work}/elan.sha256"
+          test "$(wc -l < "${work}/elan.sha256")" -eq 1
+          (cd "${work}" && sha256sum -c elan.sha256)
+          sh "${work}/elan-init.sh" -y --default-toolchain none
+          rm -rf "${work}"
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
 
       - name: Cache elan toolchain (lean-aeneas)
