@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docs-and-spec-check:
+    name: Docs & Spec Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --no-cache-dir pyyaml
+
+      - name: Run documentation and specification consistency checks
+        run: python3 scripts/check_docs_consistency.py
+
+  quint-check:
+    name: Quint Specification Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Quint specifications
+        id: detect
+        run: |
+          if [ -d "verification/quint" ] && [ -n "$(find verification/quint -type f -name '*.qnt' 2>/dev/null)" ]; then
+            echo "has_quint=true" >> "$GITHUB_OUTPUT"
+            echo "Found Quint specifications under verification/quint/."
+          else
+            echo "has_quint=false" >> "$GITHUB_OUTPUT"
+            echo "No .qnt files found under verification/quint/; skipping Quint checks until Phase 1a lands."
+          fi
+
+      - name: Set up Node.js
+        if: steps.detect.outputs.has_quint == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Quint CLI
+        if: steps.detect.outputs.has_quint == 'true'
+        run: npm install --no-save @informalsystems/quint
+
+      - name: Run quint typecheck, quint test, and mutant violation checks
+        if: steps.detect.outputs.has_quint == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t qnt_files < <(find verification/quint -type f -name '*.qnt' | sort)
+          for file in "${qnt_files[@]}"; do
+            echo "::group::quint typecheck ${file}"
+            npx quint typecheck "$file"
+            echo "::endgroup::"
+          done
+          for file in "${qnt_files[@]}"; do
+            case "$file" in
+              */mutants/*|*mutant*.qnt)
+                echo "::group::quint mutant violation check ${file}"
+                invariants=$(grep -Eo '\bval[[:space:]]+(inv|[A-Za-z0-9_]*Inv)\b' "$file" | awk '{print $2}' | sort -u || true)
+                if [ -z "$invariants" ]; then
+                  invariants="inv"
+                fi
+                violation_found=0
+                for inv in $invariants; do
+                  set +e
+                  output=$(npx quint run --max-samples=200 --invariant="$inv" "$file" 2>&1)
+                  status=$?
+                  set -e
+                  echo "$output"
+                  if echo "$output" | grep -Fq '[violation]'; then
+                    violation_found=1
+                    break
+                  fi
+                  if [ "$status" -ne 0 ]; then
+                    echo "::error::Mutant check failed abnormally without [violation] for ${file} (invariant=${inv}, exit=${status})"
+                    exit 1
+                  fi
+                done
+                if [ "$violation_found" -ne 1 ]; then
+                  echo "::error::Mutant spec did not trigger expected [violation]: ${file}"
+                  exit 1
+                fi
+                echo "::endgroup::"
+                ;;
+              *)
+                echo "::group::quint test ${file}"
+                npx quint test "$file"
+                echo "::endgroup::"
+                ;;
+            esac
+          done
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - docs-and-spec-check
+      - quint-check
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          DOCS_RESULT: ${{ needs.docs-and-spec-check.result }}
+          QUINT_RESULT: ${{ needs.quint-check.result }}
+        run: |
+          echo "docs-and-spec-check: ${DOCS_RESULT}"
+          echo "quint-check: ${QUINT_RESULT}"
+          if [ "${DOCS_RESULT}" != "success" ] || [ "${QUINT_RESULT}" != "success" ]; then
+            echo "::error::One or more required CI jobs did not succeed."
+            exit 1
+          fi
+          echo "All required CI jobs succeeded."

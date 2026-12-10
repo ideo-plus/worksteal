@@ -1,0 +1,161 @@
+name: Review Thread Resolution
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+  pull_request_review:
+    types:
+      - submitted
+      - edited
+      - dismissed
+  pull_request_review_comment:
+    types:
+      - created
+      - edited
+      - deleted
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to evaluate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+
+jobs:
+  check-review-threads:
+    name: Check Unresolved Review Threads
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all active review threads are resolved
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumbers = new Set();
+
+            if (context.eventName === "merge_group") {
+              const headRef = context.payload.merge_group?.head_ref ?? "";
+              const match = headRef.match(/\/pr-(\d+)-/);
+              if (match) {
+                prNumbers.add(Number.parseInt(match[1], 10));
+              }
+              const headSha = context.payload.merge_group?.head_sha ?? context.sha;
+              if (prNumbers.size === 0 && headSha) {
+                const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  commit_sha: headSha,
+                });
+                for (const pr of prs) {
+                  prNumbers.add(pr.number);
+                }
+              }
+              if (prNumbers.size === 0) {
+                core.setFailed(`Could not resolve pull request number(s) for merge_group (${headRef || headSha}).`);
+                return;
+              }
+            } else {
+              const rawPrNumber =
+                context.payload.pull_request?.number ??
+                context.payload.inputs?.pr_number;
+              const parsed = Number.parseInt(String(rawPrNumber ?? ""), 10);
+              if (!Number.isInteger(parsed) || parsed <= 0) {
+                core.setFailed(`Invalid or missing PR number: '${rawPrNumber}'`);
+                return;
+              }
+              prNumbers.add(parsed);
+            }
+
+            const query = `
+              query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $cursor) {
+                      pageInfo {
+                        hasNextPage
+                        endCursor
+                      }
+                      nodes {
+                        id
+                        isResolved
+                        isOutdated
+                        path
+                        line
+                        originalLine
+                        comments(first: 1) {
+                          nodes {
+                            url
+                            author {
+                              login
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const unresolved = [];
+            for (const prNumber of prNumbers) {
+              let totalThreads = 0;
+              let prUnresolved = 0;
+              let cursor = null;
+              let hasNextPage = true;
+
+              while (hasNextPage) {
+                const result = await github.graphql(query, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  number: prNumber,
+                  cursor,
+                });
+
+                const pr = result.repository?.pullRequest;
+                if (!pr) {
+                  core.setFailed(`Pull request #${prNumber} was not found.`);
+                  return;
+                }
+
+                const threads = pr.reviewThreads;
+                for (const thread of threads.nodes) {
+                  totalThreads += 1;
+                  if (!thread.isResolved && !thread.isOutdated) {
+                    prUnresolved += 1;
+                    const firstComment = thread.comments?.nodes?.[0];
+                    unresolved.push({
+                      prNumber,
+                      path: thread.path ?? "(unknown path)",
+                      line: thread.line ?? thread.originalLine ?? "?",
+                      author: firstComment?.author?.login ?? "unknown",
+                      url: firstComment?.url ?? thread.id,
+                    });
+                  }
+                }
+
+                hasNextPage = threads.pageInfo.hasNextPage;
+                cursor = threads.pageInfo.endCursor;
+              }
+
+              core.info(`PR #${prNumber}: inspected ${totalThreads} review thread(s), ${prUnresolved} unresolved active thread(s).`);
+            }
+
+            if (unresolved.length > 0) {
+              for (const item of unresolved) {
+                core.error(`PR #${item.prNumber}: unresolved review thread at ${item.path}:${item.line} (by ${item.author}): ${item.url}`);
+              }
+              core.setFailed(
+                `Found ${unresolved.length} unresolved active review thread(s). Resolve all threads and re-run the check.`
+              );
+            }
