@@ -18,7 +18,7 @@ theorem schedulerWellFormed_new {hb : global_host_budget.GlobalHostBudget} {e : 
   unfold scheduler_state.SchedulerState.new at hx
   simp only [ok_eq_ok_iff] at hx
   subst hx
-  exact ⟨by simp, by simp⟩
+  exact ⟨by simp, by simp, by simp⟩
 
 /-- 位置 `i` の要素を、ワーカーキーが元の部分集合になる値で置き換えても、プール間の素性は保たれる。 -/
 theorem cross_set_sub {l : List repo_pool.RepoPool}
@@ -49,11 +49,13 @@ theorem cross_set_add {l : List repo_pool.RepoPool}
 
 theorem schedulerWellFormed_pool {σ : scheduler_state.SchedulerState} (h : SchedulerWellFormed σ) {i : Usize}
     (hi : i.val < σ.pools.val.length) {p' : repo_pool.RepoPool} {e' : fencing_epoch.FencingEpoch}
-    (hs : Step σ.pools.val[i.val] σ.next_epoch p' e') (hn : NoNewWorkers σ.pools.val[i.val] p') :
+    (hps : PoolStep σ.pools.val[i.val] σ.next_epoch p' e') :
     SchedulerWellFormed { σ with pools := σ.pools.set i p', next_epoch := e' } := by
+  have hs := poolStep_step hps
+  obtain ⟨hn, hrk⟩ := poolStep_keys hps
   have hwi := h.pools_wf _ (List.getElem_mem hi)
   have hle := step_epoch_le hwi hs
-  refine ⟨?_, ?_⟩
+  refine ⟨?_, ?_, ?_⟩
   · intro q hq
     simp only [alloc.vec.Vec.set_val_eq] at hq
     rcases mem_set_cases hq with rfl | ⟨k, hk, _, rfl⟩
@@ -61,6 +63,9 @@ theorem schedulerWellFormed_pool {σ : scheduler_state.SchedulerState} (h : Sche
     · exact wellFormed_mono_epoch (h.pools_wf _ (List.getElem_mem hk)) hle
   · simp only [alloc.vec.Vec.set_val_eq]
     exact cross_set_sub h.cross (fun _ => hn)
+  · simp only [alloc.vec.Vec.set_val_eq]
+    rw [map_set_of_eq _ _ _ _ (fun _ => hrk)]
+    exact h.repo_keys_nodup
 
 /-- `RepoPool::register_worker` の結果：スロット列は変わらないか、`w` のスロットが末尾に 1 つ増える。 -/
 theorem register_worker_wks {p p' : repo_pool.RepoPool} {w : worker_key.WorkerKey} {r}
@@ -78,11 +83,25 @@ theorem register_worker_wks {p p' : repo_pool.RepoPool} {w : worker_key.WorkerKe
     rcases register_worker_loop_ok p.slots w 0#usize hl with rfl | ⟨-, ld, hv⟩
     · exact fun v hv => Or.inl hv
     · intro x hxw
-      simp only [wks, hv, List.map_append, List.mem_append, List.map_cons, List.map_nil,
+      simp only [wks, wkl, hv, List.map_append, List.mem_append, List.map_cons, List.map_nil,
         List.mem_singleton] at hxw
       rcases hxw with h1 | h1
       · exact Or.inl h1
       · exact Or.inr h1
+
+/-- `RepoPool::register_worker` はリポジトリキーを変えない。 -/
+theorem register_worker_rk {p p' : repo_pool.RepoPool} {w : worker_key.WorkerKey} {r}
+    (hx : repo_pool.RepoPool.register_worker p w = ok (r, p')) : p'.repo_key = p.repo_key := by
+  unfold repo_pool.RepoPool.register_worker at hx
+  dsimp only at hx
+  pstep hx as cap hcap
+  split at hx
+  · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    rw [← hx.2]
+  · pstep hx as ⟨r0, v⟩ hl
+    simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
+    obtain ⟨-, rfl⟩ := hx
+    rfl
 
 theorem schedulerWellFormed_register_worker {σ σ' : scheduler_state.SchedulerState} {rk w r}
     (h : SchedulerWellFormed σ) (hx : scheduler_state.SchedulerState.register_worker σ rk w = ok (r, σ')) :
@@ -108,7 +127,7 @@ theorem schedulerWellFormed_register_worker {σ σ' : scheduler_state.SchedulerS
     simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
     obtain ⟨-, rfl⟩ := hx
     rename_i hidx
-    refine ⟨?_, ?_⟩
+    refine ⟨?_, ?_, ?_⟩
     · intro q hq
       simp only [alloc.vec.Vec.set_val_eq] at hq
       rcases mem_set_cases hq with rfl | ⟨k, hk, _, rfl⟩
@@ -116,6 +135,9 @@ theorem schedulerWellFormed_register_worker {σ σ' : scheduler_state.SchedulerS
       · exact h.pools_wf _ (List.getElem_mem hk)
     · simp only [alloc.vec.Vec.set_val_eq]
       exact cross_set_add h.cross hnot (fun _ => register_worker_wks hreg)
+    · simp only [alloc.vec.Vec.set_val_eq]
+      rw [map_set_of_eq _ _ _ _ (fun _ => register_worker_rk hreg)]
+      exact h.repo_keys_nodup
 
 theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {p : repo_pool.RepoPool} {r}
     (h : SchedulerWellFormed σ) (hp : WellFormed p σ.next_epoch)
@@ -129,6 +151,12 @@ theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {
   subst pool1
   split at hx
   · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx; rw [← hx.2]; exact h
+  rename_i hnd
+  have hfresh : ∀ q ∈ σ.pools.val, q.repo_key ≠ p.repo_key := by
+    intro q hq hqk
+    apply hnd
+    simp only [Bool.false_or, List.any_eq_true, decide_eq_true_eq]
+    exact ⟨q, by simpa using hq, hqk⟩
   pstep hx as b1 hb1
   have hb1' := spec_of_eq_ok (shares_worker_key_spec _ p) hb1
   split at hx
@@ -146,7 +174,7 @@ theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {
       simp only [List.any_eq_true]
       obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hw2
       exact ⟨s, hs, anyHasW_iff.mpr ⟨q, hq, hw1⟩⟩
-    refine ⟨?_, ?_⟩
+    refine ⟨?_, ?_, ?_⟩
     · intro q hq
       simp only [hv, List.mem_append, List.mem_singleton] at hq
       rcases hq with hq | rfl
@@ -159,6 +187,14 @@ theorem schedulerWellFormed_add_pool {σ σ' : scheduler_state.SchedulerState} {
       simp only [List.mem_singleton] at hb
       subst hb
       exact hdis a ha
+    · simp only [hv, List.map_append, List.map_cons, List.map_nil]
+      rw [List.nodup_append]
+      refine ⟨h.repo_keys_nodup, List.nodup_singleton _, ?_⟩
+      intro a ha b hb
+      simp only [List.mem_singleton] at hb
+      subst hb
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp ha
+      exact hfresh q hq
 
 theorem schedulerWellFormed_step {σ σ' : scheduler_state.SchedulerState} (h : SchedulerWellFormed σ)
     (hs : SchedStep σ σ') : SchedulerWellFormed σ' := by
@@ -168,9 +204,9 @@ theorem schedulerWellFormed_step {σ σ' : scheduler_state.SchedulerState} (h : 
     unfold scheduler_state.SchedulerState.set_global_paused at hx
     simp only [ok_eq_ok_iff] at hx
     subst hx
-    exact ⟨h.pools_wf, h.cross⟩
+    exact ⟨h.pools_wf, h.cross, h.repo_keys_nodup⟩
   | register_worker hx => exact schedulerWellFormed_register_worker h hx
-  | pool hi hs hn => exact schedulerWellFormed_pool h hi hs hn
+  | pool hi hs => exact schedulerWellFormed_pool h hi hs
 
 /-- 到達可能な `SchedulerState` はすべて `SchedulerWellFormed` を満たす。 -/
 theorem schedReachable_wellFormed {σ : scheduler_state.SchedulerState} (hr : SchedReachable σ) :

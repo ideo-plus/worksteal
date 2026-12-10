@@ -6,7 +6,9 @@ import WorkstealDomainProofs.Spec.Total
 - ハートビート側の失敗遷移 `fault_worker_and_release`：失敗加算後の試行回数が上限に達すると `Escalated` になり、
   `NotifyLieutenant`（タスク自身の PR を載せる）を生成する。`Spec/Outcome.lean` の `poison_pill_escalated`
   （Merge Queue 脱落側の `apply_ejection_to_task`）と対になる。`fault_worker_and_release` は上限判定の前に deque を
-  `global_queue` へ移す（`push_unique`）ため、ここでは `ok` で返ったときの主張（部分正当性）として示す。
+  `global_queue` へ移す（`push_unique`）。`global_queue` と担当スロットの deque の長さの和が `Usize.max` 未満という
+  容量仮定の下では全正当性（`poison_pill_escalated_fault`）で、仮定なしでは `ok` で返ったときの主張（部分正当性、
+  `poison_pill_escalated_fault_ok`）として示す。
 - 公開入口 `on_merge_queue_ejected`：上限到達の経路はプールへ `push` しないので、全正当性で示す。
 - 公開入口 `evaluate_heartbeat`：ハートビートで担当タスクのリースが失効した（遷移後にリースがない）とき、
   上限に達していれば `Escalated` になる（部分正当性）。 -/

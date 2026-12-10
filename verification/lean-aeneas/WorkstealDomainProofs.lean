@@ -24,6 +24,7 @@ import WorkstealDomainProofs.Preservation.Heartbeat
 import WorkstealDomainProofs.Preservation.Batch
 import WorkstealDomainProofs.Preservation.Sync
 import WorkstealDomainProofs.Preservation.Reach
+import WorkstealDomainProofs.Preservation.Keys
 import WorkstealDomainProofs.Theorems.Common
 import WorkstealDomainProofs.Theorems.Observation
 import WorkstealDomainProofs.Theorems.NoDoubleAssignment

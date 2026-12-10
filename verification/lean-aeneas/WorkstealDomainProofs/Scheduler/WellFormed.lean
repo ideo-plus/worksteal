@@ -1,4 +1,4 @@
-import WorkstealDomainProofs.Preservation.Reach
+import WorkstealDomainProofs.Preservation.Keys
 
 /-! `SchedulerState` 層：プールをまたぐ `WorkerKey` の一意性と、その到達可能性。
 
@@ -6,9 +6,10 @@ import WorkstealDomainProofs.Preservation.Reach
 プール単位の遷移を呼ぶ。`SchedStep.pool` はこの操作を手で書いた持ち上げとして表す。
 
 前提（Shell の規約）：
-- `SchedulerState` が管理するプールへのワーカー登録は `SchedulerState::register_worker` を通す。
-  `SchedStep.pool` の前提 `NoNewWorkers` は、プール単位の遷移が新しい `WorkerKey` を持ち込まないことを表す。
-  公開 27 遷移のうち新しいスロットを足すのは `RepoPool::register_worker` だけである。
+- `SchedulerState` が管理するプールへのワーカー登録は `SchedulerState::register_worker` を通す。`SchedStep.pool` は、
+  公開 27 遷移から `RepoPool::register_worker` を除いた 26 遷移（`PoolStep`、関数の同一性で分ける）の持ち上げである。
+  26 遷移が新しい `WorkerKey` を持ち込まずリポジトリキーを変えないことは `poolStep_keys`（`Preservation/Keys.lean`）で
+  機械証明している。
 - `add_pool` で取り込むプールは `WellFormed` である（`add_pool` はリースの epoch しか検査しない。取り込むプールの
   整合性は Shell の復元処理の責務）。
 - Shell は公開遷移以外で `SchedulerState` と `RepoPool` のフィールドを書き換えない。 -/
@@ -18,20 +19,15 @@ open worksteal_domain
 
 namespace WorkstealDomainProofs
 
-/-- プールのワーカーキーの列。 -/
-def wks (p : repo_pool.RepoPool) : List worker_key.WorkerKey := p.slots.val.map (·.worker_key)
-
 /-- 全プールのワーカーキー。 -/
 def allWorkerKeys (σ : scheduler_state.SchedulerState) : List worker_key.WorkerKey := σ.pools.val.flatMap wks
 
 /-- `SchedulerState` の整合条件：各プールが共有の `next_epoch` の下で `WellFormed` で、異なるプールのワーカーキーは
-交わらない。 -/
+交わらず、`RepoKey` は重複しない。 -/
 structure SchedulerWellFormed (σ : scheduler_state.SchedulerState) : Prop where
   pools_wf : ∀ p ∈ σ.pools.val, WellFormed p σ.next_epoch
   cross : σ.pools.val.Pairwise fun a b => (wks a).Disjoint (wks b)
-
-/-- プール単位の遷移が新しい `WorkerKey` を持ち込まない。 -/
-def NoNewWorkers (p p' : repo_pool.RepoPool) : Prop := ∀ w ∈ wks p', w ∈ wks p
+  repo_keys_nodup : (σ.pools.val.map (·.repo_key)).Nodup
 
 theorem mem_allWorkerKeys {σ : scheduler_state.SchedulerState} {w : worker_key.WorkerKey} :
     w ∈ allWorkerKeys σ ↔ ∃ q ∈ σ.pools.val, w ∈ wks q := by
@@ -46,7 +42,7 @@ inductive SchedStep : scheduler_state.SchedulerState → scheduler_state.Schedul
       SchedStep σ σ'
   | pool {σ : scheduler_state.SchedulerState} {i : Usize} (hi : i.val < σ.pools.val.length)
       {p' : repo_pool.RepoPool} {e' : fencing_epoch.FencingEpoch} :
-      Step σ.pools.val[i.val] σ.next_epoch p' e' → NoNewWorkers σ.pools.val[i.val] p' →
+      PoolStep σ.pools.val[i.val] σ.next_epoch p' e' →
       SchedStep σ { σ with pools := σ.pools.set i p', next_epoch := e' }
 
 /-- `SchedulerState::new` から `SchedStep` だけで到達できる状態。 -/
@@ -73,7 +69,7 @@ def hasW (p : repo_pool.RepoPool) (w : worker_key.WorkerKey) : Bool := p.slots.v
 def anyHasW (l : List repo_pool.RepoPool) (w : worker_key.WorkerKey) : Bool := l.any fun q => hasW q w
 
 theorem hasW_iff {p : repo_pool.RepoPool} {w : worker_key.WorkerKey} : hasW p w = true ↔ w ∈ wks p := by
-  simp [hasW, wks, List.any_eq_true]
+  simp [hasW, wks, wkl, List.any_eq_true]
 
 theorem anyHasW_iff {l : List repo_pool.RepoPool} {w : worker_key.WorkerKey} :
     anyHasW l w = true ↔ ∃ q ∈ l, w ∈ wks q := by

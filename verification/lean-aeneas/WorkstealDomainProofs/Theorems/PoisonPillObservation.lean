@@ -138,7 +138,8 @@ theorem sync_task_blocked_state_keeps {p p1 : repo_pool.RepoPool} {i : Usize}
     {obs : github_observation.GitHubObservation} {out out1}
     (hx : merge_queue.sync_task_blocked_state p i obs out = ok (p1, out1)) (hi : i.val < p.tasks.val.length)
     (hst : p.tasks.val[i.val].state = .InMergeQueue ∨ p.tasks.val[i.val].state = .Escalated) :
-    (∃ y, p1.tasks = p.tasks.set i y ∧ Keeps p i.val hi y) ∧ out1.effects = out.effects := by
+    (∃ y, p1.tasks = p.tasks.set i y ∧ Keeps p i.val hi y ∧ y.pr_number = p.tasks.val[i.val].pr_number) ∧
+      out1.effects = out.effects := by
   unfold merge_queue.sync_task_blocked_state at hx
   pidx hx as hi0
   pstep hx as b hb
@@ -156,7 +157,7 @@ theorem sync_task_blocked_state_keeps {p p1 : repo_pool.RepoPool} {i : Usize}
     subst hb1t
     simp only [↓reduceIte, ok_eq_ok_iff, Prod.mk.injEq] at hx
     obtain ⟨rfl, rfl⟩ := hx
-    exact ⟨⟨_, rfl, h ▸ rfl, rfl, rfl⟩, rfl⟩
+    exact ⟨⟨_, rfl, ⟨h ▸ rfl, rfl, rfl⟩, rfl⟩, rfl⟩
   · have hb1f : b1 = false := by
       rw [h] at hb1; simpa using hb1.symm
     subst hb1f
@@ -174,7 +175,7 @@ theorem sync_task_blocked_state_keeps {p p1 : repo_pool.RepoPool} {i : Usize}
     subst hb3f
     simp only [Bool.false_eq_true, ↓reduceIte, ok_eq_ok_iff, Prod.mk.injEq] at hx
     obtain ⟨rfl, rfl⟩ := hx
-    exact ⟨⟨_, rfl, rfl, rfl, rfl⟩, rfl⟩
+    exact ⟨⟨_, rfl, ⟨rfl, rfl, rfl⟩, rfl⟩, rfl⟩
 
 /-- `Ejected` 観測の主状態の適用は、プールを変えずに無視するか、`InMergeQueue` で PR を持つタスクに
 `apply_ejection_to_task` を適用する。いずれも `Ok ()` を返す。 -/
@@ -182,7 +183,8 @@ theorem apply_observed_state_ejected {p p3 : repo_pool.RepoPool} {i : Usize}
     {obs : github_observation.GitHubObservation} {reason} (hobs : obs.observed_state = .Ejected reason)
     {rp g now out r out3} (hx : merge_queue.apply_observed_state p i obs rp g now out = ok (r, p3, out3)) :
     r = .Ok () ∧ (p3 = p ∨ ∃ hi : i.val < p.tasks.val.length, p.tasks.val[i.val].state = .InMergeQueue ∧
-      ∃ pr, merge_queue.apply_ejection_to_task p i pr reason rp now out = ok (p3, out3)) := by
+      ∃ pr, p.tasks.val[i.val].pr_number = some pr ∧
+        merge_queue.apply_ejection_to_task p i pr reason rp now out = ok (p3, out3)) := by
   unfold merge_queue.apply_observed_state at hx
   pidx hx as hi
   simp only [hobs] at hx
@@ -197,11 +199,11 @@ theorem apply_observed_state_ejected {p p3 : repo_pool.RepoPool} {i : Usize}
     · pfinish hx
       obtain ⟨rfl, rfl, -⟩ := hx
       exact ⟨rfl, Or.inl rfl⟩
-    · rename_i pr _
+    · rename_i pr hpr
       pstep hx as ⟨q1, o1⟩ hq1
       simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
       obtain ⟨rfl, rfl, rfl⟩ := hx
-      exact ⟨rfl, Or.inr ⟨hi, hst, pr, hq1⟩⟩
+      exact ⟨rfl, Or.inr ⟨hi, hst, pr, hpr, hq1⟩⟩
   · pfinish hx
     obtain ⟨rfl, rfl, -⟩ := hx
     exact ⟨rfl, Or.inl rfl⟩
@@ -211,6 +213,7 @@ theorem apply_ejection_escalated_ok {p p1 : repo_pool.RepoPool} {i : Usize} {pr 
     {rp : retry_policy.RetryPolicy} {now out out1} (hi : i.val < p.tasks.val.length)
     (hlim : rp.limit.val ≤ min 255 (p.tasks.val[i.val].retry.attempts.val + 1))
     (hx : merge_queue.apply_ejection_to_task p i pr reason rp now out = ok (p1, out1)) :
+    (∀ h : i.val < p1.tasks.val.length, p1.tasks.val[i.val].pr_number = p.tasks.val[i.val].pr_number) ∧
     (∃ h : i.val < p1.tasks.val.length, p1.tasks.val[i.val].state = .Escalated) ∧
     ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[i.val].retry.attempts.val + 1) ∧
       domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[i.val].key (some pr) (.PoisonPill a)
@@ -239,7 +242,8 @@ theorem apply_ejection_escalated_ok {p p1 : repo_pool.RepoPool} {i : Usize} {pr 
     pstep hx as o4 ho4
     simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
     obtain ⟨rfl, rfl⟩ := hx
-    refine ⟨⟨by simpa [alloc.vec.Vec.set_val_eq] using hi, by simp [alloc.vec.Vec.set_val_eq]⟩, att, ?_, ?_⟩
+    refine ⟨fun _ => by simp [alloc.vec.Vec.set_val_eq],
+      ⟨by simpa [alloc.vec.Vec.set_val_eq] using hi, by simp [alloc.vec.Vec.set_val_eq]⟩, att, ?_, ?_⟩
     · simpa [alloc.vec.Vec.set_val_eq] using hatt'
     · rw [(push_effect_ok ho4).1]
       simp
@@ -258,14 +262,15 @@ theorem observation_tail_concl {p p1 p2 p3 p4 : repo_pool.RepoPool} {i : Usize}
     (h3 : merge_queue.apply_observed_state p2 i obs rp g now o2 = ok (r3, p3, o3))
     (h4 : merge_queue.sync_task_blocked_state p3 i obs o3 = ok (p4, o4))
     (hchg : ∀ h : i.val < p4.tasks.val.length, p4.tasks.val[i.val].state ≠ .InMergeQueue) :
-    (∃ h : i.val < p4.tasks.val.length, p4.tasks.val[i.val].state = .Escalated) ∧
-    ∃ a : attempt_count.AttemptCount, ∃ pr, a.val = min 255 (p.tasks.val[i.val].retry.attempts.val + 1) ∧
-      domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[i.val].key (some pr) (.PoisonPill a)
-        (alloc.vec.Vec.new _) ∈ o4.effects.val := by
+    ∃ h : i.val < p4.tasks.val.length, p4.tasks.val[i.val].state = .Escalated ∧
+      ∃ pr, p4.tasks.val[i.val].pr_number = some pr ∧
+        ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[i.val].retry.attempts.val + 1) ∧
+          domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[i.val].key (some pr) (.PoisonPill a)
+            (alloc.vec.Vec.new _) ∈ o4.effects.val := by
   obtain ⟨hi0, y1, hp1, k1s, k1r, k1k⟩ := update_existing_task_metadata_keeps h1
   have hi1 : i.val < p1.tasks.val.length := by rw [hp1]; simpa [alloc.vec.Vec.set_val_eq] using hi
   have e1 : p1.tasks.val[i.val] = y1 := by simp [hp1, alloc.vec.Vec.set_val_eq]
-  obtain ⟨⟨y2, hp2, k2s, k2r, k2k⟩, -⟩ :=
+  obtain ⟨⟨y2, hp2, ⟨k2s, k2r, k2k⟩, -⟩, -⟩ :=
     sync_task_blocked_state_keeps h2 hi1 (Or.inl (by rw [e1, k1s, hst]))
   have hi2 : i.val < p2.tasks.val.length := by rw [hp2]; simpa [alloc.vec.Vec.set_val_eq] using hi1
   have e2 : p2.tasks.val[i.val] = y2 := by simp [hp2, alloc.vec.Vec.set_val_eq]
@@ -273,26 +278,26 @@ theorem observation_tail_concl {p p1 p2 p3 p4 : repo_pool.RepoPool} {i : Usize}
   have r2 : p2.tasks.val[i.val].retry = p.tasks.val[i.val].retry := by rw [e2, k2r, e1, k1r]
   have kk2 : p2.tasks.val[i.val].key = p.tasks.val[i.val].key := by rw [e2, k2k, e1, k1k]
   obtain ⟨-, hcase⟩ := apply_observed_state_ejected hobs h3
-  rcases hcase with rfl | ⟨-, -, pr, hej⟩
+  rcases hcase with rfl | ⟨hi2', hst2', pr, hpr2, hej⟩
   · exfalso
-    obtain ⟨⟨y4, hp4, k4s, -, -⟩, -⟩ := sync_task_blocked_state_keeps h4 hi2 (Or.inl s2)
+    obtain ⟨⟨y4, hp4, ⟨k4s, -, -⟩, -⟩, -⟩ := sync_task_blocked_state_keeps h4 hi2 (Or.inl s2)
     have hi4 : i.val < p4.tasks.val.length := by rw [hp4]; simpa [alloc.vec.Vec.set_val_eq] using hi2
     apply hchg hi4
     have e4 : p4.tasks.val[i.val] = y4 := by simp [hp4, alloc.vec.Vec.set_val_eq]
     rw [e4, k4s, s2]
   · have hlim2 : rp.limit.val ≤ min 255 (p2.tasks.val[i.val].retry.attempts.val + 1) := by rw [r2]; exact hlim
-    obtain ⟨⟨hi3, s3⟩, a, ha, hmem⟩ := apply_ejection_escalated_ok hi2 hlim2 hej
-    obtain ⟨⟨y4, hp4, k4s, -, -⟩, heff⟩ := sync_task_blocked_state_keeps h4 hi3 (Or.inr s3)
+    obtain ⟨hpr3, ⟨hi3, s3⟩, a, ha, hmem⟩ := apply_ejection_escalated_ok hi2 hlim2 hej
+    obtain ⟨⟨y4, hp4, ⟨k4s, -, -⟩, k4p⟩, heff⟩ := sync_task_blocked_state_keeps h4 hi3 (Or.inr s3)
     have hi4 : i.val < p4.tasks.val.length := by rw [hp4]; simpa [alloc.vec.Vec.set_val_eq] using hi3
     have e4 : p4.tasks.val[i.val] = y4 := by simp [hp4, alloc.vec.Vec.set_val_eq]
-    refine ⟨⟨hi4, by rw [e4, k4s, s3]⟩, a, pr, by rw [ha, r2], ?_⟩
+    refine ⟨hi4, by rw [e4, k4s, s3], pr, by rw [e4, k4p, hpr3 hi3, hpr2], a, by rw [ha, r2], ?_⟩
     rw [heff, ← kk2]
     exact hmem
 
 set_option maxHeartbeats 4000000 in
 /-- 定理 5（公開入口 `apply_github_observation`、部分正当性）：既存の `InMergeQueue` のタスクへの `Ejected` 観測の後、
 タスクが `InMergeQueue` を離れていて、失敗加算後の試行回数が上限に達していれば、観測は `Ok` を返し、タスクは
-`Escalated` となり、`NotifyLieutenant` が生成される。 -/
+`Escalated` となり、遷移後のタスクの PR を載せた `NotifyLieutenant` が生成される。 -/
 theorem poison_pill_escalated_observation {p p' : repo_pool.RepoPool} {k ek : task_key.TaskKey}
     {obs : github_observation.GitHubObservation} {reason} {rp : retry_policy.RetryPolicy} {g now r} {j : Nat}
     (hkey : obs.task_key = some ek) (hj : findKey p.tasks.val ek = some j) (hjl : j < p.tasks.val.length)
@@ -300,10 +305,11 @@ theorem poison_pill_escalated_observation {p p' : repo_pool.RepoPool} {k ek : ta
     (hlim : rp.limit.val ≤ min 255 (p.tasks.val[j].retry.attempts.val + 1))
     (hx : merge_queue.apply_github_observation p k obs rp g now = ok (r, p'))
     (hchg : ∀ h : j < p'.tasks.val.length, p'.tasks.val[j].state ≠ .InMergeQueue) :
-    ∃ o, r = .Ok o ∧ (∃ h : j < p'.tasks.val.length, p'.tasks.val[j].state = .Escalated) ∧
-      ∃ a : attempt_count.AttemptCount, ∃ pr, a.val = min 255 (p.tasks.val[j].retry.attempts.val + 1) ∧
-        domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[j].key (some pr) (.PoisonPill a)
-          (alloc.vec.Vec.new _) ∈ o.effects.val := by
+    ∃ o, r = .Ok o ∧ ∃ h : j < p'.tasks.val.length, p'.tasks.val[j].state = .Escalated ∧
+      ∃ pr, p'.tasks.val[j].pr_number = some pr ∧
+        ∃ a : attempt_count.AttemptCount, a.val = min 255 (p.tasks.val[j].retry.attempts.val + 1) ∧
+          domain_effect.DomainEffect.NotifyLieutenant p.tasks.val[j].key (some pr) (.PoisonPill a)
+            (alloc.vec.Vec.new _) ∈ o.effects.val := by
   unfold merge_queue.apply_github_observation at hx
   simp only [hkey] at hx
   pstep hx as o ho
