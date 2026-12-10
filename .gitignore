@@ -1,6 +1,9 @@
 /target
 /tools/syn-check/target
 /node_modules
+/verification/lean-aeneas/.lake
+/verification/lean-aeneas/.aeneas
+/verification/lean-aeneas/.extract
 .DS_Store
 *.swp
 *.swo

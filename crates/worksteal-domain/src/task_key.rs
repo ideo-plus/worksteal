@@ -1,24 +1,24 @@
-//! Pure 128-bit integer representation of a ULID task surrogate key.
+//! ULID（128 bit）の純粋整数表現によるタスクサロゲートキー。
 
-/// Pure integer representation of a 128-bit ULID task key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// 128 bit ULID を上位・下位 64 bit 整数で表現するタスクキー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TaskKey {
   hi: u64,
   lo: u64,
 }
 
 impl TaskKey {
-  /// Constructs a `TaskKey` from its upper and lower 64-bit halves.
+  /// 上位 64 bit と下位 64 bit から `TaskKey` を構築する。
   pub const fn new(hi: u64, lo: u64) -> Self {
     Self { hi, lo }
   }
 
-  /// Returns the upper 64 bits.
+  /// 上位 64 bit を返す。
   pub const fn hi(self) -> u64 {
     self.hi
   }
 
-  /// Returns the lower 64 bits.
+  /// 下位 64 bit を返す。
   pub const fn lo(self) -> u64 {
     self.lo
   }

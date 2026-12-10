@@ -1,13 +1,13 @@
-//! Monotonically increasing fencing epoch used to reject stale worker updates.
+//! 旧ワーカーからの遅延更新を拒否するための単調増加フェンシング世代番号。
 
 use crate::DomainError;
 
-/// Strictly positive (`>= 1`) fencing epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// 正整数（`>= 1`）の単調増加フェンシングトークン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FencingEpoch(u64);
 
 impl FencingEpoch {
-  /// Creates a new `FencingEpoch`, rejecting `0`.
+  /// `0` を拒否して新しい `FencingEpoch` を生成する。
   pub const fn new(raw: u64) -> Result<Self, DomainError> {
     if raw == 0 {
       return Err(DomainError::ZeroIdentifier);
@@ -15,12 +15,12 @@ impl FencingEpoch {
     Ok(Self(raw))
   }
 
-  /// Returns the underlying integer value.
+  /// 内部の正整数値を返す。
   pub const fn get(self) -> u64 {
     self.0
   }
 
-  /// Computes the next epoch without overflowing `u64::MAX`.
+  /// `u64::MAX` を超えない範囲で次の世代番号を算出する。
   pub const fn checked_next(self) -> Result<Self, DomainError> {
     match self.0.checked_add(1) {
       | Some(next) => Ok(Self(next)),

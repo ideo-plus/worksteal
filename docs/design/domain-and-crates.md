@@ -105,7 +105,7 @@ flowchart TB
   - `state: TaskState`、`priority: PriorityTier`、`override_priority: Option<PriorityTier>`
   - `excluded_locally: bool`、`excluded_by_label: bool`（直交する一時除外フラグ。主状態 `state` を破壊しない）
   - `pr_updated_at: Option<TimestampSecs>`、`pr_merged_at: Option<TimestampSecs>`（ローカル `Clock` 基準の観測時刻 `now` を記録）、`unclosed_issue_notified: bool`（PR マージ後の `linked_issues` クローズ照合と閉じ漏れ通知済み追跡）
-  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`
+  - `active_lease: Option<Lease>`、`retry: RetryTracker`、`last_webhook_observed_at: Option<TimestampSecs>`、`last_github_updated_at: Option<TimestampSecs>`、`last_observed_github_state: Option<ObservedGitHubState>`（`last_github_updated_at` 時点で最後に適用した観測状態。同一秒内の順位比較を `TaskState` から独立して行い、脱落後の遅延再送を冪等に吸収する。PR 付け替え時は `pr_updated_at` とともにリセットする）。PR の置き換えは `link_pr_to_task` の明示操作のみで行い、紐付け済み PR と異なる PR の観測は旧 PR の遅延観測を含めて破棄する。Merge Queue 在籍中（`InMergeQueue`）またはマージ済み PR を持つ（`AwaitingIssueClose`）タスクの別 PR への付け替えは拒否する
 - **`WorkerSlot`**：
   - `worker_key: WorkerKey`、`state: WorkerSlotState`、`current_task: Option<TaskKey>`、`local_deque: LocalDeque`
 - **`LocalDeque`**：ワーカー固有の有界キュー（追撃修正・レビュー対応・派生子タスク）。
@@ -200,7 +200,7 @@ pub struct GitHubObservation {
   - (a) 既存アクティブタスクに属する Issue / PR の観測は、`worksteal-runtime` が SQLite の `task_issues` / `tasks.pr_number` を引いて `task_key: Some(k)` を解決して渡す（`task_key: None` は新規タスク候補のみとし、既存アクティブ Issue と衝突する場合は `Err(DomainError::IssueAlreadyOwned)` で拒否する）。
   - (b) 複数 Issue タスクの `blocked_by_issues`・`base_priority`・`closed_issues` は、定期 GraphQL ポーリング時にタスク単位で全 `linked_issues` 分を集約して `GitHubObservation` を構築する。単一 Issue の Webhook 到着時は部分データで `linked_issues` 全体を上書きせず、対象 `task_key` の即時 GraphQL リコンシリエーションをトリガして全 Issue 集約スナップショットを投入する。
 - **古い GraphQL スナップショットの無視**：`source == GraphQlPoll` かつ `fetch_started_at < task.last_webhook_observed_at` の観測は古いスナップショットとして無害に破棄し、Webhook による最新遷移の巻き戻しを防ぐ。
-- **同一秒内の状態順位付け**：`github_updated_at` が同一秒で衝突した場合は進行方向の順位（`Open < InMergeQueue < Merged`）で単調適用し、逆行イベントを無視する（脱落イベントは明示的な `Ejected` 種別として処理）。
+- **同一秒内の状態順位付け**：`github_updated_at` が同一秒で衝突した場合は進行方向の順位（`Open < InMergeQueue < Ejected < Merged`）で単調適用し、逆行イベントを無視する（脱落イベントは明示的な `Ejected` 種別として処理し、同一時刻・同一順位の `Ejected` は適用済み脱落の再送として破棄する）。比較基準は最後に適用した観測状態 `last_observed_github_state` とタスク主状態の順位の大きい方とし、直接 API（`on_merge_queue_entered`）による投入観測もウォーターマークを前進させる。現在の主状態では適用できないライフサイクル観測（`InMergeQueue` 以外への `Ejected`、投入済み・マージ済みへの `InMergeQueue`）は、メタデータ・各ウォーターマークを一切変更せずに破棄する。
 - **`webhook_dedup` TTL 後の遅延再送**：SQLite の `webhook_dedup` テーブルは `storage.webhook_dedup_ttl_sec`（既定 86400 秒）で刈り込むが、TTL 経過後に遅延再送されたイベントも上記 `github_updated_at` および状態順位比較により `apply_github_observation` が冪等に吸収する。
 
 #### 作業ツリー引き継ぎ 3 分岐と安全条件（`REQ-WS-021`〜`REQ-WS-023`）
