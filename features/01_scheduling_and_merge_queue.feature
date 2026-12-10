@@ -70,15 +70,15 @@ Feature: スケジューリング・DAG依存解決・マージキュー解放�
       And "worker-2" が Issue #62 より優先して PR #160 をスティールする
       And "worker-1" の元 worktree には一切触れず "worker-2" 用に新規 child worktree でリモート PR ブランチがチェックアウトされる
 
-  Rule: 独立 TaskKey による 1 タスク対複数 Issue・1 タスク対 1 PR の集約規則と排他性を守る
+  Rule: ULID サロゲートキーによる 1 タスク対複数 Issue・1 タスク対 1 PR の集約規則と排他性を守る
 
     @SC-037 @REQ-WS-009 @REQ-WS-034
-    Scenario: 複数 Issue を 1 タスクへ束ねて投入し単一の独立 TaskKey と 1 本の PR で処理する
+    Scenario: 複数 Issue を 1 タスクへ束ねて投入し単一の ULID タスクキーと 1 本の PR で処理する
       Given GitHub に依存なしの Issue #201, #202, #203 が登録されている
       When 担当中将が worksteal enqueue --repo ideo-plus/worksteal --issues 202,201 --parent-issue 200 を実行する
       And worksteal が通常の GitHub 自動同期で単独 Issue #203 を取り込む
-      Then Issue #201, #202 はダミー親 Issue を作らず 1 つの独立 TaskKey と昇順正規化済みの linked_issues [201, 202] および任意参照 parent_issue=200 を持つ単一タスクとして登録される
-      And 単独 Issue #203 は別の独立 TaskKey と 1 要素の linked_issues [203] を持つタスクとして登録される
+      Then Issue #201, #202 はダミー親 Issue を作らず 1 つの 26 文字 ULID タスクキーと昇順正規化済みの linked_issues [201, 202] および任意参照 parent_issue=200 を持つ単一タスクとして登録される
+      And 単独 Issue #203 は別の 26 文字 ULID タスクキーと 1 要素の linked_issues [203] を持つタスクとして登録される
       And 複数 Issue を束ねたタスクに対してワーカーが作成・紐付けする PR は最大 1 本である
 
     @SC-038 @REQ-WS-008 @REQ-WS-035

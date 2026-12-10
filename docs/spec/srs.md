@@ -42,7 +42,7 @@
 | Functional Core | I/O、ロック、内部可変性、`unsafe`、浮動小数点を持たない純粋 Rust ドメイン層（`worksteal-domain`）。Charon / Aeneas を介して Lean 4 で定理証明する。 |
 | Imperative Shell | ネットワーク、CLI、SQLite WAL、外部プロセス呼び出しなどの副作用を担う実行層（`worksteal-runtime`、`worksteal-cli`）。 |
 | リポジトリプール（`RepoPool`） | リポジトリ単位で隔離されたワーカープール、スティーリング範囲、スロット上限、および許可モデルの境界。 |
-| タスク（`Task` / `TaskKey(u64)`） | SQLite 永続の単調増加不透明 ID `TaskKey(u64)` で一意管理される作業単位。重複なし昇順の `linked_issues`（0 件以上）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持する。 |
+| タスク（`Task` / ULID・`TaskKey`） | サロゲートキーとして ULID（Shell・SQLite・CLI・ログの外部表現は 26 文字 Crockford Base32、Functional Core 内部表現は 128 bit 純粋整数構造体 `TaskKey { hi: u64, lo: u64 }`）で一意管理される作業単位。重複なし昇順の `linked_issues`（0 件以上）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持する。 |
 | ローカル deque（`LocalDeque`） | 各ワーカーが固有に保持するタスクキュー。自身が作成した PR がマージキューへ入るまでの追撃修正、レビュー対応、派生子タスクを保持する。 |
 | グローバル優先キュー（`GlobalPriorityQueue`） | リポジトリプール内で共有する 4 段階優先度付きタスクキュー。 |
 | 複合ハートビート | ワーカー自己報告に依存せず、Orca 状態、作業ツリー内プロセス、`heavy-queue` 実行有無、および最終活動時刻を組み合わせて生存とリース延長を判定する仕組み。 |
@@ -165,7 +165,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q3
 - **受け入れシナリオ**：`SC-001`, `SC-003`, `SC-038`
-- **要求文**：GitHub の Issue、ラベル、sub-issue、`blocked by` 関係、Open PR、および Merge Queue 状態を取得したとき、システムはこれらを一次真実として `RepoPool` へ同期し、通常の単独 Issue は独立した `TaskKey(u64)` と 1 要素の `linked_issues = [n]` を持つタスクとして扱い、未完了の外部 `blocked by` 依存（`blocked_by_issues`）が 1 件以上残るタスクを `Blocked` 状態に保ち、依存がすべて完了するまで割当対象外としなければならない。
+- **要求文**：GitHub の Issue、ラベル、sub-issue、`blocked by` 関係、Open PR、および Merge Queue 状態を取得したとき、システムはこれらを一次真実として `RepoPool` へ同期し、通常の単独 Issue は ULID サロゲートキー（Core 表現 `TaskKey { hi: u64, lo: u64 }`）と 1 要素の `linked_issues = [n]` を持つタスクとして扱い、未完了の外部 `blocked by` 依存（`blocked_by_issues`）が 1 件以上残るタスクを `Blocked` 状態に保ち、依存がすべて完了するまで割当対象外としなければならない。
 
 #### REQ-WS-009：ローカル明示操作のハイブリッド合成
 - **EARS 区分**：Event-driven
@@ -345,13 +345,13 @@ flowchart LR
 
 ### 4.12 1 タスク対複数 Issue・1 タスク対 1 PR の集約規則（オーナー追記仕様 / Issue #9）
 
-#### REQ-WS-034：独立 `TaskKey(u64)` による 1 タスク対複数 Issue・1 タスク対 0..1 PR 表現と排他性
+#### REQ-WS-034：ULID サロゲートキー（`TaskKey { hi: u64, lo: u64 }`）による 1 タスク対複数 Issue・1 タスク対 0..1 PR 表現と排他性
 - **EARS 区分**：Ubiquitous
 - **性質区分**：不変条件
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q3, オーナー追記仕様（Issue #9）
 - **受け入れシナリオ**：`SC-037`, `SC-040`, `SC-041`
-- **要求文**：システムは全タスクを SQLite 永続の単調増加不透明 ID `TaskKey(u64)` で一意管理し、各タスクに重複なし昇順正規化済みの `linked_issues`（0 件以上。親なし複数 Issue まとめ・親付き sub-issue まとめ・通常 GitHub 自動同期の単独 Issue［1 要素 `linked_issues = [n]`］・既存 PR 起点リカバリ・Issue 紐付けなしローカルタスクの全パターンをダミー親 Issue なしで統一表現）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持しなければならず、異なるアクティブ（未完了）タスク間での同一 `IssueNumber` の重複帰属および同一 `PrNumber` の重複紐付けを拒否しなければならない。
+- **要求文**：システムは全タスクのサロゲートキーに ULID（Imperative Shell・SQLite・CLI・ログの外部表現は 26 文字 Crockford Base32・128 bit 範囲厳格検証＋PBT、Functional Core 内部表現は 128 bit 純粋整数構造体 `TaskKey { hi: u64, lo: u64 }`）を用いて一意管理し、既存 `TaskKey` との重複登録を `DuplicateTaskKey` で拒否し、各タスクに重複なし昇順正規化済みの `linked_issues`（0 件以上。親なし複数 Issue まとめ・親付き sub-issue まとめ・通常 GitHub 自動同期の単独 Issue［1 要素 `linked_issues = [n]`］・既存 PR 起点リカバリ・Issue 紐付けなしローカルタスクの全パターンをダミー親 Issue なしで統一表現）、任意の `parent_issue`、および最大 1 件の `pr_number`（1 タスク＝0..1 PR）を保持しなければならず、異なるアクティブ（未完了）タスク間での同一 `IssueNumber` の重複帰属および同一 `PrNumber` の重複紐付けを拒否しなければならない。
 
 #### REQ-WS-035：複数 Issue タスクの `blocked by` 全件解決およびタスク内自己依存の内部解決
 - **EARS 区分**：State-driven
@@ -390,7 +390,7 @@ flowchart LR
 | ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`heavy-queue status` | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
 | 担当中将通知 | 出力 | Orca メール／ボット通知経路 | `Escalated` 遷移時および PR マージ後の Issue 閉じ漏れ検知時に原因サマリまたは未クローズ Issue 一覧を送信。秘密情報を含めない。 |
 | Prometheus メトリクス | 出力 | HTTP `GET /metrics`（既定 `127.0.0.1`、任意の有効 IP 指定可） | 読み取り専用。`vega-nas` 等からの直接収集に対応。資格情報や作業差分本文を露出しない。 |
-| 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` および `next_task_key` 永続化、アクティブ Issue / PR 一意制約、クラッシュ復元。 |
+| 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 単調永続化、正規化 26 文字 ULID 主キー、アクティブ Issue / PR 一意制約、クラッシュ復元。 |
 
 ---
 
@@ -434,7 +434,7 @@ flowchart LR
 - **検証手段**：MBT
 - **根拠要件**：Q1, Q7, Q11
 - **受け入れシナリオ**：`SC-035`
-- **要求文**：システムは SQLite WAL モードの単一ライター構成を用いてタスク状態、`task_issues` 紐付け、リース、ローカル上書き、単調増加 `FencingEpoch`、および単調増加 `TaskKey(u64)` 採番カウンタ（`next_task_key`）を原子的に永続化し、デーモンの異常終了および `launchd` による再起動後も直前の `FencingEpoch` と `next_task_key` を巻き戻さず、整合した状態からリコンシリエーションを再開しなければならない。
+- **要求文**：システムは SQLite WAL モードの単一ライター構成を用いてタスク状態（正規化 26 文字 ULID 主キー）、`task_issues` 紐付け、リース、ローカル上書き、および単調増加 `FencingEpoch` を原子的に永続化し、デーモンの異常終了および `launchd` による再起動後も直前の `FencingEpoch` を巻き戻さず、整合した状態からリコンシリエーションを再開しなければならない。
 
 ---
 
@@ -497,4 +497,4 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 | Q10 | 定常の決定論的フロー制御と担当中将（LLM）の判断・例外・閉じ漏れ対応の責務分離 | `REQ-WS-026`, `REQ-WS-037` | `SC-019`, `SC-021`, `SC-042`, `SC-043` | Quint, MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q11 | 形式検証 2 層分離（Lean 4 7 定理 / Quint / MBT / PBT / AST リンタ / Prometheus） | `REQ-WS-027`, `REQ-WS-028`, `REQ-WS-029`, `REQ-WS-030`, `REQ-WS-033` | `SC-032`, `SC-033`, `SC-034`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q12 | `worksteal.yaml` 宣言的記述、起動時 Fail-First 検証、再読込原子維持、PBT | `REQ-WS-031`, `REQ-WS-032` | `SC-022`, `SC-023`, `SC-024`, `SC-025`, `SC-036` | PBT, MBT | [config-schema.md](../design/config-schema.md) |
-| オーナー追記仕様（Issue #9） | 独立 `TaskKey(u64)`、1 タスク対複数 Issue・0..1 PR、Issue 排他性・PR 一意性、依存全件解決、最高優先度継承、マージ後全件 `CLOSED` 照合 | `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036`, `REQ-WS-037` | `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041`, `SC-042`, `SC-043` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| オーナー追記仕様（Issue #9） | ULID サロゲートキー（`TaskKey { hi, lo }`）、1 タスク対複数 Issue・0..1 PR、Issue 排他性・PR 一意性、依存全件解決、最高優先度継承、マージ後全件 `CLOSED` 照合 | `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036`, `REQ-WS-037` | `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041`, `SC-042`, `SC-043` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
