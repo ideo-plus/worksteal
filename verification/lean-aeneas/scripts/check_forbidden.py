@@ -1,7 +1,8 @@
 """手書き Lean 4 証明ファイルから、信頼を逃がす構文を検出する（ゼロゲート 4）。
 
 コメント（`--` と入れ子の `/- ... -/`）と文字列リテラルの中身を空白に置き換えてから照合するため、
-説明文中の語には反応せず、同じ行に doc コメントがある宣言も検出できる。行番号は保つ。
+説明文中の語には反応せず、同じ行に doc コメントがある宣言も検出できる。照合は行単位ではなく
+マスク後の全文に対して行い（複数行にまたがるコマンドも検出する）、一致位置から行番号を求める。
 
 終了コード：0 = 該当なし、1 = 禁止構文あり、2 = 検査不能（パスがない・読めない・対象 0 件）。
 """
@@ -17,7 +18,11 @@ FORBIDDEN = [
         "axiom/opaque declaration",
         re.compile(r"(?<![\w.'])(axiom|opaque)(?![\w'])"),
     ),
-    ("implemented_by/extern", re.compile(r"@\[\s*(implemented_by|extern)\b")),
+    # 属性リストのどの位置（`@[simp, implemented_by f]`）でも、`attribute [...]` コマンドでも検出する。
+    (
+        "implemented_by/extern attribute",
+        re.compile(r"(?<![\w.'])(implemented_by|extern)(?![\w'])"),
+    ),
     ("debug.skipKernelTC", re.compile(r"debug\.skipKernelTC")),
     (
         "warningAsError false",
@@ -25,7 +30,7 @@ FORBIDDEN = [
     ),
     (
         "linter suppression",
-        re.compile(r"set_option\s+linter\.\S+\s+false\b"),
+        re.compile(r"set_option\s+linter\.[\w.]+\s+false\b"),
     ),
 ]
 
@@ -108,10 +113,10 @@ def main(argv) -> int:
         hits = []
         for path in files:
             masked = mask_comments_and_strings(path.read_text(encoding="utf-8"))
-            for lineno, line in enumerate(masked.splitlines(), start=1):
-                for label, pattern in FORBIDDEN:
-                    if pattern.search(line):
-                        hits.append(f"{path}:{lineno}: {label}")
+            for label, pattern in FORBIDDEN:
+                for match in pattern.finditer(masked):
+                    lineno = masked.count("\n", 0, match.start()) + 1
+                    hits.append(f"{path}:{lineno}: {label}")
     except (OSError, UnicodeDecodeError) as err:
         print(f"ERROR: cannot scan Lean proof files: {err}", file=sys.stderr)
         return 2
