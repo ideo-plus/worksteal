@@ -62,12 +62,35 @@ fn assert_well_formed(pool: &RepoPool, next_epoch: FencingEpoch) {
   assert!(pool.slots.len() <= pool.max_workers.as_usize());
   assert!(pool.busy_count() <= pool.max_workers.as_usize());
 
+  // Lean の `WellFormed`（`verification/lean-aeneas/WorkstealDomainProofs/Invariant/WellFormed.lean`）と同じ条件を検査する。
+  for (i, s1) in pool.slots.iter().enumerate() {
+    for (j, s2) in pool.slots.iter().enumerate() {
+      if i != j {
+        assert_ne!(s1.worker_key, s2.worker_key, "worker_keys_nodup");
+      }
+    }
+    let leased = matches!(s1.state, WorkerSlotState::Busy | WorkerSlotState::Draining);
+    if leased {
+      assert!(s1.current_task.is_some(), "leased_has_task");
+    }
+    if let Some(k) = s1.current_task {
+      assert!(leased, "slot_to_lease: current_task のスロットは稼働中");
+      let owner = pool.tasks.iter().find(|t| t.key == k).expect("slot_to_lease: 担当タスクが存在する");
+      let lease = owner.active_lease.expect("slot_to_lease: 担当タスクがリースを持つ");
+      assert_eq!(lease.worker_key, s1.worker_key, "slot_to_lease: リースの持ち主");
+    }
+  }
+
   for (i, t1) in pool.tasks.iter().enumerate() {
     assert_eq!(t1.state == TaskState::Assigned, t1.active_lease.is_some());
+    if t1.state == TaskState::Assigned {
+      assert!(t1.blocked_by_issues.is_empty(), "assigned_unblocked");
+    }
     assert_eq!(t1.linked_issues, normalize_issue_list(&t1.linked_issues));
     assert_eq!(t1.blocked_by_issues, normalize_issue_list(&t1.blocked_by_issues));
     assert!(!has_common_issue(&t1.linked_issues, &t1.blocked_by_issues));
     if let Some(lease) = t1.active_lease {
+      assert_eq!(lease.task_key, t1.key, "lease_to_slot: リースの task_key");
       assert!(lease.epoch < next_epoch);
       let slot = pool.slots.iter().find(|s| s.worker_key == lease.worker_key).expect("slot exists");
       assert!(matches!(slot.state, WorkerSlotState::Busy | WorkerSlotState::Draining));
@@ -1404,4 +1427,245 @@ fn coderabbit_ignored_keyed_queue_entry_after_merge_keeps_watermark() {
   closed.closed_issues = vec![issue(5001), issue(5002)];
   apply_github_observation(&mut pool, TaskKey::new(50, 9), closed, &retry, dur(120), ts(110)).expect("closed");
   assert_eq!(pool.tasks[0].state, TaskState::Completed);
+}
+
+#[test]
+fn wf6_relinked_issue_drops_internalized_blocker_in_merge_queue() {
+  // `Blocked` のまま `InMergeQueue` に入ったタスクへ、既存の依存 Issue を `linked_issues` に取り込む観測が届いても、
+  // 取り込まれた Issue を `blocked_by_issues` に自己依存として残さない（`WellFormed` 条件 6）。
+  let mut pool = RepoPool::new(repo(22), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(51, 1);
+  enqueue_task(&mut pool, k, vec![issue(5101)], None, vec![issue(5105)], PriorityTier::Normal).expect("enq");
+  assert_eq!(pool.tasks[0].state, TaskState::Blocked);
+  link_pr_to_task(&mut pool, k, pr(5110)).expect("link");
+  on_merge_queue_entered(&mut pool, pr(5110), ts(100)).expect("entered");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+
+  let relinked =
+    observation(Some(k), vec![issue(5101), issue(5105)], vec![], Some(pr(5110)), 200, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(51, 9), relinked, &retry, dur(120), ts(200)).expect("relinked");
+  assert_eq!(pool.tasks[0].linked_issues, vec![issue(5101), issue(5105)]);
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![]);
+  assert_well_formed(&pool, epoch(1));
+}
+
+/// 試験用の決定的な疑似乱数列（線形合同法）。
+struct Lcg(u64);
+
+impl Lcg {
+  fn next(&mut self, bound: u64) -> u64 {
+    self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    (self.0 >> 33) % bound
+  }
+
+  fn issues(&mut self, max_len: u64) -> Vec<IssueNumber> {
+    let len = self.next(max_len + 1);
+    (0..len).map(|_| issue(1 + self.next(8))).collect()
+  }
+
+  fn task_key(&mut self, issued: u64) -> TaskKey {
+    TaskKey::new(0, 1 + self.next(issued.max(1)))
+  }
+
+  fn orca_status(&mut self) -> OrcaWorkerStatus {
+    match self.next(5) {
+      | 0 => OrcaWorkerStatus::Working,
+      | 1 => OrcaWorkerStatus::Idle,
+      | 2 => OrcaWorkerStatus::Completed,
+      | 3 => OrcaWorkerStatus::Errored,
+      | _ => OrcaWorkerStatus::QuotaPaused,
+    }
+  }
+
+  fn observed_state(&mut self) -> ObservedGitHubState {
+    match self.next(4) {
+      | 0 => ObservedGitHubState::Open,
+      | 1 => ObservedGitHubState::InMergeQueue,
+      | 2 => ObservedGitHubState::Merged,
+      | _ => ObservedGitHubState::Ejected(EjectionReason::CiFailed),
+    }
+  }
+}
+
+/// 公開遷移を無作為に適用し、各ステップの後で `WellFormed` と同じ条件が保たれることを確かめる
+/// （Lean の保存証明に先立つ、不変条件の帰納性の反例探索）。
+#[test]
+fn well_formed_is_preserved_by_random_public_transitions() {
+  let budget = healthy_budget();
+  // 失敗 2 回で `Escalated` に届くよう、上限を小さくする。
+  let retry = RetryPolicy::new(RetryLimit::new(2).expect("limit"), vec![dur(30)]).expect("retry policy");
+  let hb = HeartbeatPolicy::default_policy();
+  // 到達した状態の網羅（空振りでないことの確認）。
+  let mut seen_states: Vec<TaskState> = Vec::new();
+  let mut seen_draining = false;
+  for seed in 0..300_u64 {
+    let mut rng = Lcg(seed);
+    let mut pool = RepoPool::new(repo(1), MaxWorkers::new(3).expect("mw"));
+    let mut next_ep = epoch(1);
+    let mut issued: u64 = 0;
+    let mut now: u64 = 1_000;
+    for w in 1..=3_u32 {
+      pool.register_worker(worker(w)).expect("register");
+    }
+    for _ in 0..120 {
+      now += rng.next(400);
+      let at = ts(now);
+      match rng.next(17) {
+        | 0 | 1 => {
+          issued += 1;
+          let linked = rng.issues(3);
+          let blocked = rng.issues(2);
+          let _ = enqueue_task(&mut pool, TaskKey::new(0, issued), linked, None, blocked, PriorityTier::Normal);
+        },
+        | 2 => {
+          let _ = link_pr_to_task(&mut pool, rng.task_key(issued), pr(1 + rng.next(4)));
+        },
+        | 3 | 4 => {
+          let _ = schedule_and_steal(&mut pool, &budget, false, &mut next_ep, at);
+        },
+        | 5 => {
+          let w = worker(1 + u32::try_from(rng.next(3)).expect("worker index"));
+          let signal = CompositeHeartbeatSignal {
+            orca_status: rng.orca_status(),
+            has_worktree_process: rng.next(2) == 0,
+            has_heavy_queue_job: rng.next(2) == 0,
+          };
+          let _ = evaluate_heartbeat(&mut pool, w, signal, &hb, &retry, at);
+        },
+        | 6 => {
+          if let Some(t) = pool.tasks.iter().find(|t| t.active_lease.is_some()) {
+            let (key, lease_epoch) = (t.key, t.active_lease.map(|l| l.epoch).expect("lease"));
+            let closed = rng.issues(3);
+            let _ = verify_fencing_and_complete(&mut pool, key, lease_epoch, &closed, at);
+          }
+        },
+        | 7 => {
+          let p = pr(1 + rng.next(4));
+          match rng.next(3) {
+            | 0 => {
+              let _ = on_merge_queue_entered(&mut pool, p, at);
+            },
+            | 1 => {
+              let closed = rng.issues(3);
+              let _ = on_merge_queue_merged(&mut pool, p, &closed, at);
+            },
+            | _ => {
+              let _ = on_merge_queue_ejected(&mut pool, p, EjectionReason::MergeConflict, &retry, at);
+            },
+          }
+        },
+        | 8 | 9 => {
+          issued += 1;
+          let task_key = if rng.next(2) == 0 { Some(rng.task_key(issued)) } else { None };
+          let mut obs = observation(
+            task_key,
+            rng.issues(3),
+            rng.issues(2),
+            if rng.next(2) == 0 { Some(pr(1 + rng.next(4))) } else { None },
+            now,
+            rng.observed_state(),
+          );
+          obs.closed_issues = rng.issues(3);
+          let _ = apply_github_observation(&mut pool, TaskKey::new(0, issued), obs, &retry, dur(60), at);
+        },
+        | 10 => {
+          let _ = tick_cooldown(&mut pool, at);
+          let _ = promote_stale_prs(&mut pool, dur(300), at);
+        },
+        | 11 => {
+          let key = rng.task_key(issued);
+          let _ = match rng.next(4) {
+            | 0 => exclude_task(&mut pool, key, rng.next(2) == 0),
+            | 1 => unexclude_task(&mut pool, key, rng.next(2) == 0),
+            | 2 => reprioritize_task(&mut pool, key, PriorityTier::MergeQueueRecovery),
+            | _ => recover_escalated_task(&mut pool, key),
+          };
+        },
+        | 12 => {
+          let _ = if rng.next(2) == 0 { pause_repo(&mut pool) } else { resume_repo(&mut pool) };
+        },
+        | 13 => {
+          let key = rng.task_key(issued);
+          let closed = rng.issues(3);
+          let _ = if rng.next(2) == 0 {
+            complete_awaiting_task_manually(&mut pool, key)
+          } else {
+            verify_merged_issue_closures(&mut pool, key, &closed, dur(60), at)
+          };
+        },
+        | 14 => {
+          let raw = 1 + u16::try_from(rng.next(3)).expect("max workers");
+          let _ = apply_max_workers_reload(&mut pool, MaxWorkers::new(raw).expect("mw"));
+        },
+        | 15 => {
+          let w = worker(1 + u32::try_from(rng.next(3)).expect("worker index"));
+          let _ = pool.recover_faulted_worker(w);
+          let _ = pool.register_worker(w);
+        },
+        | _ => {
+          let w = worker(1 + u32::try_from(rng.next(3)).expect("worker index"));
+          let _ = pool.enqueue_local_task(w, rng.task_key(issued));
+        },
+      }
+      assert_well_formed(&pool, next_ep);
+      for t in &pool.tasks {
+        if !seen_states.contains(&t.state) {
+          seen_states.push(t.state);
+        }
+      }
+      seen_draining |= pool.slots.iter().any(|s| s.state == WorkerSlotState::Draining && s.current_task.is_some());
+    }
+  }
+  for state in [
+    TaskState::Blocked,
+    TaskState::Queued,
+    TaskState::Assigned,
+    TaskState::InMergeQueue,
+    TaskState::AwaitingIssueClose,
+    TaskState::Cooldown,
+    TaskState::Completed,
+    TaskState::Escalated,
+  ] {
+    assert!(seen_states.contains(&state), "random walk never reached {state:?}");
+  }
+  assert!(seen_draining, "random walk never paused a leased slot");
+}
+
+#[test]
+fn merge_queue_blockers_return_when_internalized_issue_becomes_external_again() {
+  // `InMergeQueue` 中に依存 Issue が一度 `linked_issues` に取り込まれ、後の観測で外れた場合、外部依存として
+  // `blocked_by_issues` に戻り、脱落・`Cooldown` 解除後も `Blocked` に留まる。
+  let mut pool = RepoPool::new(repo(23), MaxWorkers::new(1).expect("mw"));
+  let retry = default_retry_policy();
+  let k = TaskKey::new(52, 1);
+  enqueue_task(&mut pool, k, vec![issue(5201)], None, vec![issue(5202)], PriorityTier::Normal).expect("enq");
+  link_pr_to_task(&mut pool, k, pr(5210)).expect("link");
+  on_merge_queue_entered(&mut pool, pr(5210), ts(100)).expect("entered");
+  assert_eq!(pool.tasks[0].state, TaskState::InMergeQueue);
+
+  let absorbed = observation(
+    Some(k),
+    vec![issue(5201), issue(5202)],
+    vec![issue(5202)],
+    Some(pr(5210)),
+    200,
+    ObservedGitHubState::Open,
+  );
+  apply_github_observation(&mut pool, TaskKey::new(52, 9), absorbed, &retry, dur(120), ts(200)).expect("absorbed");
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![]);
+  assert_well_formed(&pool, epoch(1));
+
+  let released =
+    observation(Some(k), vec![issue(5201)], vec![issue(5202)], Some(pr(5210)), 300, ObservedGitHubState::Open);
+  apply_github_observation(&mut pool, TaskKey::new(52, 9), released, &retry, dur(120), ts(300)).expect("released");
+  assert_eq!(pool.tasks[0].linked_issues, vec![issue(5201)]);
+  assert_eq!(pool.tasks[0].blocked_by_issues, vec![issue(5202)]);
+  assert_well_formed(&pool, epoch(1));
+
+  on_merge_queue_ejected(&mut pool, pr(5210), EjectionReason::CiFailed, &retry, ts(400)).expect("ejected");
+  assert_eq!(pool.tasks[0].state, TaskState::Cooldown);
+  tick_cooldown(&mut pool, ts(10_000));
+  assert_eq!(pool.tasks[0].state, TaskState::Blocked);
+  assert_well_formed(&pool, epoch(1));
 }

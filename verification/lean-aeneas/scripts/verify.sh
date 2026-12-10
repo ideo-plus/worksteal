@@ -24,70 +24,70 @@ fi
 
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
 
-echo "==> [1/5] Drift check (Charon + Aeneas re-extraction)"
+echo "==> [1/5] Drift check (Charon + Aeneas re-extraction of worksteal-domain and syn-check judge)"
 bash "${LEAN_DIR}/scripts/extract.sh" --check
 
-echo "==> [2/5] Core function uninterpreted-axiom reference zero gate"
-python3 - "${LEAN_DIR}/WorkstealDomain.lean" <<'PY'
-import re
-import sys
-
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-axiom_names = re.findall(r"^axiom\s+([A-Za-z0-9_.]+)", text, re.M)
-needles = sorted(set(axiom_names + [
-    "CoreCmpPartialEqOption",
-    "CoreCloneClone",
-    "CoreFmtDebug",
-    "CoreCmpPartialEqBool",
-]))
-blocks = re.split(r"\n(?=/--)", text)
-violations = []
-for block in blocks:
-    m = re.search(r"^def\s+([A-Za-z0-9_.]+)", block, re.M)
-    if not m:
-        continue
-    fn_name = m.group(1)
-    if ".Insts." in fn_name:
-        continue
-    hits = [n for n in needles if n in block]
-    if hits:
-        violations.append((fn_name, hits))
-
-if violations:
-    print("ERROR: Core functions reference uninterpreted axioms:", file=sys.stderr)
-    for fn_name, hits in violations:
-        print(f"  - {fn_name}: {hits}", file=sys.stderr)
-    sys.exit(1)
-print(f"Core axiom reference check passed: 0 references across non-Insts definitions (checked {len(needles)} needles).")
-PY
-
-echo "==> [3/5] lake build (0 warnings, 0 errors)"
+echo "==> [2/5] lake build (0 warnings, 0 errors; warningAsError on every library)"
 (
   cd "${LEAN_DIR}"
   lake build
 )
 
-echo "==> [4/5] sorry / admit zero gate"
-if grep -rnE '\b(sorry|admit)\b' "${LEAN_DIR}/WorkstealDomainProofs.lean" "${LEAN_DIR}/WorkstealDomainProofs" 2>/dev/null; then
-  echo "ERROR: sorry or admit found in Lean 4 proof files." >&2
+# ゲート 2 の lake build では AxiomAudit の結果が前回分の再生になりうる（Lake はディスク上のファイル一覧の変化を
+# 追跡しない）。判定の正本は、毎回 lake env lean で直接実行する次のゲート 3 の出力である。
+echo "==> [3/5] Transitive uninterpreted-axiom reference zero gate and standard-3-axiom audit"
+AUDIT_OUT="$(
+  cd "${LEAN_DIR}"
+  lake env lean "${LEAN_DIR}/AxiomAudit.lean" 2>&1
+)" || {
+  echo "${AUDIT_OUT}" >&2
+  echo "ERROR: AxiomAudit.lean failed." >&2
+  exit 1
+}
+echo "${AUDIT_OUT}"
+if echo "${AUDIT_OUT}" | grep -q 'error'; then
+  echo "ERROR: AxiomAudit reported a non-standard axiom or a missing required theorem." >&2
   exit 1
 fi
+if ! echo "${AUDIT_OUT}" | grep -q '\[modules\] .*すべて監査対象の環境に含まれています'; then
+  echo "ERROR: AxiomAudit did not confirm that every proof file on disk is imported into the audited environment." >&2
+  exit 1
+fi
+for label in model:WorkstealDomain model:SynCheckJudge proofs; do
+  if ! echo "${AUDIT_OUT}" | grep -q "\[${label}\] .*標準 3 公理のみ"; then
+    echo "ERROR: AxiomAudit did not report the [${label}] audit result." >&2
+    exit 1
+  fi
+done
+
+echo "==> [4/5] sorry / admit / trust-escape zero gate in proof files"
+PROOF_FILES=(
+  "${LEAN_DIR}/WorkstealDomainProofs.lean" "${LEAN_DIR}/WorkstealDomainProofs"
+  "${LEAN_DIR}/SynCheckJudgeProofs.lean" "${LEAN_DIR}/SynCheckJudgeProofs"
+  "${LEAN_DIR}/AxiomAudit.lean"
+)
+# 手書き証明ファイルだけを対象にする（Aeneas の生成物 WorkstealDomain.lean / SynCheckJudge.lean は対象外）。
+# コメントと文字列を除いて照合し、検査不能（パスなし・読めない）は 0 件と見なさず失敗させる。
+FORBIDDEN_RC=0
+python3 -I "${LEAN_DIR}/scripts/check_forbidden.py" "${PROOF_FILES[@]}" || FORBIDDEN_RC=$?
+case "${FORBIDDEN_RC}" in
+  0) ;;
+  1)
+    echo "ERROR: sorry/admit, an axiom/opaque declaration, a linter suppression or another trust-escaping construct found in Lean 4 proof files." >&2
+    exit 1
+    ;;
+  *)
+    echo "ERROR: the forbidden-construct scan could not inspect the Lean 4 proof files (exit ${FORBIDDEN_RC})." >&2
+    exit 1
+    ;;
+esac
 echo "sorry/admit check passed: 0 occurrences."
 
-echo "==> [5/5] Standard 3 axioms audit (#print axioms)"
-AXIOM_OUT="$(
-  cd "${LEAN_DIR}"
-  lake env lean "${LEAN_DIR}/Axioms.lean" 2>&1
-)"
-echo "${AXIOM_OUT}"
-if echo "${AXIOM_OUT}" | grep -E 'depends on axioms:' | grep -Ev 'depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$'; then
-  echo "ERROR: Non-standard axiom detected in #print axioms output." >&2
+echo "==> [5/5] Standard 3 axioms only (#print axioms via Lean.collectAxioms on every required theorem)"
+if ! echo "${AUDIT_OUT}" | grep -q '\[print-axioms\]'; then
+  echo "ERROR: AxiomAudit did not report any collectAxioms result for the required theorems." >&2
   exit 1
 fi
-if ! echo "${AXIOM_OUT}" | grep -q 'depends on axioms:\|does not depend on any axioms'; then
-  echo "ERROR: No axiom output found from Axioms.lean." >&2
-  exit 1
-fi
-echo "Axioms check passed: standard 3 axioms only."
-echo "lean-aeneas verification: ALL 4 ZERO GATES PASSED."
+echo "${AUDIT_OUT}" | grep '\[print-axioms\]'
+echo "${AUDIT_OUT}" | grep "\[proofs\]"
+echo "lean-aeneas verification: ALL 5 ZERO GATES PASSED."

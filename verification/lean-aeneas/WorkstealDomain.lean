@@ -6779,7 +6779,7 @@ def pool_queries.promote_local_recovery_to_global
     else ok pool
 
 /-- [worksteal_domain::merge_queue::update_existing_task_metadata]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 356:0-401:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 356:0-405:1 -/
 def merge_queue.update_existing_task_metadata
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6829,7 +6829,17 @@ def merge_queue.update_existing_task_metadata
       let (t3, index_mut_back1) ←
         alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
           task.Task) v2 task_idx
-      ok (index_mut_back1 { t3 with linked_issues := norm_linked })
+      let v3 := index_mut_back1 { t3 with linked_issues := norm_linked }
+      let t4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task)
+          v3 task_idx
+      let s := alloc.vec.Vec.deref t4.linked_issues
+      let s1 := alloc.vec.Vec.deref t4.blocked_by_issues
+      let pruned ← issue_set.filter_internal_blockers s s1
+      let (t5, index_mut_back2) ←
+        alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+          task.Task) v3 task_idx
+      ok (index_mut_back2 { t5 with blocked_by_issues := pruned })
   let b2 := core.option.Option.is_some obs.parent_issue
   let v2 ←
     if b2
@@ -6940,7 +6950,7 @@ def pool_queries.requeue_runnable_task
       ok { pool1 with global_queue := gpq }
 
 /-- [worksteal_domain::merge_queue::sync_task_blocked_state]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 403:0-427:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 407:0-435:1 -/
 def merge_queue.sync_task_blocked_state
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -6955,8 +6965,8 @@ def merge_queue.sync_task_blocked_state
     | task_state.TaskState.Blocked => ok false
     | task_state.TaskState.Queued => ok false
     | task_state.TaskState.Assigned => ok true
-    | task_state.TaskState.InMergeQueue => ok true
-    | task_state.TaskState.AwaitingIssueClose => ok true
+    | task_state.TaskState.InMergeQueue => ok false
+    | task_state.TaskState.AwaitingIssueClose => ok false
     | task_state.TaskState.Cooldown => ok false
     | task_state.TaskState.Completed => ok true
     | task_state.TaskState.Escalated => ok false
@@ -6974,25 +6984,64 @@ def merge_queue.sync_task_blocked_state
       alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice task.Task) v
         task_idx
     let b1 ←
-      task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
-        task_state.TaskState.Blocked
+      match t2.state with
+      | task_state.TaskState.Blocked => ok false
+      | task_state.TaskState.Queued => ok false
+      | task_state.TaskState.Assigned => ok false
+      | task_state.TaskState.InMergeQueue => ok true
+      | task_state.TaskState.AwaitingIssueClose => ok true
+      | task_state.TaskState.Cooldown => ok false
+      | task_state.TaskState.Completed => ok false
+      | task_state.TaskState.Escalated => ok false
     if b1
-    then
-      let b2 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+    then ok ({ pool with tasks := v }, outcome)
+    else
+      let b2 ←
+        task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
+          task_state.TaskState.Blocked
       if b2
       then
-        let (t3, index_mut_back1) ←
-          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-            task.Task) v task_idx
-        let v1 :=
-          index_mut_back1 { t3 with state := task_state.TaskState.Queued }
-        let pool1 ←
-          pool_queries.requeue_runnable_task { pool with tasks := v1 } task_idx
-        let outcome1 ←
-          transition_outcome.TransitionOutcome.push_event outcome
-            (domain_event.DomainEvent.TaskStateChanged t.key
-            task_state.TaskState.Blocked task_state.TaskState.Queued)
-        ok (pool1, outcome1)
+        let b3 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+        if b3
+        then
+          let (t3, index_mut_back1) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              task.Task) v task_idx
+          let v1 :=
+            index_mut_back1 { t3 with state := task_state.TaskState.Queued }
+          let pool1 ←
+            pool_queries.requeue_runnable_task { pool with tasks := v1 }
+              task_idx
+          let outcome1 ←
+            transition_outcome.TransitionOutcome.push_event outcome
+              (domain_event.DomainEvent.TaskStateChanged t.key
+              task_state.TaskState.Blocked task_state.TaskState.Queued)
+          ok (pool1, outcome1)
+        else
+          let b4 ←
+            task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
+              task_state.TaskState.Queued
+          if b4
+          then
+            let b5 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
+            if b5
+            then ok ({ pool with tasks := v }, outcome)
+            else
+              let (t3, index_mut_back1) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  task.Task) v task_idx
+              let gpq ←
+                global_priority_queue.GlobalPriorityQueue.remove_key
+                  pool.global_queue t.key
+              let outcome1 ←
+                transition_outcome.TransitionOutcome.push_event outcome
+                  (domain_event.DomainEvent.TaskStateChanged t.key
+                  task_state.TaskState.Queued task_state.TaskState.Blocked)
+              let v1 :=
+                index_mut_back1
+                  { t3 with state := task_state.TaskState.Blocked }
+              ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
+          else ok ({ pool with tasks := v }, outcome)
       else
         let b3 ←
           task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
@@ -7017,30 +7066,6 @@ def merge_queue.sync_task_blocked_state
               index_mut_back1 { t3 with state := task_state.TaskState.Blocked }
             ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
         else ok ({ pool with tasks := v }, outcome)
-    else
-      let b2 ←
-        task_state.TaskState.Insts.CoreCmpPartialEqTaskState.eq t2.state
-          task_state.TaskState.Queued
-      if b2
-      then
-        let b3 ← alloc.vec.Vec.is_empty t2.blocked_by_issues
-        if b3
-        then ok ({ pool with tasks := v }, outcome)
-        else
-          let (t3, index_mut_back1) ←
-            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
-              task.Task) v task_idx
-          let gpq ←
-            global_priority_queue.GlobalPriorityQueue.remove_key
-              pool.global_queue t.key
-          let outcome1 ←
-            transition_outcome.TransitionOutcome.push_event outcome
-              (domain_event.DomainEvent.TaskStateChanged t.key
-              task_state.TaskState.Queued task_state.TaskState.Blocked)
-          let v1 :=
-            index_mut_back1 { t3 with state := task_state.TaskState.Blocked }
-          ok ({ pool with global_queue := gpq, tasks := v1 }, outcome1)
-      else ok ({ pool with tasks := v }, outcome)
 
 /-- [worksteal_domain::pool_queries::has_active_pr_conflict]: loop 0:
     Source: 'crates/worksteal-domain/src/pool_queries.rs', lines 79:2-90:1
@@ -7151,7 +7176,7 @@ def pool_queries.has_active_issue_conflict
       0#usize
 
 /-- [worksteal_domain::merge_queue::apply_observation_to_existing]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 429:0-464:1 -/
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 437:0-472:1 -/
 def merge_queue.apply_observation_to_existing
   (pool : repo_pool.RepoPool) (task_idx : Std.Usize)
   (obs : github_observation.GitHubObservation)
@@ -7381,7 +7406,7 @@ def pool_queries.has_duplicate_task_key
   ok (core.option.Option.is_some o)
 
 /-- [worksteal_domain::merge_queue::apply_github_observation]:
-    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 467:0-525:1
+    Source: 'crates/worksteal-domain/src/merge_queue.rs', lines 475:0-533:1
     Visibility: public -/
 def merge_queue.apply_github_observation
   (pool : repo_pool.RepoPool) (new_task_key : task_key.TaskKey)
