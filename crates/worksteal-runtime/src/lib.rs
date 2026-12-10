@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::redundant_clone, clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
+mod ids;
 mod runtime_bootstrap;
 
 pub use config::{
@@ -15,5 +16,9 @@ pub use config::{
   LogLevel, MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings,
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings,
+};
+pub use ids::{
+  EntropySource, IdError, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId, TaskUlid, UlidError,
+  WorkerId,
 };
 pub use runtime_bootstrap::RuntimeBootstrap;
