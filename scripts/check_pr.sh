@@ -43,8 +43,11 @@ run_heavy cargo run --quiet --release --locked --manifest-path tools/syn-check/C
 echo "syn-check: crates/ passed with 0 violations."
 
 if [ -f "node_modules/aislop/dist/cli.js" ]; then
-  echo "==> [extra] aislop 0.24.0 check"
+  echo "==> [8/8] aislop 0.24.0 self-test and scan gate"
+  run_heavy npm run test:aislop
   run_heavy npm run check:aislop
+else
+  echo "WARNING: node_modules/aislop not installed; skipping aislop checks. Run 'npm ci' to enable local aislop verification." >&2
 fi
 
 echo "check_pr.sh: ALL CHECKS PASSED."

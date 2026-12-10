@@ -208,9 +208,21 @@ pub fn has_cfg_test_attr(attrs: &[Attribute]) -> bool {
     if !attr.path().is_ident("cfg") {
       return false;
     }
-    let tokens = quote::quote!(#attr).to_string();
-    tokens.contains("test")
+    attr.parse_args::<syn::Meta>().is_ok_and(|meta| is_cfg_test_meta(&meta))
   })
+}
+
+/// Returns `true` only when a `#[cfg(...)]` predicate strictly requires `test`
+/// (i.e. `test` or `all(..., test, ...)` — never `not(test)`, `any(test, ...)`,
+/// or `feature = "test_helper"`).
+pub fn is_cfg_test_meta(meta: &syn::Meta) -> bool {
+  match meta {
+    | syn::Meta::Path(path) => path.is_ident("test"),
+    | syn::Meta::List(list) if list.path.is_ident("all") => list
+      .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+      .is_ok_and(|nested| nested.iter().any(is_cfg_test_meta)),
+    | syn::Meta::List(_) | syn::Meta::NameValue(_) => false,
+  }
 }
 
 fn has_test_attr(attrs: &[Attribute]) -> bool {

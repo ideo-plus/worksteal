@@ -2,7 +2,9 @@
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Block, Expr, ExprCall, ExprMethodCall, Item, Local, Pat, Stmt, UseTree};
+use syn::{
+  Attribute, Block, Expr, ExprCall, ExprMethodCall, ImplItemFn, Item, ItemFn, Local, Pat, Stmt, TraitItemFn, UseTree,
+};
 use syn_check_judge::layer_boundary::{BoundaryVerdict, CrateLayer, TargetDependency, judge_layer_boundary};
 use syn_check_judge::lock_callback::{LockEvent, LockViolationKind, judge_lock_sequence};
 
@@ -98,6 +100,29 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
     visit::visit_item(self, item);
   }
 
+  fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+    if !self.in_test_scope {
+      check_fn_body_lock_callback(self.file_path, &node.block, self.out);
+    }
+    visit::visit_item_fn(self, node);
+  }
+
+  fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+    if !self.in_test_scope {
+      check_fn_body_lock_callback(self.file_path, &node.block, self.out);
+    }
+    visit::visit_impl_item_fn(self, node);
+  }
+
+  fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+    if !self.in_test_scope
+      && let Some(block) = &node.default
+    {
+      check_fn_body_lock_callback(self.file_path, block, self.out);
+    }
+    visit::visit_trait_item_fn(self, node);
+  }
+
   fn visit_path(&mut self, path: &'ast syn::Path) {
     if !self.in_test_scope
       && let Some(first) = path.segments.first()
@@ -125,13 +150,6 @@ impl<'ast> Visit<'ast> for BoundaryVisitor<'_> {
       }
     }
     visit::visit_path(self, path);
-  }
-
-  fn visit_block(&mut self, block: &'ast Block) {
-    if !self.in_test_scope {
-      check_block_lock_callback(self.file_path, block, self.out);
-    }
-    visit::visit_block(self, block);
   }
 }
 
@@ -208,21 +226,136 @@ fn classify_root_crate(root: &str) -> Option<TargetDependency> {
   }
 }
 
-fn check_block_lock_callback(file_path: &str, block: &Block, out: &mut Vec<Violation>) {
-  let mut guard_names: Vec<String> = Vec::new();
-  let mut events: Vec<LockEvent> = Vec::new();
-  let mut lines: Vec<usize> = Vec::new();
+struct LockLowerer {
+  guard_names: Vec<String>,
+  events: Vec<LockEvent>,
+  lines: Vec<usize>,
+}
 
-  for stmt in &block.stmts {
-    match stmt {
-      | Stmt::Local(local) => lower_local(local, &mut guard_names, &mut events, &mut lines),
-      | Stmt::Expr(expr, _) => lower_expr_stmt(expr, &guard_names, &mut events, &mut lines),
-      | Stmt::Item(_) | Stmt::Macro(_) => {},
+impl LockLowerer {
+  fn lower_block(&mut self, block: &Block) {
+    let guards_before = self.guard_names.len();
+    for stmt in &block.stmts {
+      match stmt {
+        | Stmt::Local(local) => self.lower_local(local),
+        | Stmt::Expr(expr, _) => self.lower_expr(expr),
+        | Stmt::Item(_) | Stmt::Macro(_) => {},
+      }
+    }
+    let end_line = block.brace_token.span.close().start().line;
+    while self.guard_names.len() > guards_before {
+      self.guard_names.pop();
+      self.events.push(LockEvent::ReleaseLock);
+      self.lines.push(end_line);
     }
   }
 
-  if let Some(finding) = judge_lock_sequence(&events) {
-    let line = lines.get(finding.event_index).copied().unwrap_or(1);
+  fn lower_local(&mut self, local: &Local) {
+    let Some(init) = &local.init else {
+      return;
+    };
+    if expr_acquires_lock(&init.expr) {
+      let name = pat_ident(&local.pat).unwrap_or_else(|| format!("__anon_guard_{}", self.guard_names.len()));
+      self.guard_names.push(name);
+      self.events.push(LockEvent::AcquireLock);
+      self.lines.push(local.let_token.span().start().line);
+    } else {
+      self.lower_expr(&init.expr);
+    }
+    if let Some((_, diverge)) = &init.diverge {
+      self.lower_expr(diverge);
+    }
+  }
+
+  fn lower_expr(&mut self, expr: &Expr) {
+    match expr {
+      | Expr::Call(call) => self.lower_call(call),
+      | Expr::MethodCall(method) => self.lower_method_call(method),
+      | Expr::Block(b) => self.lower_block(&b.block),
+      | Expr::If(e) => {
+        self.lower_expr(&e.cond);
+        self.lower_block(&e.then_branch);
+        if let Some((_, else_branch)) = &e.else_branch {
+          self.lower_expr(else_branch);
+        }
+      },
+      | Expr::Match(m) => {
+        self.lower_expr(&m.expr);
+        for arm in &m.arms {
+          if let Some((_, guard)) = &arm.guard {
+            self.lower_expr(guard);
+          }
+          self.lower_expr(&arm.body);
+        }
+      },
+      | Expr::While(w) => {
+        self.lower_expr(&w.cond);
+        self.lower_block(&w.body);
+      },
+      | Expr::ForLoop(f) => {
+        self.lower_expr(&f.expr);
+        self.lower_block(&f.body);
+      },
+      | Expr::Loop(l) => self.lower_block(&l.body),
+      | Expr::Try(t) => self.lower_expr(&t.expr),
+      | Expr::Await(a) => self.lower_expr(&a.base),
+      | Expr::Assign(a) => self.lower_expr(&a.right),
+      | Expr::Return(r) => {
+        if let Some(val) = &r.expr {
+          self.lower_expr(val);
+        }
+      },
+      | Expr::Paren(p) => self.lower_expr(&p.expr),
+      | Expr::Group(g) => self.lower_expr(&g.expr),
+      | _ => {},
+    }
+  }
+
+  fn lower_call(&mut self, call: &ExprCall) {
+    if is_drop_call(call) {
+      if let Some(first_arg) = call.args.first()
+        && let Some(arg_name) = expr_ident(first_arg)
+        && let Some(pos) = self.guard_names.iter().rposition(|g| g == &arg_name)
+      {
+        self.guard_names.remove(pos);
+        self.events.push(LockEvent::ReleaseLock);
+        self.lines.push(call.func.span().start().line);
+      } else {
+        self.events.push(LockEvent::DropArbitraryValue);
+        self.lines.push(call.func.span().start().line);
+      }
+      return;
+    }
+    for arg in &call.args {
+      self.lower_expr(arg);
+    }
+    if is_callback_call(call) {
+      self.events.push(LockEvent::InvokeCallback);
+      self.lines.push(call.func.span().start().line);
+    }
+  }
+
+  fn lower_method_call(&mut self, method: &ExprMethodCall) {
+    self.lower_expr(&method.receiver);
+    for arg in &method.args {
+      self.lower_expr(arg);
+    }
+    if is_lock_method(method) {
+      self.events.push(LockEvent::AcquireLock);
+      self.lines.push(method.method.span().start().line);
+    } else if is_callback_method(method) {
+      self.events.push(LockEvent::InvokeCallback);
+      self.lines.push(method.method.span().start().line);
+    }
+  }
+}
+
+fn check_fn_body_lock_callback(file_path: &str, block: &Block, out: &mut Vec<Violation>) {
+  let mut lowerer = LockLowerer { guard_names: Vec::new(), events: Vec::new(), lines: Vec::new() };
+  lowerer.lower_block(block);
+
+  if let Some(finding) = judge_lock_sequence(&lowerer.events) {
+    let line = lowerer.lines.get(finding.event_index).copied().unwrap_or(1);
     let detail = match finding.kind {
       | LockViolationKind::CallbackUnderLock => {
         "invoking a callback or closure while holding a lock guard is forbidden; release the lock first"
@@ -237,51 +370,6 @@ fn check_block_lock_callback(file_path: &str, block: &Block, out: &mut Vec<Viola
       rule: "lock_callback".to_string(),
       message: detail.to_string(),
     });
-  }
-}
-
-fn lower_local(local: &Local, guard_names: &mut Vec<String>, events: &mut Vec<LockEvent>, lines: &mut Vec<usize>) {
-  let Some(init) = &local.init else {
-    return;
-  };
-  if expr_acquires_lock(&init.expr) {
-    if let Some(name) = pat_ident(&local.pat) {
-      guard_names.push(name);
-    }
-    events.push(LockEvent::AcquireLock);
-    lines.push(local.let_token.span().start().line);
-  }
-}
-
-fn lower_expr_stmt(expr: &Expr, guard_names: &[String], events: &mut Vec<LockEvent>, lines: &mut Vec<usize>) {
-  match expr {
-    | Expr::Call(call) => {
-      if is_drop_call(call) {
-        if let Some(first_arg) = call.args.first()
-          && let Some(arg_name) = expr_ident(first_arg)
-          && guard_names.iter().any(|g| g == &arg_name)
-        {
-          events.push(LockEvent::ReleaseLock);
-          lines.push(call.func.span().start().line);
-        } else {
-          events.push(LockEvent::DropArbitraryValue);
-          lines.push(call.func.span().start().line);
-        }
-      } else if is_callback_call(call) {
-        events.push(LockEvent::InvokeCallback);
-        lines.push(call.func.span().start().line);
-      }
-    },
-    | Expr::MethodCall(method) => {
-      if is_lock_method(method) {
-        events.push(LockEvent::AcquireLock);
-        lines.push(method.method.span().start().line);
-      } else if is_callback_method(method) {
-        events.push(LockEvent::InvokeCallback);
-        lines.push(method.method.span().start().line);
-      }
-    },
-    | _ => {},
   }
 }
 

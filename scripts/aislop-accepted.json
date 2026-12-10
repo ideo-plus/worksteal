@@ -9,7 +9,7 @@
   "missingToolsAllowed": {},
   "accepted": [
     {
-      "reason": "段 0 で整備済みの文書・仕様整合チェッカ scripts/check_docs_consistency.py に既存のフォーマットおよび複雑度指摘がある。Issue #13（段 2a：Rust ワークスペース・リンタ基盤整備）のスコープで既存 Python 検査器の挙動や構成を変更しないため、ベースラインとして明示受入し、整形・分割は独立した作業で扱う。",
+      "reason": "段 0 で整備済みの文書・仕様整合チェッカ scripts/check_docs_consistency.py に既存のフォーマットおよび複雑度指摘がある。Issue #13（段 2a：Rust ワークスペース・リンタ基盤整備）のスコープで既存 Python 検査器の挙動や構成を変更しないため、ベースラインとして明示受入し、整形・モジュール分割による解消は Issue #16（https://github.com/ideo-plus/worksteal/issues/16）で追跡する。",
       "findings": [
         {
           "engine": "format",

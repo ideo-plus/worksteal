@@ -229,3 +229,163 @@ pub fn branchy(a: bool, b: bool, n: u32) -> u32 {
   assert!(func.cyclomatic >= 5, "expected cyclomatic >= 5, got {}", func.cyclomatic);
   assert!(func.cognitive >= 6, "expected cognitive >= 6, got {}", func.cognitive);
 }
+
+#[test]
+fn rev13_001_ws_lint_006_detects_stmt_expr_expect_and_cfg_attr_allow() {
+  let stmt_allow = r#"//! Bad stmt allow.
+/// Fn.
+pub fn f() {
+  #[allow(unused_variables)]
+  let x = 1;
+  let _ = x;
+}
+"#;
+  assert!(has_rule("crates/worksteal-runtime/src/stmt_allow.rs", stmt_allow, "WS-LINT-006"));
+
+  let expr_expect = r#"//! Bad expect.
+/// Fn.
+pub fn f() -> u32 {
+  #[expect(clippy::needless_return)]
+  return 1;
+}
+"#;
+  assert!(has_rule("crates/worksteal-runtime/src/expr_expect.rs", expr_expect, "WS-LINT-006"));
+
+  let cfg_attr_allow = r#"//! Bad cfg_attr allow.
+#[cfg_attr(not(test), allow(clippy::all))]
+/// Fn.
+pub fn f() {}
+"#;
+  assert!(has_rule("crates/worksteal-runtime/src/cfg_attr_allow.rs", cfg_attr_allow, "WS-LINT-006"));
+
+  let cfg_attr_deny_ok = r#"//! Good cfg_attr deny.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+/// Fn.
+pub fn f() {}
+"#;
+  assert!(!has_rule("crates/worksteal-runtime/src/cfg_attr_deny.rs", cfg_attr_deny_ok, "WS-LINT-006"));
+}
+
+#[test]
+fn rev13_002_cfg_not_test_and_feature_test_helper_stay_in_prod_scope() {
+  let not_test_mod = r#"//! Prod-only module.
+#[cfg(not(test))]
+mod prod_only {
+  /// Bad float.
+  pub struct Bad(f64);
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/not_test_mod.rs", not_test_mod, "WS-LINT-004"));
+
+  let feature_test_helper = r#"//! Feature module.
+#[cfg(feature = "test_helper")]
+mod helper {
+  /// Bad float.
+  pub struct Bad(f64);
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/feature_helper.rs", feature_test_helper, "WS-LINT-004"));
+
+  let cfg_all_test = r#"//! All test module.
+#[cfg(all(unix, test))]
+mod unix_tests {
+  #[test]
+  fn ok_in_test() {
+    let _x: f64 = 1.5;
+  }
+}
+"#;
+  assert!(!has_rule("crates/worksteal-domain/src/all_test.rs", cfg_all_test, "WS-LINT-004"));
+}
+
+#[test]
+fn rev13_003_detects_for_loop_string_literal_and_float_literal_in_domain() {
+  let for_loop = r#"//! Bad for loop.
+/// Sums elements.
+pub fn sum(xs: &[u32]) -> u32 {
+  let mut total = 0;
+  for x in xs {
+    total += *x;
+  }
+  total
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/for_loop.rs", for_loop, "WS-LINT-009"));
+
+  let str_lit = r#"//! Bad string literal.
+/// Uses string literal without type annotation.
+pub fn use_str() {
+  let _s = "hello";
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/str_lit.rs", str_lit, "WS-LINT-009"));
+
+  let float_lit = r#"//! Bad float literal.
+/// Uses float literal without type annotation.
+pub fn use_float() {
+  let _x = 1.5;
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/float_lit.rs", float_lit, "WS-LINT-004"));
+}
+
+#[test]
+fn rev13_004_lock_callback_detects_nested_if_and_local_init_callbacks() {
+  let nested_if = r#"//! Nested if callback under lock.
+/// Runs callback inside if while holding lock.
+pub fn bad_nested<L, F>(lock: &L, cond: bool, callback: F) {
+  let guard = lock.lock();
+  if cond {
+    callback();
+  }
+  drop(guard);
+}
+"#;
+  assert!(has_rule("crates/worksteal-runtime/src/nested_lock.rs", nested_if, "lock_callback"));
+
+  let local_init_cb = r#"//! Local init callback under lock.
+/// Runs callback inside let initializer while holding lock.
+pub fn bad_local_init<L, F>(lock: &L, callback: F) {
+  let guard = lock.lock();
+  let _ = callback();
+  drop(guard);
+}
+"#;
+  assert!(has_rule("crates/worksteal-runtime/src/local_init_lock.rs", local_init_cb, "lock_callback"));
+
+  let scoped_release_ok = r#"//! Scoped block releases lock before callback.
+/// Acquires lock in inner block, drops on block exit, then invokes callback.
+pub fn good_scoped<L, F>(lock: &L, callback: F) {
+  {
+    let _guard = lock.lock();
+  }
+  callback();
+}
+"#;
+  assert!(!has_rule("crates/worksteal-runtime/src/scoped_lock.rs", scoped_release_ok, "lock_callback"));
+}
+
+#[test]
+fn rev13_005_complexity_judge_reports_violation_when_threshold_exceeded() {
+  let complex = r#"//! Overly complex function.
+/// Exceeds cyclomatic and cognitive thresholds.
+pub fn too_complex(x: u32) -> u32 {
+  let mut acc = 0;
+  if x > 1 {
+    if x > 2 {
+      if x > 3 {
+        if x > 4 {
+          if x > 5 {
+            if x > 6 {
+              acc += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  acc
+}
+"#;
+  assert!(has_rule("crates/worksteal-domain/src/too_complex.rs", complex, "complexity"));
+}

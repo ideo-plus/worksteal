@@ -13,16 +13,19 @@ pub mod rules;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::metrics::compute_file_metrics;
-use crate::model::{CheckReport, ParseFailure};
+use crate::metrics::{DEFAULT_COMPLEXITY_THRESHOLDS, check_complexity_violations, compute_file_metrics};
+use crate::model::{CheckReport, ParseFailure, is_test_file_path};
 use crate::rules::run_all_rules;
 
 /// Checks a single in-memory Rust source snippet under a virtual `file_path`.
 pub fn check_source(file_path: &str, source: &str) -> CheckReport {
   match syn::parse_file(source) {
     | Ok(syntax) => {
-      let violations = run_all_rules(file_path, &syntax);
+      let mut violations = run_all_rules(file_path, &syntax);
       let file_metrics = compute_file_metrics(file_path, &syntax);
+      if !is_test_file_path(file_path) {
+        check_complexity_violations(&file_metrics, DEFAULT_COMPLEXITY_THRESHOLDS, &mut violations);
+      }
       CheckReport { files_checked: 1, violations, parse_failures: Vec::new(), metrics: vec![file_metrics] }
     },
     | Err(err) => CheckReport {

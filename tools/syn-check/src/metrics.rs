@@ -2,8 +2,37 @@
 
 use syn::visit::{self, Visit};
 use syn::{BinOp, Expr, ImplItemFn, ItemFn, TraitItemFn};
+use syn_check_judge::complexity::{ComplexityStatus, ComplexityThresholds, judge_complexity};
 
-use crate::model::{FileMetrics, FunctionMetrics};
+use crate::model::{FileMetrics, FunctionMetrics, Violation};
+
+/// Default complexity limits enforced by `syn-check`.
+pub const DEFAULT_COMPLEXITY_THRESHOLDS: ComplexityThresholds =
+  ComplexityThresholds { max_cyclomatic: 15, max_cognitive: 20 };
+
+/// Evaluates computed `FileMetrics` against `thresholds` via `syn_check_judge::complexity`
+/// and appends violations for any function exceeding cyclomatic or cognitive limits.
+pub fn check_complexity_violations(metrics: &FileMetrics, thresholds: ComplexityThresholds, out: &mut Vec<Violation>) {
+  for func in &metrics.functions {
+    let status = judge_complexity(func.cyclomatic, func.cognitive, thresholds);
+    let message = match status {
+      | ComplexityStatus::Ok => continue,
+      | ComplexityStatus::CyclomaticExceeded => format!(
+        "function `{}` McCabe cyclomatic complexity {} exceeds limit {}",
+        func.name, func.cyclomatic, thresholds.max_cyclomatic
+      ),
+      | ComplexityStatus::CognitiveExceeded => format!(
+        "function `{}` Sonar cognitive complexity {} exceeds limit {}",
+        func.name, func.cognitive, thresholds.max_cognitive
+      ),
+      | ComplexityStatus::BothExceeded => format!(
+        "function `{}` exceeds both complexity limits (cyclomatic {}/{}, cognitive {}/{})",
+        func.name, func.cyclomatic, thresholds.max_cyclomatic, func.cognitive, thresholds.max_cognitive
+      ),
+    };
+    out.push(Violation { file: metrics.file.clone(), line: func.line, rule: "complexity".to_string(), message });
+  }
+}
 
 /// Computes complexity metrics for all functions and methods in a parsed `syn::File`.
 pub fn compute_file_metrics(file_path: &str, syntax: &syn::File) -> FileMetrics {

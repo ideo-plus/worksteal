@@ -3,14 +3,14 @@
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-  Attribute, Expr, ExprCall, ExprMacro, ExprMethodCall, ExprUnsafe, Item, ItemFn, ItemImpl, ItemTrait, Lit, Type,
-  TypePath, TypeTraitObject, UseTree,
+  Attribute, Expr, ExprCall, ExprForLoop, ExprMacro, ExprMethodCall, ExprUnsafe, Item, ItemFn, ItemImpl, ItemTrait,
+  Lit, Meta, Token, Type, TypePath, TypeTraitObject, UseTree, punctuated::Punctuated,
 };
 use syn_check_judge::domain_policy::{DomainConstruct, PolicyScope, PolicyVerdict, judge_domain_construct};
 use syn_check_judge::layer_boundary::CrateLayer;
 
 use crate::model::{Violation, infer_layer, is_test_file_path};
-use crate::rules::layout::has_cfg_test_attr;
+use crate::rules::layout::{has_cfg_test_attr, is_cfg_test_meta};
 
 const FORBIDDEN_STD_SUBMODS: &[&str] = &["io", "fs", "net", "process", "env", "time"];
 
@@ -57,7 +57,6 @@ pub fn check_worksteal_rules(file_path: &str, syntax: &syn::File, out: &mut Vec<
   let is_test_file = is_test_file_path(file_path);
 
   let mut visitor = WorkstealVisitor { file_path, layer, in_test_scope: is_test_file, out };
-  visitor.check_attrs(&syntax.attrs);
   visitor.visit_file(syntax);
 }
 
@@ -81,22 +80,6 @@ impl WorkstealVisitor<'_> {
 
   fn is_denied(&self, construct: DomainConstruct) -> bool {
     judge_domain_construct(self.scope(), construct) == PolicyVerdict::Denied
-  }
-
-  fn check_attrs(&mut self, attrs: &[Attribute]) {
-    if !self.is_denied(DomainConstruct::AllowAttribute) {
-      return;
-    }
-    for attr in attrs {
-      if attr.path().is_ident("allow") {
-        self.out.push(Violation {
-          file: self.file_path.to_string(),
-          line: attr.pound_token.span().start().line,
-          rule: "WS-LINT-006".to_string(),
-          message: "unauthorized `#[allow(...)]` attribute is forbidden in production code".to_string(),
-        });
-      }
-    }
   }
 
   fn check_use_tree(&mut self, tree: &UseTree, prefix: &[String], line: usize) {
@@ -170,13 +153,26 @@ impl WorkstealVisitor<'_> {
 }
 
 impl<'ast> Visit<'ast> for WorkstealVisitor<'_> {
+  fn visit_attribute(&mut self, attr: &'ast Attribute) {
+    if self.is_denied(DomainConstruct::AllowAttribute)
+      && let Some(kind) = forbidden_lint_suppression_attr(attr)
+    {
+      self.out.push(Violation {
+        file: self.file_path.to_string(),
+        line: attr.pound_token.span().start().line,
+        rule: "WS-LINT-006".to_string(),
+        message: format!("unauthorized `{kind}` lint suppression attribute is forbidden in production code"),
+      });
+    }
+    // Do not recurse into attribute value expressions (e.g. `#[doc = "..."]`).
+  }
+
   fn visit_item(&mut self, item: &'ast Item) {
     if let Item::Mod(item_mod) = item {
       let prev = self.in_test_scope;
       if has_cfg_test_attr(&item_mod.attrs) {
         self.in_test_scope = true;
       }
-      self.check_attrs(&item_mod.attrs);
       visit::visit_item_mod(self, item_mod);
       self.in_test_scope = prev;
       return;
@@ -184,26 +180,11 @@ impl<'ast> Visit<'ast> for WorkstealVisitor<'_> {
 
     match item {
       | Item::Use(u) => {
-        self.check_attrs(&u.attrs);
         self.check_use_tree(&u.tree, &[], u.use_token.span().start().line);
       },
-      | Item::Fn(f) => {
-        self.check_attrs(&f.attrs);
-        self.check_unsafe_fn(f);
-      },
-      | Item::Impl(i) => {
-        self.check_attrs(&i.attrs);
-        self.check_unsafe_impl(i);
-      },
-      | Item::Trait(t) => {
-        self.check_attrs(&t.attrs);
-        self.check_unsafe_trait(t);
-      },
-      | Item::Struct(s) => self.check_attrs(&s.attrs),
-      | Item::Enum(e) => self.check_attrs(&e.attrs),
-      | Item::Type(t) => self.check_attrs(&t.attrs),
-      | Item::Const(c) => self.check_attrs(&c.attrs),
-      | Item::Static(s) => self.check_attrs(&s.attrs),
+      | Item::Fn(f) => self.check_unsafe_fn(f),
+      | Item::Impl(i) => self.check_unsafe_impl(i),
+      | Item::Trait(t) => self.check_unsafe_trait(t),
       | _ => {},
     }
 
@@ -211,7 +192,6 @@ impl<'ast> Visit<'ast> for WorkstealVisitor<'_> {
   }
 
   fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-    self.check_attrs(&node.attrs);
     if node.sig.unsafety.is_some() && self.is_denied(DomainConstruct::UnsafeCode) {
       self.out.push(Violation {
         file: self.file_path.to_string(),
@@ -233,6 +213,19 @@ impl<'ast> Visit<'ast> for WorkstealVisitor<'_> {
       });
     }
     visit::visit_expr_unsafe(self, node);
+  }
+
+  fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
+    if self.is_denied(DomainConstruct::IteratorCombinator) {
+      self.out.push(Violation {
+        file: self.file_path.to_string(),
+        line: node.for_token.span().start().line,
+        rule: "WS-LINT-009".to_string(),
+        message: "`for` loop uses IntoIterator/Iterator and is forbidden in `worksteal-domain`; use explicit index `while` loops"
+          .to_string(),
+      });
+    }
+    visit::visit_expr_for_loop(self, node);
   }
 
   fn visit_type_path(&mut self, node: &'ast TypePath) {
@@ -356,20 +349,41 @@ impl<'ast> Visit<'ast> for WorkstealVisitor<'_> {
   }
 
   fn visit_expr(&mut self, expr: &'ast Expr) {
-    if !self.in_test_scope
-      && self.layer == CrateLayer::Runtime
-      && let Expr::Lit(expr_lit) = expr
-      && let Lit::Str(lit_str) = &expr_lit.lit
-    {
-      let val = lit_str.value();
-      if val.contains("git push --force") || val.contains("git push -f") || val.contains("push --force") {
-        self.out.push(Violation {
-          file: self.file_path.to_string(),
-          line: lit_str.span().start().line,
-          rule: "WS-LINT-007".to_string(),
-          message: "embedding destructive `git push --force` / `-f` command is forbidden in `worksteal-runtime`"
-            .to_string(),
-        });
+    if let Expr::Lit(expr_lit) = expr {
+      match &expr_lit.lit {
+        | Lit::Str(lit_str) => {
+          if self.is_denied(DomainConstruct::StringOrStr) {
+            self.out.push(Violation {
+              file: self.file_path.to_string(),
+              line: lit_str.span().start().line,
+              rule: "WS-LINT-009".to_string(),
+              message: "string literal is forbidden in `worksteal-domain` (Aeneas compatibility)".to_string(),
+            });
+          }
+          if !self.in_test_scope && self.layer == CrateLayer::Runtime {
+            let val = lit_str.value();
+            if val.contains("git push --force") || val.contains("git push -f") || val.contains("push --force") {
+              self.out.push(Violation {
+                file: self.file_path.to_string(),
+                line: lit_str.span().start().line,
+                rule: "WS-LINT-007".to_string(),
+                message: "embedding destructive `git push --force` / `-f` command is forbidden in `worksteal-runtime`"
+                  .to_string(),
+              });
+            }
+          }
+        },
+        | Lit::Float(lit_float) => {
+          if self.is_denied(DomainConstruct::FloatType) {
+            self.out.push(Violation {
+              file: self.file_path.to_string(),
+              line: lit_float.span().start().line,
+              rule: "WS-LINT-004".to_string(),
+              message: "floating-point literal is forbidden in `worksteal-domain`; use integer `Permille`".to_string(),
+            });
+          }
+        },
+        | _ => {},
       }
     }
     visit::visit_expr(self, expr);
@@ -409,6 +423,45 @@ impl WorkstealVisitor<'_> {
       });
     }
   }
+}
+
+fn forbidden_lint_suppression_attr(attr: &Attribute) -> Option<&'static str> {
+  if attr.path().is_ident("allow") {
+    return Some("#[allow(...)]");
+  }
+  if attr.path().is_ident("expect") {
+    return Some("#[expect(...)]");
+  }
+  if attr.path().is_ident("cfg_attr") {
+    return check_cfg_attr_meta(&attr.meta);
+  }
+  None
+}
+
+fn check_cfg_attr_meta(meta: &Meta) -> Option<&'static str> {
+  let Meta::List(list) = meta else {
+    return None;
+  };
+  let nested = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated).ok()?;
+  let mut iter = nested.iter();
+  let predicate = iter.next()?;
+  if is_cfg_test_meta(predicate) {
+    return None;
+  }
+  for item in iter {
+    if item.path().is_ident("allow") {
+      return Some("#[cfg_attr(..., allow(...))]");
+    }
+    if item.path().is_ident("expect") {
+      return Some("#[cfg_attr(..., expect(...))]");
+    }
+    if item.path().is_ident("cfg_attr")
+      && let Some(found) = check_cfg_attr_meta(item)
+    {
+      return Some(found);
+    }
+  }
+  None
 }
 
 fn is_forbidden_sync_ident(ident: &str) -> bool {
