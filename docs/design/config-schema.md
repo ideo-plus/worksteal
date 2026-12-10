@@ -105,7 +105,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス、字句的に正規化した値で保持し配列内一意 | 空文字、NUL 文字混入、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
@@ -175,10 +175,10 @@
 | `CFG_DUPLICATE_KEY` | 事前走査 | 同一写像内でキーが重複する（パーサの後勝ちによる黙殺を防ぐ。最初の出現で検証を続ける） |
 | `CFG_UNKNOWN_FIELD` | 型付き検証 | スキーマにない未知キー（`deny_unknown_fields` 相当） |
 | `CFG_MISSING_FIELD` | 型付き検証 | 必須フィールド、または条件付必須フィールド（`webhook.secret_env`、`polling.token_env`）の欠落 |
-| `CFG_TYPE_MISMATCH` | 型付き検証 | 型不一致。引用付きスカラーは常に文字列、引用なしの `yes`・`on`・`1` は真偽値にならず、`"10"` は整数にならない。文字列欄・文字列配列要素に書いた引用なしの YAML 1.2 コアスキーマ数値（`-5`・`1e3`・`.inf`・`0x1F`・`0o17` など）・真偽値・null も型不一致とする。小数欄でコアスキーマの数値でない字句（`0.5e` など）も型不一致とする。メッセージには値そのものを含めない（`found a plain number` など） |
+| `CFG_TYPE_MISMATCH` | 型付き検証 | 型不一致。引用付きスカラーは常に文字列、引用なしの `yes`・`on`・`1` は真偽値にならず、`"10"` は整数にならない。文字列欄（列挙欄を含む）・文字列配列要素に書いた引用なしの YAML 1.2 コアスキーマ数値（`-5`・`1e3`・`.inf`・`0x1F`・`0o17` など）・真偽値・null も型不一致とする。小数欄でコアスキーマの数値でない字句（`0.5e` など）も型不一致とする。メッセージには値そのものを含めない（`found a plain number` など） |
 | `CFG_OUT_OF_RANGE` | 型付き検証 | 数値の範囲外（負数・ゼロを含む）。`schema_version` の `1` 以外、小数の `.nan`・`.inf`・負数も含む。`allowed_models`・`forbidden_models` の件数（64 超）と要素長（256 バイト超）も含む |
 | `CFG_INVALID_ENUM` | 型付き検証 | 列挙外の文字列 |
-| `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、無効な IP アドレス、小数第 4 位以降の桁（末尾ゼロを含む）・指数表記・`0x`/`0o` 表記 |
+| `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、正規化後に空になる `local_clone_path`、無効な IP アドレス、小数第 4 位以降の桁（末尾ゼロを含む）・指数表記・`0x`/`0o` 表記 |
 | `CFG_FORBIDDEN_VALUE` | 型付き検証 | `storage.wal_mode: false`、`storage.sqlite_path: ":memory:"`、非ループバックの `webhook.bind_addr` |
 | `CFG_EMPTY_COLLECTION` | 型付き検証 | `repositories`・`allowed_agents`・`allowed_models`・`retry.backoff_secs` が空配列 |
 | `CFG_INCONSISTENT` | 項目間検証 | `polling.timeout_sec >= interval_sec`、`backoff_max_sec < backoff_initial_sec`、`backoff_secs` の減少・長さ不足（`< max_attempts - 1`）、`webhook.enabled` と `polling.enabled` の同時無効化 |
@@ -197,7 +197,7 @@
 
 節の値が写像でない場合（`daemon: 5`、`repositories: [foo]`）は `CFG_TYPE_MISMATCH` だけを報告し、その配下の `CFG_MISSING_FIELD` は派生させない。値が null の節（`daemon:` だけの行）は省略と同じに扱うが、配列要素の null（`repositories: [~]`）は `CFG_TYPE_MISMATCH` とする。
 
-`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は字句的に正規化したパスで記録するので、意味が同じ字句の違いはハッシュも再読込の差分も変えない。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
+`config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は字句的に正規化したパスで記録する（保持値は記述どおり）ので、意味が同じ字句の違いはハッシュも再読込の差分も変えない。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
 
 ---
 

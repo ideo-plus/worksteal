@@ -175,6 +175,10 @@ impl<'n> MappingReader<'n> {
       ctx.record(&self.path(key), name.to_string());
       return Some(default);
     };
+    if let Some(kind) = scalar_lexeme::non_string_kind(scalar) {
+      ctx.reject(ConfigErrorCode::TypeMismatch, self.path(key), format!("expected a string, found a plain {kind}"));
+      return None;
+    }
     let Some((name, value)) = choices.iter().find(|(name, _)| *name == scalar.text) else {
       let names: Vec<&str> = choices.iter().map(|(name, _)| *name).collect();
       let message = format!("`{}` is not one of {}", scalar.text, names.join(", "));

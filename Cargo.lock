@@ -561,6 +561,5 @@ dependencies = [
  "proptest",
  "saphyr-parser",
  "sha2",
- "tempfile",
  "worksteal-domain",
 ]

@@ -36,7 +36,7 @@ pub struct RepositorySettings {
   pub repo: String,
   /// Orca の Repo UUID（配列内一意、再読込不可）。
   pub orca_repo_id: String,
-  /// ローカル主クローンのパス（字句的に正規化済み、配列内一意、再読込不可）。
+  /// ローカル主クローンのパス（記述どおりの値。字句的に正規化した値で配列内一意、再読込不可）。
   pub local_clone_path: String,
   /// 担当中将の識別子。
   pub lieutenant_bot: String,
@@ -111,10 +111,12 @@ fn read_identity(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>) -> O
   let orca_repo_id = repo
     .text(ctx, "orca_repo_id", None, false)
     .filter(|id| check_format(ctx, repo, "orca_repo_id", !id.chars().any(char::is_whitespace)));
-  let local_clone_path = repo.text(ctx, "local_clone_path", None, false).map(|raw| {
-    let normalized = normalize_path(&raw);
+  let local_clone_path = repo.text(ctx, "local_clone_path", None, false).filter(|raw| {
+    let normalized = normalize_path(raw);
     ctx.normalize(&repo.path("local_clone_path"), format!("{normalized:?}"));
-    normalized
+    let valid = !normalized.is_empty();
+    check_format(ctx, repo, "local_clone_path", valid);
+    valid
   });
   let lieutenant_bot = repo.text(ctx, "lieutenant_bot", None, false);
   Some(Identity {
@@ -129,6 +131,7 @@ fn check_format(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key: 
   if !valid {
     let message = match key {
       | "repo" => "must be `owner/repo` using [A-Za-z0-9._-]",
+      | "local_clone_path" => "must not normalize to an empty path",
       | _ => "must not contain whitespace",
     };
     ctx.reject(ConfigErrorCode::InvalidFormat, repo.path(key), message);

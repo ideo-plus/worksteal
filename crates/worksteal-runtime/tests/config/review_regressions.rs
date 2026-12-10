@@ -50,6 +50,7 @@ fn rev28_002_worst_case_glob_matching_within_bounds_is_fast() {
   assert!(load(&yaml).is_ok());
   let elapsed = started.elapsed();
   assert!(elapsed < Duration::from_secs(10), "64 x 64 worst-case globs took {elapsed:?}");
+  // 上限値そのものは rev28_002_model_lists_are_bounded が固定する。ここでは揺れに強い緩い壁時計検査を 1 本だけ置く。
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn rev28_004_equivalent_lexemes_share_hash_and_do_not_require_restart() {
   let (a, b) = (load(&base.render()).expect("base"), load(&variant.render()).expect("variant"));
   assert_eq!(a.config_hash(), b.config_hash());
   assert!(ReloadPlan::between(&a, &b).restart_required().is_empty());
-  assert_eq!(b.repositories()[0].local_clone_path, "/srv/p");
+  assert_eq!(b.repositories()[0].local_clone_path, "/srv//p/");
 }
 
 #[test]
@@ -99,4 +100,30 @@ fn rev28_008_ratio_lexemes_are_classified_by_core_schema() {
   assert_rejects(&ConfigDoc::valid(1).top(path, "0.5e").render(), Code::TypeMismatch, path);
   assert_rejects(&ConfigDoc::valid(1).top(path, "0.5000").render(), Code::InvalidFormat, path);
   assert_rejects(&ConfigDoc::valid(1).top(path, "5e-1").render(), Code::InvalidFormat, path);
+}
+
+#[test]
+fn rr28_001_clone_paths_keep_their_lexeme_and_reject_empty_normal_forms() {
+  for empty in [".", "./", "a/.."] {
+    let yaml = ConfigDoc::valid(1).repo(0, "local_clone_path", &format!("\"{empty}\"")).render();
+    assert_rejects(&yaml, Code::InvalidFormat, "repositories[0].local_clone_path");
+  }
+  let config = load(&ConfigDoc::valid(1).repo(0, "local_clone_path", "/srv/link/../p").render()).expect("valid path");
+  assert_eq!(config.repositories()[0].local_clone_path, "/srv/link/../p");
+}
+
+#[test]
+fn rr28_004_plain_numbers_and_booleans_in_enum_fields_are_type_mismatches() {
+  for (path, raw) in
+    [("daemon.log_level", "5"), ("daemon.log_level", "true"), ("polling.auth_source", "0x1F"), ("daemon.mode", "~")]
+  {
+    assert_rejects(&ConfigDoc::valid(1).top(path, raw).render(), Code::TypeMismatch, path);
+  }
+  let yaml = ConfigDoc::valid(1).repo(0, "escalation.channel", "false").render();
+  assert_rejects(&yaml, Code::TypeMismatch, "repositories[0].escalation.channel");
+  assert_rejects(
+    &ConfigDoc::valid(1).top("daemon.log_level", "verbose").render(),
+    Code::InvalidEnum,
+    "daemon.log_level",
+  );
 }
