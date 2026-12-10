@@ -7,6 +7,7 @@ import WorkstealDomainProofs.Spec.PSpec
 import WorkstealDomainProofs.Spec.Eq
 import WorkstealDomainProofs.Spec.IssueSet
 import WorkstealDomainProofs.Spec.Normalize
+import WorkstealDomainProofs.Spec.Total
 import WorkstealDomainProofs.Invariant.WellFormed
 import WorkstealDomainProofs.Invariant.Core
 import WorkstealDomainProofs.Preservation.CoreUpdate
@@ -20,6 +21,7 @@ import WorkstealDomainProofs.Preservation.Reload
 import WorkstealDomainProofs.Preservation.Enqueue
 import WorkstealDomainProofs.Preservation.Step
 import WorkstealDomainProofs.Theorems.Common
+import WorkstealDomainProofs.Theorems.Observation
 import WorkstealDomainProofs.Theorems.NoDoubleAssignment
 import WorkstealDomainProofs.Theorems.WorkerCap
 import WorkstealDomainProofs.Theorems.StaleEpoch

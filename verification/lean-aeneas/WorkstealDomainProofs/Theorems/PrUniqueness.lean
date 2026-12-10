@@ -2,9 +2,14 @@ import WorkstealDomainProofs.Theorems.IssueDisjointness
 
 /-! 定理 7 `pr_uniqueness_preserved`：異なるアクティブなタスクは同じ PR を持たない（`REQ-WS-034`）。
 
-拒否側：別のアクティブなタスクが保持する PR への紐付けは `PrAlreadyLinked` で拒否し、プールを変更しない
-（`link_pr_to_task` と GitHub 観測の新規作成・既存タスクの読み取り専用の検査フェーズ）。保存側は 24 の基本遷移に
-ついて示す（複合 3 遷移を含む到達可能性は #22）。 -/
+- 保存側：24 の基本遷移の `ok` で返ったステップについて示す（部分正当性。複合 3 遷移を含む到達可能性は #22）。
+  受理側（`link_pr_to_task` が成功した後も `WellFormed`）も同じ形である。
+- 拒否側（全正当性）：
+  - `link_pr_to_task`：別のアクティブなタスクが持つ PR への紐付けは、必ず `Err PrAlreadyLinked` を返す。
+  - GitHub 観測：PR 検査より先に Issue 検査が走るため、結論は「`Err IssueAlreadyOwned` または `Err PrAlreadyLinked`」の
+    選言になる（既存タスクでは、古い観測・Completed・適用不能のときの無視 `IgnoredOutcome` も含む）。
+  - 鋭い形（`*_exact`）：Issue 衝突がないと仮定すれば、必ず `Err PrAlreadyLinked`（既存タスクでは無視も含む）を返す。
+  - いずれもプールを変更しない。 -/
 
 open Aeneas Aeneas.Std Result
 open worksteal_domain
@@ -40,100 +45,131 @@ theorem pr_uniqueness_accepts_link {pool p' : repo_pool.RepoPool} {e : fencing_e
     (hx : task_ops.link_pr_to_task pool k pr = ok (r, p')) : WellFormed p' e :=
   wf_link_pr_to_task h hx
 
-/-- 定理 7（拒否・観測の新規作成）：別のアクティブなタスクが持つ PR を伴う新規作成は、成功しても
-`IssueAlreadyOwned`（先に走る Issue 検査）か `PrAlreadyLinked` で、プールを変えない。 -/
-theorem pr_uniqueness_rejects_observation_new {pool p' : repo_pool.RepoPool}
-    {k : task_key.TaskKey} {obs : github_observation.GitHubObservation} {rp g now r} {pr : pr_number.PrNumber}
+/-- 定理 7（拒否・観測の新規作成）：別のアクティブなタスクが持つ PR を伴う新規作成は、必ず
+`Err IssueAlreadyOwned`（先に走る Issue 検査）か `Err PrAlreadyLinked` を返し、プールを変更しない（全正当性）。 -/
+theorem pr_uniqueness_rejects_observation_new (pool : repo_pool.RepoPool) (k : task_key.TaskKey)
+    (obs : github_observation.GitHubObservation) (rp g now) (pr : pr_number.PrNumber)
     (hkey : obs.task_key = none) (hnew : findKey pool.tasks.val k = none)
-    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr none)
-    (hx : merge_queue.apply_github_observation pool k obs rp g now = ok (r, p')) :
-    (r = .Err .IssueAlreadyOwned ∨ r = .Err .PrAlreadyLinked) ∧ p' = pool := by
-  unfold merge_queue.apply_github_observation at hx
-  simp only [hkey] at hx
-  pstep hx as dup hdup
-  have hdf := has_duplicate_false hnew hdup
-  subst hdf
-  simp only [Bool.false_eq_true, ↓reduceIte] at hx
-  pstep hx as ⟨o, base⟩ hob
-  pstep hx as t ht
-  pstep hx as b1 hb1
-  split at hx
-  · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-    exact ⟨Or.inl hx.1.symm, hx.2.symm⟩
-  simp only [hpr] at hx
-  pstep hx as b2 hb2
-  have hbt := pr_conflict_true (ign := none) (by simpa using hconf) hb2
-  subst hbt
-  simp only [↓reduceIte, ok_eq_ok_iff, Prod.mk.injEq] at hx
-  exact ⟨Or.inr hx.1.symm, hx.2.symm⟩
+    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr none) :
+    merge_queue.apply_github_observation pool k obs rp g now ⦃ r p' =>
+      (r = .Err .IssueAlreadyOwned ∨ r = .Err .PrAlreadyLinked) ∧ p' = pool ⦄ := by
+  unfold merge_queue.apply_github_observation
+  simp only [hkey]
+  step with has_duplicate_task_key_spec as ⟨dup, hdup⟩
+  simp only [hnew, Option.isSome_none] at hdup
+  subst hdup
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  split <;> simp only [bind_ok, Aeneas.Std.uncurry_apply_pair] <;>
+  · step with task_new_nofail as ⟨t⟩
+    step with has_active_issue_conflict_nofail as ⟨b1⟩
+    split
+    · simp
+    · simp only [hpr]
+      step with pr_conflict_true_spec (ign := none) (by simpa using hconf) as ⟨b2, hb2⟩
+      simp [hb2]
 
-/-- 定理 7（拒否・観測の既存タスク）：古い観測・Completed・適用不能のときは無視、それ以外は
-`IssueAlreadyOwned` か `PrAlreadyLinked`。どちらでもプールは変わらない。 -/
-theorem pr_uniqueness_rejects_observation_existing {pool p' : repo_pool.RepoPool}
-    {k ek : task_key.TaskKey} {j : Nat} {obs : github_observation.GitHubObservation}
-    {rp g now r} {pr : pr_number.PrNumber} (hkey : obs.task_key = some ek) (hj : findKey pool.tasks.val ek = some j)
-    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr (some j))
-    (hx : merge_queue.apply_github_observation pool k obs rp g now = ok (r, p')) :
-    p' = pool ∧ (r = .Err .IssueAlreadyOwned ∨ r = .Err .PrAlreadyLinked ∨ IgnoredOutcome ek r) := by
+/-- 定理 7（拒否・観測の新規作成、鋭い形）：既存のアクティブなタスクと Issue を共有しなければ、別のアクティブな
+タスクが持つ PR を伴う新規作成は、必ず `Err PrAlreadyLinked` を返し、プールを変更しない（全正当性）。 -/
+theorem pr_uniqueness_rejects_observation_new_exact (pool : repo_pool.RepoPool) (k : task_key.TaskKey)
+    (obs : github_observation.GitHubObservation) (rp g now) (pr : pr_number.PrNumber)
+    (hkey : obs.task_key = none) (hnew : findKey pool.tasks.val k = none)
+    (hnoi : ¬ IssueConflictWith pool (rawIssues obs.linked_issues) none)
+    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr none) :
+    merge_queue.apply_github_observation pool k obs rp g now ⦃ r p' => r = .Err .PrAlreadyLinked ∧ p' = pool ⦄ := by
+  unfold merge_queue.apply_github_observation
+  simp only [hkey]
+  step with has_duplicate_task_key_spec as ⟨dup, hdup⟩
+  simp only [hnew, Option.isSome_none] at hdup
+  subst hdup
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  split <;> simp only [bind_ok, Aeneas.Std.uncurry_apply_pair] <;>
+  · step with task_new_spec as ⟨t, htk, hls, hlm, hbs, hbd, hln, hpn, hst⟩
+    have hnoi' : ¬ IssueConflictWith pool (nv (alloc.vec.Vec.deref t.linked_issues).val)
+        ((none : Option Usize).map (·.val)) := by
+      intro hc
+      apply hnoi
+      refine issueConflictWith_mono (by simpa using hc) ?_
+      intro x hx
+      obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+      exact List.mem_map.mpr ⟨y, by simpa [vec_deref_val] using (hlm y).mp (by simpa [vec_deref_val] using hy), rfl⟩
+    step with issue_conflict_false_spec _ _ none hnoi' as ⟨b1, hb1⟩
+    simp only [hb1, Bool.false_eq_true, ↓reduceIte, hpr]
+    step with pr_conflict_true_spec (ign := none) (by simpa using hconf) as ⟨b2, hb2⟩
+    simp [hb2]
+
+/-- 定理 7（拒否・観測の既存タスク）：古い観測・Completed・適用不能のときは無視（`IgnoredOutcome`）し、それ以外は
+必ず `Err IssueAlreadyOwned` か `Err PrAlreadyLinked` を返す。どちらでもプールを変更しない（全正当性）。 -/
+theorem pr_uniqueness_rejects_observation_existing (pool : repo_pool.RepoPool) (k ek : task_key.TaskKey) (j : Nat)
+    (obs : github_observation.GitHubObservation) (rp g now) (pr : pr_number.PrNumber)
+    (hkey : obs.task_key = some ek) (hj : findKey pool.tasks.val ek = some j)
+    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr (some j)) :
+    merge_queue.apply_github_observation pool k obs rp g now ⦃ r p' =>
+      p' = pool ∧ (r = .Err .IssueAlreadyOwned ∨ r = .Err .PrAlreadyLinked ∨ IgnoredOutcome ek r) ⦄ := by
   obtain ⟨hjl, hjk⟩ := findKey_some hj
-  unfold merge_queue.apply_github_observation at hx
-  simp only [hkey] at hx
-  pstep hx as o ho
-  have ho' := spec_of_eq_ok (find_task_index_spec pool ek) ho
-  cases o with
-  | none => simp [hj] at ho'
-  | some idx =>
-    simp only [Option.map_some, hj, Option.some.injEq] at ho'
-    subst ho'
-    simp only at hx
-    unfold merge_queue.apply_observation_to_existing at hx
-    pidx hx as hi
-    have ign_close : ∀ {out o1}, transition_outcome.TransitionOutcome.empty = ok out →
-        transition_outcome.TransitionOutcome.push_event out
-          (domain_event.DomainEvent.ObservationIgnored (some pool.tasks.val[idx.val].key)) = ok o1 →
-        IgnoredOutcome ek (.Ok o1) := by
-      intro out o1 hout ho1
-      have := ignored_outcome_of hout ho1
-      rwa [hjk] at this
-    have hpc : ∀ {b}, pool_queries.has_active_pr_conflict pool pr (some idx) = ok b → b = true :=
-      fun hb => pr_conflict_true (by simpa using hconf) hb
-    pstep hx as b hb
-    split at hx
-    · pstep hx as out hout; pstep hx as o1 ho1
-      simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-      obtain ⟨rfl, rfl⟩ := hx
-      exact ⟨rfl, Or.inr (Or.inr (ign_close hout ho1))⟩
-    pstep hx as b1 hb1
-    split at hx
-    · pstep hx as out hout; pstep hx as o1 ho1
-      simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-      obtain ⟨rfl, rfl⟩ := hx
-      exact ⟨rfl, Or.inr (Or.inr (ign_close hout ho1))⟩
-    pstep hx as b2 hb2
-    split at hx
-    · pstep hx as out hout; pstep hx as o1 ho1
-      simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-      obtain ⟨rfl, rfl⟩ := hx
-      exact ⟨rfl, Or.inr (Or.inr (ign_close hout ho1))⟩
-    pstep hx as b3 hb3
-    pstep hx as nl hnl
-    pstep hx as b4 hb4
-    split at hx
-    · simp only [hpr] at hx
-      pstep hx as b6 hb6
-      have := hpc hb6
-      subst this
-      simp only [↓reduceIte, ok_eq_ok_iff, Prod.mk.injEq] at hx
-      exact ⟨hx.2.symm, Or.inr (Or.inl hx.1.symm)⟩
-    · pstep hx as b5 hb5
-      split at hx
-      · simp only [ok_eq_ok_iff, Prod.mk.injEq] at hx
-        exact ⟨hx.2.symm, Or.inl hx.1.symm⟩
-      · simp only [hpr] at hx
-        pstep hx as b6 hb6
-        have := hpc hb6
-        subst this
-        simp only [↓reduceIte, ok_eq_ok_iff, Prod.mk.injEq] at hx
-        exact ⟨hx.2.symm, Or.inr (Or.inl hx.1.symm)⟩
+  refine apply_github_observation_existing hkey hj (fun idx hidx => ?_)
+  subst hidx
+  have hign : ∀ r p', p' = pool ∧ IgnoredOutcome pool.tasks.val[idx.val].key r →
+      p' = pool ∧ (r = .Err .IssueAlreadyOwned ∨ r = .Err .PrAlreadyLinked ∨ IgnoredOutcome ek r) :=
+    fun r p' hr => ⟨hr.1, Or.inr (Or.inr (hjk ▸ hr.2))⟩
+  have hc : PrConflictWith pool pr ((some idx).map (·.val)) := by simpa using hconf
+  observation_ignore_prefix hign
+  step as ⟨b3, hb3⟩
+  split <;> (first | simp only [bind_ok] | step with normalize_issue_list_nofail as ⟨nl⟩) <;>
+  · step as ⟨b4, hb4⟩
+    split
+    · simp only [hpr]
+      step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
+      simp [hb6]
+    · step with has_active_issue_conflict_nofail as ⟨b5⟩
+      split
+      · simp
+      · simp only [hpr]
+        step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
+        simp [hb6]
+
+/-- 定理 7（拒否・観測の既存タスク、鋭い形）：Issue 衝突がなければ、古い観測・Completed・適用不能のときの無視を除き、
+必ず `Err PrAlreadyLinked` を返す。どちらでもプールを変更しない（全正当性）。 -/
+theorem pr_uniqueness_rejects_observation_existing_exact (pool : repo_pool.RepoPool) (k ek : task_key.TaskKey)
+    (j : Nat) (obs : github_observation.GitHubObservation) (rp g now) (pr : pr_number.PrNumber)
+    (hkey : obs.task_key = some ek) (hj : findKey pool.tasks.val ek = some j)
+    (hnoi : ¬ IssueConflictWith pool (rawIssues obs.linked_issues) (some j))
+    (hpr : obs.pr_number = some pr) (hconf : PrConflictWith pool pr (some j)) :
+    merge_queue.apply_github_observation pool k obs rp g now ⦃ r p' =>
+      p' = pool ∧ (r = .Err .PrAlreadyLinked ∨ IgnoredOutcome ek r) ⦄ := by
+  obtain ⟨hjl, hjk⟩ := findKey_some hj
+  refine apply_github_observation_existing hkey hj (fun idx hidx => ?_)
+  subst hidx
+  have hign : ∀ r p', p' = pool ∧ IgnoredOutcome pool.tasks.val[idx.val].key r →
+      p' = pool ∧ (r = .Err .PrAlreadyLinked ∨ IgnoredOutcome ek r) :=
+    fun r p' hr => ⟨hr.1, Or.inr (hjk ▸ hr.2)⟩
+  have hc : PrConflictWith pool pr ((some idx).map (·.val)) := by simpa using hconf
+  observation_ignore_prefix hign
+  step as ⟨b3, hb3⟩
+  split
+  · simp only [bind_ok]
+    step as ⟨b4, hb4⟩
+    have hb4' : b4 = true := by simpa using hb4
+    subst hb4'
+    simp only [↓reduceIte, hpr]
+    step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
+    simp [hb6]
+  · step with normalize_issue_list_spec as ⟨nl, hnls, hnlm⟩
+    step as ⟨b4, hb4⟩
+    split
+    · simp only [hpr]
+      step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
+      simp [hb6]
+    · have hnoi' : ¬ IssueConflictWith pool (nv (alloc.vec.Vec.deref nl).val) ((some idx).map (·.val)) := by
+        rw [vec_deref_val]
+        intro hc'
+        apply hnoi
+        refine issueConflictWith_mono (by simpa using hc') ?_
+        intro x hx
+        obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+        exact List.mem_map.mpr ⟨y, by simpa [vec_deref_val] using (hnlm y).mp hy, rfl⟩
+      step with issue_conflict_false_spec _ _ (some idx) hnoi' as ⟨b5, hb5⟩
+      simp only [hb5, Bool.false_eq_true, ↓reduceIte, hpr]
+      step with pr_conflict_true_spec hc as ⟨b6, hb6⟩
+      simp [hb6]
 
 end WorkstealDomainProofs
