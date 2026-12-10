@@ -33,6 +33,8 @@ echo "==> [2/5] lake build (0 warnings, 0 errors; warningAsError on every librar
   lake build
 )
 
+# ゲート 2 の lake build では AxiomAudit の結果が前回分の再生になりうる（Lake はディスク上のファイル一覧の変化を
+# 追跡しない）。判定の正本は、毎回 lake env lean で直接実行する次のゲート 3 の出力である。
 echo "==> [3/5] Transitive uninterpreted-axiom reference zero gate and standard-3-axiom audit"
 AUDIT_OUT="$(
   cd "${LEAN_DIR}"

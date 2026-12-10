@@ -321,16 +321,19 @@ jobs:
 
       - name: Install elan (Lean toolchain manager)
         env:
-          # elan v4.5.0 タグが指すコミット。タグの付け替えに影響されないよう、コミット SHA で取得する。
-          ELAN_COMMIT: 36ddaff586712bd1b667caf5ee2a55137eb5a89a
+          GH_TOKEN: ${{ github.token }}
+          # elan 本体のリリース版。取得したアーカイブは tool-assets.sha256 と照合してから実行する
+          # （elan-init.sh 経由の releases/latest 未照合取得は使わない）。
+          ELAN_VERSION: v4.5.0
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
-          curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_COMMIT}/elan-init.sh" -o "${work}/elan-init.sh"
-          grep -E '  elan-init\.sh$' verification/lean-aeneas/tool-assets.sha256 > "${work}/elan.sha256"
+          gh release download "${ELAN_VERSION}" -R leanprover/elan -D "${work}" -p elan-x86_64-unknown-linux-gnu.tar.gz
+          grep -E '  elan-x86_64-unknown-linux-gnu\.tar\.gz$' verification/lean-aeneas/tool-assets.sha256 > "${work}/elan.sha256"
           test "$(wc -l < "${work}/elan.sha256")" -eq 1
           (cd "${work}" && sha256sum -c elan.sha256)
-          sh "${work}/elan-init.sh" -y --default-toolchain none
+          tar -xzf "${work}/elan-x86_64-unknown-linux-gnu.tar.gz" -C "${work}"
+          "${work}/elan-init" -y --default-toolchain none
           rm -rf "${work}"
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
 

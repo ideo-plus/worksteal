@@ -153,6 +153,7 @@ elab "#audit_module_coverage" : command => do
   let env ← getEnv
   let imported : NameSet := env.header.moduleNames.foldl (fun acc m => acc.insert m) {}
   let mut checked : Nat := 0
+  let mut missing : Nat := 0
   for root in proofModulePrefixes do
     let rootFile : System.FilePath := s!"{root}.lean"
     let dir : System.FilePath := root.toString
@@ -165,11 +166,14 @@ elab "#audit_module_coverage" : command => do
       checked := checked + 1
       let m := moduleNameOfPath f
       unless imported.contains m do
+        missing := missing + 1
         logError m!"[modules] {f}（モジュール {m}）がルートから import されておらず、監査対象外です。"
   if checked == 0 then
     logError m!"[modules] 証明ファイルが 1 件も見つかりません。"
-  else
+  else if missing == 0 then
     logInfo m!"[modules] 証明ファイル {checked} 件がすべて監査対象の環境に含まれています。"
+  else
+    logError m!"[modules] 証明ファイル {checked} 件のうち {missing} 件が監査対象外です。"
 
 end AxiomAudit
 
