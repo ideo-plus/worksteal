@@ -406,6 +406,13 @@ pub fn check_action_authority(
 | `issue_disjointness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` の `t1.linked_issues` と `t2.linked_issues` は共通の `IssueNumber` を持たず、衝突する登録・`enqueue_task`・同期は必ず `Err(DomainError::IssueAlreadyOwned)` を返して状態を変更しない。 | `REQ-WS-034` |
 | `pr_uniqueness_preserved` | 任意の到達可能状態において、異なる 2 つのアクティブ（`state != TaskState::Completed`）タスク `t1 != t2` が同一の `PrNumber` を保持することはなく、衝突する PR 紐付け・同期は必ず `Err(DomainError::PrAlreadyLinked)` を返して状態を変更しない。 | `REQ-WS-034` |
 
+#### 証明した主張の形と分担（段 2c-2：#21 / 段 2c-3：#22）
+
+- **保存と拒否で正当性の強さが異なる。** 遷移による `WellFormed` の保存は「遷移が `ok` で返ったならば」の部分正当性で示す。遷移は `global_queue`・`local_deque`・タスク列へ `Vec.push` し、その長さの上界は `WellFormed` の外にあるためである。拒否（`stale_epoch_rejected`、`IssueAlreadyOwned`・`PrAlreadyLinked` の拒否）は全正当性で示し、「必ず `Err` を返し、プールを変更しない」までを主張する。拒否はプールへの `push` より前に決まり、途中の `Task::new`・正規化は失敗しないためである。
+- **既存タスクへの観測の無視 3 分岐。** `apply_github_observation` で既存タスクへの観測が古い（`is_stale_observation`）、対象タスクが `Completed`、観測の状態が適用できない（`is_lifecycle_inapplicable`）のいずれかなら、`Err` ではなく `Ok(ObservationIgnored)` を返してプールを変更しない。既存タスクへの観測の拒否定理は、この無視（Lean 名 `IgnoredOutcome`）を結論に含む。
+- **観測での検査の優先順位。** 観測（新規作成・既存タスク）では、Issue 衝突の検査が PR 衝突の検査より先に走る。PR が衝突する観測の拒否定理は「`Err(IssueAlreadyOwned)` または `Err(PrAlreadyLinked)`」の選言を結論とし、Issue 衝突がないと仮定すると、新規作成では必ず `Err(PrAlreadyLinked)` を返し、既存タスクでは `Err(PrAlreadyLinked)` か、古い観測・`Completed`・適用不能のときの `Ok(ObservationIgnored)` を返す（`pr_uniqueness_rejects_observation_new_exact` / `_existing_exact`）。`link_pr_to_task` は常に `Err(PrAlreadyLinked)` で拒否する。
+- **#21 と #22 の分担。** #21 は、公開 27 遷移のうち複合 3 遷移を除く 24 遷移での `WellFormed` 保存（`wellFormed_basicStep`）、定理 6 の 24 遷移での保存と拒否側（投入・観測）、定理 4 の遷移形と割当経路、定理 7 の保存・受理側・拒否側（紐付け・観測）を証明した。#22 は、複合 3 遷移（`apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat`）での保存、到達可能性（`Reachable → WellFormed`）による「任意の到達可能状態」の主張、定理 2 の越境割当なし、定理 5 のハートビート経路を扱う。「公開 27 遷移」は、Shell が 27 遷移以外で `RepoPool` のフィールドを直接書き換えない前提での数え方であり、#22 で `Reachable` を定義するときに前提として明記する。
+
 ### 3.2 CI ゼロゲート（Lean 4 / Aeneas）
 
 CI では以下の 5 指標すべてが **0** であることを必須ゲートとする。対象は `worksteal-domain` と `tools/syn-check/judge` の両方である（`verification/lean-aeneas/scripts/verify.sh`、CI ジョブ `Lean Verify Gate`）。

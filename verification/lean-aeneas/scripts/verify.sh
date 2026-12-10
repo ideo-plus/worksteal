@@ -68,6 +68,11 @@ PROOF_FILES=(
 )
 # 手書き証明ファイルだけを対象にする（Aeneas の生成物 WorkstealDomain.lean / SynCheckJudge.lean は対象外）。
 # コメントと文字列を除いて照合し、検査不能（パスなし・読めない）は 0 件と見なさず失敗させる。
+# 先に検査器自身の自己検査（生文字列の直後の linter 抑制などの正例・誤検知の負例）を通す。
+if ! python3 -I "${LEAN_DIR}/scripts/check_forbidden.py" --self-test; then
+  echo "ERROR: the forbidden-construct scanner failed its self-test." >&2
+  exit 1
+fi
 FORBIDDEN_RC=0
 python3 -I "${LEAN_DIR}/scripts/check_forbidden.py" "${PROOF_FILES[@]}" || FORBIDDEN_RC=$?
 case "${FORBIDDEN_RC}" in
