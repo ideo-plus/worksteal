@@ -3,7 +3,11 @@ import WorkstealDomainProofs.FencingEpoch
 import WorkstealDomainProofs.Spec.Queries
 import WorkstealDomainProofs.Spec.PrConflict
 import WorkstealDomainProofs.Spec.Outcome
+import WorkstealDomainProofs.Spec.PSpec
+import WorkstealDomainProofs.Spec.Eq
 import WorkstealDomainProofs.Invariant.WellFormed
+import WorkstealDomainProofs.Invariant.Core
+import WorkstealDomainProofs.Preservation.CoreUpdate
 import WorkstealDomainProofs.Theorems.NoDoubleAssignment
 import WorkstealDomainProofs.Theorems.WorkerCap
 import WorkstealDomainProofs.Theorems.StaleEpoch
