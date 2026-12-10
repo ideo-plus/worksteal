@@ -7,41 +7,5 @@
     "security"
   ],
   "missingToolsAllowed": {},
-  "accepted": [
-    {
-      "reason": "段 0 で整備済みの文書・仕様整合チェッカ scripts/check_docs_consistency.py に既存のフォーマットおよび複雑度指摘がある。Issue #13（段 2a：Rust ワークスペース・リンタ基盤整備）のスコープで既存 Python 検査器の挙動や構成を変更しないため、ベースラインとして明示受入し、整形・モジュール分割による解消は Issue #16（https://github.com/ideo-plus/worksteal/issues/16）で追跡する。",
-      "findings": [
-        {
-          "engine": "format",
-          "rule": "python-formatting",
-          "file": "scripts/check_docs_consistency.py",
-          "message": "Python file is not formatted correctly"
-        },
-        {
-          "engine": "code-quality",
-          "rule": "complexity/file-too-large",
-          "file": "scripts/check_docs_consistency.py",
-          "message": "File too large (limit: 400, flagged above 441 lines)"
-        },
-        {
-          "engine": "code-quality",
-          "rule": "complexity/function-too-long",
-          "file": "scripts/check_docs_consistency.py",
-          "message": "Function too long (limit: 80, flagged above 88 lines)"
-        },
-        {
-          "engine": "code-quality",
-          "rule": "complexity/deep-nesting",
-          "file": "scripts/check_docs_consistency.py",
-          "message": "Function nested too deeply (max: 5)"
-        },
-        {
-          "engine": "code-quality",
-          "rule": "complexity/deep-nesting",
-          "file": "scripts/check_docs_consistency.py",
-          "message": "Function nested too deeply (max: 5)"
-        }
-      ]
-    }
-  ]
+  "accepted": []
 }
