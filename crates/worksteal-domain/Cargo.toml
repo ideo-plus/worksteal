@@ -1,0 +1,11 @@
+[package]
+name = "worksteal-domain"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pure functional core for worksteal (no_std, Aeneas/Lean 4 extraction target)."
+
+[dependencies]
+
+[lints]
+workspace = true

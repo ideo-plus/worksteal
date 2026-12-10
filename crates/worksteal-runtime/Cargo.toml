@@ -1,0 +1,12 @@
+[package]
+name = "worksteal-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Imperative shell runtime for worksteal."
+
+[dependencies]
+worksteal-domain = { path = "../worksteal-domain" }
+
+[lints]
+workspace = true
