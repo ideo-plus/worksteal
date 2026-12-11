@@ -72,13 +72,21 @@ class ScTestMappingTest(unittest.TestCase):
         self.assertIn("SC-001: no Quint", errors[0])
 
     def test_a_test_naming_an_undefined_scenario_fails(self) -> None:
-        self.write("crates/x/src/lib.rs", "#[cfg(test)]\nmod tests {\n  #[test]\n  fn sc_099_typo() {}\n}\n")
+        self.write(
+            "crates/x/src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n  #[test]\n  fn sc_099_typo() {}\n}\n",
+        )
         errors = self.check()
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("crates/x/src/lib.rs:4: sc_099_typo: Rust test names SC-099", errors[0])
+        self.assertIn(
+            "crates/x/src/lib.rs:4: sc_099_typo: Rust test names SC-099", errors[0]
+        )
 
     def test_a_model_external_scenario_with_only_quint_fails(self) -> None:
-        self.write("crates/x/tests/t.rs", "// fn sc_002_only_a_comment() {}\nfn sc_002_not_a_test() {}\n")
+        self.write(
+            "crates/x/tests/t.rs",
+            "// fn sc_002_only_a_comment() {}\nfn sc_002_not_a_test() {}\n",
+        )
         self.write("verification/quint/t.qnt", QUINT + "run sc002ShellTest = init\n")
         errors = self.check()
         self.assertEqual(len(errors), 1, errors)

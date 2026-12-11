@@ -80,11 +80,15 @@ def rust_test_functions(text: str) -> list[tuple[int, str, int]]:
         if stripped.startswith("//"):
             continue
         if proptest_depth == 0 and PROPTEST_RE.match(line):
-            proptest_depth = max(line.count("{") + line.count("(") - line.count("}") - line.count(")"), 1)
+            proptest_depth = max(
+                line.count("{") + line.count("(") - line.count("}") - line.count(")"), 1
+            )
             continue
         in_proptest = proptest_depth > 0
         if in_proptest:
-            proptest_depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+            proptest_depth += (
+                line.count("{") + line.count("(") - line.count("}") - line.count(")")
+            )
             proptest_depth = max(proptest_depth, 0)
         if TEST_ATTR_RE.match(line):
             pending_test = True
@@ -138,7 +142,9 @@ def check_sc_test_mapping(
     mapping = TestMapping()
     collect_quint(root / "verification" / "quint", root, mapping)
     collect_rust(root / "crates", root, mapping)
-    external = model_external_scs(root / "verification" / "quint" / "README.md", root, errors)
+    external = model_external_scs(
+        root / "verification" / "quint" / "README.md", root, errors
+    )
 
     for num in sorted(sc_nums):
         if num not in mapping.quint and num not in mapping.rust:
@@ -153,7 +159,9 @@ def check_sc_test_mapping(
                 )
     for num in sorted(external):
         if num not in sc_nums:
-            errors.append(f"SC-{num:03d}: listed outside the Quint model but not defined in features/")
+            errors.append(
+                f"SC-{num:03d}: listed outside the Quint model but not defined in features/"
+            )
         elif num not in mapping.rust:
             errors.append(
                 f"SC-{num:03d}: outside the Quint model (verification/quint/README.md) "
@@ -162,4 +170,9 @@ def check_sc_test_mapping(
     return mapping
 
 
-__all__ = ["TestMapping", "check_sc_test_mapping", "quint_numbers", "rust_test_functions"]
+__all__ = [
+    "TestMapping",
+    "check_sc_test_mapping",
+    "quint_numbers",
+    "rust_test_functions",
+]
