@@ -163,3 +163,27 @@ fn env_references_must_be_set_and_well_formed() {
   assert_rejects(&disabled.top("polling.enabled", "false").render(), Code::Inconsistent, "polling.enabled");
   assert!(rejected(&ConfigDoc::valid(1).top("storage.wal_mode", "false").render()).has_code(Code::ForbiddenValue));
 }
+
+/// 空の Webhook 秘密は、実プロセスの環境（`ProcessEnv`）でも `CFG_ENV_VAR_UNSET` で拒否される（段 3d-1 の前提）。
+/// テストから環境変数を書き換えないよう、空の値を持たせた子プロセスでこのテスト自身を実行する。
+#[test]
+fn an_empty_webhook_secret_in_the_process_environment_is_rejected() {
+  const PROBE: &str = "WORKSTEAL_EMPTY_SECRET_PROBE";
+  const NAME: &str = "properties_semantic::an_empty_webhook_secret_in_the_process_environment_is_rejected";
+  if std::env::var_os(PROBE).is_some() {
+    let yaml = ConfigDoc::valid(1).render();
+    let report = worksteal_runtime::ValidatedConfig::from_yaml(yaml.as_bytes(), &worksteal_runtime::ProcessEnv)
+      .expect_err("an empty secret must be rejected");
+    assert!(report.contains(Code::EnvVarUnset, "webhook.secret_env"));
+    return;
+  }
+  let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    .args(["--exact", NAME, "--test-threads=1"])
+    .env(PROBE, "1")
+    .env("WORKSTEAL_WEBHOOK_SECRET", "")
+    .output()
+    .expect("run child");
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(output.status.success(), "{stdout}");
+  assert!(stdout.contains("1 passed"), "the child must actually run the probe: {stdout}");
+}

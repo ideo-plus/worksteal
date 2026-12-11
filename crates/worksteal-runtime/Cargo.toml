@@ -8,6 +8,7 @@ description = "Imperative shell runtime for worksteal."
 [dependencies]
 worksteal-domain = { path = "../worksteal-domain" }
 getrandom = "0.4"
+hmac = "0.13"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 saphyr-parser = "0.4.1"
 serde = { version = "1.0.228", features = ["derive"] }

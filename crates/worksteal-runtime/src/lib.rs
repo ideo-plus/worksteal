@@ -18,6 +18,11 @@ mod runtime_bootstrap;
 mod secret;
 mod storage;
 
+pub use adapters::{
+  GitHubGraphQlAdapter, LabelPolicy, LocalWebhookServer, PaginationLedger, Q_ISSUES, Q_MORE, Q_PRS, RateLimitWindow,
+  TASK_QUERY_MAX_ISSUES, classify_webhook, delivery_id_hash, map_ejection_reason, parse_github_timestamp, task_query,
+  verify_github_signature,
+};
 pub use config::{
   ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonMode, DaemonSettings, EnvLookup,
   EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings, LogFormat,
