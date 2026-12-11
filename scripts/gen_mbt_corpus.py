@@ -68,6 +68,9 @@ def resolve_quint(explicit: str | None, root: Path) -> str:
     ]
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
+            # Quint は cwd をリポジトリ根にして呼ぶので、相対パスは呼び出し元の cwd で絶対パスにしておく。
+            # シンボリックリンク（node_modules/.bin/quint）は解決しない。
+            candidate = os.path.abspath(candidate)
             version = subprocess.run(
                 [candidate, "--version"], check=True, capture_output=True, text=True
             ).stdout.strip()

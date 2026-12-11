@@ -51,6 +51,9 @@ struct ProjectedWorker {
 struct ProjectedRepo {
   paused: bool,
   max_workers: u64,
+  /// プールの実際のスロット数（Quint は `max_workers` 本あるものとする）。Quint の ID を持たないスロットは
+  /// ワーカーの比較から外すので、再読込の拡大・縮小でスロットが増減したことはこの数で比べる。
+  slots: u64,
   policy: WorktreePolicy,
 }
 
@@ -88,7 +91,9 @@ impl ProjectedState {
     let repos = state
       .repos
       .iter()
-      .map(|(id, r)| (*id, ProjectedRepo { paused: r.paused, max_workers: r.max_workers, policy: r.policy }))
+      .map(|(id, r)| {
+        (*id, ProjectedRepo { paused: r.paused, max_workers: r.max_workers, slots: r.max_workers, policy: r.policy })
+      })
       .collect();
     Self {
       tasks,
@@ -117,6 +122,7 @@ impl ProjectedState {
         ProjectedRepo {
           paused: pool.paused,
           max_workers: u64::from(pool.max_workers.get()),
+          slots: u64::try_from(pool.slots.len()).map_err(|e| e.to_string())?,
           policy: settings.worktree.unpushed_diff_policy,
         },
       );

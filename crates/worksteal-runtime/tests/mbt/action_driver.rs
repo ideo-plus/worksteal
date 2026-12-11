@@ -13,13 +13,15 @@ use crate::action_call::ActionCall;
 use crate::applied::Applied;
 use crate::github_driver::Delivery;
 use crate::harness_mirror::HarnessMirror;
-use crate::harness_world::{HarnessWorld, RepoKnobs, host_sample, rust_time};
+use crate::harness_world::{BASE_SECS, HarnessWorld, RepoKnobs, host_sample, rust_time};
 use crate::key_map::{KeyMap, REPO_NAMES};
 use crate::quint_state::QuintState;
 use crate::undecidable::Undecidable;
 
 /// Quint の無活動の失効の閾値（`inactivity_timeout_sec + grace_period_sec`）。
 const INACTIVITY_LIMIT: i128 = 900 + 120;
+/// Quint の `stale_pr_threshold_sec`。
+pub const STALE_PR_THRESHOLD: i128 = 3600;
 
 /// 1 ステップ分の写し。
 pub struct ActionDriver<'a> {
@@ -72,10 +74,7 @@ impl ActionDriver<'_> {
       | ActionCall::ReprioritizeTask(key, priority) => {
         self.task_control(*key, |repo, task| TaskControl::Reprioritize { repo, task, priority: *priority })?
       },
-      | ActionCall::VerifyPushGate(key, epoch) => {
-        let (repo, task) = self.rust_task(*key)?;
-        RuntimeInput::Control(ControlInput::Report(ReportControl::VerifyEpoch { repo, task, epoch: *epoch }))
-      },
+      | ActionCall::VerifyPushGate(key, epoch) => return self.verify_push_gate(*key, *epoch),
       | ActionCall::RequestRestrictedAction(key, action) => self.task_control(*key, |repo, task| {
         TaskControl::RequestRestricted { repo, task, action: RequestedAction::Restricted(*action) }
       })?,
@@ -130,6 +129,20 @@ impl ActionDriver<'_> {
       | other => return Err(format!("{} is not a simple action", other.name())),
     };
     self.send(input).map(Applied::Sent)
+  }
+
+  /// `verifyPushGate`。Quint の前状態でリースが `Assigned` かつ世代が一致すれば `EpochValid`、そうでなければ拒否の
+  /// 応答を求める（状態と計数の比較だけでは、計数を増やさない拒否と有効の応答を区別できない）。
+  fn verify_push_gate(&mut self, key: u64, epoch: u64) -> Result<Applied, String> {
+    let task = self.pre.task(key)?;
+    let valid = task.state == TaskState::Assigned && task.active_lease.is_some_and(|lease| lease.epoch == epoch);
+    let (repo, ulid) = self.rust_task(key)?;
+    let replies =
+      self.send(RuntimeInput::Control(ControlInput::Report(ReportControl::VerifyEpoch { repo, task: ulid, epoch })))?;
+    Ok(match push_gate_problem(valid, &replies) {
+      | Some(detail) => Applied::Mismatch(format!("verifyPushGate({key}, {epoch}): {detail}")),
+      | None => Applied::Sent(replies),
+    })
   }
 
   /// 入力を 1 つ流し、応答を返す。
@@ -253,6 +266,8 @@ impl ActionDriver<'_> {
   }
 
   /// `promoteStalePr`。Rust の昇格は全タスクを一括で見るタイマーなので、昇格が起きるのが `key` だけのときだけ送る。
+  /// Rust は無活動時間を PR の最終更新（`pr_updated_at`）から数えるので、紐付けの後の観測で Rust の時計だけが進み
+  /// 閾値に届いていなければ判定不能（Quint の `pr_opened_at` は紐付けでしか変わらない）。
   fn promote_stale(&mut self, key: u64) -> Result<Applied, String> {
     let now = i128::from(self.pre.now);
     let promoted: Vec<u64> = self
@@ -263,14 +278,30 @@ impl ActionDriver<'_> {
         t.state == TaskState::Queued
           && t.pr_number.is_some()
           && t.recovery_tier.is_none()
-          && t.pr_opened_at.is_some_and(|at| now - at > 3600)
+          && t.pr_opened_at.is_some_and(|at| now - at > STALE_PR_THRESHOLD)
       })
       .map(|t| t.key)
       .collect();
     if promoted.iter().any(|k| *k != key) {
       return Ok(Applied::Skipped(Undecidable::BatchGranularity));
     }
+    if self.rust_pr_refreshed_within_threshold(key) {
+      return Ok(Applied::Skipped(Undecidable::StalePrInactivityClock));
+    }
     self.send(RuntimeInput::Timer(TimerInput::StalePrSweep)).map(Applied::Sent)
+  }
+
+  /// Rust の `pr_updated_at` が Quint の `pr_opened_at` より後で、Rust の無活動時間が閾値に届いていないか。
+  fn rust_pr_refreshed_within_threshold(&self, key: u64) -> bool {
+    let opened_at = self.pre.tasks.get(&key).and_then(|t| t.pr_opened_at);
+    let updated_at = self.world.task(key).and_then(|(_, t)| t.pr_updated_at);
+    match (opened_at, updated_at) {
+      | (Some(opened_at), Some(updated_at)) => {
+        let updated_at = i128::from(updated_at.get()) - i128::from(BASE_SECS);
+        updated_at > opened_at && i128::from(self.pre.now) - updated_at <= STALE_PR_THRESHOLD
+      },
+      | _ => false,
+    }
   }
 
   /// `cooldownExpire`。Rust の冷却の解除は期限の来た全タスクを動かすので、期限の来たのが `key` だけのときだけ送る。
@@ -455,6 +486,37 @@ const fn worker_of(call: &ActionCall) -> Option<u64> {
   }
 }
 
+/// `verifyPushGate` の応答の食い違い（`valid` は Quint の前状態で世代が有効か）。
+pub fn push_gate_problem(valid: bool, replies: &[ControlReply]) -> Option<String> {
+  let epoch_valid = replies.contains(&ControlReply::EpochValid);
+  let rejected = replies.iter().any(|r| matches!(r, ControlReply::Rejected(_)));
+  match (valid, epoch_valid, rejected) {
+    | (true, true, false) | (false, false, true) => None,
+    | _ => Some(format!("expected {} but got {replies:?}", if valid { "EpochValid" } else { "a rejection" })),
+  }
+}
+
 fn pool_input(control: PoolControl) -> RuntimeInput {
   RuntimeInput::Control(ControlInput::Pool(control))
+}
+
+#[cfg(test)]
+mod tests {
+  use worksteal_domain::DomainError;
+  use worksteal_runtime::{ControlReply, GatewayError};
+
+  use super::push_gate_problem;
+
+  /// REV38-019：計数を増やさない拒否は、有効な世代への応答として通さない（逆も同じ）。
+  #[test]
+  fn a_push_gate_reply_must_match_the_epoch_validity() {
+    let stale = ControlReply::Rejected(GatewayError::Rejected(DomainError::StaleEpoch));
+    let other = ControlReply::Rejected(GatewayError::Rejected(DomainError::TaskNotFound));
+    assert_eq!(push_gate_problem(true, &[ControlReply::EpochValid]), None);
+    assert_eq!(push_gate_problem(false, &[stale.clone()]), None);
+    assert!(push_gate_problem(true, &[other]).is_some(), "the current epoch was rejected");
+    assert!(push_gate_problem(true, &[]).is_some(), "no reply for the current epoch");
+    assert!(push_gate_problem(false, &[ControlReply::EpochValid]).is_some(), "a stale epoch was accepted");
+    assert!(push_gate_problem(false, &[]).is_some(), "no reply for a stale epoch");
+  }
 }

@@ -24,6 +24,18 @@ pub enum Undecidable {
   ObsKindAmbiguous,
   /// Quint は PR のないタスクのマージを観測できるが、Rust の観測は PR で持ち主を引く。
   MergedWithoutPr,
+  /// Quint が状態を変えない（`ObsPrOpen` は観測の順序だけ進める、または捨てる）PR のないタスクの観測。Rust の観測は
+  /// PR で持ち主を引くので送る入力がない（送らない。比べる状態はどちらも変わらない）。
+  ObservationWithoutPr,
+  /// Quint で処理済みの `webhook_id` だが、最初の配送を Rust へ送っていない（PR のないタスクの観測だった）ので、
+  /// 同じ `delivery_id_hash` で再送して重複の判定を確かめられない（送らない）。
+  UnsentDuplicateWebhook,
+  /// Quint は Webhook の観測時刻より古いポーリングを捨てるが、その Webhook を Rust へ送っていないので Rust には
+  /// 比べる Webhook の時刻がない（送らない）。
+  StalePollWithoutRustWebhook,
+  /// Quint の `promoteStalePr` は PR の紐付け時刻（`pr_opened_at`）から、Rust は PR の最終更新（`pr_updated_at`）から
+  /// 無活動時間を数える。紐付けの後の観測で Rust の時計だけが進み、Rust では閾値に届いていない。
+  StalePrInactivityClock,
   /// ラベル除外は Issue のラベルとして観測する。Issue のないタスク・閉じ確認待ちのタスクにはラベルの観測がない。
   LabelWithoutObservableIssue,
   /// 未 push 差分の引き継ぎに要る「旧ワーカーの終了」を旧世代の標本で示せない（旧ワーカーが別の世代を持つ）。
@@ -51,6 +63,9 @@ impl Undecidable {
         | Self::CrossRepoPrNamespace
         | Self::WorkerIdentityImpliedByEpoch
         | Self::OldWorkerNotAnInput
+        | Self::ObservationWithoutPr
+        | Self::UnsentDuplicateWebhook
+        | Self::StalePollWithoutRustWebhook
     )
   }
 }

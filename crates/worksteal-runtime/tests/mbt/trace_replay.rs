@@ -6,7 +6,7 @@ use worksteal_domain::{DomainError, TaskState};
 use worksteal_runtime::{ControlReply, GatewayError, RuntimeCounters, RuntimeInput, TimerInput};
 
 use crate::action_call::ActionCall;
-use crate::action_driver::ActionDriver;
+use crate::action_driver::{ActionDriver, STALE_PR_THRESHOLD};
 use crate::applied::Applied;
 use crate::harness_mirror::HarnessMirror;
 use crate::harness_world::HarnessWorld;
@@ -16,9 +16,6 @@ use crate::quint_state::QuintState;
 use crate::step_record::StepRecord;
 use crate::undecidable::Undecidable;
 use crate::verdict::Verdict;
-
-/// Quint の `stale_pr_threshold_sec`。
-const STALE_PR_THRESHOLD: i128 = 3600;
 
 /// 再生する 1 ステップ（呼び出しと `.fail()` の有無）。
 pub type PlannedStep = (ActionCall, bool);

@@ -46,8 +46,8 @@ use worksteal_runtime::ControlReply;
 
 const MAIN_TRACES: usize = 47;
 const RANDOM_TRACES: usize = 20;
-/// 主コーパスの `.fail()` 11 ステップの内訳：Rust も拒否する（状態不変で、応答は `Rejected` か割当なし）9 件と、
-/// 構造上写せない名前付きの 2 件。
+/// 主コーパスの `.fail()` 11 ステップの内訳：Rust も拒否する（状態不変で、応答は action ごとに `refusal_reply` の
+/// とおり）9 件と、構造上写せない名前付きの 2 件。
 const REJECTED_FAIL_STEPS: usize = 9;
 const DRY_RUN_ASSIGN: &str = "sc026DryRunAssignFailTest#2";
 const STEAL_WRONG_OLD_WORKER: &str = "stealWrongOldWorkerFailTest#5";
@@ -93,10 +93,7 @@ fn main_corpus_replays_without_mismatch() {
         assert_eq!(record.verdict, Verdict::Undecidable(Undecidable::OldWorkerNotAnInput), "{STEAL_WRONG_OLD_WORKER}")
       },
       | at => {
-        let refused = record.inputs > 0
-          && record.launches == 0
-          && (record.replies.iter().any(|r| matches!(r, ControlReply::Rejected(_)))
-            || record.replies.iter().all(|r| *r == ControlReply::Accepted));
+        let refused = record.inputs > 0 && record.launches == 0 && refusal_reply(record);
         assert!(
           record.verdict == Verdict::Match && refused,
           "{at}: .fail() step was not rejected: {:?} {:?} launches {}",
@@ -111,6 +108,18 @@ fn main_corpus_replays_without_mismatch() {
   assert_eq!(rejected, REJECTED_FAIL_STEPS, "9 rejections + {DRY_RUN_ASSIGN} + {STEAL_WRONG_OLD_WORKER}");
   for action in SINGLE_SHOT {
     assert!(coverage.decidable_of(action) >= 1, "{action} is not decidably replayed in the main corpus");
+  }
+}
+
+/// `.fail()` のステップの応答が拒否に当たるか。`pushToLocalDeque` は `Rejected` だけ。割当（`ScheduleWorker`）は
+/// `Rejected` か、割り当てるタスクがなかった `Accepted`（起動命令がないことは呼び出し側で確かめる）。ハートビートの
+/// 標本は応答を返さない。
+fn refusal_reply(record: &StepRecord) -> bool {
+  let rejected = record.replies.iter().any(|r| matches!(r, ControlReply::Rejected(_)));
+  match record.action {
+    | "pushToLocalDeque" => rejected,
+    | "heartbeatExpireLease" => record.replies.is_empty(),
+    | _ => rejected || (!record.replies.is_empty() && record.replies.iter().all(|r| *r == ControlReply::Accepted)),
   }
 }
 
@@ -236,4 +245,120 @@ fn a_promotion_before_the_quint_threshold_is_reported_as_a_mismatch() {
     "got {:?}",
     records[11].verdict
   );
+}
+
+/// REV38-013：Quint の昇格は PR の紐付け時刻（`pr_opened_at`）から、Rust は PR の最終更新（`pr_updated_at`）から数える。
+/// `sc004` の #9（3601 秒進める）の前に、タスク 2 の PR の `ObsPrOpen` のポーリングを差し込んだ派生トレース。Rust の
+/// `pr_updated_at` だけが 1 秒進むので、#11 の時点で Quint は昇格し Rust は昇格しない。これは時計の違いであって
+/// 不一致ではないので、判定不能として打ち切る。
+#[test]
+fn a_promotion_measured_from_a_refreshed_pr_is_undecidable() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc004FourTierPriorityTest").expect("sc004");
+  let (mut steps, mut states) = (corpus.steps.clone(), corpus.states.clone());
+  let seq = states[9].as_ref().and_then(|s| s.tasks.get(&2)).expect("task 2 before #9").last_obs_seq + 1;
+  let seq_u64 = u64::try_from(seq).expect("seq");
+  let observe = ActionCall::ObserveGitHub {
+    key: 2,
+    kind: Some(ObservationKind::Open),
+    seq: seq_u64,
+    obs_time: 0,
+    wh_id: 0,
+    is_poll: true,
+  };
+  steps.insert(9, (observe, false));
+  let inserted = states[9].clone();
+  states.insert(10, inserted);
+  for task in states[10..].iter_mut().flatten().filter_map(|s| s.tasks.get_mut(&2)) {
+    task.last_obs_seq = task.last_obs_seq.max(seq);
+  }
+  let records = TraceReplay::run(&corpus.name, &steps, &states).expect("replay");
+  for record in &records {
+    assert!(!matches!(record.verdict, Verdict::Mismatch(_)), "{}: {:?}", record.at, record.verdict);
+  }
+  assert_eq!((records[9].inputs, &records[9].verdict), (1, &Verdict::Match), "the poll refreshes pr_updated_at");
+  assert_eq!(records[12].action, "promoteStalePr");
+  assert!(matches!(records[12].verdict, Verdict::Undecidable(_)), "got {:?}", records[12].verdict);
+}
+
+/// REV38-014：Webhook の後のポーリングの取得時刻は、Quint の順序（`obs_time` と Webhook の `obs_time` の大小）を保って
+/// Rust の時刻へ写す。`sc031And032` の #4 の Webhook の `obs_time` を 90（受信は 100）にし、#9 のポーリングの
+/// `obs_time` を Webhook と同じ 90 にした派生トレース。Quint は等しい時刻のポーリングを受け付けるので、Rust にも
+/// 受け付けさせる。#7（`obs_time` 50 の厳密に古いポーリング）は従来どおり両方で捨てる。
+#[test]
+fn a_poll_at_the_webhook_observation_time_is_applied() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc031And032TwoStageObservationTest").expect("sc031");
+  let (mut steps, mut states) = (corpus.steps.clone(), corpus.states.clone());
+  for index in [4, 5, 9] {
+    if let ActionCall::ObserveGitHub { obs_time, .. } = &mut steps[index].0 {
+      *obs_time = 90;
+    } else {
+      panic!("#{index} is not observeGitHub");
+    }
+  }
+  for task in states.iter_mut().flatten().filter_map(|s| s.tasks.get_mut(&1)) {
+    if task.last_webhook_observed_at == 100 {
+      task.last_webhook_observed_at = 90;
+    }
+  }
+  let records = TraceReplay::run(&corpus.name, &steps, &states).expect("replay");
+  for record in &records {
+    assert!(!matches!(record.verdict, Verdict::Mismatch(_)), "{}: {:?}", record.at, record.verdict);
+  }
+  assert_eq!((records[7].inputs, &records[7].verdict), (1, &Verdict::Match), "a strictly older poll is dropped");
+  assert_eq!((records[9].inputs, &records[9].verdict), (1, &Verdict::Match), "a poll at the webhook time applies");
+}
+
+/// REV38-015：`observeGitHub` の一致は、Rust へ観測を送ったときだけ数える（PR のないタスクの観測・送っていない
+/// 重複の Webhook は判定不能）。
+#[test]
+fn every_matched_observation_sent_an_input() {
+  let mut records = replay_all(&Corpus::main().unwrap_or_else(|e| panic!("{e}")));
+  records.extend(replay_all(&Corpus::random().unwrap_or_else(|e| panic!("{e}"))));
+  let unsent: Vec<&str> = records
+    .iter()
+    .filter(|r| r.action == "observeGitHub" && r.verdict == Verdict::Match && r.inputs == 0)
+    .map(|r| r.at.as_str())
+    .collect();
+  assert!(unsent.is_empty(), "observeGitHub matched without an input: {unsent:?}");
+}
+
+/// REV38-016：`sc028` の別リポジトリのタスクの割当は、そのタスクのリポジトリへ当のワーカーの割当を送り、Rust が
+/// 拒否することで境界を直接確かめる。
+#[test]
+fn a_cross_repository_assignment_is_rejected_by_the_runtime() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc028CrossRepoAssignFailTest").expect("sc028");
+  let records = TraceReplay::run(&corpus.name, &corpus.steps, &corpus.states).expect("replay");
+  let record = &records[5];
+  assert_eq!(record.verdict, Verdict::Match, "{}", record.at);
+  assert!(
+    record.inputs == 1 && record.replies.iter().any(|r| matches!(r, ControlReply::Rejected(_))),
+    "{}: {} inputs {:?}",
+    record.at,
+    record.inputs,
+    record.replies
+  );
+}
+
+/// REV38-018：閉じ確認待ちのタスクの Issue が猶予の前に一部だけ閉じたら、Quint が完了にしなくてもその時点の部分的な
+/// 取り直しを Rust へ送り、Rust も完了にせず警告もしないことを確かめる。`sc043` の #4（Issue 1 の閉鎖）を #5（マージ）
+/// の後へ移した派生トレース（マージの時点では Issue 1 も開いている）。
+#[test]
+fn a_partial_close_before_the_grace_deadline_is_verified() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc043IssueCloseLeakWarningAndResolveTest").expect("sc043");
+  let (mut steps, mut states) = (corpus.steps.clone(), corpus.states.clone());
+  steps.swap(4, 5);
+  let mut merged_with_both_open = states[6].clone().expect("state after the merge");
+  merged_with_both_open.github.closed_issues.remove(&1);
+  states[5] = Some(merged_with_both_open);
+  let records = TraceReplay::run(&corpus.name, &steps, &states).expect("replay");
+  for record in &records {
+    assert!(!matches!(record.verdict, Verdict::Mismatch(_)), "{}: {:?}", record.at, record.verdict);
+  }
+  assert_eq!(records[5].action, "syncGitHubCloseIssue");
+  assert_eq!((records[5].inputs, &records[5].verdict), (3, &Verdict::Match), "2 repo snapshots + the task's issues");
+  assert_eq!(records[8].verdict, Verdict::Match, "the final close still completes the task");
 }

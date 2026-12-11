@@ -6,6 +6,9 @@
 //!   未 push 差分を引き継ぐ場合は、旧ワーカーの終了（旧世代の `Completed` の標本）を先に与える。
 //! - D4：MQ 脱落後の `Cooldown` が明けていないタスクの割当は判定不能。
 //! - D9・同 tier：Rust が Quint と別のタスクを選んだら、理由を分類して打ち切る（それ以外は射影の比較で不一致になる）。
+//!   Rust の選んだタスクがワーカーのリポジトリで実行できない（Quint の `eligibleTasksForRepo` にない）なら分類しない。
+//! - 別リポジトリのタスクの `.fail()` の割当は、`ScheduleWorker` がワーカーのリポジトリのタスクしか選ばないので、
+//!   タスクのリポジトリへ当のワーカーの割当を送り、Rust が拒否することで境界を確かめる。
 //! - Quint の `dry_run` は核に写さない。`dry_run` 中の割当は読み取り専用の計画（`PlanSchedule`）に替える。
 
 use worksteal_domain::{DomainEffect, OrcaWorkerStatus, PrNumber, PriorityTier, WorktreePolicy, WorktreeState};
@@ -55,6 +58,13 @@ impl ActionDriver<'_> {
     }
     if self.mirror.held.contains(&key) {
       return Ok(Applied::Skipped(Undecidable::D4CooldownPending));
+    }
+    let task_repo = self.pre.task(key)?.repo;
+    if self.post.is_none() && task_repo != self.pre.worker(worker)?.repo {
+      let (_, id) = self.rust_worker(worker)?;
+      let repo = crate::key_map::KeyMap::repo(task_repo)?;
+      let input = RuntimeInput::Control(ControlInput::Pool(PoolControl::ScheduleWorker { repo, worker: id }));
+      return self.send(input).map(Applied::Sent);
     }
     let replies = self.schedule(worker)?;
     self.after_assignment(worker, key, replies)
@@ -225,13 +235,36 @@ fn layer(pre: &QuintState, worker: u64, key: u64) -> Result<SelectionLayer, Stri
   })
 }
 
+/// Quint の `eligibleTasksForRepo`：`key` がワーカーのリポジトリの実行できるタスク（`Queued`・除外なし・外部の
+/// 未解決の依存なし・試行回数が上限未満）か。
+fn eligible(pre: &QuintState, worker: u64, key: u64) -> Result<bool, String> {
+  let (repo, task) = (pre.worker(worker)?.repo, pre.task(key)?);
+  let external_blocker = task
+    .linked_issues
+    .iter()
+    .flat_map(|issue| pre.github.open_blockers_of(*issue))
+    .any(|blocker| !task.linked_issues.contains(&blocker));
+  Ok(
+    task.repo == repo
+      && task.state == worksteal_domain::TaskState::Queued
+      && !task.excluded_locally
+      && !task.excluded_by_label
+      && !external_blocker
+      && task.attempts < pre.repo(repo)?.max_attempts,
+  )
+}
+
 /// Quint が `key` を `worker` に選んだのに Rust が `chosen` を選んだときの分類（`None` は不一致）。
 ///
+/// - Rust の `chosen` がワーカーのリポジトリで実行できなければ、どの例外にも当てずに不一致。
 /// - 同じ選択区分の同じ tier なら `SameTierTieBreak`（区分の中の順序は仕様にない）。区分が違えば Quint の選択の層を
 ///   破っているので不一致（例：自分の local deque を無視して全体の同 tier を選んだ）。
 /// - D9：`key` が他ワーカーの deque にあり、`chosen` より上の tier（ランクが小さい）なら `D9OtherDequeHigherTier`。
 ///   逆向き（Rust が全体の上位を差し置いて他の deque から盗んだ）は不一致。
 pub fn classify_choice(pre: &QuintState, worker: u64, key: u64, chosen: u64) -> Result<Option<Undecidable>, String> {
+  if !eligible(pre, worker, chosen)? {
+    return Ok(None);
+  }
   let (key_tier, chosen_tier) = (pre.task(key)?.effective_priority(), pre.task(chosen)?.effective_priority());
   if key_tier == chosen_tier && layer(pre, worker, key)? == layer(pre, worker, chosen)? {
     return Ok(Some(Undecidable::SameTierTieBreak));
@@ -289,5 +322,19 @@ mod tests {
     let pre = state([N, B, N, N], &[], &[1]);
     assert_eq!(classify_choice(&pre, 1, 2, 1), Ok(None), "Rust stole a lower tier over a higher global task");
     assert_eq!(classify_choice(&pre, 1, 1, 2), Ok(None), "the other-deque task is the lower tier");
+  }
+
+  /// REV38-017：Rust が選んだタスクがワーカーのリポジトリで実行できなければ、同 tier・D9 の例外を当てずに不一致にする。
+  #[test]
+  fn an_ineligible_choice_is_never_excused() {
+    let mut pre = state([N, N, N, N], &[], &[]);
+    pre.tasks.get_mut(&3).expect("task 3").repo = 2;
+    assert_eq!(classify_choice(&pre, 1, 2, 3), Ok(None), "Rust took a task of another repository");
+    let mut pre = state([N, N, N, N], &[], &[]);
+    pre.tasks.get_mut(&3).expect("task 3").excluded_locally = true;
+    assert_eq!(classify_choice(&pre, 1, 2, 3), Ok(None), "Rust took an excluded task");
+    let mut pre = state([B, N, N, N], &[], &[1]);
+    pre.tasks.get_mut(&2).expect("task 2").state = worksteal_domain::TaskState::Assigned;
+    assert_eq!(classify_choice(&pre, 1, 1, 2), Ok(None), "Rust took a task that is not Queued");
   }
 }
