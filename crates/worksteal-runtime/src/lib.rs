@@ -37,7 +37,10 @@ pub use config::{
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings, read_config_bounded,
 };
-pub use control::SocketPath;
+pub use control::{
+  ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlFrame, ControlRequest, ControlResponse,
+  ControlSocketServer, SocketPath,
+};
 pub use core_gateway::{
   CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
   TaskCommand, TickCommand, WorkerCommand,
