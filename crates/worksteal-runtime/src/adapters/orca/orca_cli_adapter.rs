@@ -1,0 +1,269 @@
+//! `OrcaPort` の実装（`orca orchestration` CLI と `claude-start-gate`）。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::super::git::ChildWorktreeLayout;
+use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
+use crate::{
+  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, StartGateVerdict,
+  WorkerLaunch, WorktreeAssignment, WorktreePath,
+};
+
+const MARKER_PREFIX: &str = "ws-idem:";
+const MARKER_DIGEST_BYTES: usize = 12;
+const PAGE_LIMIT: &str = "--limit=100";
+const MAX_PAGES: usize = 50;
+const MAX_AGENT_LEN: usize = 32;
+const START_RESPONSE_POINTERS: [&str; 4] =
+  ["/dispatchId", "/dispatch/id", "/worker/dispatchId", "/projection/dispatchId"];
+
+/// `OrcaPort` の実装。
+///
+/// `start_worker` の冪等性（3c-0 の契約、REV36-001）：起動の前に毎回、Run の task 一覧から
+/// タスク名に印 `ws-idem:<SHA-256(idempotency_key) の先頭 24 桁>` を空白区切りの 1 語として含む task を探し、
+/// worker 一覧でその task の dispatch を探す。印は 32 文字の固定長で題名の先頭に置くので、Orca が題名を 80 文字に
+/// 切り詰めても欠けない。作業ツリーの名前やパスでは照合しない（`Existing` の引き継ぎで、同じ作業ツリーに残る旧担当の
+/// dispatch を取り違えないため）。一致が 1 件ならそれを返し、印の付いた task が 1 件もなければ起動する。
+/// 一覧を取れない・題名を読めない task がある・続きの cursor が無いのに `hasMore` が偽と明示されないページ・
+/// ページが尽きない・印の task はあるのに dispatch が無い・dispatch が 2 件以上、のいずれも判別不能として起動せずに
+/// `Unavailable` を返す。`worker-start` の応答が JSON でない・dispatch ID を含まないときは、起動した可能性があるので
+/// 印の dispatch を探し直し、見つからなければ再試行できる `Unavailable` を返す（再試行は印で二重起動を防ぐ）。
+#[derive(Debug, Clone)]
+pub struct OrcaCliAdapter {
+  caller: OrcaCaller,
+  gate: StartGateClient,
+  agent: String,
+  layouts: BTreeMap<RepoId, ChildWorktreeLayout>,
+}
+
+impl OrcaCliAdapter {
+  /// アダプタを作る。`caller` には Run ID が要る。`agent` は Orca のエージェント ID（`[a-z0-9_-]{1,32}`）。
+  pub fn new(caller: OrcaCaller, gate: StartGateClient, agent: &str) -> Result<Self, PortError> {
+    if caller.run_id().is_none() {
+      return Err(PortError::new(PortErrorKind::Rejected, "orca adapter needs a run id"));
+    }
+    let valid = agent.len() <= MAX_AGENT_LEN
+      && agent.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+      && agent.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !valid {
+      return Err(PortError::new(PortErrorKind::Rejected, "orca agent id must match [a-z0-9][a-z0-9_-]{0,31}"));
+    }
+    Ok(Self { caller, gate, agent: agent.to_string(), layouts: BTreeMap::new() })
+  }
+
+  /// 子作業ツリーの置き場を登録する（`NewChild` の起動先を Git アダプタと同じパスに決める）。
+  #[must_use]
+  pub fn with_repo(mut self, repo: RepoId, layout: ChildWorktreeLayout) -> Self {
+    self.layouts.insert(repo, layout);
+    self
+  }
+
+  /// 冪等キーに結び付いた 32 文字の印（タスク名の先頭の 1 語）。
+  pub fn idempotency_marker(key: &IdempotencyKey) -> String {
+    let digest = Sha256::digest(key.as_str().as_bytes());
+    let hex: String = digest.iter().take(MARKER_DIGEST_BYTES).map(|b| format!("{b:02x}")).collect();
+    format!("{MARKER_PREFIX}{hex}")
+  }
+
+  fn find_marked_dispatch(&self, marker: &str) -> Result<Option<DispatchId>, PortError> {
+    let tasks = self.marked_task_ids(marker)?;
+    if tasks.is_empty() {
+      return Ok(None);
+    }
+    let dispatches = self.dispatches_of(&tasks)?;
+    match dispatches.as_slice() {
+      | [only] => Ok(Some(only.clone())),
+      | [] => Err(unavailable("a marked task exists but its dispatch is not listed yet")),
+      | _ => Err(unavailable("more than one dispatch carries the same idempotency marker")),
+    }
+  }
+
+  fn marked_task_ids(&self, marker: &str) -> Result<BTreeSet<String>, PortError> {
+    let result = self.caller.orchestration(OrcaVerb::TaskList, Vec::new(), None)?;
+    let Some(tasks) = result.get("tasks").and_then(Value::as_array) else {
+      return Err(malformed("task-list without tasks[]"));
+    };
+    let mut ids = BTreeSet::new();
+    for task in tasks {
+      let Some(title) = task.get("title").and_then(Value::as_str) else {
+        return Err(malformed("task without a readable title"));
+      };
+      if title.split_whitespace().any(|word| word == marker) {
+        let Some(id) = task.get("id").and_then(Value::as_str) else { return Err(malformed("marked task without id")) };
+        ids.insert(id.to_string());
+      }
+    }
+    Ok(ids)
+  }
+
+  /// 一致が 2 件そろった時点で判別不能が決まるので、残りのページは読まない。
+  fn dispatches_of(&self, tasks: &BTreeSet<String>) -> Result<Vec<DispatchId>, PortError> {
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+      let mut args = vec![OsString::from("--full"), OsString::from(PAGE_LIMIT)];
+      args.extend(cursor.as_ref().map(|c| OsString::from(format!("--cursor={c}"))));
+      let page = self.caller.orchestration(OrcaVerb::WorkerList, args, None)?;
+      let Some(workers) = page.get("workers").and_then(Value::as_array) else {
+        return Err(malformed("worker-list without workers[]"));
+      };
+      for worker in workers {
+        let (Some(task), Some(dispatch)) =
+          (worker.get("taskId").and_then(Value::as_str), worker.get("dispatchId").and_then(Value::as_str))
+        else {
+          return Err(malformed("worker row without taskId or dispatchId"));
+        };
+        if tasks.contains(task) {
+          found.push(DispatchId::parse(dispatch).map_err(|e| malformed(&e.to_string()))?);
+          if found.len() > 1 {
+            return Ok(found);
+          }
+        }
+      }
+      match next_cursor(&page)? {
+        | Some(next) => cursor = Some(next),
+        | None => return Ok(found),
+      }
+    }
+    Err(unavailable("worker-list did not end within the page limit"))
+  }
+
+  fn worktree_path(&self, launch: &WorkerLaunch) -> Result<WorktreePath, PortError> {
+    let repo = match &launch.worktree {
+      | WorktreeAssignment::Existing(_) => &launch.repo,
+      | WorktreeAssignment::NewChild(plan) => &plan.repo,
+    };
+    let Some(layout) = self.layouts.get(repo) else {
+      return Err(PortError::new(PortErrorKind::Rejected, "repository has no child worktree layout"));
+    };
+    match &launch.worktree {
+      | WorktreeAssignment::Existing(path) if path.within(layout.child_root().as_path()) => Ok(path.clone()),
+      | WorktreeAssignment::Existing(_) => {
+        Err(PortError::new(PortErrorKind::Rejected, "existing worktree is outside the repository child root"))
+      },
+      | WorktreeAssignment::NewChild(plan) => layout.child_path(&plan.task, plan.epoch),
+    }
+  }
+
+  fn launch_args(&self, launch: &WorkerLaunch, marker: &str) -> Result<Vec<OsString>, PortError> {
+    let path = self.worktree_path(launch)?;
+    let Some(path) = path.as_path().to_str() else {
+      return Err(PortError::new(PortErrorKind::Rejected, "worktree path is not UTF-8"));
+    };
+    let title = format!("{marker} worksteal {} {} e{}", launch.repo, launch.task, launch.epoch.get());
+    Ok(vec![
+      OsString::from("--spec-file=-"),
+      OsString::from(format!("--task-title={title}")),
+      OsString::from(format!("--agent={}", self.agent)),
+      OsString::from(format!("--model={}", launch.model.as_str())),
+      OsString::from(format!("--worktree=path:{path}")),
+    ])
+  }
+
+  /// ワーカーへ渡す指示文。作業内容は担当タスクの Issue・PR から読ませ、ここには識別子だけを書く。
+  fn spec_text(launch: &WorkerLaunch) -> String {
+    let mode = if launch.resume { "再開" } else { "着手" };
+    format!(
+      "worksteal が割り当てたタスクに{mode}してください。\nrepo: {}\ntask: {}\nepoch: {}\nworker: {}\n\
+       CI・レビューの結果待ちはバックグラウンドの待ち（Monitor など）で行い、手番を終えないでください。\n\
+       push は worksteal の pre-push 防護を通るものだけにしてください。\n",
+      launch.repo,
+      launch.task,
+      launch.epoch.get(),
+      launch.worker.as_str(),
+    )
+  }
+}
+
+/// 明示された `hasMore=false` だけを最後のページとし、`hasMore=true` なら空でない cursor を求める。
+fn next_cursor(page: &Value) -> Result<Option<String>, PortError> {
+  let cursor = page.pointer("/page/nextCursor").and_then(Value::as_str).filter(|c| !c.is_empty());
+  match (page.pointer("/page/hasMore").and_then(Value::as_bool), cursor) {
+    | (Some(false), _) => Ok(None),
+    | (Some(true), Some(next)) => Ok(Some(next.to_string())),
+    | _ => Err(unavailable("worker-list page does not say how to continue")),
+  }
+}
+
+fn started_dispatch(result: &Value) -> Option<DispatchId> {
+  START_RESPONSE_POINTERS
+    .iter()
+    .find_map(|pointer| result.pointer(pointer).and_then(Value::as_str))
+    .and_then(|id| DispatchId::parse(id).ok())
+}
+
+fn malformed(why: &str) -> PortError {
+  PortError::new(PortErrorKind::Malformed, &format!("orca: {why}"))
+}
+
+fn unavailable(why: &str) -> PortError {
+  PortError::new(PortErrorKind::Unavailable, &format!("orca: {why}"))
+}
+
+/// 照合の失敗はどれも「判別不能」なので、起動せずに再試行できる `Unavailable` にそろえる。
+fn undecidable(error: PortError) -> PortError {
+  if error.kind() == PortErrorKind::Unavailable { error } else { unavailable(error.detail()) }
+}
+
+impl OrcaPort for OrcaCliAdapter {
+  fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
+    self.gate.check(repo)
+  }
+
+  fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError> {
+    self.gate.record_start(repo)
+  }
+
+  fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
+    let marker = Self::idempotency_marker(&launch.idempotency_key);
+    let args = self.launch_args(launch, &marker)?;
+    if let Some(existing) = self.find_marked_dispatch(&marker).map_err(undecidable)? {
+      return Ok(existing);
+    }
+    let stdin = Some(Self::spec_text(launch).into_bytes());
+    let started = match self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin) {
+      | Ok(result) => started_dispatch(&result),
+      | Err(error) if error.kind() == PortErrorKind::Malformed => None,
+      | Err(error) => return Err(error),
+    };
+    match started {
+      | Some(dispatch) => Ok(dispatch),
+      | None => self
+        .find_marked_dispatch(&marker)
+        .map_err(undecidable)?
+        .ok_or_else(|| unavailable("worker-start gave no usable dispatch id and none is listed yet")),
+    }
+  }
+
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    let args = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
+    let result = self.caller.orchestration(OrcaVerb::WorkerShow, args, None)?;
+    Ok(map_worker_show(&result))
+  }
+
+  fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
+    let args = vec![OsString::from(format!("--dispatch={dispatch}"))];
+    let stopped = self.caller.orchestration(OrcaVerb::WorkerStop, args, None);
+    let unproven =
+      stopped.as_ref().is_ok_and(|r| r.get("processAction").and_then(Value::as_str) == Some("stop_unknown"));
+    match stopped {
+      | Ok(_) if !unproven => Ok(()),
+      | outcome => {
+        let show = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
+        let exited = self
+          .caller
+          .orchestration(OrcaVerb::WorkerShow, show, None)
+          .is_ok_and(|r| r.pointer("/projection/liveness/verdict").and_then(Value::as_str) == Some("exited"));
+        if exited {
+          Ok(())
+        } else {
+          Err(outcome.err().unwrap_or_else(|| unavailable("worker-stop could not prove the agent exited")))
+        }
+      },
+    }
+  }
+}
