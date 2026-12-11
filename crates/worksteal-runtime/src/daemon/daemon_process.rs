@@ -69,14 +69,25 @@ impl DaemonProcess {
       let running = listen(&config, &socket, lock, true)?;
       return Ok(serve(core, driver, None::<&mut ProductionPorts>, running));
     }
-    let mut store = StartupOutcome::open_database(&config)?;
-    let mut ports = ProductionPorts::assemble(&config, &socket)
-      .map_err(|why| StartupOutcome::runtime_failure("ports_unavailable", why, true))?;
-    StartupSequence::bind_orca_run(&mut store, ports.orca_run_id())?;
-    let core = StartupSequence::hydrate(config.clone(), store)?;
-    let running = listen(&config, &socket, lock, false)?;
-    Ok(serve(core, driver, Some(&mut ports), running))
+    start_production(&config, &socket, lock, driver)
   }
+}
+
+/// 本番の起動の後半：SQLite（スキーマ指紋）→ ポートの組み立て（`orca run-current`）→ Run の照合（REV46-006）→
+/// hydrate・`WellFormed` → 受信口の bind。
+fn start_production(
+  config: &ValidatedConfig,
+  socket: &crate::SocketPath,
+  lock: InstanceLock,
+  driver: SyncDriver,
+) -> Result<u8, StartupOutcome> {
+  let mut store = StartupOutcome::open_database(config)?;
+  let mut ports = ProductionPorts::assemble(config, socket)
+    .map_err(|why| StartupOutcome::runtime_failure("ports_unavailable", why, true))?;
+  StartupSequence::bind_orca_run(&mut store, ports.orca_run_id())?;
+  let core = StartupSequence::hydrate(config.clone(), store)?;
+  let running = listen(config, socket, lock, false)?;
+  Ok(serve(core, driver, Some(&mut ports), running))
 }
 
 /// シグナルのスレッドを起こしてから受信口を bind する。bind に失敗したらシグナルのスレッドも回収して返す
