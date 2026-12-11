@@ -19,8 +19,28 @@ const STATES: [(TaskState, &str); 8] = [
   (TaskState::Escalated, "Escalated"),
 ];
 
-/// `cmd` を核の入力にする（`status` は核を通さないので `None`）。
-pub(crate) fn to_input(command: &ControlCommand) -> Option<RuntimeInput> {
+/// `cmd` を核の入力の列にする（`status` は核を通さないので空）。`report_status` の `request_action` は、
+/// 同じ世代の報告が受理された後でだけ問う（旧世代のワーカーがタスクをエスカレーションできないように）。
+pub(crate) fn to_inputs(command: &ControlCommand) -> Vec<RuntimeInput> {
+  if let ControlCommand::ReportStatus { repo, task, epoch, pr, request_action: Some(action) } = command {
+    let fence = ReportControl::ReportStatus { repo: repo.clone(), task: task.clone(), epoch: *epoch, pr: None };
+    let mut inputs = vec![RuntimeInput::Control(ControlInput::Report(fence))];
+    if let Some(pr) = pr {
+      let link = ReportControl::ReportStatus { repo: repo.clone(), task: task.clone(), epoch: *epoch, pr: Some(*pr) };
+      inputs.push(RuntimeInput::Control(ControlInput::Report(link)));
+    }
+    let restricted = TaskControl::RequestRestricted {
+      repo: repo.clone(),
+      task: task.clone(),
+      action: RequestedAction::Restricted(*action),
+    };
+    inputs.push(RuntimeInput::Control(ControlInput::Task(restricted)));
+    return inputs;
+  }
+  to_input(command).into_iter().collect()
+}
+
+fn to_input(command: &ControlCommand) -> Option<RuntimeInput> {
   let control = match command.clone() {
     | ControlCommand::Enqueue { repo, issues, parent_issue, priority } => ControlInput::Task(TaskControl::Enqueue {
       repo,
@@ -46,10 +66,7 @@ pub(crate) fn to_input(command: &ControlCommand) -> Option<RuntimeInput> {
     | ControlCommand::ReportComplete { repo, task, epoch } => {
       ControlInput::Report(ReportControl::ReportComplete { repo, task, epoch, closed_issues: Vec::new() })
     },
-    | ControlCommand::ReportStatus { repo, task, epoch: _, pr: _, request_action: Some(action) } => {
-      ControlInput::Task(TaskControl::RequestRestricted { repo, task, action: RequestedAction::Restricted(action) })
-    },
-    | ControlCommand::ReportStatus { repo, task, epoch, pr, request_action: None } => {
+    | ControlCommand::ReportStatus { repo, task, epoch, pr, .. } => {
       ControlInput::Report(ReportControl::ReportStatus { repo, task, epoch, pr })
     },
   };

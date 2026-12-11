@@ -81,7 +81,8 @@ impl DaemonProcess {
     let (inbox_sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
     let signals = SignalThread::spawn(inbox_sender.clone())
       .map_err(|_| StartupOutcome::runtime_failure("signal handlers cannot be installed", true))?;
-    let listeners = StartupSequence::bind(config, socket, &inbox_sender, self.dry_run)?;
+    let secret = StartupSequence::webhook_secret(config);
+    let listeners = StartupSequence::bind(config, socket, &inbox_sender, self.dry_run, secret)?;
     Ok(Running { listeners, signals, lock, inbox })
   }
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use worksteal_domain::TimestampSecs;
 
-use super::control_route::{response, status, to_input};
+use super::control_route::{response, status, to_inputs};
 use super::{DaemonExit, LoopMessage};
 use crate::{
   ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlInput, ControlReply, ControlRequest, ControlResponse,
@@ -18,13 +18,8 @@ use crate::{
 /// 保持期限の刈り込みの間隔。
 const MAINTENANCE_EVERY_SECS: u64 = 3_600;
 /// タイマーで流す周期処理（順序どおり）。
-const TICK_TIMERS: [TimerInput; 5] = [
-  TimerInput::CooldownSweep,
-  TimerInput::StalePrSweep,
-  TimerInput::IssueCloseSweep,
-  TimerInput::OutboxDue,
-  TimerInput::ScheduleRound,
-];
+const TICK_TIMERS: [TimerInput; 4] =
+  [TimerInput::CooldownSweep, TimerInput::StalePrSweep, TimerInput::OutboxDue, TimerInput::ScheduleRound];
 
 /// デーモン側で数える計数（受信口・ポーラー・ホスト資源の観測。核は知らない）。
 #[derive(Debug, Default)]
@@ -204,22 +199,14 @@ impl<S: CommitSink> DaemonRunner<S> {
     if self.dry_run && !command.is_read_only() {
       return (ControlResponse::error(Some(id), ControlErrorCode::DryRun), Flow::Continue);
     }
-    let Some(input) = to_input(&command) else {
-      let repo = match &command {
-        | crate::ControlCommand::Status { repo } => repo.clone(),
-        | _ => None,
-      };
+    if let crate::ControlCommand::Status { repo } = &command {
       let answer = match status(&self.core.view(), repo.as_ref()) {
         | Ok(result) => ControlResponse::ok(id, result),
         | Err(code) => ControlResponse::error(Some(id), code),
       };
       return (answer, Flow::Continue);
-    };
-    let (replies, flow) = if matches!(input, RuntimeInput::Config(_)) {
-      self.reload(ports, clock)
-    } else {
-      self.input(ports, clock, input)
-    };
+    }
+    let (replies, flow) = self.control_inputs(&command, ports, clock);
     let answer = response(id, &command, &replies, &self.core.view());
     if let Err(code) = &answer.outcome {
       let mut record = LogRecord::new(clock.now_millis(), LogEvent::ControlRejected).with_code(code.as_str());
@@ -229,24 +216,47 @@ impl<S: CommitSink> DaemonRunner<S> {
     (answer, flow)
   }
 
-  /// 周期処理：標本 → タイマー → ポーリング（間隔ごと）→ 保持期限の刈り込み（1 時間ごと）。
+  /// 要求の入力を順に通し、受理されなかった時点で止める（後の入力は前の入力の受理を前提にする）。
+  fn control_inputs(
+    &mut self,
+    command: &crate::ControlCommand,
+    ports: &mut Option<PortBundle<'_>>,
+    clock: &dyn ClockPort,
+  ) -> (Vec<ControlReply>, Flow) {
+    let mut last = (Vec::new(), Flow::Continue);
+    for input in to_inputs(command) {
+      last = if matches!(input, RuntimeInput::Config(_)) {
+        self.reload(ports, clock)
+      } else {
+        self.input(ports, clock, input)
+      };
+      let accepted = matches!(last.0.first(), Some(ControlReply::Accepted));
+      if matches!(last.1, Flow::Stop(_)) || !accepted {
+        break;
+      }
+    }
+    last
+  }
+
+  /// 周期処理：標本 → タイマー → GitHub の観測（`polling.interval_sec` ごと。閉じ確認の取り直しも同じ間隔）→
+  /// 保持期限の刈り込み（1 時間ごと）。`--dry-run`（ポートなし）は周期処理をしない（計画の模擬で状態を進めない）。
   fn tick(&mut self, ports: &mut Option<PortBundle<'_>>, clock: &dyn ClockPort) -> Flow {
-    if let Some(bundle) = ports.as_mut()
-      && let Flow::Stop(exit) = self.sample(bundle, clock)
-    {
+    let Some(bundle) = ports.as_mut() else { return Flow::Continue };
+    if let Flow::Stop(exit) = self.sample(bundle, clock) {
       return Flow::Stop(exit);
     }
     for timer in TICK_TIMERS {
-      if let Flow::Stop(exit) = self.input(ports, clock, RuntimeInput::Timer(timer)).1 {
+      if let Flow::Stop(exit) = self.drive_one(bundle, clock, RuntimeInput::Timer(timer)) {
         return Flow::Stop(exit);
       }
     }
     let now = clock.now_secs();
-    if let Some(bundle) = ports.as_mut()
-      && now >= self.next_poll
-    {
+    if now >= self.next_poll {
       let polling = self.core.view().config().polling().clone();
       self.next_poll = now.saturating_add(polling.interval_sec);
+      if let Flow::Stop(exit) = self.drive_one(bundle, clock, RuntimeInput::Timer(TimerInput::IssueCloseSweep)) {
+        return Flow::Stop(exit);
+      }
       if polling.enabled
         && let Flow::Stop(exit) = self.poll(bundle, clock)
       {
@@ -255,7 +265,7 @@ impl<S: CommitSink> DaemonRunner<S> {
     }
     if now >= self.next_maintenance {
       self.next_maintenance = TimestampSecs::new(now.get().saturating_add(MAINTENANCE_EVERY_SECS));
-      let flow = self.input(ports, clock, RuntimeInput::Timer(TimerInput::Maintenance)).1;
+      let flow = self.drive_one(bundle, clock, RuntimeInput::Timer(TimerInput::Maintenance));
       self.emit(clock, LogEvent::MaintenanceDone);
       return flow;
     }

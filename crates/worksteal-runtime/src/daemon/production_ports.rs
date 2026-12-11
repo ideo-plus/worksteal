@@ -1,5 +1,6 @@
 //! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,11 +29,22 @@ impl ProductionPorts {
   pub fn assemble(config: &ValidatedConfig, socket: &SocketPath) -> Result<Self, &'static str> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     let home = std::env::var("HOME").ok();
-    let env = child_env(&search, home.as_deref());
-    let resolve = |name: &str| AbsoluteProgram::resolve(name, &search).map_err(|_| "a required command is not on PATH");
+    Self::assemble_with(config, socket, &search, home)
+  }
+
+  /// `assemble` の本体。`PATH` と `HOME` を引数で受ける（試験は偽のコマンドを置いた検索パスを渡す）。
+  pub fn assemble_with(
+    config: &ValidatedConfig,
+    socket: &SocketPath,
+    search: &OsStr,
+    home: Option<String>,
+  ) -> Result<Self, &'static str> {
+    let env = child_env(search, home.as_deref());
+    let resolve = |name: &str| AbsoluteProgram::resolve(name, search).map_err(|_| "a required command is not on PATH");
+    let agent = shared_agent(config)?;
     let caller = orca_caller(config, resolve("orca")?, &env)?;
     let work_dir = socket.dir().to_path_buf();
-    let (lsof, sysctl, worksteal) = fixed_programs()?;
+    let (lsof, sysctl, worksteal) = fixed_programs(search)?;
     let parts = Parts {
       git: GitWorktreeAdapter::new(resolve("git")?, lsof.clone(), env.clone(), work_dir.clone(), worksteal)
         .map_err(|_| "work_dir must be an absolute path")?,
@@ -49,14 +61,13 @@ impl ProductionPorts {
       orca: Vec::new(),
     };
     let parts = register_repositories(config, &caller, &work_dir, parts)?;
-    let agent = config.repositories().first().and_then(|r| r.allowed_agents.first()).ok_or("no allowed agent")?;
     let mut orca = OrcaCliAdapter::new(caller, parts.gate, agent)
       .map_err(|_| "the orca adapter cannot be built")?
       .with_control_socket(socket.clone());
     for (repo, layout) in parts.orca {
       orca = orca.with_repo(repo, layout);
     }
-    let host = host_monitor(config, sysctl, lsof, env, home.as_deref())?;
+    let host = host_monitor(config, (sysctl, lsof), env, home.as_deref(), search)?;
     Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier })
   }
 
@@ -81,10 +92,24 @@ struct Parts {
   orca: Vec<(RepoId, ChildWorktreeLayout)>,
 }
 
-/// macOS の固定の場所の `lsof`・`sysctl` と、防護スクリプトが呼ぶ自分自身の実行ファイル。
-fn fixed_programs() -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
-  let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH)).map_err(|_| "lsof is unavailable")?;
-  let sysctl = AbsoluteProgram::new(Path::new(HostBudgetMonitor::SYSCTL_PATH)).map_err(|_| "sysctl is unavailable")?;
+/// `OrcaCliAdapter` は 1 つのエージェントで起動するので、全リポジトリの `allowed_agents` の先頭が同じであることを
+/// 求める（違えば起動しない。リポジトリごとのエージェントは別途設計する）。
+fn shared_agent(config: &ValidatedConfig) -> Result<&str, &'static str> {
+  let mut agents = config.repositories().iter().map(|r| r.allowed_agents.first().map(String::as_str));
+  let first = agents.next().flatten().ok_or("no allowed agent")?;
+  if agents.any(|agent| agent != Some(first)) {
+    return Err("every repository must list the same first allowed_agents entry");
+  }
+  Ok(first)
+}
+
+/// `lsof`・`sysctl`（macOS の固定の場所、なければ検索パス）と、防護スクリプトが呼ぶ自分自身の実行ファイル。
+fn fixed_programs(search: &OsStr) -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
+  let locate = |fixed: &str, name: &str| {
+    AbsoluteProgram::new(Path::new(fixed)).or_else(|_| AbsoluteProgram::resolve(name, search))
+  };
+  let lsof = locate(HostBudgetMonitor::LSOF_PATH, "lsof").map_err(|_| "lsof is unavailable")?;
+  let sysctl = locate(HostBudgetMonitor::SYSCTL_PATH, "sysctl").map_err(|_| "sysctl is unavailable")?;
   let worksteal = std::env::current_exe().map_err(|_| "the worksteal binary path is unknown")?;
   Ok((lsof, sysctl, worksteal))
 }
@@ -128,7 +153,7 @@ fn register_repositories(
 }
 
 /// 子プロセスへ渡す環境変数の許可リスト（`PATH` と `HOME` だけ）。
-fn child_env(search: &std::ffi::OsStr, home: Option<&str>) -> Vec<(EnvVarName, String)> {
+fn child_env(search: &OsStr, home: Option<&str>) -> Vec<(EnvVarName, String)> {
   let path = search.to_str().map(str::to_string);
   [("PATH", path), ("HOME", home.map(str::to_string))]
     .into_iter()
@@ -160,20 +185,22 @@ fn layout(work_dir: &Path, clone: &str, orca_repo_id: &str, prefix: &str) -> Res
   ChildWorktreeLayout::new(clone, root, prefix).map_err(|_| "invalid child_worktree_prefix")
 }
 
+/// `heavy_queue.binary_path` は絶対パスならそのまま、名前だけなら検索パスから引く（既定は `heavy-queue`）。
 fn host_monitor(
   config: &ValidatedConfig,
-  sysctl: AbsoluteProgram,
-  lsof: AbsoluteProgram,
+  (sysctl, lsof): (AbsoluteProgram, AbsoluteProgram),
   env: Vec<(EnvVarName, String)>,
   home: Option<&str>,
+  search: &OsStr,
 ) -> Result<HostBudgetMonitor, &'static str> {
   let monitor = HostBudgetMonitor::new(sysctl, lsof, env);
   let heavy = &config.global_limits().heavy_queue;
   if !heavy.enabled {
     return Ok(monitor);
   }
-  let program =
-    AbsoluteProgram::new(Path::new(&heavy.binary_path)).map_err(|_| "heavy_queue.binary_path is invalid")?;
+  let program = AbsoluteProgram::new(Path::new(&heavy.binary_path))
+    .or_else(|_| AbsoluteProgram::resolve(&heavy.binary_path, search))
+    .map_err(|_| "heavy_queue.binary_path is invalid")?;
   let queue = HostBudgetMonitor::default_queue_dir(
     std::env::var("HEAVY_QUEUE_DIR").ok().as_deref(),
     std::env::var("FRAKTOR_CHECK_PR_QUEUE_DIR").ok().as_deref(),

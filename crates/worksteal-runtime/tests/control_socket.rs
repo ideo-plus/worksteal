@@ -219,7 +219,7 @@ fn an_oversized_line_gets_malformed_request() {
     })
   });
   let mut stream = UnixStream::connect(path.as_path()).expect("connect");
-  let _ = stream.write_all(&vec![b'x'; 70 * 1024]);
+  stream.write_all(&vec![b'x'; worksteal_runtime::ControlFrame::MAX_BYTES]).expect("exactly the limit, no newline");
   let mut answer = String::new();
   stream.read_to_string(&mut answer).expect("answer");
   assert!(answer.contains("MalformedRequest"), "{answer}");

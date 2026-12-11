@@ -4,7 +4,7 @@ use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Duration;
 
@@ -154,9 +154,11 @@ fn route_control(
   let id = Some(request.id.clone());
   let (reply, answer) = mpsc::sync_channel(1);
   match inbox.try_send(LoopMessage::Control { request, reply }) {
-    | Ok(()) => answer
-      .recv_timeout(ControlFrame::REPLY_DEADLINE)
-      .unwrap_or_else(|_| ControlResponse::error(id, ControlErrorCode::Timeout)),
+    | Ok(()) => match answer.recv_timeout(ControlFrame::REPLY_DEADLINE) {
+      | Ok(response) => response,
+      | Err(RecvTimeoutError::Timeout) => ControlResponse::error(id, ControlErrorCode::Timeout),
+      | Err(RecvTimeoutError::Disconnected) => ControlResponse::error(id, ControlErrorCode::ShuttingDown),
+    },
     | Err(TrySendError::Full(_)) => ControlResponse::error(id, ControlErrorCode::Busy),
     | Err(TrySendError::Disconnected(_)) => ControlResponse::error(id, ControlErrorCode::ShuttingDown),
   }

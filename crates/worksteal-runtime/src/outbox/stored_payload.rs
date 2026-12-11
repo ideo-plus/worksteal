@@ -347,6 +347,19 @@ mod tests {
     assert_eq!(decode_payload(key, repo, &json).expect("decode"), payload, "{json}");
   }
 
+  /// 段 3e-1 より前に書いた起動命令の行（`issues`・`pr_number` なし）も、空の Issue・PR なしとして戻る。
+  #[test]
+  fn launch_rows_written_before_issues_and_pr_were_added_still_decode() {
+    let key = IdempotencyKey::parse("spawn:o/r:01JF0000000000000000000000:1").expect("key");
+    let repo = RepoId::parse("o/r").expect("repo");
+    let legacy = r#"{"type":"Launch","orca_repo_id":"uuid","worker_id":"w-1","task_ulid":"01JF0000000000000000000000","epoch":1,"resume":false,"model":"gemini-4-neon-medium","worktree":{"kind":"ChildFromDefaultBranch"},"record_start":false}"#;
+    let OutboxPayload::Launch(order) = decode_payload(&key, &repo, legacy).expect("legacy row") else {
+      panic!("launch")
+    };
+    assert!(order.launch.issues.is_empty());
+    assert_eq!(order.launch.pr, None);
+  }
+
   #[test]
   fn every_payload_shape_roundtrips_through_json() {
     let repo = RepoId::parse("acme/alpha").expect("repo");

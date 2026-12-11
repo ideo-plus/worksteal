@@ -59,12 +59,19 @@ impl StartupSequence {
       .map_err(|_| StartupOutcome::runtime_failure("the stored state is not well formed", false))
   }
 
+  /// `webhook.secret_env` が指す環境変数の値（未設定・空は `None`）。
+  pub fn webhook_secret(config: &ValidatedConfig) -> Option<SecretValue> {
+    let name = config.webhook().secret_env.as_ref()?;
+    std::env::var(name.as_str()).ok().and_then(SecretValue::from_string)
+  }
+
   /// 4：受信口の bind とスレッドの起動。制御ソケットは常に、Webhook と `/metrics` は本番モードで有効なときだけ。
   pub fn bind(
     config: &ValidatedConfig,
     socket: &SocketPath,
     inbox: &SyncSender<LoopMessage>,
     dry_run: bool,
+    webhook_secret: Option<SecretValue>,
   ) -> Result<ListenerSet, StartupOutcome> {
     let failed = |reason: &str| StartupOutcome::runtime_failure(reason, true);
     let mut listeners = ListenerSet::new();
@@ -75,12 +82,7 @@ impl StartupSequence {
     }
     let webhook = config.webhook();
     if webhook.enabled {
-      let secret = webhook
-        .secret_env
-        .as_ref()
-        .and_then(|name| std::env::var(name.as_str()).ok())
-        .and_then(SecretValue::from_string)
-        .ok_or_else(|| failed("the webhook secret is not set"))?;
+      let secret = webhook_secret.ok_or_else(|| failed("the webhook secret is not set"))?;
       let (sender, deliveries) = mpsc::sync_channel(WEBHOOK_QUEUE);
       let addr = SocketAddr::new(webhook.bind_addr, webhook.port);
       let server = LocalWebhookServer::bind(addr, u64::from(webhook.max_body_bytes), secret, sender, SystemClock)
