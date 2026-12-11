@@ -185,11 +185,11 @@ impl<S: CommitSink> DaemonRunner<S> {
   fn reload(&mut self, ports: &mut Option<PortBundle<'_>>, clock: &dyn ClockPort) -> (Vec<ControlReply>, Flow) {
     self.emit(clock, LogEvent::ReloadRequested);
     let (replies, flow) = self.input(ports, clock, RuntimeInput::Config(ConfigInput::ReloadRequested));
-    let event = match replies.first() {
-      | Some(ControlReply::Reloaded(_)) => LogEvent::ReloadApplied,
-      | _ => LogEvent::ReloadRejected,
-    };
-    self.emit(clock, event);
+    match replies.first() {
+      | Some(ControlReply::Reloaded(_)) => self.emit(clock, LogEvent::ReloadApplied),
+      | Some(ControlReply::ReloadRejected(_)) => self.emit(clock, LogEvent::ReloadRejected),
+      | _ => {},
+    }
     self.log.set_level(self.core.view().config().daemon().log_level);
     (replies, flow)
   }
