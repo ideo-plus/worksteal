@@ -3,7 +3,7 @@
 //! 時刻は Quint の `now` をそのまま核へ渡す（`advanceTime` は入力を送らず、次の入力の時刻が進むだけ）。
 //! 割当・盗みは `assignment_driver.rs`、GitHub の同期と観測は `github_driver.rs` に分ける。
 
-use worksteal_domain::{OrcaWorkerStatus, PriorityTier, RequestedAction, TaskState};
+use worksteal_domain::{FencingEpoch, OrcaWorkerStatus, PriorityTier, RequestedAction, TaskState};
 use worksteal_runtime::{
   ConfigInput, ControlInput, ControlReply, HeartbeatInput, OrcaStatusSample, PoolControl, RepoId, ReportControl,
   RuntimeInput, TaskControl, TaskUlid, TimerInput, WorkerId, WorktreeActivity,
@@ -175,12 +175,36 @@ impl ActionDriver<'_> {
 
   fn sample(&self, worker: u64, status: OrcaWorkerStatus, has_wt: bool, has_hq: bool) -> Result<RuntimeInput, String> {
     let (repo, worker) = self.rust_worker(worker)?;
+    let epoch = self.sampled_epoch(&repo, &worker)?;
     Ok(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
       repo,
       worker,
+      epoch,
       status: OrcaStatusSample::Known(status),
       activity: WorktreeActivity { has_worktree_process: has_wt, has_heavy_queue_job: has_hq },
     }))
+  }
+
+  /// 標本を採った dispatch の世代（RR37-003）。ワーカーが今持つリースの世代、なければそのワーカーの直近の
+  /// dispatch の世代。どちらもなければ、どのリースとも一致しない最小の世代（核は旧世代の標本として数える）。
+  fn sampled_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Result<FencingEpoch, String> {
+    let core = self.world.core()?;
+    let view = core.view();
+    let worker_key = view.interns().worker_key(worker);
+    let leased = view
+      .scheduler()
+      .pools
+      .iter()
+      .filter(|pool| view.interns().repo_id(pool.repo_key) == Some(repo))
+      .flat_map(|pool| pool.tasks.iter())
+      .filter_map(|task| task.active_lease)
+      .find(|lease| Some(lease.worker_key) == worker_key)
+      .map(|lease| lease.epoch);
+    let dispatched = || view.dispatches().filter(|d| &d.repo == repo && &d.worker == worker).map(|d| d.epoch).max();
+    match leased.or_else(dispatched) {
+      | Some(epoch) => Ok(epoch),
+      | None => FencingEpoch::new(1).map_err(|e| format!("{e:?}")),
+    }
   }
 
   fn current_lease(&self, worker: u64) -> Result<Option<crate::quint_task::QuintLease>, String> {
@@ -375,7 +399,7 @@ impl ActionDriver<'_> {
     self.world.knobs[index] = knobs;
     self.world.write_config(valid)?;
     let replies = self.send(RuntimeInput::Config(ConfigInput::ReloadRequested))?;
-    let accepted = replies.iter().any(|r| matches!(r, ControlReply::Reloaded(_)));
+    let accepted = replies.iter().any(|r| matches!(r, ControlReply::Reloaded(..)));
     if !accepted {
       self.world.knobs = previous;
     }

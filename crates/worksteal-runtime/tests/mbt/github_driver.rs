@@ -66,6 +66,7 @@ impl ActionDriver<'_> {
           closing_issues: task.linked_issues.iter().map(|i| KeyMap::issue(*i)).collect::<Result<_, _>>()?,
           state: self.mirror.pr_states.get(&pr).copied().unwrap_or(ObservedGitHubState::Open),
           updated_at: rust_time(self.pre.now),
+          head_ref_name: None,
         });
       }
       let snapshot = RepoSnapshot {
@@ -168,6 +169,7 @@ impl ActionDriver<'_> {
       closing_issues: linked.iter().map(|i| KeyMap::issue(*i)).collect::<Result<_, _>>()?,
       state,
       updated_at: stamp.updated_at,
+      head_ref_name: None,
     };
     let snapshot = TaskSnapshot {
       fetch_started_at: stamp.fetched_at,

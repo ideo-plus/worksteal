@@ -170,6 +170,7 @@ impl ActionDriver<'_> {
     let input = RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
       repo,
       worker: prior.worker,
+      epoch: worksteal_domain::FencingEpoch::new(prior.epoch).map_err(|e| format!("{e:?}"))?,
       status: OrcaStatusSample::Known(OrcaWorkerStatus::Completed),
       activity: WorktreeActivity { has_worktree_process: false, has_heavy_queue_job: false },
     });
