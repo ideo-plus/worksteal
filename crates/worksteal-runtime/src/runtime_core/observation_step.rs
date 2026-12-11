@@ -196,7 +196,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 同じ `delivery_id_hash` の 2 回目以降は捨てて数える。設定にないリポジトリの Webhook は GitHub を呼ばず、
   /// 処理済みの記録と監査行を 1 つのトランザクションで書いて捨てる（REV30-008）。
   fn on_webhook(&mut self, delivery: WebhookDelivery, now: TimestampSecs, out: &mut RuntimeOutputs) {
-    if self.webhooks.contains(&delivery.delivery_id_hash) {
+    if self.webhooks.contains_key(&delivery.delivery_id_hash) {
       self.counters.duplicate_webhooks = self.counters.duplicate_webhooks.saturating_add(1);
       return;
     }
@@ -214,6 +214,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         }
       },
       | WebhookEvent::Ignored => {
+        self.counters.ignored_webhooks = self.counters.ignored_webhooks.saturating_add(1);
         self.record_side(mark, now, out);
       },
     }

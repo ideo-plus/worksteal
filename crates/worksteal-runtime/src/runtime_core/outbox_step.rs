@@ -56,7 +56,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         started_at: now,
       });
     }
-    Some(PortRequest::Deliver { key: row.key, payload: row.payload })
+    Some(PortRequest::Deliver { key: row.key, payload: Box::new(row.payload) })
   }
 
   /// ゲート対象の起動命令で、その世代の起動（dispatch）を記録済みか。起動の記録（`record_start`）だけが

@@ -51,6 +51,16 @@ impl CommitSink for DryRunSink {
     }
     Ok(Vec::new())
   }
+
+  /// dry-run は DB を書かない。
+  fn prune(&mut self, _webhook_before: TimestampSecs, _audit_before: TimestampSecs) -> Result<(), StoreError> {
+    Ok(())
+  }
+
+  /// dry-run は確定した行を持たない（核の未完了の行だけが数えられる）。
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    Ok(Vec::new())
+  }
 }
 
 /// dry-run の核を組む。ポートを 1 つも受け取らず、DB は `ReadOnlySnapshot::load` が読んだ行（ドメインの状態と

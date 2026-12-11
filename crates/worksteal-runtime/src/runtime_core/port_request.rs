@@ -9,8 +9,8 @@ pub enum PortRequest {
   Deliver {
     /// 行の冪等キー。
     key: IdempotencyKey,
-    /// 配送内容。
-    payload: OutboxPayload,
+    /// 配送内容（起動命令が大きいので箱に入れる）。
+    payload: Box<OutboxPayload>,
   },
   /// 起動済みのゲート対象の起動命令の、起動の記録（`record_start`）だけを出し直す。結果は `key` の配送の結果
   /// （`Completed` か `Failed`）として戻す。

@@ -15,30 +15,25 @@ const COLUMN: &str = "outbox_entries.payload_json";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum Stored {
-  Launch {
-    orca_repo_id: String,
-    worker_id: String,
-    task_ulid: String,
-    epoch: u64,
-    resume: bool,
-    model: String,
-    worktree: StoredWorktree,
-    record_start: bool,
-    #[serde(default)]
-    issues: Vec<u64>,
-    #[serde(default)]
-    pr_number: Option<u64>,
-  },
-  Interrupt {
-    worker_id: String,
-    task_ulid: String,
-    stale_epoch: u64,
-    dispatch_id: Option<String>,
-  },
-  Notice {
-    target_bot: String,
-    notice: StoredNotice,
-  },
+  Launch(StoredLaunch),
+  Interrupt { worker_id: String, task_ulid: String, stale_epoch: u64, dispatch_id: Option<String> },
+  Notice { target_bot: String, notice: StoredNotice },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredLaunch {
+  orca_repo_id: String,
+  worker_id: String,
+  task_ulid: String,
+  epoch: u64,
+  resume: bool,
+  model: String,
+  worktree: StoredWorktree,
+  record_start: bool,
+  #[serde(default)]
+  issues: Vec<u64>,
+  #[serde(default)]
+  pr_number: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,36 +71,7 @@ pub(crate) fn encode_payload(payload: &OutboxPayload) -> Result<String, StoreErr
 pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) -> Result<OutboxPayload, StoreError> {
   let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
   match stored {
-    | Stored::Launch {
-      orca_repo_id,
-      worker_id,
-      task_ulid,
-      epoch,
-      resume,
-      model,
-      worktree,
-      record_start,
-      issues,
-      pr_number,
-    } => {
-      let task = ulid(&task_ulid)?;
-      let epoch = fencing(epoch)?;
-      let worktree = decode_worktree(worktree, repo, &task, epoch)?;
-      let launch = WorkerLaunch {
-        repo: repo.clone(),
-        orca_repo_id,
-        worker: worker(&worker_id)?,
-        task,
-        epoch,
-        issues: issues.into_iter().map(issue).collect::<Result<_, _>>()?,
-        pr: pr_number.map(pr).transpose()?,
-        resume,
-        model: ModelName::parse(&model).map_err(|_| corrupt(&model))?,
-        worktree,
-        idempotency_key: key.clone(),
-      };
-      Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start }))
-    },
+    | Stored::Launch(launch) => decode_launch(key, repo, launch),
     | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
@@ -128,9 +94,29 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
   }
 }
 
+/// 起動命令の行を戻す。
+fn decode_launch(key: &IdempotencyKey, repo: &RepoId, stored: StoredLaunch) -> Result<OutboxPayload, StoreError> {
+  let task = ulid(&stored.task_ulid)?;
+  let epoch = fencing(stored.epoch)?;
+  let launch = WorkerLaunch {
+    repo: repo.clone(),
+    orca_repo_id: stored.orca_repo_id,
+    worker: worker(&stored.worker_id)?,
+    worktree: decode_worktree(stored.worktree, repo, &task, epoch)?,
+    task,
+    epoch,
+    issues: stored.issues.into_iter().map(issue).collect::<Result<_, _>>()?,
+    pr: stored.pr_number.map(pr).transpose()?,
+    resume: stored.resume,
+    model: model_name(&stored.model)?,
+    idempotency_key: key.clone(),
+  };
+  Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start: stored.record_start }))
+}
+
 fn stored(payload: &OutboxPayload) -> Stored {
   match payload {
-    | OutboxPayload::Launch(LaunchOrder { launch, record_start }) => Stored::Launch {
+    | OutboxPayload::Launch(LaunchOrder { launch, record_start }) => Stored::Launch(StoredLaunch {
       orca_repo_id: launch.orca_repo_id.clone(),
       worker_id: launch.worker.as_str().to_string(),
       task_ulid: launch.task.as_str().to_string(),
@@ -141,7 +127,7 @@ fn stored(payload: &OutboxPayload) -> Stored {
       record_start: *record_start,
       issues: launch.issues.iter().map(|issue| issue.get()).collect(),
       pr_number: launch.pr.map(PrNumber::get),
-    },
+    }),
     | OutboxPayload::Interrupt(order) => Stored::Interrupt {
       worker_id: order.worker.as_str().to_string(),
       task_ulid: order.task.as_str().to_string(),
@@ -318,6 +304,10 @@ fn worker(text: &str) -> Result<WorkerId, StoreError> {
 
 fn fencing(raw: u64) -> Result<FencingEpoch, StoreError> {
   FencingEpoch::new(raw).map_err(|_| corrupt(raw))
+}
+
+fn model_name(raw: &str) -> Result<ModelName, StoreError> {
+  ModelName::parse(raw).map_err(|_| corrupt(raw))
 }
 
 fn pr(raw: u64) -> Result<PrNumber, StoreError> {

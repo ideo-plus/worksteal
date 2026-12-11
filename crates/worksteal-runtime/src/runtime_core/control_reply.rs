@@ -2,7 +2,7 @@
 
 use worksteal_domain::DomainEffect;
 
-use crate::{ConfigHash, GatewayError, ReportedViolation, TaskUlid};
+use crate::{ConfigHash, GatewayError, MetricsSnapshot, ReportedViolation, TaskUlid};
 
 /// 1 入力に対する応答。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,4 +21,6 @@ pub enum ControlReply {
   Reloaded(ConfigHash),
   /// 設定の再読込を拒否した（現行の設定のまま）。
   ReloadRejected(Vec<ReportedViolation>),
+  /// `/metrics` の数値。
+  Metrics(Box<MetricsSnapshot>),
 }

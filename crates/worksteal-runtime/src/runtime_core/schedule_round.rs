@@ -3,6 +3,7 @@
 use worksteal_domain::{RepoPool, TimestampSecs, WorkerSlotState};
 
 use super::assignment::Assignment;
+use super::metric_tally::{Series, gate_denial_reason};
 use super::pending_assignments::InspectionSlot;
 use super::{CommitSink, GateInput, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::{OutboxPayload, RepoId, StartGateVerdict, WorkerId};
@@ -30,6 +31,11 @@ impl<S: CommitSink> RuntimeCore<S> {
     match input {
       | GateInput::StartGateChecked { repo, seq, verdict } => {
         let Some(inquiry) = self.pending.take_gate(&repo, seq) else { return };
+        if let StartGateVerdict::Denied(denial) = verdict
+          && self.settings(&repo).is_some()
+        {
+          self.tally.bump(Series::GateDenial, &repo, gate_denial_reason(denial));
+        }
         if verdict != StartGateVerdict::Allowed || self.is_stale(inquiry.at, now) || self.gated_launch_open() {
           return;
         }

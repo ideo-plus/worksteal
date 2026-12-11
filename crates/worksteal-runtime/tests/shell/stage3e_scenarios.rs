@@ -119,3 +119,79 @@ fn rev31_004_unknown_head_keeps_the_pr_base_instead_of_the_default_branch() {
     .collect();
   assert_eq!(bases, vec![WorktreeBase::Pr(PrNumber::new(40).expect("pr"))]);
 }
+
+fn ignored_webhook(world: &mut World, id: u64) {
+  let delivery = worksteal_runtime::WebhookDelivery {
+    delivery_id_hash: id,
+    received_at: TimestampSecs::new(world.now),
+    event: worksteal_runtime::WebhookEvent::Ignored,
+  };
+  world.drive(RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery)));
+}
+
+fn dedup_rows(world: &World) -> i64 {
+  world.raw().query_row("SELECT count(*) FROM webhook_dedup", [], |row| row.get(0)).expect("count")
+}
+
+/// 3c-1 引き継ぎ：`Maintenance` は TTL を過ぎた処理済み記録を DB とメモリから消す（同じ配送 ID は再び処理される）。
+/// TTL 内の記録は残り、再起動後も重複として捨てられる。
+#[test]
+fn maintenance_prunes_expired_webhook_dedup_rows_and_old_audits() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let storage = world.core().view().config().storage().clone();
+  let ttl = storage.webhook_dedup_ttl_sec.get().max(u64::from(storage.retention_days) * 86_400);
+  ignored_webhook(&mut world, 1);
+  world.raw().execute(
+    "INSERT INTO audit_events (commit_seq, occurred_at, event_type, summary) VALUES (0, ?1, 'TransitionRejected', '{}'),
+     (0, ?1, 'ConfigReloadRejected', '{}')",
+    [i64::try_from(world.now).expect("now")],
+  ).expect("old audits");
+  world.advance(ttl + 1);
+  ignored_webhook(&mut world, 2);
+  assert_eq!(dedup_rows(&world), 2);
+  world.timer(TimerInput::Maintenance);
+  assert_eq!(dedup_rows(&world), 1, "only the expired delivery is pruned");
+  assert_eq!(world.audit_count("TransitionRejected"), 0, "audits older than retention_days are pruned");
+  assert_eq!(world.audit_count("ConfigReloadRejected"), 1, "reload-failure audits keep the notice serial");
+  ignored_webhook(&mut world, 1);
+  ignored_webhook(&mut world, 2);
+  let counters = world.core().view().counters();
+  assert_eq!((counters.ignored_webhooks, counters.duplicate_webhooks), (3, 1), "id 1 is processed again, id 2 is not");
+  world.boot();
+  ignored_webhook(&mut world, 2);
+  assert_eq!(world.core().view().counters().duplicate_webhooks, 1, "the kept row still deduplicates after restart");
+}
+
+fn metrics(world: &mut World) -> worksteal_runtime::MetricsSnapshot {
+  let report = world.control(worksteal_runtime::ControlInput::RenderMetrics);
+  match report.replies.as_slice() {
+    | [worksteal_runtime::ControlReply::Metrics(snapshot)] => (**snapshot).clone(),
+    | other => panic!("{other:?}"),
+  }
+}
+
+/// 3c-1 引き継ぎ：`RenderMetrics` は核の状態と計数を数値だけの `MetricsSnapshot` で返す。
+#[test]
+fn render_metrics_reports_workers_queue_steals_and_rejections() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let first = world.enqueue(ALPHA, &[5]);
+  world.enqueue(ALPHA, &[6]);
+  world.timer(TimerInput::ScheduleRound);
+  let snapshot = metrics(&mut world);
+  assert_eq!(snapshot.active_workers.get(ALPHA), Some(&1));
+  assert_eq!(snapshot.queue_depth.get(&(ALPHA.to_string(), "normal")), Some(&1));
+  let worker = world.task_worker(ALPHA, &first);
+  let epoch = world.lease_epoch(ALPHA, &first).expect("leased");
+  let stale = worksteal_runtime::ReportControl::VerifyEpoch { repo: repo(ALPHA), task: first.clone(), epoch: 0 };
+  world.control(worksteal_runtime::ControlInput::Report(stale));
+  world.drive(sample(&worker, epoch));
+  let snapshot = metrics(&mut world);
+  assert_eq!(snapshot.steals.get(&(ALPHA.to_string(), "fast_fail")), Some(&1), "{snapshot:?}");
+  assert_eq!(snapshot.stale_epoch_rejections.get(ALPHA), Some(&1));
+  assert_eq!(snapshot.outbox_entries.len(), 6, "every outbox status is reported");
+  assert!(snapshot.outbox_entries.get("delivered").copied().unwrap_or(0) >= 1);
+  let unknown = worksteal_runtime::ReportControl::VerifyEpoch { repo: repo("ghost/repo"), task: first, epoch: 0 };
+  world.control(worksteal_runtime::ControlInput::Report(unknown));
+  let snapshot = metrics(&mut world);
+  assert!(!snapshot.stale_epoch_rejections.contains_key("ghost/repo"), "unconfigured repos never become labels");
+}

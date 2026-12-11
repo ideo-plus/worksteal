@@ -7,6 +7,8 @@ pub struct RuntimeCounters {
   pub config_reload_failures: u64,
   /// 重複した Webhook の配送。
   pub duplicate_webhooks: u64,
+  /// 処理の対象外として記録だけした Webhook の配送。
+  pub ignored_webhooks: u64,
   /// 旧世代として拒否した報告・検証。
   pub stale_epoch_rejections: u64,
   /// 配送をあきらめた Outbox 行（`worksteal_outbox_dead_total`）。

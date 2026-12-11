@@ -11,4 +11,6 @@ pub enum ControlInput {
   Pool(PoolControl),
   /// ワーカーからのフェンシング付き報告。
   Report(ReportControl),
+  /// `/metrics` の 1 回分の数値を返す（読み取りのみ。`/metrics` の受信口だけが送る）。
+  RenderMetrics,
 }

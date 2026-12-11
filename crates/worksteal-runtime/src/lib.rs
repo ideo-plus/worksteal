@@ -13,6 +13,7 @@ mod core_gateway;
 mod fakes;
 mod http;
 mod ids;
+mod metrics;
 mod outbox;
 mod ports;
 mod process;
@@ -50,6 +51,7 @@ pub use ids::{
   EntropySource, IdError, InternStaging, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId,
   TaskUlid, UlidError, WorkerId,
 };
+pub use metrics::MetricsSnapshot;
 pub use outbox::{
   DeliveryOutcome, InterruptOrder, LaunchOrder, OutboxLedger, OutboxPayload, OutboxRecord, OutboxStatus,
   OutboxTransition, RetrySchedule,

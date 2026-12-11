@@ -91,6 +91,14 @@ struct Committed {
 impl CommitSink for CrashingSink {
   const EMITS_REQUESTS: bool = true;
 
+  fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError> {
+    self.inner.prune(webhook_before, audit_before).map(|_| ())
+  }
+
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    self.inner.outbox_counts()
+  }
+
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError> {
     match self.armed.take() {
       | Some(CrashPoint::BeforeCommit) => {
@@ -328,7 +336,7 @@ impl Harness {
       | Some(CrashPoint::AfterInFlightBeforeDelivery) => None,
       | Some(CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery }) => {
         let _ = deliver(&mut ports, payload);
-        if matches!(payload, OutboxPayload::Launch(_)) && self.orca.dispatch_for(key).is_some() {
+        if matches!(**payload, OutboxPayload::Launch(_)) && self.orca.dispatch_for(key).is_some() {
           self.lost_deliveries.insert(key.as_str().to_string());
         }
         if fail_redelivery {

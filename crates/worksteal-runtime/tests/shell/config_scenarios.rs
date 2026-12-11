@@ -157,6 +157,14 @@ struct FailingSink {
 impl CommitSink for FailingSink {
   const EMITS_REQUESTS: bool = true;
 
+  fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError> {
+    self.inner.prune(webhook_before, audit_before).map(|_| ())
+  }
+
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    self.inner.outbox_counts()
+  }
+
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError> {
     if std::mem::take(&mut self.fail_next_persist) {
       return Err(StoreError::Io(std::io::Error::other("injected persist failure")));
