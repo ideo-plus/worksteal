@@ -6,24 +6,31 @@ use worksteal_domain::FencingEpoch;
 
 use crate::{PortError, PortErrorKind, RepoId, TaskUlid};
 
-const TEMPLATE: &str = r#"#!/bin/sh
+const HOOK_BODY: &str = r#"#!/bin/sh
 # worksteal pre-push guard (generated). Do not edit.
-zero=0000000000000000000000000000000000000000
+# A null object id is all zeros in either object format (40 hex digits for SHA-1, 64 for SHA-256).
 while read local_ref local_sha remote_ref remote_sha; do
-  if [ "$local_sha" = "$zero" ]; then
-    echo "worksteal: remote ref deletion is not allowed" >&2
-    exit 1
-  fi
-  if [ "$remote_sha" != "$zero" ] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
-    echo "worksteal: non-fast-forward update is not allowed" >&2
-    exit 1
-  fi
+  case "$local_sha" in
+    *[!0]*) ;;
+    *)
+      echo "worksteal: remote ref deletion is not allowed" >&2
+      exit 1
+      ;;
+  esac
+  case "$remote_sha" in
+    *[!0]*)
+      if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        echo "worksteal: non-fast-forward update is not allowed" >&2
+        exit 1
+      fi
+      ;;
+  esac
 done
-exec '{WORKSTEAL_BIN}' verify-epoch --repo '{REPO}' --task '{TASK_ULID}' --epoch '{EPOCH}'
 "#;
 
 /// 防護スクリプトを作る。`worksteal_bin` は UTF-8 の絶対パスで、`'`・改行・NUL を含まないことを確かめる。
-/// `RepoId`・`TaskUlid`・`FencingEpoch` は型が字面を保証する（`'` を含まない）。
+/// `RepoId`・`TaskUlid`・`FencingEpoch` は型が字面を保証する（`'` を含まない）。値は 1 回で埋め込むので、
+/// パスに `{EPOCH}` のような字面があっても書き換わらない。
 pub fn render_push_guard(
   worksteal_bin: &Path,
   repo: &RepoId,
@@ -38,13 +45,12 @@ pub fn render_push_guard(
       "worksteal binary must be an absolute UTF-8 path without quotes",
     ));
   };
-  Ok(
-    TEMPLATE
-      .replace("{WORKSTEAL_BIN}", bin)
-      .replace("{REPO}", repo.as_str())
-      .replace("{TASK_ULID}", task.as_str())
-      .replace("{EPOCH}", &epoch.get().to_string()),
-  )
+  Ok(format!(
+    "{HOOK_BODY}exec '{bin}' verify-epoch --repo '{repo}' --task '{task}' --epoch '{epoch}'\n",
+    repo = repo.as_str(),
+    task = task.as_str(),
+    epoch = epoch.get()
+  ))
 }
 
 #[cfg(test)]
@@ -70,6 +76,12 @@ mod tests {
       "exec '/opt/ws/bin/worksteal' verify-epoch --repo 'o/r' --task '01ARZ3NDEKTSV4RRFFQ69G5FAV' --epoch '7'\n"
     ));
     assert!(!script.contains('{'));
+  }
+
+  #[test]
+  fn placeholder_like_text_in_the_binary_path_is_kept_verbatim() {
+    let script = render("/opt/{EPOCH}/{REPO}/worksteal").expect("script");
+    assert!(script.contains("exec '/opt/{EPOCH}/{REPO}/worksteal' verify-epoch --repo 'o/r'"), "{script}");
   }
 
   #[test]

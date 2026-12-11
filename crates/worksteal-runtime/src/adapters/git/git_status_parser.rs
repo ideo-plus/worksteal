@@ -13,21 +13,26 @@ pub fn parse_porcelain_v2(text: &str) -> Result<PorcelainSummary, PortError> {
   for line in text.split('\n').filter(|line| !line.is_empty()) {
     let Some((tag, rest)) = line.split_once(' ') else { return Err(malformed("line without a field separator")) };
     match tag {
-      | "#" => {
-        if let Some(head) = rest.strip_prefix("branch.head ") {
-          if head_seen || head.is_empty() {
-            return Err(malformed("branch.head must appear exactly once"));
-          }
-          head_seen = true;
-          summary.branch = (head != DETACHED).then(|| head.to_string());
-        }
-      },
+      | "#" => read_header(&mut summary, &mut head_seen, rest)?,
       | "1" | "2" | "u" => summary.tracked_changes = summary.tracked_changes.saturating_add(1),
       | "?" => summary.untracked = summary.untracked.saturating_add(1),
       | _ => return Err(malformed("unknown line kind")),
     }
   }
   if head_seen { Ok(summary) } else { Err(malformed("missing branch.head")) }
+}
+
+fn read_header(summary: &mut PorcelainSummary, head_seen: &mut bool, rest: &str) -> Result<(), PortError> {
+  if let Some(head) = rest.strip_prefix("branch.head ") {
+    if *head_seen || head.is_empty() {
+      return Err(malformed("branch.head must appear exactly once"));
+    }
+    *head_seen = true;
+    summary.branch = (head != DETACHED).then(|| head.to_string());
+  } else if let Some(upstream) = rest.strip_prefix("branch.upstream ") {
+    summary.upstream = Some(upstream.to_string());
+  }
+  Ok(())
 }
 
 fn malformed(why: &str) -> PortError {
@@ -47,7 +52,10 @@ mod tests {
 2 R. N... 100644 100644 100644 a b R100 new\told\nu UU N... 1 1 1 1 a b c f3\n? new\n? d/e/f\n";
     let summary = parse_porcelain_v2(text).expect("status");
     assert_eq!(summary.branch.as_deref(), Some("topic"));
+    assert_eq!(summary.upstream, None);
     assert_eq!((summary.tracked_changes, summary.untracked), (4, 2));
+    let tracking = parse_porcelain_v2("# branch.head topic\n# branch.upstream origin/main\n").expect("status");
+    assert_eq!(tracking.upstream.as_deref(), Some("origin/main"));
   }
 
   #[test]

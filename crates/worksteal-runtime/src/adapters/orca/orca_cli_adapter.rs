@@ -28,8 +28,10 @@ const START_RESPONSE_POINTERS: [&str; 4] =
 /// worker 一覧でその task の dispatch を探す。印は 32 文字の固定長で題名の先頭に置くので、Orca が題名を 80 文字に
 /// 切り詰めても欠けない。作業ツリーの名前やパスでは照合しない（`Existing` の引き継ぎで、同じ作業ツリーに残る旧担当の
 /// dispatch を取り違えないため）。一致が 1 件ならそれを返し、印の付いた task が 1 件もなければ起動する。
-/// 一覧を取れない・ページが尽きない・印の task はあるのに dispatch が無い・dispatch が 2 件以上、のいずれも
-/// 判別不能として起動せずに `Unavailable` を返す。
+/// 一覧を取れない・題名を読めない task がある・続きの cursor が無いのに `hasMore` が偽と明示されないページ・
+/// ページが尽きない・印の task はあるのに dispatch が無い・dispatch が 2 件以上、のいずれも判別不能として起動せずに
+/// `Unavailable` を返す。`worker-start` の応答が JSON でない・dispatch ID を含まないときは、起動した可能性があるので
+/// 印の dispatch を探し直し、見つからなければ再試行できる `Unavailable` を返す（再試行は印で二重起動を防ぐ）。
 #[derive(Debug, Clone)]
 pub struct OrcaCliAdapter {
   caller: OrcaCaller,
@@ -87,7 +89,9 @@ impl OrcaCliAdapter {
     };
     let mut ids = BTreeSet::new();
     for task in tasks {
-      let title = task.get("title").and_then(Value::as_str).unwrap_or_default();
+      let Some(title) = task.get("title").and_then(Value::as_str) else {
+        return Err(malformed("task without a readable title"));
+      };
       if title.split_whitespace().any(|word| word == marker) {
         let Some(id) = task.get("id").and_then(Value::as_str) else { return Err(malformed("marked task without id")) };
         ids.insert(id.to_string());
@@ -120,9 +124,8 @@ impl OrcaCliAdapter {
           }
         }
       }
-      let has_more = page.pointer("/page/hasMore").and_then(Value::as_bool).unwrap_or(false);
-      match page.pointer("/page/nextCursor").and_then(Value::as_str).filter(|_| has_more) {
-        | Some(next) => cursor = Some(next.to_string()),
+      match next_cursor(&page)? {
+        | Some(next) => cursor = Some(next),
         | None => return Ok(found),
       }
     }
@@ -176,6 +179,16 @@ impl OrcaCliAdapter {
   }
 }
 
+/// 明示された `hasMore=false` だけを最後のページとし、`hasMore=true` なら空でない cursor を求める。
+fn next_cursor(page: &Value) -> Result<Option<String>, PortError> {
+  let cursor = page.pointer("/page/nextCursor").and_then(Value::as_str).filter(|c| !c.is_empty());
+  match (page.pointer("/page/hasMore").and_then(Value::as_bool), cursor) {
+    | (Some(false), _) => Ok(None),
+    | (Some(true), Some(next)) => Ok(Some(next.to_string())),
+    | _ => Err(unavailable("worker-list page does not say how to continue")),
+  }
+}
+
 fn started_dispatch(result: &Value) -> Option<DispatchId> {
   START_RESPONSE_POINTERS
     .iter()
@@ -212,13 +225,17 @@ impl OrcaPort for OrcaCliAdapter {
       return Ok(existing);
     }
     let stdin = Some(Self::spec_text(launch).into_bytes());
-    let result = self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin)?;
-    match started_dispatch(&result) {
+    let started = match self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin) {
+      | Ok(result) => started_dispatch(&result),
+      | Err(error) if error.kind() == PortErrorKind::Malformed => None,
+      | Err(error) => return Err(error),
+    };
+    match started {
       | Some(dispatch) => Ok(dispatch),
       | None => self
         .find_marked_dispatch(&marker)
         .map_err(undecidable)?
-        .ok_or_else(|| unavailable("worker-start returned no dispatch id and none is listed yet")),
+        .ok_or_else(|| unavailable("worker-start gave no usable dispatch id and none is listed yet")),
     }
   }
 

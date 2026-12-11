@@ -19,14 +19,16 @@ pub struct ChildWorktreeLayout {
 }
 
 impl ChildWorktreeLayout {
-  /// 接頭辞が `[a-z0-9_-]{1,32}` で、先頭が英小文字か数字であることを検証する（ブランチ名が `-` で始まらないように）。
+  /// 接頭辞が `[a-z0-9_-]{1,32}` で、先頭が `-` でないことを検証する（ブランチ名がオプションに見えないように）。
   pub fn new(clone: WorktreePath, child_root: WorktreePath, prefix: &str) -> Result<Self, PortError> {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
-    let valid = prefix.len() <= MAX_PREFIX_LEN
-      && prefix.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-      && prefix.bytes().all(allowed);
+    let valid =
+      prefix.len() <= MAX_PREFIX_LEN && prefix.bytes().next().is_some_and(|b| b != b'-') && prefix.bytes().all(allowed);
     if !valid {
-      return Err(PortError::new(PortErrorKind::Rejected, "child worktree prefix must match [a-z0-9][a-z0-9_-]{0,31}"));
+      return Err(PortError::new(
+        PortErrorKind::Rejected,
+        "child worktree prefix must match [a-z0-9_][a-z0-9_-]{0,31}",
+      ));
     }
     Ok(Self { clone, child_root, prefix: prefix.to_string() })
   }
@@ -81,7 +83,8 @@ mod tests {
 
   #[test]
   fn rejects_prefixes_that_could_become_options_or_paths() {
-    for bad in ["", "-x", "_x", "a/b", "A", "a..b", &"a".repeat(33)] {
+    assert!(ChildWorktreeLayout::new(path("/c"), path("/w"), "_team").is_ok(), "the config schema accepts `_team`");
+    for bad in ["", "-x", "a/b", "A", "a..b", &"a".repeat(33)] {
       assert!(ChildWorktreeLayout::new(path("/c"), path("/w"), bad).is_err(), "{bad:?}");
     }
   }

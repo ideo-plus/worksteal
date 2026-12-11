@@ -471,3 +471,51 @@ fn orca_mail_sends_the_key_first_through_stdin_without_secrets() {
   assert_eq!(notifier.deliver(&unsafe_bot).expect_err("unsafe").kind(), PortErrorKind::Rejected);
   assert_eq!(orca.calls_of("send").len(), 1);
 }
+
+/// 題名を読めない task は印の有無を判別できないので、起動せずに `Unavailable` を返す。
+#[test]
+fn a_task_without_a_readable_title_is_undecidable() {
+  let orca = FakeOrca::new();
+  for row in [json!({"id": "task_m"}), json!({"id": "task_m", "title": 7})] {
+    orca.reply("task-list", &ok(&json!({"runId": RUN, "tasks": [row], "count": 1})));
+    orca.reply("worker-list", &workers(&[], None));
+    let mut adapter = orca.adapter();
+    let path = wt(&orca.root.join("ws/x"));
+    let error = adapter.start_worker(&launch(5, WorktreeAssignment::Existing(path))).expect_err("undecidable");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+  }
+  assert!(orca.calls_of("worker-start").is_empty());
+}
+
+/// 続きがあると言いながら cursor が無いページで照合を打ち切らない。`hasMore` が真偽値でないページも同じ。
+#[test]
+fn a_page_with_more_results_but_no_cursor_is_undecidable() {
+  for page in [json!({"hasMore": true, "nextCursor": null}), json!({"hasMore": "no"}), json!({})] {
+    let orca = FakeOrca::new();
+    orca.reply("task-list", &tasks(&[("task_m", &format!("{} worksteal", marker(6)))]));
+    let row = json!({"dispatchId": "ctx_m", "taskId": "task_m", "terminalState": "active"});
+    orca.reply("worker-list", &ok(&json!({"workers": [row], "page": page})));
+    let mut adapter = orca.adapter();
+    let path = wt(&orca.root.join("ws/x"));
+    let error = adapter.start_worker(&launch(6, WorktreeAssignment::Existing(path))).expect_err("incomplete");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{page}");
+    assert!(orca.calls_of("worker-start").is_empty());
+  }
+}
+
+/// `worker-start` が JSON でない応答を返しても、起動した可能性があるので印の dispatch を探してから返す。
+#[test]
+fn a_malformed_start_response_recovers_the_marked_dispatch() {
+  let orca = FakeOrca::new();
+  orca.reply("task-list.1", &tasks(&[]));
+  orca.reply("task-list.2", &tasks(&[("task_m", &format!("{} worksteal", marker(7)))]));
+  orca.reply("worker-list", &workers(&[("ctx_m", "task_m")], None));
+  fs::write(orca.root.join("worker-start.json"), "started, but not JSON").expect("reply");
+  let mut adapter = orca.adapter();
+  let path = wt(&orca.root.join("ws/x"));
+  assert_eq!(
+    adapter.start_worker(&launch(7, WorktreeAssignment::Existing(path))).expect("recovered"),
+    dispatch("ctx_m")
+  );
+  assert_eq!(orca.calls_of("worker-start").len(), 1);
+}

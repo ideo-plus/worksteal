@@ -17,7 +17,7 @@ pub enum UnpushedCategory {
   DetachedHead,
   /// U5：この作業ツリーに帰属する stash。
   Stash,
-  /// U6：リモートとローカルの両方にだけあるコミットがある（diverged）。
+  /// U6：同名のリモートブランチと diverged、または upstream 未設定（detached HEAD は U4 が受け持つ）。
   Diverged,
 }
 
@@ -34,7 +34,10 @@ impl UnpushedCategory {
       | Self::Untracked => facts.status.untracked > 0,
       | Self::DetachedHead => facts.status.is_detached(),
       | Self::Stash => facts.attributed_stashes > 0,
-      | Self::Diverged => facts.remote_only_commits.is_some_and(|n| n > 0) && facts.unpushed_commits > 0,
+      | Self::Diverged => {
+        facts.same_name_remote.is_some_and(|d| d.is_diverged())
+          || (!facts.status.is_detached() && facts.status.upstream.is_none())
+      },
     }
   }
 
@@ -48,7 +51,7 @@ impl UnpushedCategory {
   pub fn classify(facts: &WorktreeFacts) -> WorktreeState {
     if !Self::detect(facts).is_empty() {
       WorktreeState::NoPrWithUnpushedLocalDiff
-    } else if facts.remote_only_commits.is_some() {
+    } else if facts.same_name_remote.is_some() {
       WorktreeState::NoPrWithPushedBranch
     } else {
       WorktreeState::NoPrClean
@@ -61,28 +64,28 @@ mod tests {
   use worksteal_domain::WorktreeState;
 
   use super::UnpushedCategory;
-  use crate::adapters::git::{PorcelainSummary, WorktreeFacts};
+  use crate::adapters::git::{PorcelainSummary, RemoteDivergence, WorktreeFacts};
 
   fn clean() -> WorktreeFacts {
-    WorktreeFacts {
-      status: PorcelainSummary { branch: Some("b".to_string()), ..PorcelainSummary::default() },
-      ..WorktreeFacts::default()
-    }
+    let status = PorcelainSummary {
+      branch: Some("b".to_string()),
+      upstream: Some("origin/main".to_string()),
+      ..PorcelainSummary::default()
+    };
+    WorktreeFacts { status, ..WorktreeFacts::default() }
   }
 
   #[test]
   fn each_category_is_detected_and_means_unpushed() {
     type Case = (UnpushedCategory, fn(&mut WorktreeFacts));
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
       (UnpushedCategory::UncommittedChanges, |f| f.status.tracked_changes = 1),
       (UnpushedCategory::UnpushedCommits, |f| f.unpushed_commits = 1),
       (UnpushedCategory::Untracked, |f| f.status.untracked = 1),
       (UnpushedCategory::DetachedHead, |f| f.status.branch = None),
       (UnpushedCategory::Stash, |f| f.attributed_stashes = 1),
-      (UnpushedCategory::Diverged, |f| {
-        f.unpushed_commits = 1;
-        f.remote_only_commits = Some(1);
-      }),
+      (UnpushedCategory::Diverged, |f| f.same_name_remote = Some(RemoteDivergence { local_only: 1, remote_only: 1 })),
+      (UnpushedCategory::Diverged, |f| f.status.upstream = None),
     ];
     for (category, apply) in cases {
       let mut facts = clean();
@@ -95,9 +98,10 @@ mod tests {
   #[test]
   fn without_categories_the_remote_branch_decides() {
     assert_eq!(UnpushedCategory::classify(&clean()), WorktreeState::NoPrClean);
-    let pushed = WorktreeFacts { remote_only_commits: Some(0), ..clean() };
+    let pushed = WorktreeFacts { same_name_remote: Some(RemoteDivergence::default()), ..clean() };
     assert_eq!(UnpushedCategory::classify(&pushed), WorktreeState::NoPrWithPushedBranch);
-    let behind = WorktreeFacts { remote_only_commits: Some(2), ..clean() };
+    let behind =
+      WorktreeFacts { same_name_remote: Some(RemoteDivergence { local_only: 0, remote_only: 2 }), ..clean() };
     assert_eq!(UnpushedCategory::classify(&behind), WorktreeState::NoPrWithPushedBranch);
   }
 }

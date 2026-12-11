@@ -14,6 +14,8 @@ const STDOUT_LIMIT: usize = 16 << 20;
 /// `lsof -F` の出力を解析し、`root`（成分単位の前方一致、`root` 自身を含む）の配下を cwd に持つプロセスがあるかを返す。
 /// 行は `p<pid>`・`f<fd>`・`n<path>` だけを受け付け、`p` より前の `f`・`n`、数字でない pid、未知の先頭文字は `Malformed`。
 /// `root` は呼び出し側で正規化しておく（macOS の `lsof` は `/private/var/…` のような解決済みのパスを出す）。
+/// `n` の値は `lsof` の表記（`\xHH`・`\b`・`\f`・`\n`・`\r`・`\t`・`^X`）を戻してから比べ、戻せない `\` は `Malformed`。
+/// `^` と `\` は名前そのものにも現れうるので、戻す前の字面でも比べる（どちらかが当たれば「ある」）。
 pub fn parse_lsof_cwd(stdout: &[u8], root: &Path) -> Result<bool, PortError> {
   if !root.is_absolute() {
     return Err(malformed("root must be absolute"));
@@ -25,7 +27,7 @@ pub fn parse_lsof_cwd(stdout: &[u8], root: &Path) -> Result<bool, PortError> {
     match tag {
       | b"p" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => seen_pid = true,
       | b"f" if seen_pid => {},
-      | b"n" if seen_pid => found |= Path::new(OsStr::from_bytes(value)).starts_with(root),
+      | b"n" if seen_pid => found |= names_path_under(value, root)?,
       | _ => return Err(malformed("unexpected line")),
     }
   }
@@ -57,6 +59,55 @@ pub(crate) fn probe_worktree_processes(
   }
 }
 
+fn names_path_under(value: &[u8], root: &Path) -> Result<bool, PortError> {
+  let decoded = decode_lsof_name(value)?;
+  Ok(Path::new(OsStr::from_bytes(value)).starts_with(root) || Path::new(OsStr::from_bytes(&decoded)).starts_with(root))
+}
+
+fn decode_lsof_name(value: &[u8]) -> Result<Vec<u8>, PortError> {
+  let mut out = Vec::with_capacity(value.len());
+  let mut rest = value;
+  while let Some((&byte, tail)) = rest.split_first() {
+    let (decoded, consumed) = match byte {
+      | b'\\' => decode_backslash(tail)?,
+      | b'^' => decode_caret(tail),
+      | other => (other, 0),
+    };
+    out.push(decoded);
+    rest = tail.get(consumed..).unwrap_or_default();
+  }
+  Ok(out)
+}
+
+fn decode_backslash(tail: &[u8]) -> Result<(u8, usize), PortError> {
+  match tail {
+    | [b'x', hi, lo, ..] => hex_digit(*hi)
+      .zip(hex_digit(*lo))
+      .map(|(hi, lo)| ((hi << 4) | lo, 3))
+      .ok_or_else(|| malformed("bad \\x escape in a file name")),
+    | [b'b', ..] => Ok((0x08, 1)),
+    | [b'f', ..] => Ok((0x0c, 1)),
+    | [b'n', ..] => Ok((b'\n', 1)),
+    | [b'r', ..] => Ok((b'\r', 1)),
+    | [b't', ..] => Ok((b'\t', 1)),
+    | [b'\\', ..] => Ok((b'\\', 1)),
+    | _ => Err(malformed("undecodable escape in a file name")),
+  }
+}
+
+/// `^@`〜`^_` は制御文字 0x00〜0x1f、`^?` は 0x7f。それ以外の `^` は字面のまま。
+fn decode_caret(tail: &[u8]) -> (u8, usize) {
+  match tail.first() {
+    | Some(&c @ b'@'..=b'_') => (c - b'@', 1),
+    | Some(b'?') => (0x7f, 1),
+    | _ => (b'^', 0),
+  }
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+  char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok())
+}
+
 fn malformed(why: &str) -> PortError {
   PortError::new(PortErrorKind::Malformed, &format!("{LABEL}: {why}"))
 }
@@ -77,6 +128,19 @@ mod tests {
     assert!(parse_lsof_cwd(b"p10\nfcwd\nn/a/b\n", Path::new("/a/b")).expect("parse"));
     assert!(parse_lsof_cwd(b"p10\nn/a/b/c\n", Path::new("/a/b")).expect("parse without f lines"));
     assert!(!parse_lsof_cwd(b"", Path::new("/a/b")).expect("empty"));
+  }
+
+  #[test]
+  fn decodes_lsof_escapes_before_comparing() {
+    let root = Path::new("/tmp/caf\u{e9}");
+    assert!(parse_lsof_cwd(b"p1\nn/tmp/caf\\xc3\\xa9/sub\n", root).expect("hex escape"));
+    assert!(parse_lsof_cwd(b"p1\nn/tmp/a\\tb\n", Path::new("/tmp/a\tb")).expect("tab escape"));
+    assert!(parse_lsof_cwd(b"p1\nn/tmp/a^Ab\n", Path::new("/tmp/a\u{1}b")).expect("caret escape"));
+    assert!(parse_lsof_cwd(b"p1\nn/tmp/a^b\n", Path::new("/tmp/a^b")).expect("literal caret"));
+    assert!(!parse_lsof_cwd(b"p1\nn/tmp/cafe\n", root).expect("ascii stays as is"));
+    for bad in [&b"p1\nn/tmp/\\q\n"[..], b"p1\nn/tmp/\\x4\n", b"p1\nn/tmp/\\xzz\n", b"p1\nn/tmp/\\\n"] {
+      assert!(parse_lsof_cwd(bad, root).is_err(), "{:?}", String::from_utf8_lossy(bad));
+    }
   }
 
   #[test]

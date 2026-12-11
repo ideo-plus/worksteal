@@ -21,9 +21,23 @@ pub enum GitArg {
   VerifyRef(String),
   /// リモートにだけあるコミットの数（`rev-list --count --end-of-options HEAD..<ref>`）。
   RemoteOnlyCount(String),
+  /// HEAD にだけあるコミットの数（`rev-list --count --end-of-options <ref>..HEAD`）。
+  LocalOnlyCount(String),
+  /// 作業ツリーの最上位の絶対パス（`rev-parse --path-format=absolute --show-toplevel`）。
+  Toplevel,
+  /// Git の共通ディレクトリの絶対パス（`rev-parse --path-format=absolute --git-common-dir`）。
+  CommonDir,
+  /// Git が使うフックの置き場（`rev-parse --path-format=absolute --git-path hooks`、`core.hooksPath` を反映する）。
+  HooksDir,
+  /// 共有設定の `core.worktree`（`config --local --get core.worktree`）。
+  SharedCoreWorktree,
+  /// 共有設定の `core.bare`（`config --local --type=bool --get core.bare`）。
+  SharedCoreBare,
   /// `worktree list --porcelain`。
   WorktreeList,
-  /// 新しいブランチで作業ツリーを足す（`worktree add -b <branch> -- <path> <start>`）。
+  /// ローカルブランチの完全な参照名（`for-each-ref --format=%(refname) refs/heads/`）。
+  LocalBranches,
+  /// 新しいブランチで作業ツリーを足す（`worktree add [--track] -b <branch> -- <path> <start>`）。
   WorktreeAddNewBranch {
     /// 作業ツリーのパス。
     path: PathBuf,
@@ -31,6 +45,8 @@ pub enum GitArg {
     branch: String,
     /// 起点の参照。
     start: String,
+    /// 起点を upstream に設定するか（利用者の `branch.autoSetupMerge` に左右されないよう明示する）。
+    track: bool,
   },
   /// 既存のブランチで作業ツリーを足す（`worktree add -- <path> <branch>`）。
   WorktreeAddExistingBranch {
@@ -50,9 +66,6 @@ impl GitArg {
   pub fn argv(&self) -> Vec<OsString> {
     let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
     match self {
-      | Self::Status => {
-        words(&["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=none"])
-      },
       | Self::OperationMarkerPaths => {
         let mut argv = words(&["rev-parse", "--path-format=absolute"]);
         for marker in super::OperationMarkers::GIT_PATHS {
@@ -60,17 +73,18 @@ impl GitArg {
         }
         argv
       },
-      | Self::StashList => words(&["stash", "list", "--format=%gd%x09%H%x09%gs"]),
-      | Self::UnpushedCommitCount => words(&["rev-list", "--count", "HEAD", "--not", "--remotes"]),
       | Self::VerifyRef(name) => {
         [words(&["rev-parse", "--verify", "--quiet", "--end-of-options"]), words(&[name])].concat()
       },
       | Self::RemoteOnlyCount(name) => {
         [words(&["rev-list", "--count", "--end-of-options"]), vec![OsString::from(format!("HEAD..{name}"))]].concat()
       },
-      | Self::WorktreeList => words(&["worktree", "list", "--porcelain"]),
-      | Self::WorktreeAddNewBranch { path, branch, start } => {
-        let mut argv = words(&["worktree", "add", "-b", branch, "--"]);
+      | Self::LocalOnlyCount(name) => {
+        [words(&["rev-list", "--count", "--end-of-options"]), vec![OsString::from(format!("{name}..HEAD"))]].concat()
+      },
+      | Self::WorktreeAddNewBranch { path, branch, start, track } => {
+        let track: &[&str] = if *track { &["--track"] } else { &[] };
+        let mut argv = [words(&["worktree", "add"]), words(track), words(&["-b", branch, "--"])].concat();
         argv.extend([path.clone().into_os_string(), OsString::from(start)]);
         argv
       },
@@ -79,19 +93,38 @@ impl GitArg {
         argv.extend([path.clone().into_os_string(), OsString::from(branch)]);
         argv
       },
-      | Self::EnableWorktreeConfig => words(&["config", "extensions.worktreeConfig", "true"]),
       | Self::SetWorktreeHooksPath(dir) => {
         let mut argv = words(&["config", "--worktree", "core.hooksPath"]);
         argv.push(dir.clone().into_os_string());
         argv
       },
+      | _ => words(self.fixed_words()),
+    }
+  }
+
+  /// 引数が固定の部分コマンドの引数列（値を埋め込む変種は空）。
+  fn fixed_words(&self) -> &'static [&'static str] {
+    match self {
+      | Self::Status => &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=none"],
+      | Self::StashList => &["stash", "list", "--format=%gd%x09%H%x09%gs"],
+      | Self::UnpushedCommitCount => &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+      | Self::Toplevel => &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+      | Self::CommonDir => &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      | Self::HooksDir => &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
+      | Self::SharedCoreWorktree => &["config", "--local", "--get", "core.worktree"],
+      | Self::SharedCoreBare => &["config", "--local", "--type=bool", "--get", "core.bare"],
+      | Self::WorktreeList => &["worktree", "list", "--porcelain"],
+      | Self::LocalBranches => &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+      | Self::EnableWorktreeConfig => &["config", "extensions.worktreeConfig", "true"],
+      | _ => &[],
     }
   }
 
   /// `git check-ref-format --branch` 相当の検証。先頭の `-`・`/`・`.`、`..`・`@{`・`//`、
-  /// 空白・制御文字・NUL・`~^:?*[\`、末尾の `/`・`.`・`.lock`、単独の `@`、`.` で始まる成分を拒否する。
+  /// 空白・ASCII の制御文字・NUL・`~^:?*[\`、末尾の `/`・`.`・`.lock`、単独の `@`、`.` で始まる成分を拒否する。
+  /// ASCII 以外の UTF-8 は Git と同じく許す。
   pub fn validate_branch_name(name: &str) -> Result<(), PortError> {
-    let bad_byte = |b: u8| b.is_ascii_control() || b == b' ' || b"~^:?*[\\".contains(&b) || !b.is_ascii();
+    let bad_byte = |b: u8| b.is_ascii_control() || b == b' ' || b"~^:?*[\\".contains(&b);
     let bad_component = |c: &str| c.is_empty() || c.starts_with('.') || c.ends_with(".lock");
     let valid = !name.is_empty()
       && name != "@"
@@ -111,7 +144,7 @@ mod tests {
 
   #[test]
   fn branch_names_follow_check_ref_format() {
-    for good in ["main", "feature/x", "ws-steal-q69g5fav-e3", "a.b", "a@b"] {
+    for good in ["main", "feature/x", "ws-steal-q69g5fav-e3", "a.b", "a@b", "\u{e9}", "作業"] {
       assert!(GitArg::validate_branch_name(good).is_ok(), "{good:?}");
     }
     for bad in [
@@ -139,7 +172,6 @@ mod tests {
       "a.",
       "@",
       "a@{1}",
-      "é",
       "a\u{7f}",
     ] {
       assert!(GitArg::validate_branch_name(bad).is_err(), "{bad:?}");

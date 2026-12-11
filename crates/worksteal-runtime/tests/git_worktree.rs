@@ -119,6 +119,8 @@ fn git_command(root: &Path, dir: &Path, args: &[&str]) -> Command {
     .arg("-C")
     .arg(dir)
     .args(args)
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").expect("PATH"))
     .env("HOME", root.join("home"))
     .env("GIT_CONFIG_NOSYSTEM", "1")
     .env("GIT_AUTHOR_NAME", "t")
@@ -356,4 +358,183 @@ fn push_guard_stays_in_its_worktree_and_gates_every_push() {
   assert!(!delete.status.success());
   assert!(String::from_utf8_lossy(&delete.stderr).contains("worksteal: remote ref deletion is not allowed"));
   assert_eq!(sandbox.remote_ref(&branch).as_deref(), Some(pushed.as_str()));
+}
+
+const SHA256_NULL: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn run_hook(sandbox: &Sandbox, worktree: &Path, line: &str) -> Output {
+  use std::io::Write as _;
+  let hook = sandbox.root.join(format!("work/guards/{TASK}-e7/pre-push"));
+  let mut child = Command::new("/bin/sh")
+    .arg(&hook)
+    .args(["origin", "remote.git"])
+    .current_dir(worktree)
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").expect("PATH"))
+    .env("HOME", sandbox.root.join("home"))
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("hook runs");
+  child.stdin.take().expect("stdin").write_all(format!("{line}\n").as_bytes()).expect("write stdin");
+  child.wait_with_output().expect("hook exits")
+}
+
+/// SHA-256 のリポジトリでは null の OID が 64 桁になる。新しい参照の初回 push を止めてはならない。
+#[test]
+fn null_object_ids_of_either_hash_length_are_recognised() {
+  let mut sandbox = Sandbox::new();
+  let guarded = sandbox.child(1);
+  sandbox.adapter.install_push_guard(&wt(&guarded), &task(), FencingEpoch::new(7).expect("epoch")).expect("guard");
+  let head = sandbox.git(&guarded, &["rev-parse", "HEAD"]).trim().to_string();
+  let created = run_hook(&sandbox, &guarded, &format!("refs/heads/b {head} refs/heads/b {SHA256_NULL}"));
+  assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+  let deleted = run_hook(&sandbox, &guarded, &format!("(delete) {SHA256_NULL} refs/heads/b {head}"));
+  assert!(!deleted.status.success());
+  assert!(String::from_utf8_lossy(&deleted.stderr).contains("worksteal: remote ref deletion is not allowed"));
+}
+
+/// 子作業ツリーの置き場の配下でも、symlink で別のチェックアウトへ解決されるパスや作業ツリーの途中のパスは拒否する。
+#[test]
+fn paths_resolving_to_another_checkout_or_below_the_root_are_rejected() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let link = sandbox.root.join("ws/elsewhere");
+  std::os::unix::fs::symlink(sandbox.root.join("seed"), &link).expect("symlink");
+  let epoch = FencingEpoch::new(7).expect("epoch");
+  assert_eq!(sandbox.adapter.inspect_worktree(&wt(&link)).expect_err("symlink").kind(), PortErrorKind::Rejected);
+  assert!(sandbox.adapter.install_push_guard(&wt(&link), &task(), epoch).is_err());
+  assert!(!sandbox.git_output(&sandbox.root.join("seed"), &["config", "core.hooksPath"]).status.success());
+  fs::create_dir(child.join("sub")).expect("mkdir");
+  assert_eq!(
+    sandbox.adapter.inspect_worktree(&wt(&child.join("sub"))).expect_err("nested").kind(),
+    PortErrorKind::Rejected
+  );
+}
+
+/// 手で消した作業ツリーは `prunable` として一覧に残る。存在しないパスを成功として返さない。
+#[test]
+fn a_registered_worktree_missing_on_disk_is_not_reused() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  fs::remove_dir_all(&child).expect("remove");
+  let error = sandbox.adapter.prepare_child_worktree(&plan(1, WorktreeBase::DefaultBranch)).expect_err("missing");
+  assert_eq!(error.kind(), PortErrorKind::Rejected);
+  assert!(sandbox.git(&sandbox.root.join("clone"), &["branch", "--list", "ws-steal-q69g5fav-e1"]).contains("e1"));
+}
+
+/// 書き込みごとに専用の一時ファイルを使うので、残った一時ファイルの名前に左右されない。
+#[test]
+fn a_leftover_staging_entry_does_not_block_the_guard() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let guard_dir = sandbox.root.join(format!("work/guards/{TASK}-e7"));
+  fs::create_dir_all(guard_dir.join(".pre-push.tmp")).expect("leftover");
+  sandbox.adapter.install_push_guard(&wt(&child), &task(), FencingEpoch::new(7).expect("epoch")).expect("guard");
+  assert!(guard_dir.join("pre-push").is_file());
+}
+
+/// 共有設定の `core.worktree` は、`extensions.worktreeConfig` を有効にすると子作業ツリーの解決を壊す。
+#[test]
+fn a_shared_core_worktree_blocks_the_guard_before_any_config_change() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let clone = sandbox.root.join("clone");
+  sandbox.git(&clone, &["config", "core.worktree", &clone.display().to_string()]);
+  let error = sandbox.adapter.install_push_guard(&wt(&child), &task(), FencingEpoch::new(7).expect("epoch"));
+  assert_eq!(error.expect_err("shared core.worktree").kind(), PortErrorKind::Rejected);
+  assert!(!sandbox.git_output(&clone, &["config", "--local", "extensions.worktreeConfig"]).status.success());
+}
+
+/// 既存のフックを差し替えて黙って無効にしない。自分の防護だけならエポックを上げて付け直せる。
+#[test]
+fn existing_hooks_block_the_guard_but_an_epoch_bump_of_our_own_guard_passes() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let epoch = |n| FencingEpoch::new(n).expect("epoch");
+  sandbox.adapter.install_push_guard(&wt(&child), &task(), epoch(7)).expect("guard e7");
+  sandbox.adapter.install_push_guard(&wt(&child), &task(), epoch(8)).expect("guard e8");
+  let configured = sandbox.git(&child, &["config", "--worktree", "core.hooksPath"]);
+  assert_eq!(Path::new(configured.trim()), sandbox.root.join(format!("work/guards/{TASK}-e8")));
+
+  let hooked = sandbox.child(2);
+  let hook = sandbox.git_path(&hooked, "hooks").join("pre-push");
+  fs::write(&hook, "#!/bin/sh\nexit 0\n").expect("hook");
+  fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+  let error = sandbox.adapter.install_push_guard(&wt(&hooked), &task(), epoch(7)).expect_err("existing hook");
+  assert_eq!(error.kind(), PortErrorKind::Rejected);
+  assert!(!sandbox.git_output(&hooked, &["config", "--worktree", "core.hooksPath"]).status.success());
+}
+
+/// 別のリモート参照が HEAD を含んでも、同名のリモートブランチとの diverged を見落とさない。
+#[test]
+fn divergence_from_the_same_name_branch_is_not_masked_by_another_remote_ref() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let branch = sandbox.branch(&child);
+  sandbox.commit(&child, "remote-side.txt");
+  sandbox.git(&child, &["push", "origin", &format!("HEAD:refs/heads/{branch}")]);
+  sandbox.git(&child, &["reset", "--hard", "HEAD~1"]);
+  sandbox.commit(&child, "local-side.txt");
+  sandbox.git(&child, &["push", "origin", "HEAD:refs/heads/backup"]);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
+}
+
+/// upstream 未設定は未 push 差分（REQ-WS-023）。同名のリモートブランチがあっても push 済みとしない。
+#[test]
+fn a_branch_without_an_upstream_is_unpushed_local_diff() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let branch = sandbox.branch(&child);
+  sandbox.git(&child, &["push", "origin", &format!("HEAD:refs/heads/{branch}")]);
+  sandbox.git(&child, &["branch", "--unset-upstream"]);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
+}
+
+/// ブランチ名を変えても stash の件名は古い名前のまま。持ち主を示せない stash は数える。
+#[test]
+fn a_stash_survives_a_branch_rename() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  fs::write(child.join("README.md"), "saved\n").expect("write");
+  sandbox.git(&child, &["stash", "push", "-m", "saved"]);
+  sandbox.git(&child, &["branch", "-m", "renamed"]);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
+}
+
+#[test]
+fn utf8_branch_names_are_inspected_and_continued() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  sandbox.git(&child, &["checkout", "-b", "作業"]);
+  sandbox.commit(&child, "a.txt");
+  sandbox.git(&child, &["push", "origin", "HEAD:refs/heads/作業"]);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff, "no upstream");
+  let continued = plan(2, WorktreeBase::PushedBranch("作業".to_string()));
+  let next = sandbox.adapter.prepare_child_worktree(&continued).expect("child from a UTF-8 branch");
+  assert!(next.as_path().join("a.txt").is_file());
+}
+
+/// 利用者の設定（`branch.autoSetupMerge=false`）に左右されず、新しい子作業ツリーは起点を upstream に持ち clean になる。
+#[test]
+fn a_fresh_child_tracks_its_start_regardless_of_user_config() {
+  let mut sandbox = Sandbox::new();
+  fs::write(sandbox.root.join("home/.gitconfig"), "[branch]\n\tautoSetupMerge = false\n").expect("gitconfig");
+  let child = sandbox.child(1);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrClean);
+}
+
+/// 主クローンに残った、まだ存在する別ブランチの stash は、どの子作業ツリーの分類も変えない。
+#[test]
+fn a_leftover_stash_of_another_existing_branch_does_not_taint_children() {
+  let mut sandbox = Sandbox::new();
+  let clone = sandbox.root.join("clone");
+  sandbox.git(&clone, &["checkout", "-b", "side"]);
+  fs::write(clone.join("README.md"), "side\n").expect("write");
+  sandbox.git(&clone, &["stash", "push", "-m", "side-wip"]);
+  sandbox.git(&clone, &["checkout", "main"]);
+  let child = sandbox.child(1);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrClean);
 }
