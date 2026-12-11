@@ -5,9 +5,10 @@
 //! （`seq`・`task_order` などの UNIQUE は文ごとに検査されるので、行単位の更新だと詰め直しで一時衝突する）。
 
 use rusqlite::{Transaction, params};
-use worksteal_domain::{DomainEvent, RepoPool, Task};
+use worksteal_domain::{RepoPool, Task};
 
 use super::StoreError;
+use super::audit_row::{AuditRow, domain_audit, gateway_audit};
 use super::column_codec::{
   observed_text, opt_time_to_sql, slot_state_text, task_key_text, task_state_text, to_sql_int,
 };
@@ -23,16 +24,35 @@ pub(crate) fn write_step(tx: &Transaction<'_>, step: &PreparedStep) -> Result<()
   for pool in step.pools() {
     write_pool(tx, pool, step.interns())?;
   }
+  let at = to_sql_int(step.prepared_at().get(), "created_at")?;
+  if let Some(audit) = step.gateway_audit() {
+    let (repo, row) = gateway_audit(audit);
+    write_audit(tx, &row, repo, commit_seq, at)?;
+  }
   let Some(repo_key) = step.outcome_repo() else {
     return Ok(());
   };
   let repo = repo_id(step.interns(), repo_key)?;
-  let at = to_sql_int(step.prepared_at().get(), "created_at")?;
+  write_outbox(tx, step, repo, commit_seq, at)?;
+  for event in step.events() {
+    write_audit(tx, &domain_audit(event, step.interns()), Some(repo.as_str()), commit_seq, at)?;
+  }
+  Ok(())
+}
+
+/// 効果を `pending`・`attempt = 0` の Outbox 行として積む。
+fn write_outbox(
+  tx: &Transaction<'_>,
+  step: &PreparedStep,
+  repo: &RepoId,
+  commit_seq: u64,
+  at: i64,
+) -> Result<(), StoreError> {
   for (index, effect) in step.effects().iter().enumerate() {
     let row = outbox_row(effect, repo, step.interns(), commit_seq, index)?;
     tx.prepare_cached(
       "INSERT INTO outbox_entries (idempotency_key, commit_seq, effect_index, repo_id, task_key, epoch, effect_type,
-         payload_json, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+         payload_json, status, attempt, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9)",
     )?
     .execute(params![
       row.idempotency_key,
@@ -45,9 +65,6 @@ pub(crate) fn write_step(tx: &Transaction<'_>, step: &PreparedStep) -> Result<()
       row.payload_json,
       at,
     ])?;
-  }
-  for event in step.events() {
-    write_audit(tx, event, repo, commit_seq, at)?;
   }
   Ok(())
 }
@@ -209,14 +226,11 @@ fn write_task(tx: &Transaction<'_>, repo: &str, order: usize, task: &Task) -> Re
 
 fn write_audit(
   tx: &Transaction<'_>,
-  event: &DomainEvent,
-  repo: &RepoId,
+  row: &AuditRow,
+  repo: Option<&str>,
   commit_seq: u64,
   at: i64,
 ) -> Result<(), StoreError> {
-  let summary = format!("{event:?}");
-  let event_type = summary.split([' ', '{', '(']).next().unwrap_or_default().to_string();
-  let (task, epoch) = event_subject(event);
   tx.prepare_cached(
     "INSERT INTO audit_events (commit_seq, occurred_at, repo_id, task_key, epoch, event_type, summary)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -224,29 +238,11 @@ fn write_audit(
   .execute(params![
     to_sql_int(commit_seq, "audit_events.commit_seq")?,
     at,
-    repo.as_str(),
-    task.map(task_key_text),
-    epoch.map(|e| to_sql_int(e, "audit_events.epoch")).transpose()?,
-    event_type,
-    summary,
+    repo,
+    row.task.map(task_key_text),
+    row.epoch.map(|e| to_sql_int(e, "audit_events.epoch")).transpose()?,
+    row.event_type,
+    row.summary.to_string(),
   ])?;
   Ok(())
-}
-
-fn event_subject(event: &DomainEvent) -> (Option<worksteal_domain::TaskKey>, Option<u64>) {
-  match *event {
-    | DomainEvent::TaskAssigned { task_key, epoch, .. } => (Some(task_key), Some(epoch.get())),
-    | DomainEvent::TaskEnqueued { task_key, .. }
-    | DomainEvent::TaskStateChanged { task_key, .. }
-    | DomainEvent::PrLinked { task_key, .. }
-    | DomainEvent::MergeQueueEjected { task_key, .. }
-    | DomainEvent::LeaseExtended { task_key, .. }
-    | DomainEvent::GraceDeadlineArmed { task_key, .. }
-    | DomainEvent::WorkerFaulted { task_key, .. }
-    | DomainEvent::TaskPriorityUpdated { task_key, .. }
-    | DomainEvent::TaskExclusionChanged { task_key, .. }
-    | DomainEvent::TaskEscalated { task_key, .. } => (Some(task_key), None),
-    | DomainEvent::ObservationIgnored { task_key } => (task_key, None),
-    | DomainEvent::PoolPauseChanged { .. } => (None, None),
-  }
 }

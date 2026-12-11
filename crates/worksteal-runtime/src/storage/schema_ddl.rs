@@ -137,11 +137,13 @@ CREATE TABLE worker_dispatches (
   repo_id     TEXT    NOT NULL,
   worker_id   TEXT    NOT NULL,
   epoch       INTEGER NOT NULL,
+  task_key    TEXT    NOT NULL CHECK (length(task_key) = 26),
   dispatch_id TEXT    NOT NULL,
   request_id  TEXT,
   started_at  INTEGER NOT NULL,
   PRIMARY KEY (repo_id, worker_id, epoch)
 ) STRICT;
+CREATE INDEX worker_dispatches_task ON worker_dispatches(repo_id, task_key, epoch);
 
 CREATE TABLE handover_plans (
   repo_id        TEXT    NOT NULL,
@@ -159,8 +161,7 @@ CREATE TABLE handover_plans (
 ) STRICT;
 
 CREATE TABLE outbox_entries (
-  effect_id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  idempotency_key TEXT    NOT NULL UNIQUE,
+  idempotency_key TEXT    PRIMARY KEY,
   commit_seq      INTEGER NOT NULL,
   effect_index    INTEGER NOT NULL,
   repo_id         TEXT,
@@ -169,14 +170,16 @@ CREATE TABLE outbox_entries (
   effect_type     TEXT    NOT NULL CHECK (effect_type IN
                     ('SpawnWorker', 'ResumeWorker', 'InterruptWorker', 'NotifyLieutenant')),
   payload_json    TEXT    NOT NULL,
-  status          TEXT    NOT NULL CHECK (status IN ('pending', 'dispatched', 'superseded', 'dead')),
-  attempt_count   INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at INTEGER,
+  status          TEXT    NOT NULL CHECK (status IN
+                    ('pending', 'in_flight', 'delivered', 'failed_retry', 'dead_letter', 'superseded')),
+  attempt         INTEGER NOT NULL CHECK (attempt >= 0),
+  next_at         INTEGER,
   last_error_code TEXT,
   created_at      INTEGER NOT NULL,
   UNIQUE (commit_seq, effect_index)
 ) STRICT;
-CREATE INDEX outbox_entries_pending ON outbox_entries(status, effect_id) WHERE status = 'pending';
+CREATE INDEX outbox_entries_open ON outbox_entries(status, commit_seq, effect_index)
+  WHERE status IN ('pending', 'in_flight', 'failed_retry');
 
 CREATE TABLE webhook_dedup (
   delivery_id  TEXT    PRIMARY KEY,

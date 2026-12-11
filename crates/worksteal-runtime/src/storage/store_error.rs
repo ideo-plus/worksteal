@@ -14,6 +14,15 @@ pub enum StoreError {
     /// SQLite が返した `journal_mode`。
     mode: String,
   },
+  /// 設定した PRAGMA を読み戻すと値が違った。
+  PragmaMismatch {
+    /// PRAGMA 名。
+    pragma: &'static str,
+    /// 期待した値。
+    expected: i64,
+    /// 読み戻した値。
+    actual: i64,
+  },
   /// `application_id`・`user_version` が `worksteal` のものではない。
   ForeignDatabase {
     /// 読んだ `application_id`。
@@ -53,7 +62,11 @@ impl StoreError {
   /// プロセスの終了コード（起動を止める破損・不一致は 3、その他は 1）。
   pub const fn exit_code(&self) -> u8 {
     match self {
-      | Self::ForeignDatabase { .. } | Self::SchemaMismatch | Self::Corrupt { .. } | Self::WalUnavailable { .. } => 3,
+      | Self::ForeignDatabase { .. }
+      | Self::SchemaMismatch
+      | Self::Corrupt { .. }
+      | Self::WalUnavailable { .. }
+      | Self::PragmaMismatch { .. } => 3,
       | _ => 1,
     }
   }
@@ -65,6 +78,9 @@ impl fmt::Display for StoreError {
       | Self::Sqlite(e) => write!(f, "sqlite: {e}"),
       | Self::Io(e) => write!(f, "io: {e}"),
       | Self::WalUnavailable { mode } => write!(f, "journal_mode=WAL is unavailable (got `{mode}`)"),
+      | Self::PragmaMismatch { pragma, expected, actual } => {
+        write!(f, "PRAGMA {pragma} reads back {actual}, expected {expected}")
+      },
       | Self::ForeignDatabase { application_id, user_version } => {
         write!(f, "not a worksteal database (application_id={application_id:#x}, user_version={user_version})")
       },

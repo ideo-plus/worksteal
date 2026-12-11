@@ -1,9 +1,10 @@
 //! Outbox 行の種類・冪等キー・ペイロード JSON。
 
 use serde::Serialize;
-use worksteal_domain::{DomainEffect, EscalationReason, FencingEpoch, TaskKey, WorkerKey};
+use worksteal_domain::{DomainEffect, FencingEpoch, TaskKey, WorkerKey};
 
 use super::StoreError;
+use super::audit_row::reason_code;
 use super::column_codec::task_key_text;
 use crate::{KeyInternTable, RepoId};
 
@@ -96,14 +97,5 @@ fn idempotency_key(
     },
     | (Some(epoch), _) => format!("{prefix}:{repo}:{ulid}:{}", epoch.get()),
     | (None, _) => format!("{prefix}:{repo}:{ulid}:{commit_seq}:{index}"),
-  }
-}
-
-fn reason_code(reason: EscalationReason) -> String {
-  match reason {
-    | EscalationReason::PoisonPill { .. } => "PoisonPill".to_string(),
-    | EscalationReason::RestrictedAction(action) => format!("RestrictedAction:{action:?}"),
-    | EscalationReason::UnpushedDiffUnsafe => "UnpushedDiffUnsafe".to_string(),
-    | EscalationReason::UnclosedIssuesAfterMerge => "UnclosedIssuesAfterMerge".to_string(),
   }
 }

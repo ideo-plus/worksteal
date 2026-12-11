@@ -143,16 +143,37 @@ fn store_rejects_foreign_and_drifted_databases() {
   let foreign = dir.path().join("foreign.db");
   Connection::open(&foreign).expect("open").execute_batch("CREATE TABLE notes (body TEXT);").expect("foreign schema");
   assert!(matches!(
-    SqliteStore::open(&foreign, 1_000, "h"),
+    SqliteStore::open(&foreign, 1_000),
     Err(StoreError::ForeignDatabase { application_id: 0, user_version: 0 })
   ));
+  // 拒否した DB は何も書き換えない（WAL に変えない、`-wal` ファイルも作らない）。
+  let journal: String =
+    Connection::open(&foreign).expect("open").query_row("PRAGMA journal_mode", [], |row| row.get(0)).expect("mode");
+  assert_eq!(journal, "delete");
+  assert!(!dir.path().join("foreign.db-wal").exists());
 
   let fixture = Fixture::new();
   fixture.raw().execute_batch("CREATE TABLE extra (x INTEGER);").expect("drift");
-  let reopened = SqliteStore::open(&fixture.path(), 1_000, "h");
+  let reopened = SqliteStore::open(&fixture.path(), 1_000);
   assert!(matches!(reopened, Err(StoreError::SchemaMismatch)));
   assert_eq!(reopened.map(|_| ()).map_err(|e| e.exit_code()), Err(3));
 
   let journal: String = fixture.raw().query_row("PRAGMA journal_mode", [], |row| row.get(0)).expect("journal mode");
   assert_eq!(journal, "wal");
+}
+
+#[test]
+fn store_creates_private_parent_directory_and_enforces_pragmas() {
+  let fixture = Fixture::new();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = fixture.path().parent().expect("parent").to_path_buf();
+    let mode = std::fs::metadata(&parent).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+  }
+  let db = fixture.raw();
+  let config_hash: String =
+    db.query_row("SELECT config_hash FROM scheduler_meta", [], |row| row.get(0)).expect("config hash");
+  assert_eq!(config_hash, "");
 }

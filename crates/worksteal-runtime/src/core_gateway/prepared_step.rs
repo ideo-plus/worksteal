@@ -4,6 +4,7 @@ use worksteal_domain::{
   DomainEffect, DomainEvent, FencingEpoch, GlobalHostBudget, RepoKey, RepoPool, TimestampSecs, TransitionOutcome,
 };
 
+use super::GatewayAudit;
 use crate::{KeyInternTable, RepoId};
 
 /// 遷移を適用した後のプールの複製と、確定に必要な値。作れるのは `core_gateway` 配下だけである。
@@ -19,9 +20,15 @@ pub struct PreparedStep {
   pub(super) interns: KeyInternTable,
   pub(super) outcome_repo: Option<RepoKey>,
   pub(super) outcome: TransitionOutcome,
+  pub(super) audit: Option<GatewayAudit>,
 }
 
 impl PreparedStep {
+  pub(super) fn with_audit(mut self, audit: GatewayAudit) -> Self {
+    self.audit = Some(audit);
+    self
+  }
+
   /// 準備した時点の確定済みステップ数（`scheduler_meta.commit_seq` と一致しなければ書き込まない）。
   pub const fn base_seq(&self) -> u64 {
     self.base_seq
@@ -60,6 +67,11 @@ impl PreparedStep {
   /// イベントと効果を出したプール。
   pub const fn outcome_repo(&self) -> Option<RepoKey> {
     self.outcome_repo
+  }
+
+  /// ドメインのイベントを出さないゲートウェイ操作の監査記録。
+  pub(crate) const fn gateway_audit(&self) -> Option<&GatewayAudit> {
+    self.audit.as_ref()
   }
 
   /// 遷移が出したイベント。

@@ -15,7 +15,7 @@ pub struct Fixture {
 impl Fixture {
   pub fn new() -> Self {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = SqliteStore::open(&db_path(&dir), 5_000, "test-config").expect("open store");
+    let store = SqliteStore::open(&db_path(&dir), 5_000).expect("open store");
     let gateway = CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate empty");
     Self { dir, store, gateway }
   }
@@ -29,8 +29,8 @@ impl Fixture {
     let Ok(step) = self.gateway.prepare(command, TimestampSecs::new(now)) else {
       return false;
     };
-    self.store.commit(&step).expect("persist prepared step");
-    self.gateway.commit(step).expect("commit prepared step");
+    let persisted = self.store.commit(step).map_err(|failure| failure.0).expect("persist prepared step");
+    self.gateway.commit(persisted).expect("commit prepared step");
     true
   }
 
@@ -42,7 +42,7 @@ impl Fixture {
 
   /// DB を開き直して（スキーマ一致の検査を通して）復元した状態。
   pub fn reopened(&self) -> CoreGateway {
-    let store = SqliteStore::open(&self.path(), 5_000, "test-config").expect("reopen store");
+    let store = SqliteStore::open(&self.path(), 5_000).expect("reopen store");
     CoreGateway::hydrate(store.load().expect("load"), self.gateway.scheduler().host_budget).expect("hydrate")
   }
 

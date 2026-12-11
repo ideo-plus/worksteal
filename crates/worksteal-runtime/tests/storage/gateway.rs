@@ -2,7 +2,8 @@
 
 use worksteal_domain::{DomainError, IssueNumber, PriorityTier, TaskKey, TimestampSecs};
 use worksteal_runtime::{
-  CoreGateway, GatewayCommand, GatewayError, HydrateError, SqliteStore, StoreError, TaskCommand, TaskUlid, TickCommand,
+  CoreGateway, GatewayCommand, GatewayError, HydrateError, PoolCommand, SqliteStore, StoreError, TaskCommand, TaskUlid,
+  TickCommand,
 };
 
 use crate::support::{Fixture, add_pool, budget, register, repo};
@@ -84,8 +85,14 @@ fn failed_persistence_leaves_memory_and_database_untouched() {
   let rows_with_conflict = fixture.store.load().expect("load");
 
   let step = fixture.gateway.prepare(register("acme/alpha", "w-2"), TimestampSecs::new(40)).expect("prepare");
-  assert!(matches!(fixture.store.commit(&step), Err(StoreError::Sqlite(_))));
-  drop(step);
+  let expected_step = step.clone();
+  let Err(failure) = fixture.store.commit(step) else {
+    panic!("the conflicting row must make persistence fail");
+  };
+  let (error, returned) = *failure;
+  assert!(matches!(error, StoreError::Sqlite(_)), "{error}");
+  // 失敗したら永続化の証明は作られず、元のステップがそのまま返る（`CoreGateway::commit` へは渡せない）。
+  assert_eq!(returned, expected_step);
   assert_eq!(fixture.gateway, before);
   assert_eq!(format!("{:?}", fixture.gateway), format!("{before:?}"));
   assert_eq!(fixture.store.load().expect("load"), rows_with_conflict);
@@ -102,11 +109,11 @@ fn stale_prepared_step_is_rejected_by_store_and_gateway() {
   let mut fixture = seeded();
   let first = fixture.gateway.prepare(schedule(), TimestampSecs::new(50)).expect("prepare first");
   let second = fixture.gateway.prepare(enqueue(3, 13), TimestampSecs::new(50)).expect("prepare second");
-  fixture.store.commit(&first).expect("persist first");
-  fixture.gateway.commit(first).expect("commit first");
+  let persisted = fixture.store.commit(first).map_err(|failure| failure.0).expect("persist first");
+  fixture.gateway.commit(persisted).expect("commit first");
   let before = fixture.gateway.clone();
-  assert!(matches!(fixture.store.commit(&second), Err(StoreError::StaleStep { expected: 4 })));
-  assert!(matches!(fixture.gateway.commit(second), Err(GatewayError::StaleStep { prepared_at: 4, current: 5 })));
+  let stale = fixture.store.commit(second).map(|_| ()).map_err(|failure| failure.0);
+  assert!(matches!(stale, Err(StoreError::StaleStep { expected: 4 })));
   assert_eq!(fixture.gateway, before);
   assert_eq!(fixture.reloaded(), fixture.gateway);
 }
@@ -140,7 +147,7 @@ fn reopened_database_passes_schema_check_and_restores_state() {
   let expected = fixture.gateway.clone();
   let path = fixture.path();
   drop(fixture.store);
-  let store = SqliteStore::open(&path, 1_000, "other-config").expect("reopen");
+  let store = SqliteStore::open(&path, 1_000).expect("reopen");
   assert_eq!(CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate"), expected);
 }
 
@@ -150,7 +157,8 @@ fn values_beyond_sqlite_integer_are_rejected_before_any_write() {
   let before = (fixture.gateway.clone(), fixture.store.load().expect("load"));
   let beyond = TimestampSecs::new(i64::MAX as u64 + 1);
   let step = fixture.gateway.prepare(schedule(), beyond).expect("prepare");
-  assert!(matches!(fixture.store.commit(&step), Err(StoreError::OutOfRange { .. })));
+  let failed = fixture.store.commit(step).map(|_| ()).map_err(|failure| failure.0);
+  assert!(matches!(failed, Err(StoreError::OutOfRange { .. })));
   assert_eq!((fixture.gateway.clone(), fixture.store.load().expect("load")), before);
 }
 
@@ -162,4 +170,101 @@ fn corrupt_value_that_passes_check_is_rejected_on_load_with_exit_code_3() {
   let error = fixture.store.load().expect_err("corrupt ULID");
   assert!(matches!(error, StoreError::Corrupt { column: "worker_slots.current_task", .. }), "{error:?}");
   assert_eq!(error.exit_code(), 3);
+}
+
+/// 別インスタンスで永続化したステップは、基点の違う `CoreGateway` では確定できない。
+#[test]
+fn persisted_step_from_another_instance_is_rejected_by_gateway() {
+  let mut first = seeded();
+  let mut second = seeded();
+  assert!(second.apply(schedule(), 80));
+  let step = first.gateway.prepare(enqueue(3, 13), TimestampSecs::new(81)).expect("prepare");
+  let persisted = first.store.commit(step).map_err(|failure| failure.0).expect("persist");
+  let before = second.gateway.clone();
+  assert!(matches!(second.gateway.commit(persisted), Err(GatewayError::StaleStep { prepared_at: 4, current: 5 })));
+  assert_eq!(second.gateway, before);
+}
+
+#[test]
+fn audit_rows_resolve_external_ids_and_record_gateway_operations() {
+  let mut fixture = seeded();
+  assert!(fixture.apply(schedule(), 90));
+  assert!(fixture.apply(GatewayCommand::Pool(PoolCommand::SetGlobalPaused { paused: true }), 91));
+  assert!(fixture.apply(GatewayCommand::Pool(PoolCommand::SetHostBudget { budget: budget(false) }), 92));
+  assert!(fixture.apply(add_pool("acme/beta", 1), 93));
+  assert!(fixture.apply(GatewayCommand::Pool(PoolCommand::Remove { repo: repo("acme/beta") }), 94));
+  let db = fixture.raw();
+  let mut statement = db.prepare("SELECT event_type, repo_id, summary FROM audit_events ORDER BY id").expect("query");
+  let rows: Vec<(String, Option<String>, String)> = statement
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .expect("rows")
+    .collect::<Result<_, _>>()
+    .expect("collect");
+  let types: Vec<&str> = rows.iter().map(|(t, _, _)| t.as_str()).collect();
+  for expected in [
+    "GatewayPoolAdded",
+    "GatewayWorkerRegistered",
+    "TaskEnqueued",
+    "TaskAssigned",
+    "GatewayGlobalPauseChanged",
+    "GatewayHostBudgetChanged",
+    "GatewayPoolRemoved",
+  ] {
+    assert!(types.contains(&expected), "missing {expected} in {types:?}");
+  }
+  let task = TaskUlid::from_key(TaskKey::new(0, 1));
+  let (_, repo_id, assigned) = rows.iter().find(|(t, _, _)| t == "TaskAssigned").expect("assigned");
+  assert_eq!(repo_id.as_deref(), Some("acme/alpha"));
+  assert!(assigned.contains("\"worker_id\":\"w-1\"") && assigned.contains(task.as_str()), "{assigned}");
+  for (_, _, summary) in &rows {
+    assert!(!summary.contains("WorkerKey") && !summary.contains("TaskKey") && !summary.contains("hi:"), "{summary}");
+  }
+  let registered = rows.iter().find(|(t, _, _)| t == "GatewayWorkerRegistered").expect("registered");
+  assert!(registered.2.contains("w-1"));
+}
+
+#[test]
+fn outbox_and_dispatch_tables_follow_the_stage_3c_contract() {
+  let mut fixture = seeded();
+  assert!(fixture.apply(schedule(), 100));
+  let db = fixture.raw();
+  let (status, attempt, next_at): (String, i64, Option<i64>) = db
+    .query_row("SELECT status, attempt, next_at FROM outbox_entries", [], |row| {
+      Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .expect("outbox row");
+  assert_eq!((status.as_str(), attempt, next_at), ("pending", 0, None));
+  for status in ["in_flight", "delivered", "failed_retry", "dead_letter", "superseded"] {
+    db.execute("UPDATE outbox_entries SET status = ?1", [status]).expect("3c status accepted");
+  }
+  assert!(db.execute("UPDATE outbox_entries SET status = 'dispatched'", []).is_err());
+  assert!(db.execute("UPDATE outbox_entries SET attempt = -1", []).is_err());
+  let duplicate = db.execute(
+    "INSERT INTO outbox_entries (idempotency_key, commit_seq, effect_index, effect_type, payload_json, status, attempt,
+       created_at) SELECT idempotency_key, 99, 0, effect_type, payload_json, 'pending', 0, 0 FROM outbox_entries",
+    [],
+  );
+  assert!(duplicate.expect_err("idempotency key is the primary key").to_string().contains("UNIQUE"));
+
+  let task = TaskUlid::from_key(TaskKey::new(0, 1));
+  db.execute(
+    "INSERT INTO worker_dispatches (repo_id, worker_id, epoch, task_key, dispatch_id, started_at)
+       VALUES ('acme/alpha', 'w-1', 1, ?1, 'd-1', 100)",
+    [task.as_str()],
+  )
+  .expect("dispatch row");
+  let latest: (String, i64) = db
+    .query_row(
+      "SELECT worker_id, epoch FROM worker_dispatches WHERE repo_id = 'acme/alpha' AND task_key = ?1
+         ORDER BY epoch DESC LIMIT 1",
+      [task.as_str()],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("latest dispatch by task");
+  assert_eq!(latest, ("w-1".to_string(), 1));
+  let missing_task = db.execute(
+    "INSERT INTO worker_dispatches (repo_id, worker_id, epoch, dispatch_id, started_at) VALUES ('acme/alpha', 'w-1', 2, 'd-2', 1)",
+    [],
+  );
+  assert!(missing_task.is_err(), "task_key is required");
 }

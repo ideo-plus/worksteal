@@ -28,4 +28,6 @@ pub use ids::{
   WorkerId,
 };
 pub use runtime_bootstrap::RuntimeBootstrap;
-pub use storage::{HydrationInput, LeaseRecord, PoolRecord, SlotRecord, SqliteStore, StoreError, TaskRecord};
+pub use storage::{
+  HydrationInput, LeaseRecord, PersistedStep, PoolRecord, SlotRecord, SqliteStore, StoreError, TaskRecord,
+};

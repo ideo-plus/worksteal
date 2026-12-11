@@ -152,7 +152,7 @@ fn p8_random_overflow_and_timestamp_range_fail_first_without_advancing() {
 fn p9_sqlite_text_round_trip_passes_check_constraints() {
   let dir = tempfile::tempdir().expect("tempdir");
   let path = dir.path().join("ulid.db");
-  drop(SqliteStore::open(&path, 1_000, "h").expect("schema"));
+  drop(SqliteStore::open(&path, 1_000).expect("schema"));
   let db = rusqlite::Connection::open(&path).expect("raw connection");
   db.execute("INSERT INTO repo_state (repo_id, repo_key, max_workers, paused) VALUES ('o/r', 1, 1, 0)", [])
     .expect("repo");

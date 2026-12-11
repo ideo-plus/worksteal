@@ -288,12 +288,13 @@ fn run_walk(seed: u64, steps: usize, coverage: &mut Coverage) {
   }
 }
 
+// ブループリント §5.3 と同じ 300 系列 × 120 歩。debug ビルドの実測で storage 結合試験全体が約 25 秒（2026-12-11）。
 proptest! {
-  #![proptest_config(ProptestConfig::with_cases(24))]
+  #![proptest_config(ProptestConfig::with_cases(300))]
 
   #[test]
   fn load_after_save_reproduces_state_reached_by_public_transitions(seed in any::<u64>()) {
-    run_walk(seed, 150, &mut Coverage::default());
+    run_walk(seed, 120, &mut Coverage::default());
   }
 }
 

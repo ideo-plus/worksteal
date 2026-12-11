@@ -5,6 +5,7 @@
 //! 永続化に失敗したら `PreparedStep` を捨てるだけでよく、メモリ状態は変わらない。
 
 mod fenced_report;
+mod gateway_audit;
 mod gateway_command;
 mod gateway_error;
 mod hydrate;
@@ -19,6 +20,7 @@ mod well_formed_diagnosis;
 mod worker_command;
 
 pub use fenced_report::FencedReport;
+pub(crate) use gateway_audit::GatewayAudit;
 pub use gateway_command::GatewayCommand;
 pub use gateway_error::GatewayError;
 pub use hydrate_error::HydrateError;
@@ -33,7 +35,7 @@ use worksteal_domain::{
   apply_max_workers_reload, pause_repo, resume_repo, set_pool_paused,
 };
 
-use crate::{KeyInternTable, RepoId, WorkerId};
+use crate::{KeyInternTable, PersistedStep, RepoId, WorkerId};
 
 /// `SchedulerState` とキー対応表の唯一の所有者。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +86,10 @@ impl CoreGateway {
     }
   }
 
-  /// `SqliteStore::commit` が成功した `PreparedStep` を確定し、遷移のイベントと効果を返す。
-  pub fn commit(&mut self, step: PreparedStep) -> Result<TransitionOutcome, GatewayError> {
+  /// 永続化済みのステップを確定し、遷移のイベントと効果を返す。`PersistedStep` は `SqliteStore::commit` が
+  /// 成功したときだけ作られるので、永続化していないステップでメモリを替えることはできない。
+  pub fn commit(&mut self, step: PersistedStep) -> Result<TransitionOutcome, GatewayError> {
+    let step = step.into_prepared();
     if step.base_seq != self.commit_seq {
       return Err(GatewayError::StaleStep { prepared_at: step.base_seq, current: self.commit_seq });
     }
@@ -108,10 +112,16 @@ impl CoreGateway {
   fn prepare_pool(&self, command: PoolCommand, now: TimestampSecs) -> Result<PreparedStep, GatewayError> {
     match command {
       | PoolCommand::Add { repo, max_workers } => {
-        self.prepare_scheduler_change(now, |scratch, interns| add_pool_to(scratch, interns, &repo, max_workers))
+        let audit = GatewayAudit::PoolAdded { repo: repo.clone(), max_workers };
+        let step =
+          self.prepare_scheduler_change(now, |scratch, interns| add_pool_to(scratch, interns, &repo, max_workers))?;
+        Ok(step.with_audit(audit))
       },
       | PoolCommand::RegisterWorker { repo, worker } => {
-        self.prepare_scheduler_change(now, |scratch, interns| register_worker_to(scratch, interns, &repo, &worker))
+        let audit = GatewayAudit::WorkerRegistered { repo: repo.clone(), worker: worker.clone() };
+        let step = self
+          .prepare_scheduler_change(now, |scratch, interns| register_worker_to(scratch, interns, &repo, &worker))?;
+        Ok(step.with_audit(audit))
       },
       | PoolCommand::Remove { repo } => self.prepare_remove(repo, now),
       | PoolCommand::SetGlobalPaused { paused } => {
@@ -119,14 +129,14 @@ impl CoreGateway {
         scratch.set_global_paused(paused);
         let mut step = self.base_step(now);
         step.global_paused = scratch.global_paused;
-        Ok(step)
+        Ok(step.with_audit(GatewayAudit::GlobalPauseChanged { paused }))
       },
       | PoolCommand::SetHostBudget { budget } => {
         let mut scratch = SchedulerState::new(self.scheduler.host_budget, self.scheduler.next_epoch);
         scratch.set_host_budget(budget);
         let mut step = self.base_step(now);
         step.host_budget = scratch.host_budget;
-        Ok(step)
+        Ok(step.with_audit(GatewayAudit::HostBudgetChanged { allows_dispatch: budget.allows_dispatch() }))
       },
       | PoolCommand::SetPaused { repo, paused } => {
         self.prepare_on_pool(&repo, now, |pool, _| Ok(set_pool_paused(pool, paused)))
@@ -145,6 +155,7 @@ impl CoreGateway {
     let mut scratch = self.scheduler.clone();
     scratch.remove_pool(repo_key)?;
     let mut step = self.base_step(now);
+    step.audit = Some(GatewayAudit::PoolRemoved { repo: repo.clone() });
     step.removed.push((repo_key, repo));
     step.interns = retained(step.interns, scratch.pools.iter());
     Ok(step)
@@ -203,6 +214,7 @@ impl CoreGateway {
       interns: self.interns.clone(),
       outcome_repo: None,
       outcome: TransitionOutcome::empty(),
+      audit: None,
     }
   }
 }

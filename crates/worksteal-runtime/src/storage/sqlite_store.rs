@@ -1,12 +1,13 @@
 //! SQLite WAL ストアの接続・スキーマ初期化・保存・読込。
 
+use std::fs::DirBuilder;
 use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
-use super::{HydrationInput, StoreError, state_reader, step_writer};
+use super::{HydrationInput, PersistedStep, StoreError, state_reader, step_writer};
 use crate::PreparedStep;
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
@@ -16,34 +17,54 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-  /// DB を開き、接続ごとの PRAGMA を設定し、空ならスキーマを作り、既存ならスキーマの一致を検査する。
+  /// DB を開く。まず `application_id`・`user_version`・`sqlite_schema` で識別し、`worksteal` の DB（または空のファイル）と
+  /// 分かってから接続ごとの PRAGMA を設定する。空ならスキーマを作り、既存ならスキーマの一致を検査する。
   ///
-  /// `journal_mode` が `wal` にならない、`application_id`・`user_version` が違う、スキーマが違う場合は
-  /// Fail-First で拒否する（マイグレーションはしない）。
-  pub fn open(path: &Path, busy_timeout_ms: u32, config_hash: &str) -> Result<Self, StoreError> {
+  /// 他のアプリケーションの DB は、何も書き換えずに `ForeignDatabase` で拒否する。`journal_mode` が `wal` に
+  /// ならない、PRAGMA の読み戻しが違う、スキーマが違う場合も Fail-First で拒否する（マイグレーションはしない）。
+  /// `config_hash` は初期化時に空文字で入れ、更新は設定を適用する入口が行う。
+  pub fn open(path: &Path, busy_timeout_ms: u32) -> Result<Self, StoreError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-      std::fs::create_dir_all(parent).map_err(StoreError::Io)?;
+      create_private_dir(parent).map_err(StoreError::Io)?;
     }
     let mut connection = Connection::open(path)?;
-    configure(&connection, busy_timeout_ms)?;
     let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let objects: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-    match (application_id, user_version) {
-      | (0, 0) if objects == 0 => initialize(&mut connection, config_hash)?,
-      | (APPLICATION_ID, USER_VERSION) => verify_schema(&connection)?,
+    let fresh = match (application_id, user_version) {
+      | (0, 0) if objects == 0 => true,
+      | (APPLICATION_ID, USER_VERSION) => false,
       | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
+    };
+    configure(&connection, busy_timeout_ms)?;
+    if fresh {
+      initialize(&mut connection)?;
+    } else {
+      verify_schema(&connection)?;
     }
     Ok(Self { connection })
   }
 
-  /// 全表を読み、行データを返す（ドメインの集約は組まない）。
+  /// 全表を 1 つの読み取りトランザクション（`BEGIN DEFERRED`）で読み、行データを返す（ドメインの集約は組まない）。
   pub fn load(&self) -> Result<HydrationInput, StoreError> {
-    state_reader::read_all(&self.connection)
+    let tx = self.connection.unchecked_transaction()?;
+    let input = state_reader::read_all(&tx)?;
+    tx.finish()?;
+    Ok(input)
   }
 
-  /// 準備済みステップを 1 トランザクションで書く。`commit_seq` が基点と一致しなければ何も書かない。
-  pub fn commit(&mut self, step: &PreparedStep) -> Result<(), StoreError> {
+  /// 準備済みステップを 1 トランザクションで書き、永続化の証明 `PersistedStep` を返す。
+  ///
+  /// `commit_seq` が基点と一致しないなど書けなかった場合は、何も書かずにエラーと元のステップを返す
+  /// （組が大きいので箱に入れる）。
+  pub fn commit(&mut self, step: PreparedStep) -> Result<PersistedStep, Box<(StoreError, PreparedStep)>> {
+    match self.write(&step) {
+      | Ok(()) => Ok(PersistedStep::new(step)),
+      | Err(error) => Err(Box::new((error, step))),
+    }
+  }
+
+  fn write(&mut self, step: &PreparedStep) -> Result<(), StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     step_writer::write_step(&tx, step)?;
     tx.commit()?;
@@ -51,26 +72,40 @@ impl SqliteStore {
   }
 }
 
+/// 親ディレクトリを所有者だけが読み書きできる権限（unix では 0700）で作る。
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+  let mut builder = DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+  builder.create(dir)
+}
+
 fn configure(connection: &Connection, busy_timeout_ms: u32) -> Result<(), StoreError> {
   let mode: String = connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
   if !mode.eq_ignore_ascii_case("wal") {
     return Err(StoreError::WalUnavailable { mode });
   }
-  connection.pragma_update(None, "synchronous", "FULL")?;
-  connection.pragma_update(None, "foreign_keys", "ON")?;
-  connection.pragma_update(None, "trusted_schema", "OFF")?;
+  for (pragma, value, expected) in [("synchronous", "FULL", 2), ("foreign_keys", "ON", 1), ("trusted_schema", "OFF", 0)]
+  {
+    connection.pragma_update(None, pragma, value)?;
+    let actual: i64 = connection.pragma_query_value(None, pragma, |row| row.get(0))?;
+    if actual != expected {
+      return Err(StoreError::PragmaMismatch { pragma, expected, actual });
+    }
+  }
   connection.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
   Ok(())
 }
 
-fn initialize(connection: &mut Connection, config_hash: &str) -> Result<(), StoreError> {
+fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
   let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
   tx.execute_batch(SCHEMA_DDL)?;
   tx.pragma_update(None, "application_id", APPLICATION_ID)?;
   tx.pragma_update(None, "user_version", USER_VERSION)?;
   tx.execute(
-    "INSERT INTO scheduler_meta (id, next_epoch, global_paused, config_hash, commit_seq) VALUES (1, 1, 0, ?1, 0)",
-    [config_hash],
+    "INSERT INTO scheduler_meta (id, next_epoch, global_paused, config_hash, commit_seq) VALUES (1, 1, 0, '', 0)",
+    [],
   )?;
   tx.commit()?;
   Ok(())
