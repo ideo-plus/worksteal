@@ -157,6 +157,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       outbox: self.outbox.rows(),
       counters: self.counters,
       config: self.config.current(),
+      dispatches: &self.dispatches,
     }
   }
 

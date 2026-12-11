@@ -53,7 +53,12 @@ impl<C: ClockPort> LocalWebhookServer<C> {
 
   /// 接続を 1 つ受け付けて処理する。受け付け自体の失敗だけを `Err` で返す。
   pub fn serve_one(&self) -> io::Result<()> {
-    self.listener.serve_one(admit, |head, body| self.respond(head, body))
+    self.serve_one_reporting().map(|_| ())
+  }
+
+  /// `serve_one` と同じ処理をし、返した応答のステータス（応答せずに閉じたら `None`）を返す（メトリクス用）。
+  pub fn serve_one_reporting(&self) -> io::Result<Option<u16>> {
+    self.listener.serve_one_reporting(admit, |head, body| self.respond(head, body))
   }
 
   fn respond(&self, head: &RequestHead, body: &[u8]) -> HttpResponse {

@@ -10,6 +10,7 @@ mod adapters;
 mod config;
 mod control;
 mod core_gateway;
+mod daemon;
 mod fakes;
 mod http;
 mod ids;
@@ -45,6 +46,10 @@ pub use control::{
 pub use core_gateway::{
   CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
   TaskCommand, TickCommand, WorkerCommand,
+};
+pub use daemon::{
+  DaemonExit, DaemonProcess, DaemonRunner, InstanceLock, ListenerSet, LoopMessage, ProductionPorts, ShutdownPlan,
+  SignalThread, StartupSequence, SystemClock,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,

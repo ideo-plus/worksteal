@@ -1,0 +1,189 @@
+//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::SystemClock;
+use crate::{
+  AbsoluteProgram, ChildWorktreeLayout, EnvVarName, GitHubGraphQlAdapter, GitWorktreeAdapter, HostBudgetMonitor,
+  LabelPolicy, LieutenantNotifier, OrcaCaller, OrcaCliAdapter, PollingAuthSource, PortBundle, RepoDisplayNames, RepoId,
+  SecretValue, SocketPath, StartGateClient, ValidatedConfig, WorktreePath,
+};
+
+/// ゲートを設定していないときの、呼ばれない起動前判定の置き場（`is_gated` が偽なら使われない）。
+const UNUSED_GATE: &str = "/usr/bin/false";
+
+/// 組み上がった本番のポート。`bundle` でループに貸す。
+pub struct ProductionPorts {
+  github: GitHubGraphQlAdapter<SystemClock>,
+  orca: OrcaCliAdapter,
+  git: GitWorktreeAdapter,
+  host: HostBudgetMonitor,
+  notifier: LieutenantNotifier,
+}
+
+impl ProductionPorts {
+  /// 外部コマンドを `PATH` から絶対パスに固定し、`orca run-current` で呼び出し元ハンドルと Run を確かめてから組む。
+  /// 失敗は固定の理由（標準出力・標準エラーや秘密を含めない）で返す。
+  pub fn assemble(config: &ValidatedConfig, socket: &SocketPath) -> Result<Self, &'static str> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").ok();
+    let env = child_env(&search, home.as_deref());
+    let resolve = |name: &str| AbsoluteProgram::resolve(name, &search).map_err(|_| "a required command is not on PATH");
+    let caller = orca_caller(config, resolve("orca")?, &env)?;
+    let work_dir = socket.dir().to_path_buf();
+    let (lsof, sysctl, worksteal) = fixed_programs()?;
+    let parts = Parts {
+      git: GitWorktreeAdapter::new(resolve("git")?, lsof.clone(), env.clone(), work_dir.clone(), worksteal)
+        .map_err(|_| "work_dir must be an absolute path")?,
+      github: GitHubGraphQlAdapter::new(
+        resolve("gh")?,
+        token(config)?,
+        home.clone(),
+        Duration::from_secs(config.polling().timeout_sec.get()),
+        config.polling().backoff_initial_sec,
+        SystemClock,
+      ),
+      notifier: LieutenantNotifier::new(Some(caller.clone()), Box::new(std::io::stdout())),
+      gate: start_gate(config, &env)?,
+      orca: Vec::new(),
+    };
+    let parts = register_repositories(config, &caller, &work_dir, parts)?;
+    let agent = config.repositories().first().and_then(|r| r.allowed_agents.first()).ok_or("no allowed agent")?;
+    let mut orca = OrcaCliAdapter::new(caller, parts.gate, agent)
+      .map_err(|_| "the orca adapter cannot be built")?
+      .with_control_socket(socket.clone());
+    for (repo, layout) in parts.orca {
+      orca = orca.with_repo(repo, layout);
+    }
+    let host = host_monitor(config, sysctl, lsof, env, home.as_deref())?;
+    Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier })
+  }
+
+  /// ループに貸すポートの束。
+  pub fn bundle(&mut self) -> PortBundle<'_> {
+    PortBundle {
+      github: &mut self.github,
+      orca: &mut self.orca,
+      git: &mut self.git,
+      host: &mut self.host,
+      notifier: &mut self.notifier,
+    }
+  }
+}
+
+/// リポジトリごとの登録を待つ部品。
+struct Parts {
+  git: GitWorktreeAdapter,
+  github: GitHubGraphQlAdapter<SystemClock>,
+  notifier: LieutenantNotifier,
+  gate: StartGateClient,
+  orca: Vec<(RepoId, ChildWorktreeLayout)>,
+}
+
+/// macOS の固定の場所の `lsof`・`sysctl` と、防護スクリプトが呼ぶ自分自身の実行ファイル。
+fn fixed_programs() -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
+  let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH)).map_err(|_| "lsof is unavailable")?;
+  let sysctl = AbsoluteProgram::new(Path::new(HostBudgetMonitor::SYSCTL_PATH)).map_err(|_| "sysctl is unavailable")?;
+  let worksteal = std::env::current_exe().map_err(|_| "the worksteal binary path is unknown")?;
+  Ok((lsof, sysctl, worksteal))
+}
+
+/// 呼び出し元ハンドルで `run-current` を呼び、今の Run を使う（Run がなければ起動しない）。
+fn orca_caller(
+  config: &ValidatedConfig,
+  program: AbsoluteProgram,
+  env: &[(EnvVarName, String)],
+) -> Result<OrcaCaller, &'static str> {
+  let handle = config.orca().caller_handle.as_deref().ok_or("orca.caller_handle is not set")?;
+  let caller = OrcaCaller::new(program, handle, env.to_vec()).map_err(|_| "orca.caller_handle is invalid")?;
+  let run = caller.current_run_id().map_err(|_| "orca run-current failed for orca.caller_handle")?;
+  caller.with_run(&run.ok_or("orca.caller_handle has no current run")?).map_err(|_| "invalid run id")
+}
+
+/// 各リポジトリの子作業ツリーの置き場・ラベル方針・連絡の経路・起動前ゲートの表示名を登録する。
+fn register_repositories(
+  config: &ValidatedConfig,
+  caller: &OrcaCaller,
+  work_dir: &Path,
+  mut parts: Parts,
+) -> Result<Parts, &'static str> {
+  let names = match config.orca().start_gate_command {
+    | Some(_) => Some(RepoDisplayNames::load(caller).map_err(|_| "orca repo list failed")?),
+    | None => None,
+  };
+  for settings in config.repositories() {
+    let repo = RepoId::parse(&settings.repo).map_err(|_| "invalid repository")?;
+    let prefix = &settings.worktree.child_worktree_prefix;
+    let layout = layout(work_dir, &settings.local_clone_path, &settings.orca_repo_id, prefix)?;
+    parts.git = parts.git.with_repo(repo.clone(), layout.clone());
+    parts.github = parts.github.with_label_policy(repo.clone(), LabelPolicy::from_settings(&settings.priority));
+    parts.notifier = parts.notifier.with_channel(repo.clone(), settings.escalation.channel);
+    if let Some(names) = &names {
+      parts.gate = parts.gate.with_repo(repo.clone(), &settings.orca_repo_id, names);
+    }
+    parts.orca.push((repo, layout));
+  }
+  Ok(parts)
+}
+
+/// 子プロセスへ渡す環境変数の許可リスト（`PATH` と `HOME` だけ）。
+fn child_env(search: &std::ffi::OsStr, home: Option<&str>) -> Vec<(EnvVarName, String)> {
+  let path = search.to_str().map(str::to_string);
+  [("PATH", path), ("HOME", home.map(str::to_string))]
+    .into_iter()
+    .filter_map(|(name, value)| Some((EnvVarName::parse(name)?, value?)))
+    .collect()
+}
+
+fn start_gate(config: &ValidatedConfig, env: &[(EnvVarName, String)]) -> Result<StartGateClient, &'static str> {
+  let command = config.orca().start_gate_command.as_deref().unwrap_or(UNUSED_GATE);
+  let program = AbsoluteProgram::new(Path::new(command)).map_err(|_| "orca.start_gate_command must be absolute")?;
+  Ok(StartGateClient::new(program, env.to_vec()))
+}
+
+fn token(config: &ValidatedConfig) -> Result<Option<SecretValue>, &'static str> {
+  match &config.polling().auth {
+    | PollingAuthSource::GhCli => Ok(None),
+    | PollingAuthSource::TokenEnv(name) => {
+      let value = std::env::var(name.as_str()).map_err(|_| "polling.token_env is not set")?;
+      SecretValue::from_string(value).map(Some).ok_or("polling.token_env is empty")
+    },
+  }
+}
+
+/// 子作業ツリーは `<work_dir>/worktrees/<orca_repo_id>/` に置く。
+fn layout(work_dir: &Path, clone: &str, orca_repo_id: &str, prefix: &str) -> Result<ChildWorktreeLayout, &'static str> {
+  let clone = WorktreePath::parse(Path::new(clone)).map_err(|_| "local_clone_path must be absolute")?;
+  let root =
+    WorktreePath::parse(&work_dir.join("worktrees").join(orca_repo_id)).map_err(|_| "invalid worktree root")?;
+  ChildWorktreeLayout::new(clone, root, prefix).map_err(|_| "invalid child_worktree_prefix")
+}
+
+fn host_monitor(
+  config: &ValidatedConfig,
+  sysctl: AbsoluteProgram,
+  lsof: AbsoluteProgram,
+  env: Vec<(EnvVarName, String)>,
+  home: Option<&str>,
+) -> Result<HostBudgetMonitor, &'static str> {
+  let monitor = HostBudgetMonitor::new(sysctl, lsof, env);
+  let heavy = &config.global_limits().heavy_queue;
+  if !heavy.enabled {
+    return Ok(monitor);
+  }
+  let program =
+    AbsoluteProgram::new(Path::new(&heavy.binary_path)).map_err(|_| "heavy_queue.binary_path is invalid")?;
+  let queue = HostBudgetMonitor::default_queue_dir(
+    std::env::var("HEAVY_QUEUE_DIR").ok().as_deref(),
+    std::env::var("FRAKTOR_CHECK_PR_QUEUE_DIR").ok().as_deref(),
+    &PathBuf::from(home.unwrap_or("/")),
+  );
+  Ok(monitor.with_heavy_queue(program, queue, Duration::from_secs(heavy.status_timeout_sec.get())))
+}
+
+impl core::fmt::Debug for ProductionPorts {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ProductionPorts").finish_non_exhaustive()
+  }
+}

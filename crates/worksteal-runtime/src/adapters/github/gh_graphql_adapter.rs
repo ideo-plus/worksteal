@@ -368,6 +368,10 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
     }
     Ok(TaskSnapshot { fetch_started_at, issues, pull_request })
   }
+
+  fn rate_limit_remaining(&self) -> Option<u64> {
+    self.rate.min_remaining(self.clock.now_secs())
+  }
 }
 
 impl<C> fmt::Debug for GitHubGraphQlAdapter<C> {

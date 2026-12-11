@@ -116,6 +116,12 @@ impl OrcaCaller {
     self.orchestration(OrcaVerb::RunCurrent, Vec::new(), None).map(|_| ())
   }
 
+  /// `run-current` の `runId`（ハンドルに今の Run がなければ `None`）。
+  pub fn current_run_id(&self) -> Result<Option<String>, PortError> {
+    let result = self.orchestration(OrcaVerb::RunCurrent, Vec::new(), None)?;
+    Ok(result.get("runId").and_then(Value::as_str).map(str::to_string))
+  }
+
   /// `orca repo list --json` の `result` を返す。
   pub fn repo_list(&self) -> Result<Value, PortError> {
     let args = ["repo", "list", "--json"].into_iter().map(OsString::from).collect();

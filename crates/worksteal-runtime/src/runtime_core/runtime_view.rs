@@ -1,9 +1,11 @@
 //! 核の読み取り専用ビュー（メトリクスの描画・試験の検査）。
 
+use std::collections::BTreeMap;
+
 use worksteal_domain::SchedulerState;
 
 use super::RuntimeCounters;
-use crate::{CoreGateway, KeyInternTable, OutboxRecord, ValidatedConfig};
+use crate::{CoreGateway, DispatchRecord, KeyInternTable, OutboxRecord, RepoId, TaskUlid, ValidatedConfig};
 
 /// 核の状態への参照。
 #[derive(Debug, Clone, Copy)]
@@ -12,6 +14,7 @@ pub struct RuntimeView<'a> {
   pub(super) outbox: &'a [OutboxRecord],
   pub(super) counters: RuntimeCounters,
   pub(super) config: &'a ValidatedConfig,
+  pub(super) dispatches: &'a BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
 }
 
 impl<'a> RuntimeView<'a> {
@@ -38,6 +41,11 @@ impl<'a> RuntimeView<'a> {
   /// 計数。
   pub const fn counters(&self) -> RuntimeCounters {
     self.counters
+  }
+
+  /// タスクごとの最新の担当（ハートビートの標本を採る相手）。
+  pub fn dispatches(&self) -> impl Iterator<Item = &'a DispatchRecord> + use<'a> {
+    self.dispatches.values()
   }
 
   /// 有効な設定。

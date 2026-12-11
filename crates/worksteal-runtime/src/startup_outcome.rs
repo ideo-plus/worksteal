@@ -28,6 +28,11 @@ impl StartupOutcome {
     Self { exit_code: exit_code(ConfigReport::EXIT_CODE), stderr, database_created: false }
   }
 
+  /// 実行環境の異常で止めた（終了コード 3、固定の理由 1 行。DB を作ったかどうかを添える）。
+  pub fn runtime_failure(reason: &str, database_created: bool) -> Self {
+    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), database_created }
+  }
+
   /// 終了コード。
   pub const fn exit_code(&self) -> u8 {
     self.exit_code
@@ -56,6 +61,11 @@ impl StartupOutcome {
     host_budget: GlobalHostBudget,
   ) -> Result<RuntimeCore<SqliteStore>, Self> {
     let config = Self::validate_config(path, env)?;
+    Self::open(config, host_budget)
+  }
+
+  /// 検証済みの設定で DB を開き、スキーマ指紋の確認・hydrate・`WellFormed` を経て核を組む（失敗は終了コード 3）。
+  pub fn open(config: ValidatedConfig, host_budget: GlobalHostBudget) -> Result<RuntimeCore<SqliteStore>, Self> {
     let db_path = PathBuf::from(&config.storage().sqlite_path);
     let store = SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))?;
     let input = store.load().map_err(|e| store_failed(&e))?;
