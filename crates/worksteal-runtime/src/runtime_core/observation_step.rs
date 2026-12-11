@@ -5,7 +5,7 @@ use worksteal_domain::{
   GitHubObservation, IssueNumber, ObservationSource, ObservedGitHubState, PrNumber, TaskState, TimestampSecs,
 };
 
-use super::observation_mapping::{Fetch, closed_issues, owning_task, snapshot_observations};
+use super::observation_mapping::{Fetch, closed_issues, label_exclusions, owning_task, snapshot_observations};
 use super::{CommitSink, ObservationInput, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::{
   AuditRecord, CommitBatch, GatewayCommand, ObservationCommand, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest,
@@ -20,6 +20,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         let observations =
           snapshot_observations(self.pool(&snapshot.repo), &snapshot.issues, &snapshot.pull_requests, fetch);
         self.apply_observations(&snapshot.repo, observations, now, out);
+        self.sync_label_exclusions(&snapshot.repo, &snapshot.issues, now, out);
       },
       | ObservationInput::TaskSnapshotFetched { repo, task, snapshot } => {
         self.on_task_snapshot(&repo, task, &snapshot, now, out)
@@ -62,6 +63,28 @@ impl<S: CommitSink> RuntimeCore<S> {
     let pull_requests: Vec<_> = snapshot.pull_request.iter().cloned().collect();
     let observations = snapshot_observations(self.pool(repo), &snapshot.issues, &pull_requests, fetch);
     self.apply_observations(repo, observations, now, out);
+    self.sync_label_exclusions(repo, &snapshot.issues, now, out);
+  }
+
+  /// 除外ラベルの付け外しを既存タスクへ反映する。
+  fn sync_label_exclusions(
+    &mut self,
+    repo: &RepoId,
+    issues: &[crate::IssueSnapshot],
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    for (task, excluded) in label_exclusions(self.pool(repo), issues) {
+      if out.fatal.is_some() {
+        return;
+      }
+      let command = if excluded {
+        TaskCommand::Exclude { task, by_label: true }
+      } else {
+        TaskCommand::Unexclude { task, by_label: true }
+      };
+      self.apply_command(GatewayCommand::task(repo.clone(), command), now, out);
+    }
   }
 
   fn apply_observations(
@@ -93,7 +116,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mark =
       CommitBatch { webhook: Some((delivery.delivery_id_hash, delivery.received_at)), ..CommitBatch::default() };
     match delivery.event {
-      | WebhookEvent::MergeQueue { repo, pr, state, at } => self.on_merge_queue(&repo, pr, state, at, mark, out),
+      | WebhookEvent::MergeQueue { repo, pr, state, .. } => self.on_merge_queue(&repo, pr, state, mark, now, out),
       | WebhookEvent::Reconcile { repo, pr, issues } => {
         if self.record_side(mark, now, out) {
           self.request_reconcile(&repo, pr, &issues, out);
@@ -105,17 +128,18 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
+  /// 時刻はループの `now` を使う（ペイロードの `at` は GitHub 側の更新時刻で、冷却や猶予の起点にしない）。
   fn on_merge_queue(
     &mut self,
     repo: &RepoId,
     pr: PrNumber,
     state: ObservedGitHubState,
-    at: TimestampSecs,
     mark: CommitBatch,
+    now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) {
     let Some(retry_policy) = self.settings(repo).map(|settings| settings.retry.clone()) else {
-      self.record_side(mark, at, out);
+      self.record_side(mark, now, out);
       return;
     };
     let command = match state {
@@ -123,13 +147,13 @@ impl<S: CommitSink> RuntimeCore<S> {
       | ObservedGitHubState::Ejected(reason) => ObservationCommand::MergeQueueEjected { pr, reason, retry_policy },
       | ObservedGitHubState::Merged => ObservationCommand::MergeQueueMerged { pr, closed_issues: Vec::new() },
       | ObservedGitHubState::Open => {
-        if self.record_side(mark, at, out) {
+        if self.record_side(mark, now, out) {
           self.request_reconcile(repo, Some(pr), &[], out);
         }
         return;
       },
     };
-    let applied = self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, at, out);
+    let applied = self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, now, out);
     if applied.is_some() && state == ObservedGitHubState::Merged {
       self.request_reconcile(repo, Some(pr), &[], out);
     }

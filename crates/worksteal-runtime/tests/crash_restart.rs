@@ -3,7 +3,7 @@
 //! 外部の世界（フェイク）はクラッシュしない。再起動は `SqliteStore::open` → `load` → `CoreGateway::hydrate` →
 //! `load_shell` → `RuntimeCore::new` → `Restarted`。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,15 +12,15 @@ use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
 use tempfile::TempDir;
 use worksteal_domain::{
-  DomainError, FencingEpoch, GlobalHostBudget, IssueNumber, OrcaWorkerStatus, Permille, PriorityTier, SchedulerState,
-  TimestampSecs,
+  DomainError, FencingEpoch, GlobalHostBudget, IssueNumber, OrcaWorkerStatus, Permille, PriorityTier, RepoPool,
+  SchedulerState, TimestampSecs, WorktreeState,
 };
 use worksteal_runtime::{
   CommitBatch, CommitReceipt, CommitSink, ControlInput, ControlReply, CoreGateway, EnvSnapshot, FakeGitHub,
   FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GatewayError, HeartbeatInput, HostBudgetSample,
   IdempotencyKey, KeyInternTable, OrcaCall, OrcaStatusSample, PortBundle, PortRequest, PreparedStep, RepoId,
   ReportControl, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore, StoreError, SyncDriver, TaskControl,
-  TaskUlid, TimerInput, ValidatedConfig, WorktreeActivity, WorktreePath, deliver,
+  TaskUlid, TimerInput, ValidatedConfig, WorktreeActivity, WorktreeInspection, WorktreePath, deliver,
 };
 
 const REPO: &str = "acme/alpha";
@@ -30,7 +30,7 @@ const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
 enum CrashPoint {
   /// `persist` が失敗し `fatal` になる。
   BeforeCommit,
-  /// `persist` は成功し、配送要求を 1 つも実行しないうちに核を捨てる。
+  /// `persist` は DB へ書き終えたが、メモリを差し替える前に落ちる（DB がメモリより 1 確定だけ進む）。
   AfterCommitBeforeSwap,
   /// `InFlight` を書いた配送要求をフェイクへ渡さずに核を捨てる。
   AfterInFlightBeforeDelivery,
@@ -49,11 +49,20 @@ enum Op {
   Crash(CrashPoint),
 }
 
-/// 確定を指定のクラッシュ点で止める書き込み口。試験は `armed` と `crashed` を共有して外から仕掛ける。
+/// 確定を指定のクラッシュ点で止める書き込み口。試験は `armed`・`crashed`・`committed` を共有して外から仕掛ける。
 struct CrashingSink {
   inner: SqliteStore,
   armed: Rc<Cell<Option<CrashPoint>>>,
   crashed: Rc<Cell<bool>>,
+  committed: Rc<RefCell<Option<Committed>>>,
+}
+
+/// `AfterCommitBeforeSwap` で DB にだけ書かれたステップ（R3 の照合に使う）。
+#[derive(Debug, Clone)]
+struct Committed {
+  pools: Vec<RepoPool>,
+  removed: usize,
+  next_epoch: u64,
 }
 
 impl CommitSink for CrashingSink {
@@ -67,7 +76,14 @@ impl CommitSink for CrashingSink {
       },
       | Some(CrashPoint::AfterCommitBeforeSwap) => {
         self.crashed.set(true);
-        self.inner.persist(step, batch)
+        let committed = Committed {
+          pools: step.pools().to_vec(),
+          removed: step.removed().len(),
+          next_epoch: step.next_epoch().get(),
+        };
+        drop(self.inner.persist(step, batch)?);
+        self.committed.replace(Some(committed));
+        Err(StoreError::Io(std::io::Error::other("crash after commit, before swap")))
       },
       | other => {
         self.armed.set(other);
@@ -98,6 +114,7 @@ struct Harness {
   crash_points: BTreeSet<&'static str>,
   armed: Rc<Cell<Option<CrashPoint>>>,
   crashed: Rc<Cell<bool>>,
+  committed: Rc<RefCell<Option<Committed>>>,
 }
 
 fn budget() -> GlobalHostBudget {
@@ -156,7 +173,17 @@ impl Harness {
       crash_points: BTreeSet::new(),
       armed: Rc::new(Cell::new(None)),
       crashed: Rc::new(Cell::new(false)),
+      committed: Rc::new(RefCell::new(None)),
     };
+    for n in 1..=400 {
+      let path = WorktreePath::parse(&harness.dir.path().join("worktrees").join(format!("child-{n}"))).expect("path");
+      let inspection = WorktreeInspection {
+        state: WorktreeState::NoPrClean,
+        unpushed_safe: true,
+        inspected_at: TimestampSecs::new(0),
+      };
+      harness.git.set_inspection(path, inspection);
+    }
     harness.restart();
     harness
   }
@@ -178,10 +205,28 @@ impl Harness {
     let shell = store.load_shell().expect("shell records");
     self.armed.set(None);
     self.crashed.set(false);
-    let sink = CrashingSink { inner: store, armed: Rc::clone(&self.armed), crashed: Rc::clone(&self.crashed) };
+    let sink = CrashingSink {
+      inner: store,
+      armed: Rc::clone(&self.armed),
+      crashed: Rc::clone(&self.crashed),
+      committed: Rc::clone(&self.committed),
+    };
     let core = RuntimeCore::new(gateway, sink, self.config.clone(), shell);
-    if let Some(before) = before {
-      assert_eq!(state_of(&core), before, "R3: restored state equals the last committed state");
+    match (before, self.committed.take()) {
+      | (Some(before), None) => {
+        assert_eq!(state_of(&core), before, "R3: restored state equals the last committed state")
+      },
+      | (Some(before), Some(committed)) => {
+        let restored = state_of(&core);
+        assert_eq!(restored.2, before.2 + 1, "R3: the commit that reached the DB before the swap is restored");
+        assert_eq!(restored.0.next_epoch.get(), committed.next_epoch);
+        assert_eq!(committed.removed, 0);
+        for pool in &committed.pools {
+          assert!(restored.0.pools.contains(pool), "R3: the committed pool is restored as written");
+        }
+        self.max_committed_epoch = self.max_committed_epoch.max(committed.next_epoch);
+      },
+      | (None, _) => {},
     }
     let restored_epoch = core.view().scheduler().next_epoch.get();
     assert!(restored_epoch >= self.max_committed_epoch, "R1: next_epoch regressed to {restored_epoch}");
@@ -367,7 +412,7 @@ impl Harness {
   }
 
   /// 最後にクラッシュなしで配送を流し切ってから、R2・R4・R5・R6 を確かめる。
-  fn finish(mut self) -> BTreeSet<&'static str> {
+  fn finish(mut self) -> (BTreeSet<&'static str>, usize) {
     for _ in 0..12 {
       self.now += 300;
       self.run(RuntimeInput::Timer(TimerInput::OutboxDue), None);
@@ -404,7 +449,23 @@ impl Harness {
       }
       assert_ne!(row.status, "dead_letter", "no failure was injected, so nothing is abandoned");
     }
-    assert_eq!(self.orca.distinct_starts(), started.len(), "R5: one worker per launch key");
+    let launch_rows: Vec<&Row> =
+      rows.iter().filter(|r| r.effect_type == "SpawnWorker" || r.effect_type == "ResumeWorker").collect();
+    let delivered: BTreeSet<String> =
+      launch_rows.iter().filter(|r| r.status == "delivered").map(|r| r.key.clone()).collect();
+    let dispatched: BTreeSet<String> = launch_rows.iter().filter(|r| r.attempt >= 1).map(|r| r.key.clone()).collect();
+    let issued: BTreeSet<String> = started
+      .iter()
+      .filter(|key| self.orca.dispatch_for(&IdempotencyKey::parse(key).expect("key")).is_some())
+      .cloned()
+      .collect();
+    assert!(delivered.is_subset(&issued), "R5: every delivered launch started exactly one worker");
+    assert!(issued.is_subset(&dispatched), "R5: Orca started only launches the core put in flight");
+    assert_eq!(self.orca.distinct_starts(), issued.len(), "R5: one worker per launch key");
+    for key in issued.difference(&delivered) {
+      let status = &launch_rows.iter().find(|r| &r.key == key).expect("row").status;
+      assert_eq!(status, "superseded", "R5: a started but unrecorded launch {key} can only end superseded");
+    }
     let delivered_notices =
       rows.iter().filter(|r| r.effect_type == "NotifyLieutenant" && r.status == "delivered").count();
     assert_eq!(self.notifier.distinct_keys(), delivered_notices, "R5: one notice per notice key");
@@ -412,7 +473,8 @@ impl Harness {
     for row in rows.iter().filter(|r| r.effect_type == "NotifyLieutenant" && r.status == "delivered") {
       assert!(notice_keys.contains(row.key.as_str()), "R4: delivered notice {} reached the notifier", row.key);
     }
-    std::mem::take(&mut self.crash_points)
+    let handovers = rows.iter().filter(|r| r.key.starts_with("handover:")).count();
+    (std::mem::take(&mut self.crash_points), handovers)
   }
 }
 
@@ -489,7 +551,7 @@ fn op() -> impl Strategy<Value = Op> {
   ]
 }
 
-fn run_ops(ops: &[Op]) -> BTreeSet<&'static str> {
+fn run_ops(ops: &[Op]) -> (BTreeSet<&'static str>, usize) {
   let mut harness = Harness::new();
   for op in ops {
     harness.apply(op);
@@ -519,6 +581,7 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
   for point in points {
     ops.extend([Op::Crash(point), Op::Enqueue, Op::Schedule, Op::Fail(0), Op::Advance(399), Op::Due, Op::Complete(0)]);
   }
-  let exercised = run_ops(&ops);
+  let (exercised, handovers) = run_ops(&ops);
   assert_eq!(exercised.len(), 4, "{exercised:?}");
+  assert!(handovers > 0, "a reassignment with Q13 rows happened between crashes");
 }

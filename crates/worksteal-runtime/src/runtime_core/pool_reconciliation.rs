@@ -2,57 +2,40 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::json;
 use worksteal_domain::{RepoPool, TimestampSecs};
 
-use super::commit_flow::rejection_audit;
-use super::{CommitSink, RuntimeCore, RuntimeOutputs};
+use super::{CommitSink, FatalError, RuntimeCore, RuntimeOutputs};
 use crate::{
-  AuditRecord, CommitBatch, GatewayCommand, GatewayError, IdError, KeyInternTable, PoolCommand, RepoId,
-  RepositorySettings, ValidatedConfig, WorkerId,
+  CommitBatch, GatewayCommand, GatewayError, IdError, KeyInternTable, PoolCommand, RepoId, RepositorySettings,
+  ValidatedConfig, WorkerId,
 };
 
 impl<S: CommitSink> RuntimeCore<S> {
   /// hydrate の直後に 1 回：設定に合わせてプールを揃え（`config_hash` も記録し）、配送中だった行を戻す。
+  /// 揃えられない（停止中に設定が `Busy` のプールの削除や縮小を求めた等）ときは Fail-First で `fatal` にする。
   pub(super) fn on_restarted(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
     let config = self.config.current().clone();
-    match reconcile_commands(&self.gateway, &config) {
-      | Ok(commands) => self.apply_reconciliation(commands, &config, now, out),
+    let hash = config.config_hash();
+    let prepared = reconcile_commands(&self.gateway, &config).and_then(|commands| {
+      if commands.is_empty() && self.applied_hash == hash.to_hex() {
+        Ok(None)
+      } else {
+        self.gateway.prepare_batch(commands, now).map(Some)
+      }
+    });
+    match prepared {
+      | Ok(Some(step)) => {
+        self.commit_step(step, CommitBatch { config_hash: Some(hash), ..CommitBatch::default() }, out);
+      },
+      | Ok(None) => {},
       | Err(error) => {
-        let batch = CommitBatch { audits: vec![rejection_audit(None, None, &error)], ..CommitBatch::default() };
-        self.record_side(batch, now, out);
+        out.fatal =
+          Some(FatalError::Inconsistent(format!("pools cannot be reconciled with the configuration: {error}")));
+        return;
       },
     }
     if out.fatal.is_none() {
       self.recover_in_flight(now, out);
-    }
-  }
-
-  fn apply_reconciliation(
-    &mut self,
-    commands: Vec<GatewayCommand>,
-    config: &ValidatedConfig,
-    now: TimestampSecs,
-    out: &mut RuntimeOutputs,
-  ) {
-    let hash = config.config_hash();
-    if commands.is_empty() && self.applied_hash == hash.to_hex() {
-      return;
-    }
-    match self.gateway.prepare_batch(commands, now) {
-      | Ok(step) => {
-        self.commit_step(step, CommitBatch { config_hash: Some(hash), ..CommitBatch::default() }, out);
-      },
-      | Err(error) => {
-        let audit = AuditRecord {
-          event_type: "PoolReconciliationRejected",
-          repo: None,
-          task: None,
-          epoch: None,
-          summary: json!({ "error": error.to_string() }),
-        };
-        self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out);
-      },
     }
   }
 }
