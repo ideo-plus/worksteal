@@ -11,7 +11,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_heartbeat(&mut self, input: HeartbeatInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | HeartbeatInput::WorkerSampled { repo, worker, status, activity } => {
-        if let Some(epoch) = self.leased_epoch(&repo, &worker) {
+        if let Some(epoch) = self.sampled_epoch(&repo, &worker) {
           self.samples.insert((repo.clone(), worker.clone()), (epoch, status));
         }
         let OrcaStatusSample::Known(orca_status) = status else {
@@ -38,11 +38,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
-  /// ワーカーが今リースを持つ世代（N13 の終了判定は、この世代の標本でだけ行う）。
-  fn leased_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Option<FencingEpoch> {
-    let worker_key = self.gateway.interns().worker_key(worker)?;
-    let pool = self.pool(repo)?;
-    pool.tasks.iter().filter_map(|task| task.active_lease).find(|lease| lease.worker_key == worker_key).map(|l| l.epoch)
+  /// 標本が表す世代：ワーカーが今リースを持つならその世代、なければ最後に配送へ出したそのワーカーの世代
+  /// （サンプラーはその dispatch の状態を見ている）。N13 の終了判定は、旧担当の世代の標本でだけ行う。
+  fn sampled_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Option<FencingEpoch> {
+    let worker_key = self.gateway.interns().worker_key(worker);
+    let leased = self.pool(repo).and_then(|pool| {
+      pool.tasks.iter().filter_map(|task| task.active_lease).find(|lease| Some(lease.worker_key) == worker_key)
+    });
+    leased
+      .map(|lease| lease.epoch)
+      .or_else(|| self.dispatches.values().filter(|d| &d.repo == repo && &d.worker == worker).map(|d| d.epoch).max())
   }
 
   /// 標本と設定の上限から予算を組む。取得に失敗したら割当を止める上限値を置く（安全側）。

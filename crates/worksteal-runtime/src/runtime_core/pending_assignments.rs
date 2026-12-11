@@ -16,7 +16,7 @@ pub(crate) enum InspectionSlot {
   },
   /// 結果が来た（次にそのタスクを割り当てるときに消費する）。
   Done {
-    /// 結果を受け取った時刻。
+    /// 検査した時刻（`inspected_at`。検査失敗は受け取った時刻）。
     at: TimestampSecs,
     /// 検査結果。
     result: Result<WorktreeInspection, PortError>,

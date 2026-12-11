@@ -39,7 +39,8 @@ impl<S: CommitSink> RuntimeCore<S> {
       },
       | GateInput::WorktreeInspected { repo, task, result } => {
         if self.pending.is_inspection_requested(&repo, &task) {
-          self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at: now, result });
+          let at = result.as_ref().map_or(now, |inspection| inspection.inspected_at.min(now));
+          self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, result });
         }
       },
     }

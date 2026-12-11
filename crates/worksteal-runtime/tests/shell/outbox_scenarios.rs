@@ -115,3 +115,34 @@ fn record_start_failure_keeps_the_started_dispatch() {
   assert!(world.orca.is_stopped(&dispatch), "the interrupt reaches the worker whose start was not recorded");
   assert_eq!(world.orca.distinct_starts(), 1);
 }
+
+/// REV37-008：`record_start` だけの失敗は再試行で記録し直す。起動は冪等キーで 1 本に重なり、作業ツリーも変わらない。
+#[test]
+fn record_start_failure_is_retried_on_the_same_worker() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+  let task = world.enqueue(ALPHA, &[22]);
+  world.orca.fail_next_record(PortError::new(PortErrorKind::Unavailable, "gate state is locked"));
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+  let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+  assert_eq!(world.outbox_status(&spawn), vec!["failed_retry"]);
+  assert_eq!(world.audit_count("GateRecordStartFailed"), 1);
+  let worktree = |world: &World| -> Option<String> {
+    world
+      .raw()
+      .query_row(
+        "SELECT worktree_path FROM worker_dispatches WHERE task_key = ?1 AND epoch = ?2",
+        rusqlite::params![task.as_str(), i64::try_from(epoch.get()).expect("epoch")],
+        |row| row.get(0),
+      )
+      .expect("dispatch row")
+  };
+  let first = worktree(&world).expect("the worktree is recorded with the dispatch");
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&spawn), vec!["delivered"]);
+  let records = world.orca.calls().iter().filter(|c| matches!(c, worksteal_runtime::OrcaCall::RecordStart(_))).count();
+  assert_eq!(records, 2, "record_start is retried");
+  assert_eq!(world.orca.distinct_starts(), 1, "the retry reuses the started worker");
+  assert_eq!(worktree(&world), Some(first), "the worktree of the running worker does not change");
+}

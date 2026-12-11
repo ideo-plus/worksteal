@@ -177,8 +177,11 @@ fn domain_and_handover_interrupts_collapse_into_one_row() {
   world.advance(3_600);
   world.timer(TimerInput::CooldownSweep);
   let child = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
-  let inspection =
-    WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at: TimestampSecs::new(0) };
+  let inspection = WorktreeInspection {
+    state: WorktreeState::NoPrClean,
+    unpushed_safe: true,
+    inspected_at: TimestampSecs::new(world.now),
+  };
   world.git.set_inspection(child, inspection);
   world.timer(TimerInput::ScheduleRound);
   world.timer(TimerInput::ScheduleRound);

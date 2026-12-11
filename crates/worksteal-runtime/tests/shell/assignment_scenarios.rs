@@ -327,7 +327,7 @@ fn stale_worktree_inspection_is_redone() {
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
   let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
   world.git.set_inspection(
-    prior_worktree,
+    prior_worktree.clone(),
     WorktreeInspection {
       state: WorktreeState::HasExistingPr { pr_number: pr(80) },
       unpushed_safe: false,
@@ -338,6 +338,14 @@ fn stale_worktree_inspection_is_redone() {
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(inspections(&world), 1);
   world.advance(11);
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::HasExistingPr { pr_number: pr(80) },
+      unpushed_safe: false,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
   let before = world.next_epoch();
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(inspections(&world), 2, "a result older than tick_interval_sec is discarded and inspected again");
@@ -387,4 +395,41 @@ fn late_verdict_of_a_dropped_gate_inquiry_is_discarded() {
   assert_eq!(world.next_epoch(), before, "the late verdict of the dropped inquiry is discarded");
   handle(&mut world, verdict(second));
   assert_eq!(world.next_epoch(), before + 1, "the current inquiry is still answered");
+}
+
+/// REV37-006：旧担当の世代で `Errored` を見た後に、同じ dispatch の状態が `Unknown` になったら終了とはみなさない
+/// （リースを失った後の標本も、そのワーカーの最後の世代の標本として扱う）。
+#[test]
+fn unknown_sample_after_the_prior_exit_blocks_the_handover() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[5]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  let sample = |status| {
+    RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+      repo: repo(ALPHA),
+      worker: worker.clone(),
+      status,
+      activity: WorktreeActivity::default(),
+    })
+  };
+  world.drive(sample(OrcaStatusSample::Known(OrcaWorkerStatus::Errored)));
+  assert_eq!(world.lease_epoch(ALPHA, &task), None);
+  world.drive(sample(OrcaStatusSample::Unknown));
+  world.control(ControlInput::Pool(PoolControl::RecoverWorker { repo: repo(ALPHA), worker: worker.clone() }));
+  world.advance(3_600);
+  world.timer(TimerInput::CooldownSweep);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "an Unknown prior worker is not handed over");
 }

@@ -217,15 +217,6 @@ impl Harness {
       crashed: Rc::new(Cell::new(false)),
       committed: Rc::new(RefCell::new(None)),
     };
-    for n in 1..=400 {
-      let path = WorktreePath::parse(&harness.dir.path().join("worktrees").join(format!("child-{n}"))).expect("path");
-      let inspection = WorktreeInspection {
-        state: WorktreeState::NoPrClean,
-        unpushed_safe: true,
-        inspected_at: TimestampSecs::new(0),
-      };
-      harness.git.set_inspection(path, inspection);
-    }
     harness.restart();
     harness
   }
@@ -314,8 +305,13 @@ impl Harness {
     replies
   }
 
-  /// 要求を実行する。配送のクラッシュ点では `None`（核を捨てる）。
+  /// 要求を実行する。配送のクラッシュ点では `None`（核を捨てる）。作業ツリー検査は実物と同じく検査した時刻を付ける。
   fn execute(&mut self, request: PortRequest, crash: Option<CrashPoint>) -> Option<RuntimeInput> {
+    if let PortRequest::InspectWorktree { worktree, .. } = &request {
+      let inspected_at = TimestampSecs::new(self.now);
+      let inspection = WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at };
+      self.git.set_inspection(worktree.clone(), inspection);
+    }
     let driver = SyncDriver::new(self.config_path(), env());
     let mut ports = PortBundle {
       github: &mut self.github,
