@@ -1,0 +1,12 @@
+//! `FakeHostBudget` の呼び出し記録。
+
+use crate::WorktreePath;
+
+/// `FakeHostBudget` が受けた呼び出し。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCall {
+  /// `sample_budget`。
+  Budget,
+  /// `probe_activity`。
+  Activity(WorktreePath),
+}

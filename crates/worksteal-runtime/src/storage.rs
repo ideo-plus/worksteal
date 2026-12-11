@@ -3,6 +3,7 @@
 mod audit_row;
 mod column_codec;
 mod hydration_input;
+mod idempotency_key;
 mod lease_record;
 mod outbox_payload;
 mod persisted_step;
@@ -17,6 +18,7 @@ mod store_error;
 mod task_record;
 
 pub use hydration_input::HydrationInput;
+pub use idempotency_key::IdempotencyKey;
 pub use lease_record::LeaseRecord;
 pub use persisted_step::PersistedStep;
 pub use pool_record::PoolRecord;
