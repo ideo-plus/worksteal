@@ -513,7 +513,7 @@ mod tests {
     let stale = ControlReply::Rejected(GatewayError::Rejected(DomainError::StaleEpoch));
     let other = ControlReply::Rejected(GatewayError::Rejected(DomainError::TaskNotFound));
     assert_eq!(push_gate_problem(true, &[ControlReply::EpochValid]), None);
-    assert_eq!(push_gate_problem(false, &[stale.clone()]), None);
+    assert_eq!(push_gate_problem(false, &[stale]), None);
     assert!(push_gate_problem(true, &[other]).is_some(), "the current epoch was rejected");
     assert!(push_gate_problem(true, &[]).is_some(), "no reply for the current epoch");
     assert!(push_gate_problem(false, &[ControlReply::EpochValid]).is_some(), "a stale epoch was accepted");
