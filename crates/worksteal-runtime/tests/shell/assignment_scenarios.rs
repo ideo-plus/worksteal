@@ -1,0 +1,231 @@
+//! 割当・引き継ぎ・外部判定の結合試験（SC-014・SC-043・Q5・D3・Q13・Q16）。
+
+use worksteal_domain::{
+  EjectionReason, EscalationReason, ObservedGitHubState, OrcaWorkerStatus, PrNumber, TaskState, TimestampSecs,
+  WorktreeState,
+};
+use worksteal_runtime::{
+  ControlInput, GateDenial, GateInput, GitCall, HeartbeatInput, IssueSnapshot, LieutenantNotice, ObservationInput,
+  OrcaCall, OrcaStatusSample, PoolControl, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot, ReportControl,
+  RuntimeInput, StartGateVerdict, TaskControl, TimerInput, WebhookDelivery, WebhookEvent, WorktreeActivity,
+  WorktreeInspection, WorktreePath,
+};
+
+use crate::support::{RepoSpec, World, issue, repo};
+
+const ALPHA: &str = "acme/alpha";
+
+fn pr(n: u64) -> PrNumber {
+  PrNumber::new(n).expect("pr")
+}
+
+fn webhook(world: &mut World, id: u64, pr_number: u64, state: ObservedGitHubState) {
+  let delivery = WebhookDelivery {
+    delivery_id_hash: id,
+    received_at: TimestampSecs::new(world.now),
+    event: WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(pr_number), state, at: TimestampSecs::new(world.now) },
+  };
+  world.drive(RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery)));
+}
+
+fn link_pr(world: &mut World, task: &worksteal_runtime::TaskUlid, pr_number: u64) {
+  let epoch = world.lease_epoch(ALPHA, task).expect("leased").get();
+  let report = ReportControl::ReportStatus { repo: repo(ALPHA), task: task.clone(), epoch, pr: Some(pr(pr_number)) };
+  world.control(ControlInput::Report(report));
+  assert_eq!(world.task(ALPHA, task).pr_number, Some(pr(pr_number)));
+}
+
+fn started_keys(world: &World) -> Vec<String> {
+  world
+    .orca
+    .calls()
+    .iter()
+    .filter_map(|call| match call {
+      | OrcaCall::Start(launch) => Some(launch.idempotency_key.as_str().to_string()),
+      | _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn sc_043_manual_completion_after_close_leak() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[261, 262]);
+  world.timer(TimerInput::ScheduleRound);
+  link_pr(&mut world, &task, 360);
+  webhook(&mut world, 1, 360, ObservedGitHubState::InMergeQueue);
+  assert_eq!(world.state(ALPHA, &task), TaskState::InMergeQueue);
+  let snapshot = RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: TimestampSecs::new(world.now),
+    issues: [(261, true), (262, false)]
+      .into_iter()
+      .map(|(n, closed)| IssueSnapshot {
+        number: issue(n),
+        closed,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: Vec::new(),
+        updated_at: TimestampSecs::new(world.now),
+      })
+      .collect(),
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(360),
+      closing_issues: vec![issue(261), issue(262)],
+      state: ObservedGitHubState::Merged,
+      updated_at: TimestampSecs::new(world.now),
+    }],
+  };
+  world.github.put_repo(snapshot);
+  webhook(&mut world, 2, 360, ObservedGitHubState::Merged);
+  assert_eq!(world.state(ALPHA, &task), TaskState::AwaitingIssueClose);
+  assert!(world.notifier.delivered().is_empty(), "no warning inside the grace period");
+
+  world.advance(121);
+  world.timer(TimerInput::IssueCloseSweep);
+  world.advance(10);
+  world.timer(TimerInput::IssueCloseSweep);
+  assert_eq!(world.state(ALPHA, &task), TaskState::AwaitingIssueClose);
+  let warnings: Vec<_> = world
+    .notifier
+    .delivered()
+    .iter()
+    .filter_map(|m| match &m.body {
+      | LieutenantNotice::Escalated { reason: EscalationReason::UnclosedIssuesAfterMerge, unclosed_issues, .. } => {
+        Some(unclosed_issues.clone())
+      },
+      | _ => None,
+    })
+    .collect();
+  assert_eq!(warnings, vec![vec![issue(262)]], "exactly one close-leak warning naming #262");
+
+  world.control(ControlInput::Task(TaskControl::CompleteTask { repo: repo(ALPHA), task: task.clone() }));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Completed, "Q16: manual completion after the leak warning");
+}
+
+/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当中将へ引き継ぎ通知が出る。
+#[test]
+fn sc_014_handover_interrupts_previous_worker() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[70]);
+  world.timer(TimerInput::ScheduleRound);
+  let first_epoch = world.lease_epoch(ALPHA, &task).expect("first lease");
+  let first_dispatch = world.orca.dispatch_for(&key(&format!("spawn:{ALPHA}:{task}:{}", first_epoch.get()))).cloned();
+  let first_dispatch = first_dispatch.expect("the first worker was started");
+  link_pr(&mut world, &task, 80);
+  webhook(&mut world, 1, 80, ObservedGitHubState::InMergeQueue);
+  webhook(&mut world, 2, 80, ObservedGitHubState::Ejected(EjectionReason::CiFailed));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Cooldown);
+  world.advance(3_600);
+  world.timer(TimerInput::CooldownSweep);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::HasExistingPr { pr_number: pr(80) },
+      unpushed_safe: false,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let second_epoch = world.lease_epoch(ALPHA, &task).expect("reassigned");
+  assert!(second_epoch > first_epoch);
+  assert!(world.orca.is_stopped(&first_dispatch), "the previous worker was stopped");
+  let handovers: Vec<_> = world
+    .notifier
+    .delivered()
+    .iter()
+    .filter_map(|m| match &m.body {
+      | LieutenantNotice::Handover { stale_epoch, new_epoch, .. } => Some((*stale_epoch, *new_epoch)),
+      | _ => None,
+    })
+    .collect();
+  assert_eq!(handovers, vec![(first_epoch, second_epoch)]);
+  assert_eq!(world.outbox_status(&format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get())), vec!["delivered"]);
+}
+
+#[test]
+fn claude_gate_denied_issues_no_epoch() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 2)], true);
+  world.enqueue(ALPHA, &[1]);
+  world.enqueue(ALPHA, &[2]);
+  world.orca.set_gate(repo(ALPHA), StartGateVerdict::Denied(GateDenial::MinGap));
+  let before = world.next_epoch();
+  world.timer(TimerInput::ScheduleRound);
+  assert!(world.orca.calls().iter().any(|c| matches!(c, OrcaCall::Gate(_))), "the gate was asked first");
+  assert_eq!(world.next_epoch(), before, "a denied gate issues no epoch");
+  assert!(started_keys(&world).is_empty());
+
+  world.orca.set_gate(repo(ALPHA), StartGateVerdict::Allowed);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.next_epoch(), before + 1, "an allowed gate assigns exactly one task");
+  assert_eq!(started_keys(&world).len(), 1);
+  let order: Vec<&str> = world
+    .orca
+    .calls()
+    .iter()
+    .filter_map(|c| match c {
+      | OrcaCall::Start(_) => Some("start"),
+      | OrcaCall::RecordStart(_) => Some("record"),
+      | _ => None,
+    })
+    .collect();
+  assert_eq!(order, vec!["start", "record"], "record-start follows the start");
+}
+
+#[test]
+fn worktree_inspection_precedes_reassignment() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[5]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  assert_eq!(world.lease_epoch(ALPHA, &task), None);
+  world.control(ControlInput::Pool(PoolControl::RecoverWorker { repo: repo(ALPHA), worker }));
+  world.advance(3_600);
+  world.timer(TimerInput::CooldownSweep);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: false,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
+  let before = world.next_epoch();
+  world.drive(RuntimeInput::Gate(GateInput::WorktreeInspected {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    result: Err(PortError::new(PortErrorKind::Unavailable, "unrequested")),
+  }));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "an unrequested inspection result is ignored");
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.next_epoch(), before, "no epoch is issued before the inspection result arrives");
+  assert!(world.git.calls().iter().any(|c| matches!(c, GitCall::Inspect(_))), "the prior worktree was inspected");
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.next_epoch(), before, "an unsafe unpushed diff is escalated instead of reassigned");
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  assert!(
+    world
+      .notifier
+      .delivered()
+      .iter()
+      .any(|m| matches!(m.body, LieutenantNotice::Escalated { reason: EscalationReason::UnpushedDiffUnsafe, .. }))
+  );
+}
+
+fn key(text: &str) -> worksteal_runtime::IdempotencyKey {
+  worksteal_runtime::IdempotencyKey::parse(text).expect("key")
+}

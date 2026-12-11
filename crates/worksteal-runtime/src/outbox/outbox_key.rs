@@ -94,10 +94,9 @@ mod tests {
     keys.push(reload_failed_key(&ConfigHash::of_entries(&[]), u64::MAX).expect("reload"));
     let longest = keys.iter().map(|key| key.as_str().len()).max().unwrap_or(0);
     assert_eq!(longest, 258);
-    for key in keys.clone() {
-      let dead = dead_letter_key(&key).expect("dead-letter key of every shape");
-      assert!(dead.as_str().len() <= 512);
-    }
+    let longest_dead =
+      keys.iter().map(|key| dead_letter_key(key).expect("dead-letter key of every shape").as_str().len()).max();
+    assert_eq!(longest_dead, Some(270));
   }
 
   #[test]
