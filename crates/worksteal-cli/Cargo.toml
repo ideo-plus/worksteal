@@ -5,9 +5,14 @@ edition.workspace = true
 publish.workspace = true
 description = "CLI entrypoint for worksteal."
 
+[[bin]]
+name = "worksteal"
+path = "src/main.rs"
+
 [dependencies]
 worksteal-domain = { path = "../worksteal-domain" }
 worksteal-runtime = { path = "../worksteal-runtime" }
+lexopt = "0.3.2"
 
 [lints]
 workspace = true

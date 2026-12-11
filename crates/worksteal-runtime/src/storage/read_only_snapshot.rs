@@ -5,7 +5,8 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 
 use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
-use super::{HydrationInput, ShellRecords, StoreBinding, StoreError, shell_reader, state_reader};
+use super::sqlite_store::{read_meta, verify_schema};
+use super::{HydrationInput, ShellRecords, StoreBinding, StoreError, StoredMeta, shell_reader, state_reader};
 
 /// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
 ///
@@ -19,13 +20,7 @@ impl ReadOnlySnapshot {
   /// 全表を 1 つの読み取りトランザクションで読み、ドメインの行データと Shell 側の行（未完了の Outbox・担当の履歴・
   /// Webhook の処理済み記録）を返す。`worksteal` の DB でなければ拒否する。
   pub fn load(path: &Path) -> Result<(HydrationInput, ShellRecords), StoreError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let connection = Connection::open_with_flags(path, flags)?;
-    let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if (application_id, user_version) != (APPLICATION_ID, USER_VERSION) {
-      return Err(StoreError::ForeignDatabase { application_id, user_version });
-    }
+    let connection = open_read_only(path)?;
     let tx = connection.unchecked_transaction()?;
     let input = state_reader::read_all(&tx, StoreBinding::fresh())?;
     let shell = shell_reader::read_shell(&tx)?;
@@ -33,4 +28,25 @@ impl ReadOnlySnapshot {
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok((input, shell))
   }
+
+  /// `doctor` 用：`worksteal` の DB であること・スキーマ指紋が一致することを確かめ、Run の記録と未完了の起動命令の
+  /// 数を読む（書き込まない）。
+  pub fn inspect(path: &Path) -> Result<StoredMeta, StoreError> {
+    let connection = open_read_only(path)?;
+    verify_schema(&connection)?;
+    let meta = read_meta(&connection)?;
+    connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
+    Ok(meta)
+  }
+}
+
+fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+  let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+  let connection = Connection::open_with_flags(path, flags)?;
+  let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+  let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+  if (application_id, user_version) != (APPLICATION_ID, USER_VERSION) {
+    return Err(StoreError::ForeignDatabase { application_id, user_version });
+  }
+  Ok(connection)
 }

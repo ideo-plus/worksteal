@@ -1,0 +1,165 @@
+"""Machine traceability between Gherkin @SC-NNN scenarios and Quint / Rust tests.
+
+Rules (design §4.8):
+1. Every @SC-NNN in features/*.feature has at least one Quint `run scNNN…Test` or
+   Rust test function named `sc_NNN_…`.
+2. Every SC number named by a test exists in features/ (catches typos).
+3. Every SC listed as outside the Quint model in verification/quint/README.md
+   (the bullets under the "Quint モデル外" marker) has a Rust test. The list is read
+   from the README, never written into this script.
+
+Quint test names may cover several scenarios: `sc008And009…Test` covers 008 and 009,
+`sc012To014…Test` covers 012 through 014.
+
+Rust test functions are the `fn` right after `#[test]` (other attributes may sit in
+between) and every `fn` inside a `proptest!` block. Line comments are skipped; this
+is a line-oriented lexer, so a mistake can only add a mapping, never hide one.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from docs_consistency.common import rel_str
+
+QUINT_RUN_RE = re.compile(
+    r"^\s*run\s+sc(\d{3})((?:(?:And|To)\d{3})*)[A-Za-z0-9]*Test\b"
+)
+QUINT_LINK_RE = re.compile(r"(And|To)(\d{3})")
+RUST_FN_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+(sc_(\d{3})_[a-z0-9_]+)\s*[<(]"
+)
+ANY_FN_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?fn\s+\w+")
+TEST_ATTR_RE = re.compile(r"^\s*#\[test\]")
+OTHER_ATTR_RE = re.compile(r"^\s*#\[")
+PROPTEST_RE = re.compile(r"^\s*(?:proptest::)?proptest!\s*[\({]")
+MODEL_EXTERNAL_MARKER = "Quint モデル外"
+SC_REF_RE = re.compile(r"SC-(\d{3})")
+
+
+@dataclass
+class TestMapping:
+    """Where each SC number is exercised: `{sc_num: [location, ...]}`."""
+
+    quint: dict[int, list[str]] = field(default_factory=dict)
+    rust: dict[int, list[str]] = field(default_factory=dict)
+
+
+def quint_numbers(first: str, links: str) -> list[int]:
+    numbers = [int(first)]
+    for kind, num in QUINT_LINK_RE.findall(links):
+        last = numbers[-1]
+        target = int(num)
+        if kind == "To" and target > last:
+            numbers.extend(range(last + 1, target + 1))
+        else:
+            numbers.append(target)
+    return numbers
+
+
+def collect_quint(quint_dir: Path, root: Path, mapping: TestMapping) -> None:
+    for path in sorted(quint_dir.rglob("*.qnt")):
+        rel = rel_str(path, root)
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            match = QUINT_RUN_RE.match(line)
+            if not match:
+                continue
+            for num in quint_numbers(match.group(1), match.group(2)):
+                mapping.quint.setdefault(num, []).append(f"{rel}:{lineno}")
+
+
+def rust_test_functions(text: str) -> list[tuple[int, str, int]]:
+    """Return `(lineno, name, sc_num)` for SC-named Rust test functions."""
+    found: list[tuple[int, str, int]] = []
+    pending_test = False
+    proptest_depth = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            continue
+        if proptest_depth == 0 and PROPTEST_RE.match(line):
+            proptest_depth = max(line.count("{") + line.count("(") - line.count("}") - line.count(")"), 1)
+            continue
+        in_proptest = proptest_depth > 0
+        if in_proptest:
+            proptest_depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+            proptest_depth = max(proptest_depth, 0)
+        if TEST_ATTR_RE.match(line):
+            pending_test = True
+            continue
+        match = RUST_FN_RE.match(line)
+        if match and (pending_test or in_proptest):
+            found.append((lineno, match.group(1), int(match.group(2))))
+        if ANY_FN_RE.match(line) or (stripped and not OTHER_ATTR_RE.match(line)):
+            pending_test = False
+    return found
+
+
+def collect_rust(crates_dir: Path, root: Path, mapping: TestMapping) -> None:
+    for path in sorted(crates_dir.rglob("*.rs")):
+        parts = path.relative_to(crates_dir).parts
+        if "target" in parts or not ("src" in parts or "tests" in parts):
+            continue
+        rel = rel_str(path, root)
+        for lineno, name, num in rust_test_functions(path.read_text(encoding="utf-8")):
+            mapping.rust.setdefault(num, []).append(f"{rel}:{lineno}: {name}")
+
+
+def model_external_scs(readme: Path, root: Path, errors: list[str]) -> set[int]:
+    """SC numbers in the nested bullets under the "Quint モデル外" bullet."""
+    if not readme.is_file():
+        errors.append(f"{rel_str(readme, root)}: Quint README is missing")
+        return set()
+    lines = readme.read_text(encoding="utf-8").splitlines()
+    found: set[int] = set()
+    for index, line in enumerate(lines):
+        if MODEL_EXTERNAL_MARKER not in line or not line.lstrip().startswith("-"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        for nested in lines[index + 1 :]:
+            nested_indent = len(nested) - len(nested.lstrip())
+            if not nested.strip() or nested_indent <= indent:
+                break
+            head = nested.split("：", 1)[0]
+            found.update(int(num) for num in SC_REF_RE.findall(head))
+        break
+    if not found:
+        errors.append(
+            f"{rel_str(readme, root)}: no SC listed under the '{MODEL_EXTERNAL_MARKER}' bullet"
+        )
+    return found
+
+
+def check_sc_test_mapping(
+    root: Path, sc_nums: set[int], errors: list[str]
+) -> TestMapping:
+    mapping = TestMapping()
+    collect_quint(root / "verification" / "quint", root, mapping)
+    collect_rust(root / "crates", root, mapping)
+    external = model_external_scs(root / "verification" / "quint" / "README.md", root, errors)
+
+    for num in sorted(sc_nums):
+        if num not in mapping.quint and num not in mapping.rust:
+            errors.append(
+                f"SC-{num:03d}: no Quint `run sc{num:03d}…Test` and no Rust test `sc_{num:03d}_…`"
+            )
+    for kind, table in (("Quint", mapping.quint), ("Rust", mapping.rust)):
+        for num in sorted(set(table) - sc_nums):
+            for location in table[num]:
+                errors.append(
+                    f"{location}: {kind} test names SC-{num:03d}, which is not defined in features/"
+                )
+    for num in sorted(external):
+        if num not in sc_nums:
+            errors.append(f"SC-{num:03d}: listed outside the Quint model but not defined in features/")
+        elif num not in mapping.rust:
+            errors.append(
+                f"SC-{num:03d}: outside the Quint model (verification/quint/README.md) "
+                f"but has no Rust test `sc_{num:03d}_…`"
+            )
+    return mapping
+
+
+__all__ = ["TestMapping", "check_sc_test_mapping", "quint_numbers", "rust_test_functions"]

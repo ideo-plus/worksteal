@@ -69,9 +69,11 @@ impl DaemonProcess {
       let running = listen(&config, &socket, lock, true)?;
       return Ok(serve(core, driver, None::<&mut ProductionPorts>, running));
     }
-    let core = StartupSequence::open_store(config.clone())?;
+    let mut store = StartupOutcome::open_database(&config)?;
     let mut ports = ProductionPorts::assemble(&config, &socket)
       .map_err(|why| StartupOutcome::runtime_failure("ports_unavailable", why, true))?;
+    StartupSequence::bind_orca_run(&mut store, ports.orca_run_id())?;
+    let core = StartupSequence::hydrate(config.clone(), store)?;
     let running = listen(&config, &socket, lock, false)?;
     Ok(serve(core, driver, Some(&mut ports), running))
   }
@@ -105,7 +107,8 @@ fn listen(
 
 /// ループを回し、停止の順序を踏む。停止の期限（25 秒）はシグナルを受けた時刻から数え、受けた時点で受信口の
 /// 新規受付を閉じる。ループは実行中の外部コマンド 1 回と実行済みの結果の確定だけを終えて抜け、次の段・配送・
-/// 起動命令の未開始の段は始めない（実行中の 1 回は止めないので、それが長ければ期限を超えうる。RR46-003、#47）。
+/// 起動命令の未開始の段は始めない（実行中の 1 回は孤立ワーカーを作らないよう止めないので、それが長ければ期限を
+/// 超えうる。単一同期サブプロセス境界、RR46-003。launchd の `ExitTimeOut` 90 秒はこの最悪値より長い）。
 /// 残りの時間で受信口の終了を待ち、ソケットを掃除し、ロックを解放する。配送はループのスレッドで同期に行うので、
 /// 抜けた時点で配送中の効果は残っていない。
 fn serve<S: CommitSink, P: DaemonPorts>(

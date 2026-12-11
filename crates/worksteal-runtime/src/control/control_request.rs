@@ -85,6 +85,16 @@ impl ControlRequest {
     }
   }
 
+  /// `<tier>` の名前（`merge-queue-recovery|stale-pr-recovery|bug-first|normal`）を引く（CLI の引数と共有）。
+  pub fn tier_named(name: &str) -> Option<PriorityTier> {
+    tier(name)
+  }
+
+  /// `report-status --request-action` の名前（`RestrictedAction` の 5 値）を引く（CLI の引数と共有）。
+  pub fn action_named(name: &str) -> Option<RestrictedAction> {
+    ACTIONS.iter().find(|(n, _)| *n == name).map(|(_, action)| *action)
+  }
+
   /// 1 行（改行なし）にエンコードする（クライアント側）。
   pub fn encode(&self) -> String {
     json!({ "v": VERSION, "id": self.id, "cmd": self.command.name(), "args": args_of(&self.command) }).to_string()
@@ -206,7 +216,7 @@ fn report_status(args: Value) -> Option<ControlCommand> {
     | None => None,
   };
   let request_action = match args.request_action {
-    | Some(name) => Some(ACTIONS.iter().find(|(n, _)| *n == name).map(|(_, action)| *action)?),
+    | Some(name) => Some(ControlRequest::action_named(&name)?),
     | None => None,
   };
   Some(ControlCommand::ReportStatus { repo, task, epoch: args.epoch, pr, request_action })

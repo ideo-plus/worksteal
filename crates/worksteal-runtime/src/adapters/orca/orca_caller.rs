@@ -128,6 +128,27 @@ impl OrcaCaller {
     self.invoke(args, None, "repo list")
   }
 
+  /// `orca bot list --json` の名前の一覧（`doctor` が `lieutenant_bot`・`escalation.target_bot` の存在を確かめる）。
+  pub fn bot_names(&self) -> Result<Vec<String>, PortError> {
+    let args = ["bot", "list", "--json"].into_iter().map(OsString::from).collect();
+    let result = self.invoke(args, None, "bot list")?;
+    let bots = result
+      .get("bots")
+      .and_then(Value::as_array)
+      .ok_or_else(|| error(PortErrorKind::Malformed, "bot list", "missing `bots`"))?;
+    Ok(bots.iter().filter_map(|bot| bot.get("name").and_then(Value::as_str)).map(str::to_string).collect())
+  }
+
+  /// `doctor` の実機確認 U-1・U-3：この `orca` の `worker-start` が `--from <handle>` と `--worktree path:<path>` を
+  /// 受け付けるか（`--help` の文面だけを見る。出力はどこにも書かない）。
+  pub fn worker_start_supports_from_and_path(&self) -> Result<bool, PortError> {
+    let argv = ["orchestration", "worker-start", "--help"].into_iter().map(OsString::from).collect();
+    let spec = plain_spec(&self.program, argv, &self.env, self.timeout, None);
+    let output = ExitedOutput::from_outcome(BoundedProcessRunner::run(&spec), LABEL)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(output.code == 0 && text.contains("--from <handle>") && text.contains("path:<path>"))
+  }
+
   /// `orca orchestration <verb> [--from] [--run] <args> --json` を実行し、`ok == true` かつ終了コード 0 のときだけ `result` を返す。
   /// `ok == false` は `Rejected`（`error.code` だけを詳細に残す）、起動失敗・期限切れ・JSON でない非 0 終了は `Unavailable`。
   pub(crate) fn orchestration(

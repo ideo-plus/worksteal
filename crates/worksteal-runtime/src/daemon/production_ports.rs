@@ -73,6 +73,11 @@ impl ProductionPorts {
     Self::build(config, origin, Carried::default())
   }
 
+  /// `orca run-current` で確かめた Run（起動時に DB の記録と照合する。REV46-006）。
+  pub fn orca_run_id(&self) -> &str {
+    self.origin.caller.run_id().unwrap_or_default()
+  }
+
   /// 引き継いだ `origin`・観測の状態と設定から組む（起動と再読込の共通部分。Orca の Run は確かめ直さない）。
   fn build(config: &ValidatedConfig, origin: Origin, carried: Carried) -> Result<Self, &'static str> {
     let Origin { caller, socket, search, home } = origin.clone();

@@ -98,6 +98,9 @@ pub struct RuntimeCore<S: CommitSink> {
   applied_hash: String,
   ulids: MonotonicUlidGenerator<StepEntropy>,
   clock: TimestampSecs,
+  /// 停止を受けた後の最終確定（RRR46-002）。立っていれば期限の来た行を `InFlight` にしない（実行されない配送で
+  /// 試行の上限を空費しない。行はそのまま残り、再起動の復旧で配送する）。
+  dispatch_held: bool,
 }
 
 impl<S: CommitSink> RuntimeCore<S> {
@@ -126,6 +129,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       applied_hash: shell.config_hash,
       ulids,
       clock: TimestampSecs::new(0),
+      dispatch_held: false,
     }
   }
 
@@ -144,10 +148,15 @@ impl<S: CommitSink> RuntimeCore<S> {
       | RuntimeInput::Config(input) => self.on_config(input, now, &mut out),
       | RuntimeInput::Restarted => self.on_restarted(now, &mut out),
     }
-    if out.fatal.is_none() {
+    if out.fatal.is_none() && !self.dispatch_held {
       self.dispatch_due(now, &mut out);
     }
     out
+  }
+
+  /// 停止の要求を受けた後に呼ぶ。以後の入力は確定するが、期限の来た行の配送は始めない（RRR46-002）。
+  pub fn hold_dispatch(&mut self) {
+    self.dispatch_held = true;
   }
 
   /// 読み取り専用ビュー。

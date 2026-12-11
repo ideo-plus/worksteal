@@ -9,8 +9,8 @@ use worksteal_domain::{GlobalHostBudget, Permille};
 use super::{InstanceLock, ListenerSet, LoopMessage, ShutdownPlan, SystemClock};
 use crate::{
   ConfigErrorCode, ConfigViolation, ControlSocketServer, DryRunSink, EnvLookup, FieldPath, LocalWebhookServer,
-  MetricsHttpServer, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore, StartupOutcome,
-  ValidatedConfig, build_dry_run,
+  MetricsHttpServer, OrcaRunBinding, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore,
+  StartupOutcome, ValidatedConfig, build_dry_run,
 };
 
 /// bind の途中で失敗したときに、起動済みの受信口の終了を待つ上限。
@@ -103,8 +103,31 @@ impl StartupSequence {
 
   /// 3：SQLite（スキーマ指紋・hydrate・`WellFormed`）。ホスト資源は最初の標本までは割当を止める上限値を置く。
   pub fn open_store(config: ValidatedConfig) -> Result<RuntimeCore<SqliteStore>, StartupOutcome> {
+    let store = StartupOutcome::open_database(&config)?;
+    Self::hydrate(config, store)
+  }
+
+  /// 3a：本番の起動で、開いた DB を hydrate する前に Orca の Run を照合する（REV46-006）。
+  pub fn hydrate(config: ValidatedConfig, store: SqliteStore) -> Result<RuntimeCore<SqliteStore>, StartupOutcome> {
     let budget = blocking_budget(&config);
-    StartupOutcome::open(config, budget)
+    StartupOutcome::hydrate(config, store, budget)
+  }
+
+  /// 3b：記録済みの Orca の Run と `orca run-current` の Run を照合する。Run が違い、未完了の起動命令が残って
+  /// いれば、二重起動を避けて終了コード 3 で止める（REV46-006）。未完了の起動命令がなければ今の Run を記録する。
+  pub fn bind_orca_run(store: &mut SqliteStore, current_run: &str) -> Result<OrcaRunBinding, StartupOutcome> {
+    let binding = store.bind_orca_run(current_run).map_err(|_| {
+      StartupOutcome::runtime_failure("orca_run_unrecorded", "the orca run cannot be recorded in the database", true)
+    })?;
+    if binding.admits() {
+      Ok(binding)
+    } else {
+      Err(StartupOutcome::runtime_failure(
+        "orca_run_changed",
+        "the orca run changed while worker launches are still open; recover them before restarting",
+        true,
+      ))
+    }
   }
 
   /// 3'：`--dry-run` は DB を読み取り専用で読み、書き込み口を持たない核を組む。

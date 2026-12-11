@@ -2,9 +2,10 @@
 
 /// `PRAGMA application_id`（`'WST1'`）。
 pub(crate) const APPLICATION_ID: i64 = 0x5753_5431;
-/// `PRAGMA user_version`。`2` で `worker_dispatches` の `dispatch_id` を NULL 可にし `worktree_path` を足した
+/// `PRAGMA user_version`。`2` で `worker_dispatches` の `dispatch_id` を NULL 可にし `worktree_path` を足した。
+/// `3` で `scheduler_meta.orca_run_id`（配送を任せた Orca の Run。REV46-006）を足した
 /// （それより前の DB は `ForeignDatabase` で起動時に拒否する。未リリースのためマイグレーションはない）。
-pub(crate) const USER_VERSION: i64 = 2;
+pub(crate) const USER_VERSION: i64 = 3;
 
 /// 全表・索引・トリガの定義。`WellFormed` の条件の一部（Issue 排他・PR 一意・`next_epoch` 単調・
 /// リース世代 < `next_epoch`・プール横断の `worker_key` 一意）を DB 制約でも多重に守る。
@@ -14,7 +15,8 @@ CREATE TABLE scheduler_meta (
   next_epoch    INTEGER NOT NULL CHECK (next_epoch >= 1),
   global_paused INTEGER NOT NULL CHECK (global_paused IN (0, 1)),
   config_hash   TEXT    NOT NULL,
-  commit_seq    INTEGER NOT NULL CHECK (commit_seq >= 0)
+  commit_seq    INTEGER NOT NULL CHECK (commit_seq >= 0),
+  orca_run_id   TEXT    CHECK (orca_run_id IS NULL OR length(orca_run_id) BETWEEN 1 AND 128)
 ) STRICT;
 CREATE TRIGGER scheduler_meta_epoch_monotonic BEFORE UPDATE OF next_epoch ON scheduler_meta
   WHEN NEW.next_epoch < OLD.next_epoch BEGIN SELECT RAISE(ABORT, 'next_epoch regression'); END;

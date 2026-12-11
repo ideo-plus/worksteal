@@ -14,7 +14,7 @@ use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
   shell_reader, state_reader, step_writer,
 };
-use super::{PrunedRows, RELOAD_REJECTED_EVENT};
+use super::{OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT, StoredMeta};
 use crate::{IdempotencyKey, PreparedStep};
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
@@ -134,6 +134,19 @@ impl SqliteStore {
       .collect()
   }
 
+  /// 本番の起動時に、記録済みの Orca の Run と今の Run（`orca run-current`）を照合する（REV46-006）。
+  /// 1 つの書き込みトランザクションで読み、`Recorded` のときだけ今の Run を書く。`Refused` は何も書かない。
+  pub fn bind_orca_run(&mut self, current: &str) -> Result<OrcaRunBinding, StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let meta = read_meta(&tx)?;
+    let binding = OrcaRunBinding::decide(meta.orca_run_id.as_deref(), current, meta.open_launches);
+    if binding == OrcaRunBinding::Recorded {
+      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+    }
+    tx.commit()?;
+    Ok(binding)
+  }
+
   /// 再起動時に `RuntimeCore` へ戻す Shell 側の行を 1 つの読み取りトランザクションで読む。
   pub fn load_shell(&self) -> Result<ShellRecords, StoreError> {
     let tx = self.connection.unchecked_transaction()?;
@@ -191,8 +204,21 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
   Ok(())
 }
 
+/// 記録済みの Run と、未完了の起動命令（`SpawnWorker`・`ResumeWorker` の `pending`・`in_flight`・`failed_retry`）の数。
+pub(super) fn read_meta(connection: &Connection) -> Result<StoredMeta, StoreError> {
+  let orca_run_id =
+    connection.query_row("SELECT orca_run_id FROM scheduler_meta WHERE id = 1", [], |row| row.get(0))?;
+  let open: i64 = connection.query_row(
+    "SELECT count(*) FROM outbox_entries WHERE effect_type IN ('SpawnWorker', 'ResumeWorker')
+       AND status IN ('pending', 'in_flight', 'failed_retry')",
+    [],
+    |row| row.get(0),
+  )?;
+  Ok(StoredMeta { orca_run_id, open_launches: u64::try_from(open).unwrap_or(0) })
+}
+
 /// `sqlite_schema` の定義を、`SCHEMA_DDL` から作った空の DB の定義と比べる。
-fn verify_schema(connection: &Connection) -> Result<(), StoreError> {
+pub(super) fn verify_schema(connection: &Connection) -> Result<(), StoreError> {
   let expected = Connection::open_in_memory()?;
   expected.execute_batch(SCHEMA_DDL)?;
   if schema_fingerprint(connection)? == schema_fingerprint(&expected)? {

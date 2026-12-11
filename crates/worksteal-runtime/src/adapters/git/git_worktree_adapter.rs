@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
   AbsoluteProgram, BoundedProcessRunner, ChildWorktreePlan, EnvVarName, ExitedOutput, GitWorktreePort, PortError,
-  PortErrorKind, RepoId, TaskUlid, WorktreeBase, WorktreeInspection, WorktreePath,
+  PortErrorKind, RepoId, SocketPath, TaskUlid, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 const LABEL: &str = "git";
@@ -45,6 +45,7 @@ pub struct GitWorktreeAdapter {
   env: Vec<(EnvVarName, String)>,
   work_dir: PathBuf,
   worksteal_bin: PathBuf,
+  control_socket: PathBuf,
   layouts: BTreeMap<RepoId, ChildWorktreeLayout>,
 }
 
@@ -67,7 +68,16 @@ impl GitWorktreeAdapter {
     }
     env.retain(|(name, _)| name.as_str() != "GIT_OPTIONAL_LOCKS");
     env.extend(EnvVarName::parse("GIT_OPTIONAL_LOCKS").map(|name| (name, "0".to_string())));
-    Ok(Self { git, lsof, env, work_dir, worksteal_bin, layouts: BTreeMap::new() })
+    let control_socket = work_dir.join(SocketPath::FILE_NAME);
+    Ok(Self { git, lsof, env, work_dir, worksteal_bin, control_socket, layouts: BTreeMap::new() })
+  }
+
+  /// 防護スクリプトが `verify-epoch --socket` に渡す制御ソケット。既定は本番のデーモンの
+  /// `<work_dir>/worksteal.sock`（`--dry-run` のデーモンへ問い合わせる試験だけが差し替える）。
+  #[must_use]
+  pub fn with_control_socket(mut self, socket: &SocketPath) -> Self {
+    socket.as_path().clone_into(&mut self.control_socket);
+    self
   }
 
   /// リポジトリの子作業ツリーの置き場を登録する。
@@ -346,7 +356,7 @@ impl GitWorktreePort for GitWorktreeAdapter {
     epoch: FencingEpoch,
   ) -> Result<(), PortError> {
     let (repo, _) = self.resolve(worktree)?;
-    let script = render_push_guard(&self.worksteal_bin, repo, task, epoch)?;
+    let script = render_push_guard(&self.worksteal_bin, &self.control_socket, repo, task, epoch)?;
     let dir = worktree.as_path();
     self.reject_shared_worktree_settings(dir)?;
     let guard_dir = self.write_guard(task, epoch, &script)?;

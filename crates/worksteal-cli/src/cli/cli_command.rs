@@ -1,0 +1,64 @@
+//! 解析済みのサブコマンド。
+
+use std::path::PathBuf;
+
+use worksteal_runtime::{ControlCommand, RepoId};
+
+use super::ControlTarget;
+
+/// 17 サブコマンド（ソケット経由の 12 は `Control`・`Status` にまとまる）と使い方の表示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+  /// `--help`：使い方を標準出力へ書いて 0。
+  Help,
+  /// `daemon --config <path> [--dry-run]`。
+  Daemon {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// `--dry-run`。
+    dry_run: bool,
+  },
+  /// 制御ソケットへ 1 要求を送るサブコマンド（`enqueue` … `report-status`、`status` を除く）。
+  Control {
+    /// ソケットの指定。
+    target: ControlTarget,
+    /// 送る要求。
+    command: ControlCommand,
+  },
+  /// `status [--repo] [--json] [--offline --config <path>]`。
+  Status {
+    /// ソケットの指定（`--offline` のときは `config` だけを使う）。
+    target: ControlTarget,
+    /// 対象リポジトリ。
+    repo: Option<RepoId>,
+    /// JSON 1 行で出す。
+    json: bool,
+    /// デーモンなしで DB を読み取り専用で読む。
+    offline: bool,
+  },
+  /// `validate-config --config <path> [--json] [--production]`。
+  ValidateConfig {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// JSON 1 行で出す。
+    json: bool,
+    /// 本番モードの前提も確かめる。
+    production: bool,
+  },
+  /// `doctor --config <path> [--json]`。
+  Doctor {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// JSON 1 行で出す。
+    json: bool,
+  },
+  /// `launchd-plist --config <path> --binary <abs path> [--path <PATH>]`。
+  LaunchdPlist {
+    /// 設定ファイル（絶対パス）。
+    config: PathBuf,
+    /// `worksteal` の実行ファイル（絶対パス）。
+    binary: PathBuf,
+    /// plist の `PATH`（省略は既定の系統のパス）。
+    path: Option<String>,
+  },
+}

@@ -94,8 +94,22 @@ impl StartupOutcome {
 
   /// 検証済みの設定で DB を開き、スキーマ指紋の確認・hydrate・`WellFormed` を経て核を組む（失敗は終了コード 3）。
   pub fn open(config: ValidatedConfig, host_budget: GlobalHostBudget) -> Result<RuntimeCore<SqliteStore>, Self> {
+    let store = Self::open_database(&config)?;
+    Self::hydrate(config, store, host_budget)
+  }
+
+  /// 検証済みの設定の DB を開く（スキーマ指紋の確認まで。失敗は終了コード 3）。
+  pub fn open_database(config: &ValidatedConfig) -> Result<SqliteStore, Self> {
     let db_path = PathBuf::from(&config.storage().sqlite_path);
-    let store = SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))?;
+    SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))
+  }
+
+  /// 開いた DB から状態を復元し、`WellFormed` を確かめて核を組む（失敗は終了コード 3）。
+  pub fn hydrate(
+    config: ValidatedConfig,
+    store: SqliteStore,
+    host_budget: GlobalHostBudget,
+  ) -> Result<RuntimeCore<SqliteStore>, Self> {
     let input = store.load().map_err(|e| store_failed(&e))?;
     let shell = store.load_shell().map_err(|e| store_failed(&e))?;
     let gateway = CoreGateway::hydrate(input, host_budget).map_err(|e| hydrate_failed(&e))?;

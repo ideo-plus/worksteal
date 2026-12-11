@@ -128,6 +128,9 @@ impl SyncDriver {
         return report;
       }
       report.steps += 1;
+      if report.interrupted || stop() {
+        core.hold_dispatch();
+      }
       let outputs = core.handle(RuntimeEnvelope { now, input });
       report.replies.extend(outputs.replies);
       if outputs.fatal.is_some() {

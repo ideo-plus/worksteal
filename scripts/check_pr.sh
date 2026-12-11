@@ -13,7 +13,8 @@ run_heavy() {
 }
 
 echo "==> [1/9] Docs & Spec Consistency"
-python3 scripts/check_docs_consistency.py
+python3 -B scripts/check_docs_consistency.py
+python3 -B -m unittest discover -s scripts/tests -t scripts
 
 echo "==> [2/9] syn-check suppression comment prohibition gate"
 if git grep -n -I -i -E '(//[/!]?|/\*[*!]?)[[:space:]]*syn-check:|^[[:space:]]*(\*[[:space:]]*)?syn-check:' -- 'crates/*.rs' 'crates/**/*.rs'; then

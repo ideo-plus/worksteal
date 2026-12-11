@@ -1,4 +1,5 @@
-//! 停止の手順の期限（配送中の効果と受信口の停止を待つのは最大 25 秒。launchd の `ExitTimeOut` 30 秒より短い）。
+//! 停止の手順の期限（配送中の効果と受信口の停止を待つのは最大 25 秒）。実行中の外部コマンド 1 回（最大 60 秒）は
+//! 止めないので、launchd の `ExitTimeOut` は 25＋60＋余裕 5 の 90 秒にする（RR46-003、`worksteal launchd-plist`）。
 
 use std::time::{Duration, Instant};
 

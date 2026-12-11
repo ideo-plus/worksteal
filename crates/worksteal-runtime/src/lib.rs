@@ -49,7 +49,8 @@ pub use core_gateway::{
 };
 pub use daemon::{
   ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
-  LoopMessage, ProductionPorts, ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence, SystemClock,
+  LoopMessage, OfflineStatus, ProductionPorts, ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence,
+  SystemClock, status_text,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -84,7 +85,8 @@ pub use secret::SecretValue;
 pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
-  AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep,
-  PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, TaskRecord,
+  AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, OrcaRunBinding,
+  PersistedStep, PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, StoredMeta,
+  TaskRecord,
 };
 pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

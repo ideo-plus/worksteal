@@ -32,7 +32,7 @@
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`。CLI の `--dry-run` と論理和を取り、どちらかが真なら dry-run で起動する（`orca.caller_handle` などの本番の前提を求めない） | 非真偽値 | `REQ-WS-002` |
 | `daemon.tick_interval_sec` | integer | 任意 | `10` | `1..=300` | `0` 以下、`301` 以上、非整数 | `REQ-WS-001` |
 
-注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒（launchd の `ExitTimeOut` 30 秒より短い）。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。始めなかった配送の行は `InFlight` のまま残り、再起動の復旧で出し直す。**上限**：OS 上ですでに実行中の外部コマンド 1 回は途中で止めない（`orca` は最大 60 秒、`gh` は `polling.timeout_sec`、`git` は 30 秒）。途中で SIGKILL して孤立ワーカーを作らないための設計上の境界で、停止までの最悪値は「実行中の 1 呼び出し＋段の境目」になる。この 1 呼び出しも 25 秒に収める手当て（停止後に始まる外部コマンドの期限の短縮、またはループを別スレッドで回してメインスレッドが期限で後始末する）は段 3e-2（Issue #47）で扱う。
+注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。始めなかった配送の行は `InFlight` のまま残り、再起動の復旧で出し直す。**単一同期サブプロセス境界（RR46-003）**：OS 上ですでに実行中の外部コマンド 1 回は途中で止めない（`orca` は最大 60 秒、`gh` は `polling.timeout_sec`、`git` は 30 秒）。途中で SIGKILL して孤立ワーカーを作らないための設計上の境界で、停止までの最悪値は「25 秒＋実行中の 1 呼び出し（最大 60 秒）」になる。`worksteal launchd-plist` が出す plist の `ExitTimeOut` はこれより長い 90 秒（25＋60＋余裕 5）にして、launchd が実行中の 1 呼び出しを SIGKILL で断ち切らないようにする。読み取りだけの外部コマンド（`worker-show`・`gh`）にも協調的な取り消しは入れない（1 呼び出しの期限で必ず終わるため）。
 
 注：`pause` 状態は SQLite WAL（`scheduler_meta.global_paused` および `repo_state.paused`）を単一正本とし、別ファイルによる二重管理は行わない（`REQ-WS-003`, `REQ-WS-033`）。
 
@@ -166,6 +166,7 @@
   - 違反理由と期待される制約
 - 複数違反がある場合は可能な限り全違反を一覧出力し、運用者が 1 回で修正できるようにする。
 - `worksteal daemon` は違反ごとに `{"event":"startup_failed","code":"CFG_*","path":"<フィールドパス>"}` の JSON 1 行を出す（本番モードの前提の違反、例 `repositories[0].local_clone_path` も同じ）。設定の値や秘密は出さない。
+- 本番モードの起動は、設定の検証 → `InstanceLock` → SQLite（スキーマ指紋）→ `orca run-current` → DB の `scheduler_meta.orca_run_id` との照合 → hydrate・`WellFormed` → 受信口の bind の順に進む。照合で Run が違い、未完了の起動命令が残っていれば `{"event":"startup_failed","code":"orca_run_changed"}` を出して終了コード `3` で止まる（REV46-006。前の Run で `in_flight` の起動を回収してから起動し直す）。`worksteal doctor` は同じ判定を読み取りだけで先に示す。
 
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
@@ -219,6 +220,14 @@
 `config_hash` は、既定値を適用した後の全フィールドを `(フィールドパス, 正規化値)` の列（スキーマ定義順、配列は記述順）にし、長さ接頭辞つきで連結した SHA-256 である。秘密情報は環境変数名だけが入る。IP アドレスは `IpAddr` の表示形式（`0:0:0:0:0:0:0:1` は `::1`）、`local_clone_path` は重複 `/`・`.`・末尾 `/` だけを畳んだパスで記録する（保持値は記述どおり）ので、これらの字句の違いはハッシュも再読込の差分も変えない。シンボリックリンクを越えると `..` の畳み込みは別の実体を指し得るので、`..` は畳まずに比べる。`..` が絡む差分は保守的に `CFG_RESTART_REQUIRED` となる。一意性検査（`CFG_DUPLICATE_CLONE_PATH`）だけは `..` も畳み、根より上を指す `..` は捨てる。キーの記述順やコメント、既定値の明示・省略の違いはハッシュを変えない。
 
 ---
+
+### 3.4 CLI（`worksteal-cli`）の設定まわりのサブコマンドと終了コード
+
+- 終了コード：`0` 成功、`1` ドメインの拒否（`StaleEpoch` など）、`2` 設定エラー、`3` 実行環境の異常（デーモン不在・期限切れ・`v` の不一致・`Busy`・`DryRun`・DB の異常）、`64` 使い方の誤り。`verify-epoch`・`report-complete`・`report-status` は `0`・`1` 以外をすべて拒否として扱い、pre-push 防護は非 0 で push を止める。
+- 制御ソケットの場所は `--socket <path>` → 環境変数 `WORKSTEAL_SOCKET` → `--config <path>` の `daemon.work_dir` の順で決める（`--config` は `daemon.work_dir` だけを読み、全体は検証しない。読めなければ `2`、どれも無ければ `64`）。pre-push 防護は `--socket` を埋め込む。
+- `worksteal validate-config --config <path> [--json] [--production]`：§3.1 と同じ検証パイプラインを通し、全違反を `<コード> <パス>: <理由>`（`--json` は `{"valid":false,"violations":[…]}`）で出して `2`。`--production` は本番モードの前提（`orca.caller_handle` など）も確かめる。DB・ソケット・外部コマンドには触れない。
+- `worksteal doctor --config <path> [--json]`：設定の検証、外部コマンド（`gh`・`orca`・`git`・`lsof`・`sysctl`・`heavy-queue`・`plutil`）の絶対パス解決、`orca run-current`、`orca orchestration worker-start --help` の `--from <handle>`・`--worktree path:<path>`（実機確認 U-1・U-3）、`orca repo list` の `orca_repo_id`、`orca bot list` の `lieutenant_bot`（`orca-mail` なら `escalation.target_bot` も）、`lsof` 1 回の終了コードと所要時間（U-5、5 秒超は `warn`）、ソケットのパス長、`work_dir` の 0700、DB のスキーマ指紋（読み取り専用）、`orca_run_id` の照合（REV46-006）、macOS では `launchctl list jp.ideo-plus.worksteal` を点検する。結果は項目ごとの `ok`・`warn`・`fail` で、実行環境の `fail` があれば `3`、設定の違反だけなら `2`。外部コマンドの出力・パス・環境変数の値は書かない。
+- `worksteal launchd-plist --config <path> --binary <abs path> [--path <PATH>]`：設計の雛形どおりの plist（`Label` `jp.ideo-plus.worksteal`、`KeepAlive.SuccessfulExit = false`、`ThrottleInterval 30`、`ExitTimeOut 90`、`Umask 63`、`PATH` と `LANG` だけの環境変数）を XML エスケープして標準出力へ書く。`webhook.secret_env`・`polling.token_env` の値も `HOME` も書かない（秘密の渡し方は未決 N10）。
 
 ## 4. PBT 必須テストクラス一覧
 
