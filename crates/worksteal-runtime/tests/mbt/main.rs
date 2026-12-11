@@ -89,11 +89,9 @@ fn main_corpus_replays_without_mismatch() {
         record.replies
       ),
       // Rust の割当の入力には旧担当の指定がない。
-      | STEAL_WRONG_OLD_WORKER => assert_eq!(
-        record.verdict,
-        Verdict::Undecidable(Undecidable::OldWorkerNotAnInput),
-        "{STEAL_WRONG_OLD_WORKER}"
-      ),
+      | STEAL_WRONG_OLD_WORKER => {
+        assert_eq!(record.verdict, Verdict::Undecidable(Undecidable::OldWorkerNotAnInput), "{STEAL_WRONG_OLD_WORKER}")
+      },
       | at => {
         let refused = record.inputs > 0
           && record.launches == 0

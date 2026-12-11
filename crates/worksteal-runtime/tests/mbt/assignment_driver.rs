@@ -262,7 +262,8 @@ mod tests {
     state.tasks.clear();
     for (key, tier) in (1..).zip(tiers) {
       let mut task = template.clone();
-      (task.key, task.repo, task.base_priority, task.override_priority, task.recovery_tier) = (key, 1, tier, None, None);
+      (task.key, task.repo, task.base_priority, task.override_priority, task.recovery_tier) =
+        (key, 1, tier, None, None);
       state.tasks.insert(key, task);
     }
     state.workers.get_mut(&1).expect("worker 1").local_deque = own.to_vec();

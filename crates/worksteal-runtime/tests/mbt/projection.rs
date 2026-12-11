@@ -201,13 +201,7 @@ pub fn keeps_recovery_tier(task: &Task) -> bool {
   matches!(task.priority, PriorityTier::MergeQueueRecovery | PriorityTier::StalePrRecovery)
 }
 
-fn rust_task(
-  world: &HarnessWorld,
-  repo: u64,
-  task: &Task,
-  d8: bool,
-  held: bool,
-) -> Result<ProjectedTask, String> {
+fn rust_task(world: &HarnessWorld, repo: u64, task: &Task, d8: bool, held: bool) -> Result<ProjectedTask, String> {
   let d4 = held && task.state == TaskState::Cooldown;
   let lease = match task.active_lease {
     | Some(lease) => {

@@ -49,7 +49,10 @@ impl TraceReplay {
     }
     for (index, (_, expect_fail)) in steps.iter().enumerate() {
       if *expect_fail != states[index + 1].is_none() {
-        return Err(format!("{name}#{index}: expect_fail is {expect_fail} but the next state is disabled: {}", !expect_fail));
+        return Err(format!(
+          "{name}#{index}: expect_fail is {expect_fail} but the next state is disabled: {}",
+          !expect_fail
+        ));
       }
     }
     let mut replay = Self::start()?;

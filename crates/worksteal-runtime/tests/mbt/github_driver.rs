@@ -160,8 +160,11 @@ impl ActionDriver<'_> {
       state,
       updated_at: stamp.updated_at,
     };
-    let snapshot =
-      TaskSnapshot { fetch_started_at: stamp.fetched_at, issues: self.issue_snapshots(&linked)?, pull_request: Some(pull_request) };
+    let snapshot = TaskSnapshot {
+      fetch_started_at: stamp.fetched_at,
+      issues: self.issue_snapshots(&linked)?,
+      pull_request: Some(pull_request),
+    };
     self.send(RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo, task: Some(task), snapshot }))
   }
 
