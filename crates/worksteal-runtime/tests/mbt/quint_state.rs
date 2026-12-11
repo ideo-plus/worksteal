@@ -1,6 +1,6 @@
 //! Quint の 11 変数を型つきで持つ。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::itf_state::ItfState;
 use crate::itf_value::ItfValue;
@@ -36,8 +36,8 @@ pub struct QuintState {
   pub now: u64,
   /// `metrics` の計数。
   pub metrics: QuintMetrics,
-  /// `metrics.processed_webhook_ids` の要素数。
-  pub processed_webhooks: u64,
+  /// `metrics.processed_webhook_ids`。
+  pub processed_webhook_ids: BTreeSet<u64>,
   /// `ghost` を除く全変数（状態を変えたステップの判定に使う）。
   without_ghost: BTreeMap<String, ItfValue>,
 }
@@ -75,8 +75,7 @@ impl QuintState {
       next_epoch: var("next_epoch")?.uint()?,
       now: var("now")?.uint()?,
       metrics: QuintMetrics::parse(metrics)?,
-      processed_webhooks: u64::try_from(metrics.field("processed_webhook_ids")?.set()?.len())
-        .map_err(|error| error.to_string())?,
+      processed_webhook_ids: metrics.field("processed_webhook_ids")?.uint_set()?.into_iter().collect(),
       without_ghost,
     })
   }

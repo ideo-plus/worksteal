@@ -1,5 +1,7 @@
 //! 1 ステップの再生の記録。
 
+use worksteal_runtime::ControlReply;
+
 use crate::verdict::Verdict;
 
 /// 再生した 1 ステップ。
@@ -15,4 +17,8 @@ pub struct StepRecord {
   pub expect_fail: bool,
   /// 判定。
   pub verdict: Verdict,
+  /// Rust へ送った入力の数（タイマーの空振りの確認は数えない）。0 の一致は「入力なしの一致」。
+  pub inputs: usize,
+  /// 送った入力への応答。
+  pub replies: Vec<ControlReply>,
 }

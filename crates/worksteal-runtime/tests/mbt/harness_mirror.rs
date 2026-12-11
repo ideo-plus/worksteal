@@ -24,6 +24,8 @@ pub struct HarnessMirror {
   pub dry_run: bool,
   /// 再読込の縮小で Rust がスロットを捨てた Quint のワーカー（拡大で Rust が足したスロットに結び直すまで比べない）。
   pub detached: BTreeSet<u64>,
-  /// Webhook の `delivery_id_hash` の通し番号。
-  pub webhook_seq: u64,
+  /// Quint が受け付けた `webhook_id` → Rust へ送った `delivery_id_hash`（重複の再送に同じハッシュを使う）。
+  pub deliveries: BTreeMap<u64, u64>,
+  /// 新しい `delivery_id_hash` を作った数（`delivery_id_hash("mbt-delivery-<n>")`）。
+  pub delivery_count: u64,
 }

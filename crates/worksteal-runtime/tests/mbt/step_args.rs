@@ -79,6 +79,9 @@ impl StepArgs {
         ActionCall::ObserveGitHub {
           key: a.int(0)?,
           kind: Some(ObservationKind::parse(a.tag(1)?)?),
+          seq: a.int(2)?,
+          obs_time: a.int(3)?,
+          wh_id: a.int(4)?,
           is_poll: a.bool(5)?,
         }
       },

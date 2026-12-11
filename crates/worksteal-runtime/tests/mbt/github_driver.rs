@@ -7,12 +7,12 @@
 //!   ときだけ、そのタスクの即時リコンシリエーションとして流す（Rust は確認のたびに猶予を判定するので、Quint が
 //!   警告しない時点で確認を流さない）。
 //! - `observeGitHub` は、ポーリングなら PR を含む即時リコンシリエーション、そうでなければ Merge Queue の Webhook。
-//!   `ObsPrOpen` は Quint で観測の順序（比べない項目）しか変えないので入力を送らない。古い・重複した観測も同じ。
+//!   `ObsPrOpen` は GitHub 上の PR の今の状態を、Quint が捨てる古い・重複した観測はその観測の状態を、そのまま送る。
 
-use worksteal_domain::{EjectionReason, ObservedGitHubState, TaskState};
+use worksteal_domain::{EjectionReason, ObservedGitHubState, TaskState, TimestampSecs};
 use worksteal_runtime::{
   ControlReply, IssueSnapshot, ObservationInput, PullRequestSnapshot, RepoSnapshot, RuntimeInput, TaskSnapshot,
-  WebhookDelivery, WebhookEvent,
+  WebhookDelivery, WebhookEvent, delivery_id_hash,
 };
 
 use crate::action_call::ActionCall;
@@ -22,6 +22,8 @@ use crate::harness_world::rust_time;
 use crate::key_map::KeyMap;
 use crate::observation_kind::ObservationKind;
 use crate::quint_github::QuintGitHub;
+use crate::quint_state::QuintState;
+use crate::quint_task::QuintTask;
 use crate::undecidable::Undecidable;
 
 /// Quint の Issue は 1〜6。
@@ -132,12 +134,23 @@ impl ActionDriver<'_> {
     self.verify_closures(key).map(Applied::Sent)
   }
 
-  /// PR を含む即時リコンシリエーション（ポーリング）を流す。
+  /// PR を含む即時リコンシリエーション（ポーリング）を、取得開始と PR の更新を `now` にして流す。
   pub fn inject_pr_observation(
     &mut self,
     key: u64,
     pr: u64,
     state: ObservedGitHubState,
+  ) -> Result<Vec<ControlReply>, String> {
+    let now = rust_time(self.pre.now);
+    self.inject_pr_snapshot(key, pr, state, Stamp { fetched_at: now, updated_at: now })
+  }
+
+  fn inject_pr_snapshot(
+    &mut self,
+    key: u64,
+    pr: u64,
+    state: ObservedGitHubState,
+    stamp: Stamp,
   ) -> Result<Vec<ControlReply>, String> {
     let (repo, task) = self.rust_task(key)?;
     let linked = self.pre.task(key)?.linked_issues.clone();
@@ -145,42 +158,52 @@ impl ActionDriver<'_> {
       number: KeyMap::pr(pr)?,
       closing_issues: linked.iter().map(|i| KeyMap::issue(*i)).collect::<Result<_, _>>()?,
       state,
-      updated_at: rust_time(self.pre.now),
+      updated_at: stamp.updated_at,
     };
-    let snapshot = TaskSnapshot {
-      fetch_started_at: rust_time(self.pre.now),
-      issues: self.issue_snapshots(&linked)?,
-      pull_request: Some(pull_request),
-    };
+    let snapshot =
+      TaskSnapshot { fetch_started_at: stamp.fetched_at, issues: self.issue_snapshots(&linked)?, pull_request: Some(pull_request) };
     self.send(RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo, task: Some(task), snapshot }))
   }
 
-  /// `observeGitHub`。
-  pub fn observe(&mut self, key: u64, kind: Option<ObservationKind>, is_poll: bool) -> Result<Applied, String> {
+  /// `observeGitHub`。Quint が捨てる観測（古い `obs_seq`・重複した `webhook_id`・Webhook より古いポーリング）も Rust へ
+  /// 送り、Rust も状態を変えないことを比べる（`Ignored` の一致）。PR を持たないタスクの観測は Rust に入力がない。
+  pub fn observe(&mut self, key: u64, kind: Option<ObservationKind>, delivery: Delivery) -> Result<Applied, String> {
     let before = self.pre.task(key)?;
-    let after = self.post.map(|post| post.task(key)).transpose()?;
-    let applied = after.is_some_and(|after| after.last_obs_seq != before.last_obs_seq);
+    let ignored = delivery.ignored_by(self.pre, before);
     let Some(kind) = kind else {
-      return Ok(if after.is_none_or(|after| after.state == before.state) {
+      let unchanged = self.post.map(|post| post.task(key)).transpose()?.is_none_or(|after| after.state == before.state);
+      return Ok(if unchanged { Applied::Sent(Vec::new()) } else { Applied::Skipped(Undecidable::ObsKindAmbiguous) });
+    };
+    let Some(pr) = self.world.task(key).and_then(|(_, t)| t.pr_number).map(|pr| pr.get()) else {
+      return Ok(if ignored || kind == ObservationKind::Open {
         Applied::Sent(Vec::new())
       } else {
-        Applied::Skipped(Undecidable::ObsKindAmbiguous)
+        Applied::Skipped(Undecidable::MergedWithoutPr)
       });
     };
+    let current = self.mirror.pr_states.get(&pr).copied().unwrap_or(ObservedGitHubState::Open);
     let state = match kind {
-      | _ if !applied => return Ok(Applied::Sent(Vec::new())),
-      | ObservationKind::Open => return Ok(Applied::Sent(Vec::new())),
+      | ObservationKind::Open => current,
       | ObservationKind::InMergeQueue => ObservedGitHubState::InMergeQueue,
       | ObservationKind::DroppedFromMq => ObservedGitHubState::Ejected(EjectionReason::CiFailed),
       | ObservationKind::Merged => ObservedGitHubState::Merged,
     };
-    let Some(pr) = self.world.task(key).and_then(|(_, t)| t.pr_number).map(|pr| pr.get()) else {
-      return Ok(Applied::Skipped(Undecidable::MergedWithoutPr));
+    if !ignored {
+      self.mirror.pr_states.insert(pr, state);
+      self.refresh_github()?;
+    }
+    let updated_at = self.updated_at(key, &delivery, before.last_obs_seq)?;
+    let replies = if delivery.is_poll {
+      let fetched_at = rust_time(delivery.obs_time);
+      self.inject_pr_snapshot(key, pr, state, Stamp { fetched_at, updated_at })?
+    } else {
+      match self.webhook(key, pr, state, updated_at, &delivery, ignored)? {
+        | Some(replies) => replies,
+        | None => return Ok(Applied::Mismatch(format!("duplicate webhook {} was not dropped", delivery.wh_id))),
+      }
     };
-    self.mirror.pr_states.insert(pr, state);
-    self.refresh_github()?;
-    let replies = if is_poll { self.inject_pr_observation(key, pr, state)? } else { self.webhook(key, pr, state)? };
-    if kind == ObservationKind::DroppedFromMq
+    if !ignored
+      && kind == ObservationKind::DroppedFromMq
       && self.world.task(key).is_some_and(|(_, t)| t.state == TaskState::Cooldown)
     {
       self.mirror.held.insert(key);
@@ -188,14 +211,82 @@ impl ActionDriver<'_> {
     Ok(Applied::Sent(replies))
   }
 
-  fn webhook(&mut self, key: u64, pr: u64, state: ObservedGitHubState) -> Result<Vec<ControlReply>, String> {
-    let (repo, _) = self.rust_task(key)?;
-    self.mirror.webhook_seq += 1;
-    let delivery = WebhookDelivery {
-      delivery_id_hash: self.mirror.webhook_seq,
-      received_at: rust_time(self.pre.now),
-      event: WebhookEvent::MergeQueue { repo, pr: KeyMap::pr(pr)?, state, at: rust_time(self.pre.now) },
-    };
-    self.send(RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery)))
+  /// D5：観測の `updated_at` を `obs_seq` から作る。新しい観測は Rust の観測の基準時刻（`last_github_updated_at`）より
+  /// 後（同じ時刻なら 1 秒後）、Quint で古い（`obs_seq <= last_obs_seq`）観測はその差だけ基準時刻より前にする。
+  fn updated_at(&self, key: u64, delivery: &Delivery, last_seq: i128) -> Result<TimestampSecs, String> {
+    let watermark = self.world.task(key).and_then(|(_, t)| t.last_github_updated_at);
+    let now = rust_time(self.pre.now);
+    let seq = i128::from(delivery.seq);
+    if seq > last_seq {
+      return Ok(watermark.map_or(now, |w| now.max(TimestampSecs::new(w.get() + 1))));
+    }
+    let watermark = watermark.ok_or_else(|| format!("stale observation of task {key} without a Rust watermark"))?;
+    let back = u64::try_from(last_seq - seq + 1).map_err(|e| e.to_string())?;
+    Ok(TimestampSecs::new(watermark.get().saturating_sub(back)))
   }
+
+  /// Merge Queue の Webhook を送る。Quint で処理済みの `webhook_id` は同じ `delivery_id_hash` で再送し、Rust が重複として
+  /// 捨てて数えることも確かめる（数えなければ `None`）。Quint が受け付けた `webhook_id` だけを対応表に残す。
+  fn webhook(
+    &mut self,
+    key: u64,
+    pr: u64,
+    state: ObservedGitHubState,
+    at: TimestampSecs,
+    delivery: &Delivery,
+    ignored: bool,
+  ) -> Result<Option<Vec<ControlReply>>, String> {
+    let duplicate = self.pre.processed_webhook_ids.contains(&delivery.wh_id);
+    let hash = match self.mirror.deliveries.get(&delivery.wh_id) {
+      | Some(hash) if duplicate => *hash,
+      | _ if duplicate => return Ok(Some(Vec::new())),
+      | _ => {
+        self.mirror.delivery_count += 1;
+        delivery_id_hash(&format!("mbt-delivery-{}", self.mirror.delivery_count))
+      },
+    };
+    let (repo, _) = self.rust_task(key)?;
+    let counted = self.world.core()?.view().counters().duplicate_webhooks;
+    let event = WebhookEvent::MergeQueue { repo, pr: KeyMap::pr(pr)?, state, at };
+    let input = WebhookDelivery { delivery_id_hash: hash, received_at: rust_time(self.pre.now), event };
+    let replies = self.send(RuntimeInput::Observation(ObservationInput::WebhookReceived(input)))?;
+    if duplicate && self.world.core()?.view().counters().duplicate_webhooks != counted + 1 {
+      return Ok(None);
+    }
+    if !ignored {
+      self.mirror.deliveries.insert(delivery.wh_id, hash);
+    }
+    Ok(Some(replies))
+  }
+}
+
+/// `observeGitHub` の `obs_seq`・`obs_time`・`webhook_id`・`is_graphql_poll`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+  /// `obs_seq`。
+  pub seq: u64,
+  /// `obs_time`（Quint の時刻）。
+  pub obs_time: u64,
+  /// `webhook_id`。
+  pub wh_id: u64,
+  /// GraphQL のポーリングか（偽なら Webhook）。
+  pub is_poll: bool,
+}
+
+impl Delivery {
+  /// Quint の `observeGitHub` がこの観測を捨てるか（`stalePoll`・`dupWebhook`・`staleSeq`）。
+  fn ignored_by(&self, pre: &QuintState, task: &QuintTask) -> bool {
+    let stale_poll = self.is_poll && i128::from(self.obs_time) < task.last_webhook_observed_at;
+    let duplicate = !self.is_poll && pre.processed_webhook_ids.contains(&self.wh_id);
+    stale_poll || duplicate || i128::from(self.seq) <= task.last_obs_seq
+  }
+}
+
+/// ポーリングの取得開始時刻と PR の更新時刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+  /// 取得開始時刻。
+  pub fetched_at: TimestampSecs,
+  /// PR の更新時刻。
+  pub updated_at: TimestampSecs,
 }

@@ -67,6 +67,12 @@ pub enum ActionCall {
     key: u64,
     /// 観測の種類。
     kind: Option<ObservationKind>,
+    /// `obs_seq`。
+    seq: u64,
+    /// `obs_time`（Quint の時刻）。
+    obs_time: u64,
+    /// `webhook_id`。
+    wh_id: u64,
     /// GraphQL のポーリングか（偽なら Webhook）。
     is_poll: bool,
   },

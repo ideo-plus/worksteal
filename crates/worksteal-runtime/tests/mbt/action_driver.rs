@@ -11,6 +11,7 @@ use worksteal_runtime::{
 
 use crate::action_call::ActionCall;
 use crate::applied::Applied;
+use crate::github_driver::Delivery;
 use crate::harness_mirror::HarnessMirror;
 use crate::harness_world::{HarnessWorld, RepoKnobs, host_sample, rust_time};
 use crate::key_map::{KeyMap, REPO_NAMES};
@@ -30,6 +31,8 @@ pub struct ActionDriver<'a> {
   pub pre: &'a QuintState,
   /// Quint の次状態（`.fail()` なら `None`）。
   pub post: Option<&'a QuintState>,
+  /// このステップで Rust へ送った入力の数。
+  pub inputs: usize,
 }
 
 impl ActionDriver<'_> {
@@ -44,7 +47,9 @@ impl ActionDriver<'_> {
       | ActionCall::EnqueueTask { .. } => self.enqueue(call),
       | ActionCall::SyncGitHubCloseIssue(_) | ActionCall::SyncGitHubAddBlocker(..) => self.sync_github(call),
       | ActionCall::SetTaskExcluded(key, by_label, flag) => self.set_excluded(*key, *by_label, *flag),
-      | ActionCall::ObserveGitHub { key, kind, is_poll } => self.observe(*key, *kind, *is_poll),
+      | ActionCall::ObserveGitHub { key, kind, seq, obs_time, wh_id, is_poll } => {
+        self.observe(*key, *kind, Delivery { seq: *seq, obs_time: *obs_time, wh_id: *wh_id, is_poll: *is_poll })
+      },
       | ActionCall::CheckIssueCloseGrace(key) => self.check_close_grace(*key),
       | ActionCall::AssignTask(worker, key) => self.assign(*worker, *key),
       | ActionCall::StealTask(new, key, old) => self.steal(*new, *key, *old),
@@ -118,6 +123,7 @@ impl ActionDriver<'_> {
       | ActionCall::DaemonRestart => {
         let host = self.post.unwrap_or(self.pre).host;
         self.world.boot(self.pre.now, host)?;
+        self.inputs += 1;
         return Ok(Applied::Sent(Vec::new()));
       },
       | ActionCall::AdvanceTime(_) => return Ok(Applied::Sent(Vec::new())),
@@ -128,6 +134,7 @@ impl ActionDriver<'_> {
 
   /// 入力を 1 つ流し、応答を返す。
   pub fn send(&mut self, input: RuntimeInput) -> Result<Vec<ControlReply>, String> {
+    self.inputs += 1;
     self.world.drive(input, self.pre.now).map(|report| report.replies)
   }
 

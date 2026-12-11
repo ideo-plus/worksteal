@@ -49,9 +49,10 @@ impl TraceReplay {
     for (index, (call, expect_fail)) in steps.iter().enumerate() {
       let post = states.get(index + 1).ok_or_else(|| format!("{name}: missing state {}", index + 1))?.as_ref();
       let at = format!("{name}#{index}");
-      let verdict = replay.step(call, &current, post).map_err(|error| format!("{at} {}: {error}", call.name()))?;
+      let (verdict, inputs, replies) =
+        replay.step(call, &current, post).map_err(|error| format!("{at} {}: {error}", call.name()))?;
       let changed = post.is_some_and(|p| p.changed_from(&current));
-      records.push(StepRecord { at, action: call.name(), changed, expect_fail: *expect_fail, verdict });
+      records.push(StepRecord { at, action: call.name(), changed, expect_fail: *expect_fail, verdict, inputs, replies });
       if let Some(post) = post {
         current = post.clone();
       }
@@ -65,27 +66,34 @@ impl TraceReplay {
     quint.diff(&rust).map_or(Ok(()), Err)
   }
 
-  fn step(&mut self, call: &ActionCall, pre: &QuintState, post: Option<&QuintState>) -> Result<Verdict, String> {
+  fn step(
+    &mut self,
+    call: &ActionCall,
+    pre: &QuintState,
+    post: Option<&QuintState>,
+  ) -> Result<(Verdict, usize, Vec<ControlReply>), String> {
     if self.truncated {
-      return Ok(Verdict::Undecidable(Undecidable::AfterTruncation));
+      return Ok((Verdict::Undecidable(Undecidable::AfterTruncation), 0, Vec::new()));
     }
     self.mirror.ever_recovered.extend(pre.tasks.values().filter(|t| t.recovery_tier.is_some()).map(|t| t.key));
     let before = Before { counters: self.world.core()?.view().counters(), notices: self.world.escalation_notices() };
-    let applied = ActionDriver { world: &mut self.world, mirror: &mut self.mirror, pre, post }.apply(call)?;
+    let mut driver = ActionDriver { world: &mut self.world, mirror: &mut self.mirror, pre, post, inputs: 0 };
+    let applied = driver.apply(call)?;
+    let inputs = driver.inputs;
     match applied {
       | Applied::Skipped(reason) => {
         self.truncated = reason.truncates();
-        Ok(Verdict::Undecidable(reason))
+        Ok((Verdict::Undecidable(reason), inputs, Vec::new()))
       },
       | Applied::Mismatch(detail) => {
         self.truncated = true;
-        Ok(Verdict::Mismatch(detail))
+        Ok((Verdict::Mismatch(detail), inputs, Vec::new()))
       },
       | Applied::Sent(replies) => {
         let verdict = self.compare(pre, post, &before, &replies)?;
         // 不一致の後の比較は連鎖した差分しか示さないので、最初の不一致でトレースを打ち切る。
         self.truncated = matches!(verdict, Verdict::Mismatch(_));
-        Ok(verdict)
+        Ok((verdict, inputs, replies))
       },
     }
   }

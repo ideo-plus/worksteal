@@ -33,8 +33,10 @@ mod trace_replay;
 mod undecidable;
 mod verdict;
 
+use action_call::ActionCall;
 use corpus::Corpus;
 use coverage::Coverage;
+use observation_kind::ObservationKind;
 use step_record::StepRecord;
 use trace_replay::TraceReplay;
 use undecidable::Undecidable;
@@ -140,4 +142,29 @@ fn a_recovery_tier_quint_never_had_is_reported_as_a_mismatch() {
     "got {:?}",
     records[11].verdict
   );
+}
+
+/// 順序逆転の対照（REV38-002）：`sc031And032` の #7 を「`obs_seq` が古い（2 ≤ 2）`ObsPrDroppedFromMq` の Webhook」に
+/// 差し替えた派生トレース。Quint は `staleSeq` で捨てる（前後の状態が同じなので次状態はそのまま使える）。ハーネスは
+/// 過去の `updated_at` で実際に送り、Rust も脱落を適用しないことを確かめる。
+#[test]
+fn a_stale_sequence_webhook_is_sent_and_ignored() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc031And032TwoStageObservationTest").expect("sc031");
+  let mut steps = corpus.steps.clone();
+  assert_eq!(corpus.states[7], corpus.states[8], "#7 is ignored by Quint");
+  steps[7].0 = ActionCall::ObserveGitHub {
+    key: 1,
+    kind: Some(ObservationKind::DroppedFromMq),
+    seq: 2,
+    obs_time: 100,
+    wh_id: 102,
+    is_poll: false,
+  };
+  let records = TraceReplay::run(&corpus.name, &steps, &corpus.states).expect("replay");
+  for record in &records {
+    assert!(!matches!(record.verdict, Verdict::Mismatch(_)), "{}: {:?}", record.at, record.verdict);
+  }
+  assert_eq!((records[7].inputs, &records[7].verdict), (1, &Verdict::Match));
+  assert_eq!((records[9].inputs, &records[9].verdict), (1, &Verdict::Match), "the later fresh poll still applies");
 }

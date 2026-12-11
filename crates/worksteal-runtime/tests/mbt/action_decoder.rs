@@ -135,19 +135,26 @@ impl<'a> ActionDecoder<'a> {
     Ok(ActionCall::AttachPr(lease.worker, key, pr, lease.epoch))
   }
 
-  /// `observeGitHub`：`obsTime` を選んだら `ObsPrOpen`、そうでなければ次状態から種類を推定する。
+  /// `observeGitHub`：`obsTime` を選んだら `ObsPrOpen`、そうでなければ次状態から種類を推定する。`obs_seq` と
+  /// `webhook_id` は `step` と同じく、`freshSeq`・`freshWh` を選ばなければ 1、選べば前状態の次の値にする
+  /// （`ObsPrOpen` 以外の分岐は常に次の値で、時刻は `now`）。
   fn observe(&self) -> Result<ActionCall, String> {
     let key = self.int("k")?;
     let is_poll = self.flag("isPoll")?;
+    let next_seq = u64::try_from(self.pre.task(key)?.last_obs_seq + 1).map_err(|e| e.to_string())?;
+    let next_wh = u64::try_from(self.pre.processed_webhook_ids.len() + 1).map_err(|e| e.to_string())?;
     if self.picks.contains_key("obsTime") {
-      return Ok(ActionCall::ObserveGitHub { key, kind: Some(ObservationKind::Open), is_poll });
+      let seq = if self.flag("freshSeq")? { next_seq } else { 1 };
+      let wh_id = if self.flag("freshWh")? { next_wh } else { 1 };
+      let obs_time = self.int("obsTime")?;
+      return Ok(ActionCall::ObserveGitHub { key, kind: Some(ObservationKind::Open), seq, obs_time, wh_id, is_poll });
     }
     let candidates = kind_candidates(self.pre.task(key)?.state, self.post.task(key)?.state);
     let kind = match candidates.as_slice() {
       | [only] => Some(*only),
       | _ => None,
     };
-    Ok(ActionCall::ObserveGitHub { key, kind, is_poll })
+    Ok(ActionCall::ObserveGitHub { key, kind, seq: next_seq, obs_time: self.pre.now, wh_id: next_wh, is_poll })
   }
 }
 
