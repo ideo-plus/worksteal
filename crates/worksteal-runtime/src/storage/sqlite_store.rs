@@ -14,6 +14,7 @@ use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
   shell_reader, state_reader, step_writer,
 };
+use super::{PrunedRows, RELOAD_REJECTED_EVENT};
 use crate::{IdempotencyKey, PreparedStep};
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
@@ -98,6 +99,39 @@ impl SqliteStore {
     let skipped = batch_writer::write_batch(&tx, &side, commit_seq, first_index, to_sql_int(at.get(), "created_at")?)?;
     tx.commit()?;
     Ok(skipped)
+  }
+
+  /// 保持期限を過ぎた `webhook_dedup` と `audit_events`（再読込失敗の監査行を除く）を 1 トランザクションで消し、
+  /// トランザクションの外で `PRAGMA wal_checkpoint(PASSIVE)` を行う（読み手を待たない）。消した行数を返す。
+  pub fn prune(
+    &mut self,
+    webhook_before: TimestampSecs,
+    audit_before: TimestampSecs,
+  ) -> Result<PrunedRows, StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let webhooks = tx.execute(
+      "DELETE FROM webhook_dedup WHERE received_at < ?1",
+      [to_sql_int(webhook_before.get(), "received_at")?],
+    )?;
+    let audits = tx.execute(
+      "DELETE FROM audit_events WHERE occurred_at < ?1 AND event_type <> ?2",
+      rusqlite::params![to_sql_int(audit_before.get(), "occurred_at")?, RELOAD_REJECTED_EVENT],
+    )?;
+    tx.commit()?;
+    self.connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+    Ok(PrunedRows {
+      webhooks: u64::try_from(webhooks).unwrap_or(u64::MAX),
+      audits: u64::try_from(audits).unwrap_or(u64::MAX),
+    })
+  }
+
+  /// Outbox の行数を状態の列の値ごとに返す。
+  pub fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    let mut statement = self.connection.prepare("SELECT status, count(*) FROM outbox_entries GROUP BY status")?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+    rows
+      .map(|row| row.map_err(StoreError::from).map(|(status, count)| (status, u64::try_from(count).unwrap_or(0))))
+      .collect()
   }
 
   /// 再起動時に `RuntimeCore` へ戻す Shell 側の行を 1 つの読み取りトランザクションで読む。

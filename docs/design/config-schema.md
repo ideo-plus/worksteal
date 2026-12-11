@@ -26,11 +26,13 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `schema_version` | integer | 必須 | なし | `1` のみ許可 | 欠落、非整数、`1` 以外 | `REQ-WS-031` |
 | `daemon.mode` | string | 任意 | `"launchd"` | `"launchd"` \| `"foreground"` | 列挙外文字列 | `REQ-WS-001` |
-| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス | 空文字、NUL 文字混入 | `REQ-WS-001` |
+| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス。字句的に正規化（重複 `/`・`.`・末尾 `/` を畳む。`..` は畳まない）した値に、長い方の `/worksteal.dry-run.sock`（23 バイト）を足したパスが 103 バイト以下（macOS の `AF_UNIX` 上限。本番の `/worksteal.sock`・`--dry-run` の `/worksteal.dry-run.sock` のどちらも bind できる）。本番モードのデーモン起動時は絶対パスであること（相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。本番は `worksteal.sock`・`worksteal.lock`、dry-run は `worksteal.dry-run.sock`・`worksteal.dry-run.lock` を使い、互いに取り合わない。子作業ツリーは `<work_dir>/worktrees/<orca_repo_id>/` に置く | 空文字、NUL 文字混入、ソケットパスが 103 バイト超（`CFG_SOCKET_PATH_TOO_LONG`） | `REQ-WS-001` |
 | `daemon.log_level` | string | 任意 | `"info"` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` \| `"trace"` | 列挙外文字列 | `REQ-WS-030` |
-| `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"` | 列挙外文字列 | `REQ-WS-030` |
-| `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`（CLI `--dry-run` が優先上書き） | 非真偽値 | `REQ-WS-002` |
+| `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"`。段 3e のデーモンは JSON 1 行に固定で、`"pretty"` は検証を通るが無視する | 列挙外文字列 | `REQ-WS-030` |
+| `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`。CLI の `--dry-run` と論理和を取り、どちらかが真なら dry-run で起動する（`orca.caller_handle` などの本番の前提を求めない） | 非真偽値 | `REQ-WS-002` |
 | `daemon.tick_interval_sec` | integer | 任意 | `10` | `1..=300` | `0` 以下、`301` 以上、非整数 | `REQ-WS-001` |
+
+注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒（launchd の `ExitTimeOut` 30 秒より短い）。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。始めなかった配送の行は `InFlight` のまま残り、再起動の復旧で出し直す。**上限**：OS 上ですでに実行中の外部コマンド 1 回は途中で止めない（`orca` は最大 60 秒、`gh` は `polling.timeout_sec`、`git` は 30 秒）。途中で SIGKILL して孤立ワーカーを作らないための設計上の境界で、停止までの最悪値は「実行中の 1 呼び出し＋段の境目」になる。この 1 呼び出しも 25 秒に収める手当て（停止後に始まる外部コマンドの期限の短縮、またはループを別スレッドで回してメインスレッドが期限で後始末する）は段 3e-2（Issue #47）で扱う。
 
 注：`pause` 状態は SQLite WAL（`scheduler_meta.global_paused` および `repo_state.paused`）を単一正本とし、別ファイルによる二重管理は行わない（`REQ-WS-003`, `REQ-WS-033`）。
 
@@ -90,12 +92,25 @@
 
 公開メトリクス名体系（`worksteal_` プレフィックス統一）：
 - `worksteal_active_workers{repo}`（Gauge）
-- `worksteal_queue_depth{repo,tier}`（Gauge）
+- `worksteal_queue_depth{repo,tier}`（Gauge。設定済みの各リポジトリについて 4 つの `tier` を 0 件でも出す。`tier` は snake_case で、制御プロトコルの `priority`（kebab-case）と次のように対応する：`merge_queue_recovery` = `merge-queue-recovery`、`stale_pr_recovery` = `stale-pr-recovery`、`bug_first` = `bug-first`、`normal` = `normal`）
 - `worksteal_steals_total{repo,reason}`（Counter）
 - `worksteal_stale_epoch_rejections_total{repo}`（Counter）
 - `worksteal_escalations_total{repo,reason}`（Counter）
 - `worksteal_config_reload_failures_total`（Counter）
 - `worksteal_host_kern_num_files_permille`（Gauge）
+
+提案系列（段 3e で追加。ラベル値は固定の列挙と検証済み設定の `repositories[].repo` だけで、タスク ULID・Issue/PR 番号・ワーカー ID・パス・エラー文は使わない）：
+- `worksteal_webhook_requests_total{result}`（Counter。`result` は `accepted`・`duplicate`・`ignored`・`bad_signature`・`too_large`・`bad_request`・`busy` で、互いに排他。`accepted` は核が新規に受理した配送、`duplicate` は同じ `X-GitHub-Delivery` の再配送、`ignored` は処理対象外の出来事（`ping` など）。HTTP 202 は前の 3 つのどれか 1 つに数える）
+- `worksteal_github_poll_failures_total{repo,kind}`（Counter。`kind` は `unavailable`・`rate_limited`・`malformed`・`rejected`・`incomplete`）
+- `worksteal_github_rate_limit_remaining`（Gauge。全系統の最小値。未観測の間は出さない）
+- `worksteal_start_gate_denials_total{repo,reason}`（Counter。`reason` は `GateDenial` の 6 値）
+- `worksteal_outbox_entries{status}`（Gauge。`status` は Outbox の 6 状態。DB から行数を読めないスクレイプは HTTP 503 で答え、デーモンは止まらない）
+- `worksteal_host_active_lean_builds`・`worksteal_host_active_apalache_runs`（Gauge）
+- `worksteal_host_sample_failures_total{source}`（Counter。`source` は `sysctl`・`heavy_queue`・`lsof`）
+
+`metrics.bind_addr` にループバック以外を指定した設定は検証を通るが、段 3e の `/metrics` 受信口は Webhook と同じループバック限定の受信口を使うため、本番モードのデーモンは起動時に `CFG_FORBIDDEN_VALUE`（終了コード `2`、DB・ソケット・Orca に触れる前）で止まる（非ループバック公開は別途設計する）。受信口自身もループバック以外への bind を拒否する（二重の防御）。
+
+`/metrics` の受信口は `GET <metrics.path>` に 200、ほかの経路に 404、`POST` に 405（`Allow: GET`）を返す。`GET`・`POST` 以外のメソッド（`HEAD`・`PUT` など）は受信口が先に 501 で返す。
 
 ### 2.7 `repositories[]`（リポジトリ別プール定義）
 
@@ -105,10 +120,10 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
+| `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス（本番モードのデーモン起動時は絶対パスであること。相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
-| `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`） | 空配列、空要素 | `REQ-WS-005` |
+| `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`）。段 3e のデーモンは 1 つのエージェントで起動するので、本番モードでは全リポジトリの先頭要素が同じであること（違えば起動時・再読込時とも `CFG_INCONSISTENT`） | 空配列、空要素 | `REQ-WS-005` |
 | `repositories[].allowed_models` | string[] | 必須 | なし | 1〜64 件、各要素 256 バイト以下、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`）、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].forbidden_models` | string[] | 任意 | `[]` | 任意の拒否パターン配列（大文字小文字無視グロブ照合。`[]` や任意パターンの指定を許可し、特定モデル名のハードコードは行わない）。64 件以下、各要素 256 バイト以下（照合は `O(パターン長 × モデル名長)` のため上限で最悪時間を抑える） | 空文字列要素、不正なグロブ構文、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`） | `REQ-WS-031` |
 | `repositories[].heartbeat.inactivity_timeout_sec` | integer | 任意 | `900` | `60..=7200`（既定 15 分） | `59` 以下、`7201` 以上 | `REQ-WS-017` |
@@ -136,7 +151,8 @@
 
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `orca.start_gate_command` | string | 任意 | なし（ゲートなし） | 非空のコマンドパス。設定時は、エポック発行前（`schedule_next` の前）にリポジトリ単位で起動可否を判定し、終了コード 0 以外はすべて「拒否」として扱う | 空文字、NUL 文字混入、非文字列 | `REQ-WS-001`, `REQ-WS-007` |
+| `orca.start_gate_command` | string | 任意 | なし（ゲートなし） | 非空のコマンドパス（本番モードのデーモン起動時は絶対パスであること。相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。設定時は、エポック発行前（`schedule_next` の前）にリポジトリ単位で起動可否を判定し、終了コード 0 以外はすべて「拒否」として扱う | 空文字、NUL 文字混入、非文字列 | `REQ-WS-001`, `REQ-WS-007` |
+| `orca.caller_handle` | string | 任意（本番モードのデーモン起動時は必須） | なし | `orca orchestration` の `--from` に渡す呼び出し元ハンドル。1〜128 バイトの空白を含まない表示可能 ASCII で、先頭が `-` でない。省略した設定は `validate-config` と `--dry-run` では有効だが、本番モードの `daemon` は起動時に `CFG_MISSING_FIELD`（終了コード `2`、DB・ソケット・ポートに触れる前）で止まる | 空文字、空白・制御文字混入、先頭 `-`、129 バイト以上、非文字列 | `REQ-WS-001` |
 
 ---
 
@@ -149,15 +165,17 @@
   - 違反フィールドパス（例：`repositories[0].allowed_models[1]`）
   - 違反理由と期待される制約
 - 複数違反がある場合は可能な限り全違反を一覧出力し、運用者が 1 回で修正できるようにする。
+- `worksteal daemon` は違反ごとに `{"event":"startup_failed","code":"CFG_*","path":"<フィールドパス>"}` の JSON 1 行を出す（本番モードの前提の違反、例 `repositories[0].local_clone_path` も同じ）。設定の値や秘密は出さない。
 
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
 - さらに再読込固有の不変条件検査として、以下を区分して評価する。
   - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`issue_close_verify_grace_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
-  - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.dry_run`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
+  - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.dry_run`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、`orca.caller_handle`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
   - **`Busy` 数との照合で拒否する変更**：`Busy` ワーカーが残存するリポジトリの削除（`CFG_REPO_REMOVAL_BUSY`）、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
   - リポジトリは `repo`（`owner/repo`）で新旧を対応付ける。記述順の入れ替えだけでは差分にならない。
-- 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える。
+- 本番モードでは、新しい設定から外部コマンドのアダプタ（ラベル方針・連絡の経路・子作業ツリーの置き場・GitHub の期限・`heavy_queue`・追加したリポジトリの登録）を先に組み直す。§2.1・§2.7・§2.8 の本番の前提を満たさない、または組めない設定は、核へ渡す前に拒否する（`CFG_INCONSISTENT` などの違反として扱い、設定もアダプタも現行のまま）。Orca の呼び出し元ハンドルと Run は起動時のものを引き継ぐ（`run-current` は呼び直さない）。
+- 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替え、組み直したアダプタも同時に差し替える（その再読込の確定で出た配送も、差し替えた後のアダプタで行う）。組み直しでは GitHub の `rateLimit` の窓と冷却期限を引き継ぎ、起動前ゲートの表示名は前に引いたものを引き継ぐ（リポジトリを足したときだけ `orca repo list` を呼ぶ）。`reload` の応答は核の確定の直後に返し、続く配送を待たない（ただし組み直しの `orca repo list` は確定の前なので、リポジトリを足した再読込の応答はその 1 呼び出しを待つ）。制御ソケットの `reload` の応答は `{"config_hash": …, "changed": [ホット再読込で変わったフィールドのパス]}`（値は含めない）。
 - 検証に失敗した場合は、新設定を破棄して現行の有効設定を完全に維持し、構造化エラーログ、`worksteal_config_reload_failures_total` メトリクス加算、および運用アラートを発行する。
 
 
@@ -179,9 +197,9 @@
 | `CFG_OUT_OF_RANGE` | 型付き検証 | 数値の範囲外（負数・ゼロを含む）。`schema_version` の `1` 以外、小数の `.nan`・`.inf`・負数も含む。`allowed_models`・`forbidden_models` の件数（64 超）と要素長（256 バイト超）も含む |
 | `CFG_INVALID_ENUM` | 型付き検証 | 列挙外の文字列 |
 | `CFG_INVALID_FORMAT` | 型付き検証 | 空文字・NUL 混入、`owner/repo` 形式違反、空白を含む `orca_repo_id`、環境変数名形式違反、`child_worktree_prefix` 形式違反、`metrics.path` 形式違反、正規化後に空になる `local_clone_path`、無効な IP アドレス、小数第 4 位以降の桁（末尾ゼロを含む）・指数表記・`0x`/`0o` 表記 |
-| `CFG_FORBIDDEN_VALUE` | 型付き検証 | `storage.wal_mode: false`、`storage.sqlite_path: ":memory:"`、非ループバックの `webhook.bind_addr` |
+| `CFG_FORBIDDEN_VALUE` | 型付き検証 | `storage.wal_mode: false`、`storage.sqlite_path: ":memory:"`、非ループバックの `webhook.bind_addr`。本番モードのデーモン起動時・再読込時の追加検査：非ループバックの `metrics.bind_addr`、相対パスの `daemon.work_dir`・`orca.start_gate_command`・`repositories[].local_clone_path` |
 | `CFG_EMPTY_COLLECTION` | 型付き検証 | `repositories`・`allowed_agents`・`allowed_models`・`retry.backoff_secs` が空配列 |
-| `CFG_INCONSISTENT` | 項目間検証 | `polling.timeout_sec >= interval_sec`、`backoff_max_sec < backoff_initial_sec`、`backoff_secs` の減少・長さ不足（`< max_attempts - 1`）、`webhook.enabled` と `polling.enabled` の同時無効化 |
+| `CFG_INCONSISTENT` | 項目間検証 | `polling.timeout_sec >= interval_sec`、`backoff_max_sec < backoff_initial_sec`、`backoff_secs` の減少・長さ不足（`< max_attempts - 1`）、`webhook.enabled` と `polling.enabled` の同時無効化。本番モードのデーモン起動時・再読込時の追加検査：全リポジトリで `allowed_agents` の先頭要素が同じでない、再読込で本番のアダプタを組めない |
 | `CFG_PORT_CONFLICT` | 項目間検証 | `webhook.port == metrics.port`（パスは `metrics.port`） |
 | `CFG_DUPLICATE_REPO` | 項目間検証 | `repositories[].repo` の重複（パスは 2 件目以降） |
 | `CFG_DUPLICATE_ORCA_REPO_ID` | 項目間検証 | `repositories[].orca_repo_id` の重複 |
@@ -192,6 +210,7 @@
 | `CFG_RESTART_REQUIRED` | 再読込 | §3.2 の再起動必須フィールドの変更 |
 | `CFG_REPO_REMOVAL_BUSY` | 再読込 | `Busy` ワーカーが残存するリポジトリの削除 |
 | `CFG_SHRINK_BELOW_BUSY` | 再読込 | `new_max_workers < current_busy_count` となる枠縮小 |
+| `CFG_SOCKET_PATH_TOO_LONG` | 型付き検証 | 正規化した `daemon.work_dir` に長い方の `/worksteal.dry-run.sock` を足したパスが 103 バイトを超える（macOS の `AF_UNIX` の `sun_path` 上限） |
 
 事前走査の違反のうち `CFG_DUPLICATE_KEY` 以外は、最初の 1 件を検出した時点で走査を止めて単独で報告する（展開や後続の検証を行わない）。1 行に 256 段を超えるフロー形式の入れ子は、深さを数える前に YAML スキャナが拒否するため `CFG_SYNTAX` となる。
 

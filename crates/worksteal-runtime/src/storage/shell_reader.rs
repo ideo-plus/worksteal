@@ -87,11 +87,16 @@ fn dispatch_record(
   })
 }
 
-fn read_webhooks(connection: &Connection) -> Result<Vec<u64>, StoreError> {
-  let mut statement = connection.prepare("SELECT delivery_id FROM webhook_dedup ORDER BY delivery_id")?;
-  let ids = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-  ids
+fn read_webhooks(connection: &Connection) -> Result<Vec<(u64, TimestampSecs)>, StoreError> {
+  let mut statement = connection.prepare("SELECT delivery_id, received_at FROM webhook_dedup ORDER BY delivery_id")?;
+  let rows = statement
+    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+    .collect::<Result<Vec<_>, _>>()?;
+  rows
     .into_iter()
-    .map(|id| u64::from_str_radix(&id, 16).map_err(|_| corrupt("webhook_dedup.delivery_id", &id)))
+    .map(|(id, at)| {
+      let hash = u64::from_str_radix(&id, 16).map_err(|_| corrupt("webhook_dedup.delivery_id", &id))?;
+      Ok((hash, TimestampSecs::new(from_sql_int(at, "webhook_dedup.received_at")?)))
+    })
     .collect()
 }

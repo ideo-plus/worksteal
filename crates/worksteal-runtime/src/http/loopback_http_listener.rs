@@ -57,13 +57,21 @@ impl LoopbackHttpListener {
     A: FnOnce(&RequestHead) -> Option<HttpResponse>,
     F: FnOnce(&RequestHead, &[u8]) -> HttpResponse,
   {
+    self.serve_one_reporting(admit, respond).map(|_| ())
+  }
+
+  /// `serve_one` と同じ処理をし、返した応答のステータス（応答せずに閉じたら `None`）を返す（メトリクス用）。
+  pub fn serve_one_reporting<A, F>(&self, admit: A, respond: F) -> io::Result<Option<u16>>
+  where
+    A: FnOnce(&RequestHead) -> Option<HttpResponse>,
+    F: FnOnce(&RequestHead, &[u8]) -> HttpResponse,
+  {
     let (stream, _) = self.socket.accept()?;
-    serve_connection(stream, &self.limits, admit, respond);
-    Ok(())
+    Ok(serve_connection(stream, &self.limits, admit, respond))
   }
 }
 
-fn serve_connection<A, F>(mut stream: TcpStream, limits: &HttpLimits, admit: A, respond: F)
+fn serve_connection<A, F>(mut stream: TcpStream, limits: &HttpLimits, admit: A, respond: F) -> Option<u16>
 where
   A: FnOnce(&RequestHead) -> Option<HttpResponse>,
   F: FnOnce(&RequestHead, &[u8]) -> HttpResponse,
@@ -73,22 +81,20 @@ where
   let (head, body_offset, buffer) = match read_head(&mut stream, limits, deadline) {
     | HeadRead::Complete { head, body_offset, buffer } => (head, body_offset, buffer),
     | HeadRead::Rejected(response) => return reply_and_close(&mut stream, &response, deadline),
-    | HeadRead::Abandoned => return,
+    | HeadRead::Abandoned => return None,
   };
   if let Some(response) = admit(&head) {
     return reply_and_close(&mut stream, &response, deadline);
   }
-  let Ok(body_len) = usize::try_from(head.content_length().unwrap_or(0)) else { return };
+  let body_len = usize::try_from(head.content_length().unwrap_or(0)).ok()?;
   let body_end = body_offset.saturating_add(body_len);
   if head.expect_continue() && buffer.len() < body_end && !send(&mut stream, CONTINUE, deadline) {
-    return;
+    return None;
   }
-  let Some(body) = read_body(&mut stream, buffer, body_offset, body_end, deadline) else { return };
-  if remaining_until(deadline).is_none() {
-    return;
-  }
+  let body = read_body(&mut stream, buffer, body_offset, body_end, deadline)?;
+  remaining_until(deadline)?;
   let response = respond(&head, &body);
-  reply_and_close(&mut stream, &response, deadline);
+  reply_and_close(&mut stream, &response, deadline)
 }
 
 fn read_head(stream: &mut TcpStream, limits: &HttpLimits, deadline: Instant) -> HeadRead {
@@ -121,21 +127,23 @@ fn read_body(
   Some(buffer.split_off(body_offset.min(body_end)))
 }
 
-/// 応答を返し、書き込み側を閉じてから、未読の要求を期限と上限の範囲で読み捨てる。
-fn reply_and_close(stream: &mut TcpStream, response: &HttpResponse, deadline: Instant) {
+/// 応答を返し、書き込み側を閉じてから、未読の要求を期限と上限の範囲で読み捨てる。送れたら応答のステータスを返す。
+fn reply_and_close(stream: &mut TcpStream, response: &HttpResponse, deadline: Instant) -> Option<u16> {
   if !send(stream, &response.to_bytes(), deadline) {
-    return;
+    return None;
   }
+  let status = Some(response.status());
   if stream.shutdown(Shutdown::Write).is_err() {
-    return;
+    return status;
   }
   let drain_deadline = Instant::now().checked_add(DRAIN_WINDOW).map_or(deadline, |window| window.min(deadline));
   let mut chunk = [0u8; READ_CHUNK];
   let mut drained = 0usize;
   while drained < DRAIN_LIMIT {
-    let Some(read) = read_some(stream, &mut chunk, drain_deadline) else { return };
+    let Some(read) = read_some(stream, &mut chunk, drain_deadline) else { return status };
     drained = drained.saturating_add(read);
   }
+  status
 }
 
 /// 残り時間をタイムアウトにして 1 回読む（割り込みは読み直す）。期限切れ・切断・失敗は `None`。

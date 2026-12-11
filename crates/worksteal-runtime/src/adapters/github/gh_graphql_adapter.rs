@@ -110,6 +110,13 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     self
   }
 
+  /// 前のアダプタの `rateLimit` の窓と冷却期限を引き継ぐ（再読込で組み直しても止めている間は止め続ける。RR46-004）。
+  #[must_use]
+  pub fn with_rate_window(mut self, rate: RateLimitWindow) -> Self {
+    self.rate = rate;
+    self
+  }
+
   /// これまでの応答から見た `rateLimit` の窓（次の周期の決定に使う）。
   pub const fn rate_limit_window(&self) -> &RateLimitWindow {
     &self.rate
@@ -367,6 +374,10 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
       }
     }
     Ok(TaskSnapshot { fetch_started_at, issues, pull_request })
+  }
+
+  fn rate_limit_remaining(&self) -> Option<u64> {
+    self.rate.min_remaining(self.clock.now_secs())
   }
 }
 

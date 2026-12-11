@@ -72,6 +72,8 @@ impl<S: CommitSink> RuntimeCore<S> {
       });
       batch.audits.extend(superseded_after_attempt(&row));
     }
+    let repo = step.outcome_repo().and_then(|key| step.interns().repo_id(key).cloned());
+    let events = step.events().to_vec();
     let receipt = match self.sink.persist(step, &batch) {
       | Ok(receipt) => receipt,
       | Err(error) => {
@@ -82,6 +84,13 @@ impl<S: CommitSink> RuntimeCore<S> {
     match self.gateway.commit(receipt.step) {
       | Ok(outcome) => {
         self.absorb(batch, &receipt.skipped);
+        if let Some(repo) = repo.filter(|repo| self.settings(repo).is_some()) {
+          let samples = &self.samples;
+          let sample_of = |worker: &crate::WorkerId| {
+            samples.iter().rev().find(|((r, w, _), _)| r == &repo && w == worker).map(|(_, sample)| *sample)
+          };
+          self.tally.absorb_events(&repo, &events, self.gateway.interns(), sample_of);
+        }
         Some(outcome)
       },
       | Err(error) => {
@@ -121,8 +130,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     for dispatch in batch.dispatches {
       self.remember_dispatch(dispatch);
     }
-    if let Some((delivery, _)) = batch.webhook {
-      self.webhooks.insert(delivery);
+    if let Some((delivery, received_at)) = batch.webhook {
+      self.webhooks.insert(delivery, received_at);
     }
     if let Some(hash) = batch.config_hash {
       self.applied_hash = hash.to_hex();

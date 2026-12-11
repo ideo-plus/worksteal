@@ -56,6 +56,7 @@ fn open_issue(n: u64, updated_at: u64) -> IssueSnapshot {
 
 fn pull_request(n: u64, closing: &[u64], state: ObservedGitHubState, updated_at: u64) -> PullRequestSnapshot {
   PullRequestSnapshot {
+    head_ref_name: None,
     number: pr(n),
     closing_issues: closing.iter().map(|i| issue(*i)).collect(),
     state,
@@ -351,7 +352,7 @@ fn gate_inquiry_of_a_pool_that_left_the_gate_is_dropped_on_reload() {
   let yaml = config_yaml(&world.db_path(), &[RepoSpec::new(ALPHA, 1), RepoSpec::claude(BETA, 1)], true);
   world.rewrite_config(&yaml);
   let reload = world.drive(RuntimeInput::Config(ConfigInput::ReloadRequested));
-  assert!(reload.replies.iter().any(|r| matches!(r, ControlReply::Reloaded(_))), "{:?}", reload.replies);
+  assert!(reload.replies.iter().any(|r| matches!(r, ControlReply::Reloaded(..))), "{:?}", reload.replies);
   let next = handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound));
   assert!(gate_asked(&next, BETA), "the remaining gated pool asks the gate: {:?}", next.requests);
 }

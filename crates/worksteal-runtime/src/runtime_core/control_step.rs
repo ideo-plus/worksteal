@@ -14,6 +14,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       | ControlInput::Task(control) => self.on_task_control(control, now, out),
       | ControlInput::Pool(control) => self.on_pool_control(control, now, out),
       | ControlInput::Report(control) => self.on_report(control, now, out),
+      | ControlInput::RenderMetrics => self.render_metrics(out),
     }
   }
 

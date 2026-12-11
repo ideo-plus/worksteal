@@ -112,6 +112,8 @@ fn effect_row(effect: &DomainEffect, repo: &RepoId, step: &PreparedStep, seq: u6
       let key = IdempotencyKey::parse(&format!("spawn:{repo}:{task}:{}", epoch.get())).expect("key");
       let launch = WorkerLaunch {
         repo: repo.clone(),
+        issues: Vec::new(),
+        pr: None,
         orca_repo_id: "orca-repo".to_string(),
         worker: worker(*worker_key),
         task: task.clone(),

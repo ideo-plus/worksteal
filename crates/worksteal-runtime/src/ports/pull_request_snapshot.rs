@@ -13,4 +13,7 @@ pub struct PullRequestSnapshot {
   pub state: ObservedGitHubState,
   /// GitHub 上の最終更新時刻。
   pub updated_at: TimestampSecs,
+  /// PR の head ブランチ名（`headRefName`）。フォークからの PR（`isCrossRepository`）や取得できなかった場合は
+  /// `None`（REV31-004：子作業ツリーを `origin` の push 済みブランチから作れないので、安全側に倒す）。
+  pub head_ref_name: Option<String>,
 }

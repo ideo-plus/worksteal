@@ -16,6 +16,14 @@ pub trait CommitSink {
   /// ドメインの差分を伴わない行の束（拒否の監査・通知・Outbox の状態遷移）を小さなトランザクションで書き、
   /// 既存のキーと重なって挿入しなかった Outbox 行のキーを返す。
   fn persist_side(&mut self, batch: &CommitBatch, at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError>;
+
+  /// 保持期限を過ぎた行を刈り込む（`TimerInput::Maintenance`）。`webhook_before` より前に受けた Webhook の処理済み
+  /// 記録と、`audit_before` より前の監査行（再読込失敗の監査行は通知キーの通し番号に使うので残す）を消し、
+  /// WAL をチェックポイントする。
+  fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError>;
+
+  /// Outbox の行数を状態の列の値（`pending` など）ごとに返す（`worksteal_outbox_entries`）。
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError>;
 }
 
 impl CommitSink for SqliteStore {
@@ -30,5 +38,13 @@ impl CommitSink for SqliteStore {
 
   fn persist_side(&mut self, batch: &CommitBatch, at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
     self.record_side(batch, at)
+  }
+
+  fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError> {
+    SqliteStore::prune(self, webhook_before, audit_before).map(|_| ())
+  }
+
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    SqliteStore::outbox_counts(self)
   }
 }

@@ -1,6 +1,6 @@
 //! ワーカー起動の要求。
 
-use worksteal_domain::FencingEpoch;
+use worksteal_domain::{FencingEpoch, IssueNumber, PrNumber};
 
 use super::WorktreeAssignment;
 use crate::{IdempotencyKey, ModelName, RepoId, TaskUlid, WorkerId};
@@ -18,6 +18,10 @@ pub struct WorkerLaunch {
   pub task: TaskUlid,
   /// 担当のエポック。
   pub epoch: FencingEpoch,
+  /// 担当タスクの Issue（起動指示文に番号だけを書く）。
+  pub issues: Vec<IssueNumber>,
+  /// 担当タスクに紐付いた PR。
+  pub pr: Option<PrNumber>,
   /// 再開（`ResumeWorker`）か。
   pub resume: bool,
   /// 使うモデル。

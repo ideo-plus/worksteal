@@ -44,6 +44,8 @@ fn plan(raw_epoch: u64) -> ChildWorktreePlan {
 
 fn launch(idempotency_key: &str) -> WorkerLaunch {
   WorkerLaunch {
+    issues: Vec::new(),
+    pr: None,
     repo: repo(),
     orca_repo_id: "repo-1".to_string(),
     worker: WorkerId::parse("worker-1").expect("worker"),
@@ -142,6 +144,8 @@ fn orca_takeover_of_an_existing_worktree_is_keyed_by_idempotency_key_not_path() 
   let mut orca = FakeOrca::new();
   let takeover = |key_text: &str, raw_epoch: u64| WorkerLaunch {
     epoch: epoch(raw_epoch),
+    issues: Vec::new(),
+    pr: None,
     worktree: WorktreeAssignment::Existing(path("/work/repo/child-1")),
     ..launch(key_text)
   };
@@ -278,6 +282,7 @@ fn github_answers_from_the_editable_snapshot() {
     issues: vec![issue(1), issue(2)],
     pull_requests: vec![PullRequestSnapshot {
       number: pr,
+      head_ref_name: None,
       closing_issues: vec![IssueNumber::new(1).expect("issue")],
       state: ObservedGitHubState::Open,
       updated_at: TimestampSecs::new(1),

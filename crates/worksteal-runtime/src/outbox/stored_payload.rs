@@ -15,26 +15,27 @@ const COLUMN: &str = "outbox_entries.payload_json";
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum Stored {
-  Launch {
-    orca_repo_id: String,
-    worker_id: String,
-    task_ulid: String,
-    epoch: u64,
-    resume: bool,
-    model: String,
-    worktree: StoredWorktree,
-    record_start: bool,
-  },
-  Interrupt {
-    worker_id: String,
-    task_ulid: String,
-    stale_epoch: u64,
-    dispatch_id: Option<String>,
-  },
-  Notice {
-    target_bot: String,
-    notice: StoredNotice,
-  },
+  Launch(StoredLaunch),
+  Interrupt { worker_id: String, task_ulid: String, stale_epoch: u64, dispatch_id: Option<String> },
+  Notice { target_bot: String, notice: StoredNotice },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredLaunch {
+  orca_repo_id: String,
+  worker_id: String,
+  task_ulid: String,
+  epoch: u64,
+  resume: bool,
+  model: String,
+  worktree: StoredWorktree,
+  record_start: bool,
+  /// `issues`・`pr_number` は確定した時点のスナップショット。再試行で出し直すときも更新しないので、確定の後に
+  /// PR が紐付いても起動指示文は `pr: なし` のまま出る（`serde(default)` は旧形式の行を読むため）。
+  #[serde(default)]
+  issues: Vec<u64>,
+  #[serde(default)]
+  pr_number: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,23 +73,7 @@ pub(crate) fn encode_payload(payload: &OutboxPayload) -> Result<String, StoreErr
 pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) -> Result<OutboxPayload, StoreError> {
   let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
   match stored {
-    | Stored::Launch { orca_repo_id, worker_id, task_ulid, epoch, resume, model, worktree, record_start } => {
-      let task = ulid(&task_ulid)?;
-      let epoch = fencing(epoch)?;
-      let worktree = decode_worktree(worktree, repo, &task, epoch)?;
-      let launch = WorkerLaunch {
-        repo: repo.clone(),
-        orca_repo_id,
-        worker: worker(&worker_id)?,
-        task,
-        epoch,
-        resume,
-        model: ModelName::parse(&model).map_err(|_| corrupt(&model))?,
-        worktree,
-        idempotency_key: key.clone(),
-      };
-      Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start }))
-    },
+    | Stored::Launch(launch) => decode_launch(key, repo, launch),
     | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
@@ -111,9 +96,29 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
   }
 }
 
+/// 起動命令の行を戻す。
+fn decode_launch(key: &IdempotencyKey, repo: &RepoId, stored: StoredLaunch) -> Result<OutboxPayload, StoreError> {
+  let task = ulid(&stored.task_ulid)?;
+  let epoch = fencing(stored.epoch)?;
+  let launch = WorkerLaunch {
+    repo: repo.clone(),
+    orca_repo_id: stored.orca_repo_id,
+    worker: worker(&stored.worker_id)?,
+    worktree: decode_worktree(stored.worktree, repo, &task, epoch)?,
+    task,
+    epoch,
+    issues: stored.issues.into_iter().map(issue).collect::<Result<_, _>>()?,
+    pr: stored.pr_number.map(pr).transpose()?,
+    resume: stored.resume,
+    model: model_name(&stored.model)?,
+    idempotency_key: key.clone(),
+  };
+  Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start: stored.record_start }))
+}
+
 fn stored(payload: &OutboxPayload) -> Stored {
   match payload {
-    | OutboxPayload::Launch(LaunchOrder { launch, record_start }) => Stored::Launch {
+    | OutboxPayload::Launch(LaunchOrder { launch, record_start }) => Stored::Launch(StoredLaunch {
       orca_repo_id: launch.orca_repo_id.clone(),
       worker_id: launch.worker.as_str().to_string(),
       task_ulid: launch.task.as_str().to_string(),
@@ -122,7 +127,9 @@ fn stored(payload: &OutboxPayload) -> Stored {
       model: launch.model.as_str().to_string(),
       worktree: stored_worktree(&launch.worktree),
       record_start: *record_start,
-    },
+      issues: launch.issues.iter().map(|issue| issue.get()).collect(),
+      pr_number: launch.pr.map(PrNumber::get),
+    }),
     | OutboxPayload::Interrupt(order) => Stored::Interrupt {
       worker_id: order.worker.as_str().to_string(),
       task_ulid: order.task.as_str().to_string(),
@@ -301,6 +308,10 @@ fn fencing(raw: u64) -> Result<FencingEpoch, StoreError> {
   FencingEpoch::new(raw).map_err(|_| corrupt(raw))
 }
 
+fn model_name(raw: &str) -> Result<ModelName, StoreError> {
+  ModelName::parse(raw).map_err(|_| corrupt(raw))
+}
+
 fn pr(raw: u64) -> Result<PrNumber, StoreError> {
   PrNumber::new(raw).map_err(|_| corrupt(raw))
 }
@@ -338,6 +349,19 @@ mod tests {
     assert_eq!(decode_payload(key, repo, &json).expect("decode"), payload, "{json}");
   }
 
+  /// 段 3e-1 より前に書いた起動命令の行（`issues`・`pr_number` なし）も、空の Issue・PR なしとして戻る。
+  #[test]
+  fn launch_rows_written_before_issues_and_pr_were_added_still_decode() {
+    let key = IdempotencyKey::parse("spawn:o/r:01JF0000000000000000000000:1").expect("key");
+    let repo = RepoId::parse("o/r").expect("repo");
+    let legacy = r#"{"type":"Launch","orca_repo_id":"uuid","worker_id":"w-1","task_ulid":"01JF0000000000000000000000","epoch":1,"resume":false,"model":"gemini-4-neon-medium","worktree":{"kind":"ChildFromDefaultBranch"},"record_start":false}"#;
+    let OutboxPayload::Launch(order) = decode_payload(&key, &repo, legacy).expect("legacy row") else {
+      panic!("launch")
+    };
+    assert!(order.launch.issues.is_empty());
+    assert_eq!(order.launch.pr, None);
+  }
+
   #[test]
   fn every_payload_shape_roundtrips_through_json() {
     let repo = RepoId::parse("acme/alpha").expect("repo");
@@ -366,6 +390,8 @@ mod tests {
         worker: worker.clone(),
         task: task.clone(),
         epoch,
+        issues: vec![IssueNumber::new(3).expect("issue"), IssueNumber::new(5).expect("issue")],
+        pr: (resume % 3 == 0).then(|| PrNumber::new(9).expect("pr")),
         resume: resume % 2 == 0,
         model: ModelName::parse("gemini-4-neon-medium").expect("model"),
         worktree,

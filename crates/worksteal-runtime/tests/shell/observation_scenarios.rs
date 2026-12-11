@@ -90,6 +90,7 @@ fn awaiting_issue_close(world: &mut World) -> TaskUlid {
     }],
     pull_requests: vec![PullRequestSnapshot {
       number: pr(360),
+      head_ref_name: None,
       closing_issues: vec![issue(261)],
       state: ObservedGitHubState::Merged,
       updated_at: TimestampSecs::new(world.now),

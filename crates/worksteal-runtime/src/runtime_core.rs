@@ -18,6 +18,9 @@ mod fatal_error;
 mod gate_input;
 mod heartbeat_input;
 mod heartbeat_step;
+mod maintenance_step;
+mod metric_tally;
+mod metrics_step;
 mod observation_input;
 mod observation_mapping;
 mod observation_step;
@@ -42,7 +45,7 @@ mod sweep_step;
 mod task_control;
 mod timer_input;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use commit_sink::CommitSink;
 pub use config_input::ConfigInput;
@@ -54,6 +57,7 @@ pub use env_snapshot::EnvSnapshot;
 pub use fatal_error::FatalError;
 pub use gate_input::GateInput;
 pub use heartbeat_input::HeartbeatInput;
+use metric_tally::MetricTally;
 pub use observation_input::ObservationInput;
 use pending_assignments::PendingAssignments;
 pub use planned_operation::PlannedOperation;
@@ -68,7 +72,7 @@ pub use runtime_view::RuntimeView;
 use step_entropy::StepEntropy;
 pub use task_control::TaskControl;
 pub use timer_input::TimerInput;
-use worksteal_domain::{FencingEpoch, TaskKey, TimestampSecs};
+use worksteal_domain::{FencingEpoch, PrNumber, TaskKey, TimestampSecs};
 
 use crate::{
   ActiveConfig, CoreGateway, DispatchRecord, MonotonicUlidGenerator, OrcaStatusSample, OutboxLedger, RepoId,
@@ -85,9 +89,11 @@ pub struct RuntimeCore<S: CommitSink> {
   pending: PendingAssignments,
   counters: RuntimeCounters,
   dispatches: BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
-  samples: BTreeMap<(RepoId, WorkerId), (FencingEpoch, OrcaStatusSample)>,
+  samples: BTreeMap<(RepoId, WorkerId, FencingEpoch), OrcaStatusSample>,
   malformed_fetches: BTreeMap<(RepoId, TaskUlid), u32>,
-  webhooks: BTreeSet<u64>,
+  webhooks: BTreeMap<u64, TimestampSecs>,
+  tally: MetricTally,
+  pr_heads: BTreeMap<(RepoId, PrNumber), String>,
   reload_failures: u64,
   applied_hash: String,
   ulids: MonotonicUlidGenerator<StepEntropy>,
@@ -114,6 +120,8 @@ impl<S: CommitSink> RuntimeCore<S> {
       samples: BTreeMap::new(),
       malformed_fetches: BTreeMap::new(),
       webhooks: shell.webhook_deliveries.into_iter().collect(),
+      tally: MetricTally::default(),
+      pr_heads: BTreeMap::new(),
       reload_failures: shell.reload_failures,
       applied_hash: shell.config_hash,
       ulids,
@@ -149,6 +157,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       outbox: self.outbox.rows(),
       counters: self.counters,
       config: self.config.current(),
+      dispatches: &self.dispatches,
     }
   }
 
@@ -164,6 +173,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       | TimerInput::IssueCloseSweep => self.sweep_issue_closures(out),
       | TimerInput::ScheduleRound => self.schedule_round(now, out),
       | TimerInput::OutboxDue => {},
+      | TimerInput::Maintenance => self.maintain(now, out),
     }
   }
 

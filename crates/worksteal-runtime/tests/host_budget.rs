@@ -7,7 +7,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use worksteal_runtime::{AbsoluteProgram, EnvVarName, HostBudgetMonitor, HostBudgetPort, WorktreePath};
+use worksteal_runtime::{
+  AbsoluteProgram, EnvVarName, HostBudgetMonitor, HostBudgetPort, WorktreeActivity, WorktreePath,
+};
 
 const LEAN_TICKET: &str = r#"{"pid":1,"worktree":"@WT@","enqueued":1.0,"exclusive":false,"requested":null,"repo":"o/r","priority":null,"ages":true,"decider":true,"confirms":true,"kind":"lean"}"#;
 
@@ -131,14 +133,80 @@ fn probe_activity_sees_worktree_processes_and_tickets() {
   assert!(monitor.probe_activity(&worktree).expect("probe").has_heavy_queue_job);
 }
 
+/// REV46-016：`lsof` が実行できなければ「プロセスなし」に倒さず失敗として返す（デーモンは
+/// `worksteal_host_sample_failures_total{source="lsof"}` を数え、既定値で続ける）。
+/// PRRT_kwDOWNkIuc7C_yjg：`lsof` が失敗しても、別に読める heavy-queue の札の有無は捨てない。
 #[test]
-fn a_failing_lsof_means_no_worktree_process() {
+fn a_failing_lsof_is_reported_as_a_failure_and_keeps_the_queue_activity() {
   let host = Host::new();
   let worktree = WorktreePath::parse(&host.root.join("wt")).expect("absolute");
+  let queue = host.root.join("queue");
+  host.ticket("05-5.ticket", &worktree.as_path().join("sub"), true);
   let mut sleeper = Command::new("/bin/sleep").arg("60").current_dir(worktree.as_path()).spawn().expect("sleep");
-  let mut monitor = host.monitor(SYSCTL_OK, "/nonexistent/lsof");
+  let mut monitor = host.with_queue(host.monitor(SYSCTL_OK, "/nonexistent/lsof"), "exit 1", &queue);
   let activity = monitor.probe_activity(&worktree);
+  let many = monitor.probe_activities(std::slice::from_ref(&worktree));
   sleeper.kill().expect("kill");
   sleeper.wait().expect("reap");
-  assert!(!activity.expect("probe").has_worktree_process);
+  assert_eq!(activity.map_err(|e| e.kind()), Err(worksteal_runtime::PortErrorKind::Unavailable));
+  assert_eq!(many.process_scan_failure.map(|e| e.kind()), Some(worksteal_runtime::PortErrorKind::Unavailable));
+  let expected = WorktreeActivity { has_worktree_process: false, has_heavy_queue_job: true };
+  assert_eq!(many.activities, vec![expected], "the queue ticket survives the lsof failure");
+}
+
+/// REV31-006：作業ツリーがいくつあっても `lsof` は 1 回だけ実行し、その出力を全作業ツリーへ分ける。
+#[test]
+fn probe_activities_runs_lsof_once_for_every_worktree() {
+  let host = Host::new();
+  let trees: Vec<PathBuf> = ["wt", "wt2", "wt3"].iter().map(|name| host.root.join(name)).collect();
+  for tree in trees.iter().skip(1) {
+    fs::create_dir(tree).expect("worktree");
+  }
+  let count = host.root.join("lsof-count");
+  let body = format!(
+    "echo run >> '{}'\nprintf 'p1\\nfcwd\\nn{}/src\\np2\\nfcwd\\nn{}\\n'",
+    count.display(),
+    trees[0].display(),
+    trees[2].display()
+  );
+  let lsof = host.script("lsof", &body);
+  let env = vec![(EnvVarName::parse("PATH").expect("name"), "/usr/bin:/bin".to_string())];
+  let mut monitor = HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), lsof, env);
+  let worktrees: Vec<WorktreePath> = trees.iter().map(|tree| WorktreePath::parse(tree).expect("absolute")).collect();
+  let probe = monitor.probe_activities(&worktrees);
+  assert!(probe.process_scan_failure.is_none());
+  let activities = probe.activities;
+  let busy: Vec<bool> = activities.iter().map(|a| a.has_worktree_process).collect();
+  assert_eq!(busy, vec![true, false, true]);
+  assert_eq!(fs::read_to_string(&count).expect("count").lines().count(), 1, "one lsof run per tick");
+}
+
+/// PRRT_kwDOWNkIuc7DBb0Z：`lsof` が終わっても走査が不完全（終了コード 1 で見つからなかった作業ツリー・
+/// 空の出力で終了コード 2）なら、その失敗を `process_scan_failure` に返す。見つかったプロセスと札は捨てない。
+#[test]
+fn an_incomplete_lsof_scan_is_reported_and_keeps_what_it_found() {
+  let host = Host::new();
+  let trees = [host.root.join("wt"), host.root.join("wt2")];
+  fs::create_dir(&trees[1]).expect("worktree");
+  let worktrees: Vec<WorktreePath> = trees.iter().map(|tree| WorktreePath::parse(tree).expect("absolute")).collect();
+  host.ticket("06-6.ticket", &trees[1].join("sub"), true);
+  let queue = host.root.join("queue");
+  let partial = host.script("lsof", &format!("printf 'p1\\nfcwd\\nn{}\\n'\nexit 1", trees[0].display()));
+  let env = vec![(EnvVarName::parse("PATH").expect("name"), "/usr/bin:/bin".to_string())];
+  let mut monitor =
+    host.with_queue(HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), partial, env.clone()), "exit 1", &queue);
+  let probe = monitor.probe_activities(&worktrees);
+  assert_eq!(probe.process_scan_failure.map(|e| e.kind()), Some(worksteal_runtime::PortErrorKind::Unavailable));
+  let found = WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false };
+  let unknown = WorktreeActivity { has_worktree_process: false, has_heavy_queue_job: true };
+  assert_eq!(probe.activities, vec![found, unknown]);
+
+  let empty = host.script("lsof-empty", "exit 2");
+  let mut monitor =
+    host.with_queue(HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), empty, env), "exit 1", &queue);
+  let probe = monitor.probe_activities(std::slice::from_ref(&worktrees[1]));
+  assert_eq!(probe.process_scan_failure.map(|e| e.kind()), Some(worksteal_runtime::PortErrorKind::Unavailable));
+  assert_eq!(probe.activities, vec![unknown], "the queue ticket survives the incomplete scan");
+  let single = monitor.probe_activity(&worktrees[1]).map_err(|e| e.kind());
+  assert_eq!(single, Err(worksteal_runtime::PortErrorKind::Unavailable));
 }

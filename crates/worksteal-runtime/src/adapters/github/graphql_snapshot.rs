@@ -73,6 +73,7 @@ pub(crate) struct RawPullRequest {
   merged: bool,
   in_merge_queue: bool,
   updated_at: TimestampSecs,
+  head_ref_name: Option<String>,
   pub(crate) closing: Connection<IssueNumber>,
   last_queue_event: Option<QueueEvent>,
 }
@@ -323,9 +324,18 @@ fn raw_pull_request(node: &Value, home: &str) -> Result<RawPullRequest, PortErro
     merged,
     in_merge_queue: in_merge_queue(node)?,
     updated_at: timestamp(node, "updatedAt")?,
+    head_ref_name: same_repo_head(node),
     closing: connection(field(node, "closingIssuesReferences")?, "closingIssuesReferences", home, closing_item)?,
     last_queue_event: last_queue_event(node)?,
   })
+}
+
+/// REV31-004：同じリポジトリの PR（`isCrossRepository == false` と明示されたもの）の空でない `headRefName` だけを返す。
+/// 欠落・`null`・フォークからの PR は `None`（子作業ツリーの起点に使わない安全側）。
+fn same_repo_head(node: &Value) -> Option<String> {
+  let same_repo = node.get("isCrossRepository").and_then(Value::as_bool) == Some(false);
+  let head = node.get("headRefName").and_then(Value::as_str).filter(|name| !name.is_empty())?;
+  same_repo.then(|| head.to_string())
 }
 
 /// 応答の `repository` と、その `id`（別リポジトリの Issue を見分ける基準）。
@@ -425,7 +435,13 @@ pub(crate) fn finish_pull_request(raw: &RawPullRequest, closing_issues: Vec<Issu
     | None => None,
   };
   let updated_at = event_at.map_or(raw.updated_at, |at| at.max(raw.updated_at));
-  PullRequestOutcome::Snapshot(PullRequestSnapshot { number: raw.number, closing_issues, state, updated_at })
+  PullRequestOutcome::Snapshot(PullRequestSnapshot {
+    number: raw.number,
+    closing_issues,
+    state,
+    updated_at,
+    head_ref_name: raw.head_ref_name.clone(),
+  })
 }
 
 #[cfg(test)]
@@ -495,6 +511,27 @@ mod tests {
 
   fn issue(n: u64) -> IssueNumber {
     IssueNumber::new(n).expect("non-zero")
+  }
+
+  fn head_of(extra: Value) -> Option<String> {
+    let mut node = pr_node("OPEN", false, false, Value::Null);
+    if let (Some(node), Some(extra)) = (node.as_object_mut(), extra.as_object()) {
+      node.extend(extra.clone());
+    }
+    match finish_pull_request(&raw_pr(node), Vec::new()) {
+      | PullRequestOutcome::Snapshot(snapshot) => snapshot.head_ref_name,
+      | PullRequestOutcome::ClosedUnmerged(_) => None,
+    }
+  }
+
+  /// REV31-004：同じリポジトリと明示された PR の head だけを使い、フォーク・欠落・空は `None`。
+  #[test]
+  fn head_ref_name_is_kept_only_for_same_repository_prs() {
+    assert_eq!(head_of(json!({"headRefName": "feature-x", "isCrossRepository": false})), Some("feature-x".into()));
+    assert_eq!(head_of(json!({"headRefName": "feature-x", "isCrossRepository": true})), None);
+    assert_eq!(head_of(json!({"headRefName": "feature-x"})), None);
+    assert_eq!(head_of(json!({"headRefName": "", "isCrossRepository": false})), None);
+    assert_eq!(head_of(json!({})), None);
   }
 
   #[test]

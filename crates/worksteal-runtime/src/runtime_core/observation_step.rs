@@ -14,8 +14,8 @@ use super::{CommitSink, ObservationInput, PortRequest, RuntimeCore, RuntimeOutpu
 use crate::outbox::snapshot_unavailable_key;
 use crate::{
   AuditRecord, CommitBatch, GatewayCommand, GatewayError, LieutenantNotice, ObservationCommand, OutboxPayload,
-  OutboxRecord, PortError, PortErrorKind, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest, TaskUlid,
-  WebhookDelivery, WebhookEvent,
+  OutboxRecord, PortError, PortErrorKind, PullRequestSnapshot, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest,
+  TaskUlid, WebhookDelivery, WebhookEvent,
 };
 
 /// Merge Queue の Webhook の中身。
@@ -32,6 +32,9 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_observation(&mut self, input: ObservationInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | ObservationInput::RepoSnapshotFetched(snapshot) => {
+        let seen: Vec<_> = snapshot.pull_requests.iter().map(|pr| pr.number).collect();
+        self.pr_heads.retain(|(repo, pr), _| repo != &snapshot.repo || seen.contains(pr));
+        self.remember_pr_heads(&snapshot.repo, &snapshot.pull_requests);
         let fetch = Fetch { source: ObservationSource::GraphQlPoll, started_at: snapshot.fetch_started_at };
         let observations =
           snapshot_observations(self.pool(&snapshot.repo), &snapshot.issues, &snapshot.pull_requests, fetch);
@@ -42,6 +45,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         if let Some(task) = &task {
           self.malformed_fetches.remove(&(repo.clone(), task.clone()));
         }
+        self.remember_pr_heads(&repo, snapshot.pull_request.as_slice());
         self.on_task_snapshot(&repo, task, &snapshot, now, out)
       },
       | ObservationInput::WebhookReceived(delivery) => self.on_webhook(delivery, now, out),
@@ -135,6 +139,21 @@ impl<S: CommitSink> RuntimeCore<S> {
     self.sync_label_exclusions(repo, &snapshot.issues, now, out);
   }
 
+  /// REV31-004：観測した PR の head ブランチ名を覚える（DB には書かない。再起動後は次の観測まで不明として扱う）。
+  fn remember_pr_heads(&mut self, repo: &RepoId, pull_requests: &[PullRequestSnapshot]) {
+    for pr in pull_requests {
+      let slot = (repo.clone(), pr.number);
+      match &pr.head_ref_name {
+        | Some(head) => {
+          self.pr_heads.insert(slot, head.clone());
+        },
+        | None => {
+          self.pr_heads.remove(&slot);
+        },
+      }
+    }
+  }
+
   /// 除外ラベルの付け外しを既存タスクへ反映する。
   fn sync_label_exclusions(
     &mut self,
@@ -179,9 +198,12 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 同じ `delivery_id_hash` の 2 回目以降は捨てて数える。設定にないリポジトリの Webhook は GitHub を呼ばず、
   /// 処理済みの記録と監査行を 1 つのトランザクションで書いて捨てる（REV30-008）。
   fn on_webhook(&mut self, delivery: WebhookDelivery, now: TimestampSecs, out: &mut RuntimeOutputs) {
-    if self.webhooks.contains(&delivery.delivery_id_hash) {
+    if self.webhooks.contains_key(&delivery.delivery_id_hash) {
       self.counters.duplicate_webhooks = self.counters.duplicate_webhooks.saturating_add(1);
       return;
+    }
+    if !matches!(delivery.event, WebhookEvent::Ignored) {
+      self.counters.accepted_webhooks = self.counters.accepted_webhooks.saturating_add(1);
     }
     let mark =
       CommitBatch { webhook: Some((delivery.delivery_id_hash, delivery.received_at)), ..CommitBatch::default() };
@@ -197,6 +219,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         }
       },
       | WebhookEvent::Ignored => {
+        self.counters.ignored_webhooks = self.counters.ignored_webhooks.saturating_add(1);
         self.record_side(mark, now, out);
       },
     }

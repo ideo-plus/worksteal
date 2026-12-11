@@ -157,6 +157,14 @@ struct FailingSink {
 impl CommitSink for FailingSink {
   const EMITS_REQUESTS: bool = true;
 
+  fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError> {
+    self.inner.prune(webhook_before, audit_before).map(|_| ())
+  }
+
+  fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
+    self.inner.outbox_counts()
+  }
+
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError> {
     if std::mem::take(&mut self.fail_next_persist) {
       return Err(StoreError::Io(std::io::Error::other("injected persist failure")));
@@ -212,16 +220,18 @@ fn reload_grow_and_add_remove_pool_atomic() {
   assert_eq!(world.core().view().scheduler().pools.len(), 2);
 
   let worker = world.task_worker("acme/beta", &beta_task);
+  let epoch = world.lease_epoch("acme/beta", &beta_task).expect("leased");
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo("acme/beta"),
     worker,
+    epoch,
     status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
     activity: WorktreeActivity::default(),
   }));
   assert_eq!(world.lease_epoch("acme/beta", &beta_task), None, "the failed worker's lease expired");
 
   let replies = reload(&mut world);
-  assert!(matches!(replies.as_slice(), [ControlReply::Reloaded(_)]), "{replies:?}");
+  assert!(matches!(replies.as_slice(), [ControlReply::Reloaded(..)]), "{replies:?}");
   let view = world.core().view();
   let names: Vec<&str> =
     view.scheduler().pools.iter().map(|p| view.interns().repo_id(p.repo_key).expect("repo").as_str()).collect();

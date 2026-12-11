@@ -4,12 +4,15 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use worksteal_domain::TimestampSecs;
 
 mod drive_report;
+mod port_failure;
 
 pub use drive_report::DriveReport;
+pub use port_failure::PortFailure;
 
 use crate::{
   CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,
@@ -41,6 +44,14 @@ impl SyncDriver {
     self
   }
 
+  /// 再読込で読む設定ファイルを有界読込し、核へ渡す入力にする（読めなければ `ConfigReadFailed`）。
+  pub fn read_config(&self) -> ConfigInput {
+    match read_config_bounded(&self.config_path) {
+      | Ok(bytes) => ConfigInput::ConfigRead { bytes, env: self.env.clone() },
+      | Err(violation) => ConfigInput::ConfigReadFailed { violation },
+    }
+  }
+
   /// 入力を 1 つ処理し、出た要求を実行して結果を核へ戻すことを、要求がなくなるまで繰り返す（時刻は同じ）。
   /// 上限に達した時点で処理していない入力（実行済みの要求の結果を含む）が残っていれば、捨てずに
   /// `FatalError::StepLimitExceeded` を返す（配送中の行は再起動の復旧で出し直す）。
@@ -50,10 +61,68 @@ impl SyncDriver {
     ports: &mut PortBundle<'_>,
     envelope: RuntimeEnvelope,
   ) -> DriveReport {
+    self.drive_until(core, ports, envelope, &mut || false)
+  }
+
+  /// `drive` と同じ。ただし要求を 1 つ実行する前ごと（起動命令は段の間ごと）に `stop` を問う。真になった後は
+  /// 新しい要求を実行しない（`interrupted`。実行しなかった配送の行は `InFlight` のまま残り、再起動の復旧で出し
+  /// 直す）。ただし実行済みの要求の結果は捨てずに最後まで核へ通して確定する（RR46-002）。
+  pub fn drive_until<S: CommitSink>(
+    &self,
+    core: &mut RuntimeCore<S>,
+    ports: &mut PortBundle<'_>,
+    envelope: RuntimeEnvelope,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> DriveReport {
     let now = envelope.now;
-    let mut queue = VecDeque::from([envelope.input]);
-    let mut report = DriveReport::default();
-    while let Some(input) = queue.pop_front() {
+    let mut report = DriveReport { steps: 1, ..DriveReport::default() };
+    let outputs = core.handle(envelope);
+    report.replies = outputs.replies;
+    if outputs.fatal.is_some() {
+      report.fatal = outputs.fatal;
+      return report;
+    }
+    self.run_requests(core, ports, now, outputs.requests, stop, report)
+  }
+
+  /// 核がすでに出した要求（`RuntimeCore::handle` の `requests`）から駆動を続ける。制御要求の応答を先に返して
+  /// から配送を行うときに使う（RR46-001）。停止の扱いは `drive_until` と同じ。
+  pub fn resume_until<S: CommitSink>(
+    &self,
+    core: &mut RuntimeCore<S>,
+    ports: &mut PortBundle<'_>,
+    now: TimestampSecs,
+    requests: Vec<PortRequest>,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> DriveReport {
+    self.run_requests(core, ports, now, requests, stop, DriveReport::default())
+  }
+
+  fn run_requests<S: CommitSink>(
+    &self,
+    core: &mut RuntimeCore<S>,
+    ports: &mut PortBundle<'_>,
+    now: TimestampSecs,
+    requests: Vec<PortRequest>,
+    stop: &mut dyn FnMut() -> bool,
+    mut report: DriveReport,
+  ) -> DriveReport {
+    let mut queue = VecDeque::new();
+    let mut pending = requests;
+    loop {
+      for request in pending {
+        if report.interrupted || stop() {
+          report.interrupted = true;
+          break;
+        }
+        let (input, failure) = self.execute_traced(ports, request, now, stop);
+        report.failures.extend(failure);
+        match input {
+          | Some(input) => queue.push_back(input),
+          | None => report.interrupted = true,
+        }
+      }
+      let Some(input) = queue.pop_front() else { return report };
       if report.steps >= self.step_limit {
         report.fatal = Some(FatalError::StepLimitExceeded { pending: queue.len().saturating_add(1) });
         return report;
@@ -65,17 +134,50 @@ impl SyncDriver {
         report.fatal = outputs.fatal;
         return report;
       }
-      queue.extend(outputs.requests.into_iter().map(|request| self.execute(ports, request, now)));
+      pending = outputs.requests;
     }
-    report
   }
 
   /// 要求を 1 つ実行し、核へ戻す入力を返す。
   pub fn execute(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
     match request {
       | PortRequest::Deliver { key, payload } => {
-        let outcome = deliver(ports, &payload);
-        RuntimeInput::Delivery(DeliveryInput { key, outcome })
+        RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
+      },
+      | other => self.execute_other(ports, other, now),
+    }
+  }
+
+  /// `execute` に、配送の失敗の記録（操作口・種類・タスク・世代・所要時間）を添える。起動命令の段の間で
+  /// 停止を受けて打ち切ったら `None`（核へは何も戻さない）。
+  fn execute_traced(
+    &self,
+    ports: &mut PortBundle<'_>,
+    request: PortRequest,
+    now: TimestampSecs,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> (Option<RuntimeInput>, Option<PortFailure>) {
+    let (key, payload) = match request {
+      | PortRequest::Deliver { key, payload } => (key, payload),
+      | other => return (Some(self.execute_other(ports, other, now)), None),
+    };
+    let started = Instant::now();
+    let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
+    let failure = match &outcome {
+      | DeliveryOutcome::Failed(error) | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
+        let (task, epoch) = payload_target(&payload);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(PortFailure { port, kind: error.kind(), task, epoch, duration_ms })
+      },
+      | _ => None,
+    };
+    (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), failure)
+  }
+
+  fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
+    match request {
+      | PortRequest::Deliver { key, payload } => {
+        RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
       },
       | PortRequest::RecordStart { key, repo } => {
         let outcome = match ports.orca.record_start(&repo) {
@@ -100,10 +202,7 @@ impl SyncDriver {
       },
       | PortRequest::ReadConfig => {
         let _ = now;
-        match read_config_bounded(&self.config_path) {
-          | Ok(bytes) => RuntimeInput::Config(ConfigInput::ConfigRead { bytes, env: self.env.clone() }),
-          | Err(violation) => RuntimeInput::Config(ConfigInput::ConfigReadFailed { violation }),
-        }
+        RuntimeInput::Config(self.read_config())
       },
     }
   }
@@ -112,42 +211,76 @@ impl SyncDriver {
 /// 1 行の配送。どこかで失敗したら配送全体を失敗として返す（各段は冪等なので再配送で最初からやり直せる）。
 /// 起動した後の `record_start` の失敗だけは、起動した dispatch を失わないよう `LaunchedUnrecorded` で返す。
 pub fn deliver(ports: &mut PortBundle<'_>, payload: &OutboxPayload) -> DeliveryOutcome {
-  let result = match payload {
-    | OutboxPayload::Launch(order) => return launch(ports, order),
-    | OutboxPayload::Interrupt(order) => interrupt(ports, order),
-    | OutboxPayload::Notice(message) => send_notice(ports, message),
+  match deliver_from(ports, payload, &mut || false) {
+    | Some((outcome, _)) => outcome,
+    | None => DeliveryOutcome::Failed(PortError::new(crate::PortErrorKind::Unavailable, "launch interrupted")),
+  }
+}
+
+/// `deliver` に、最後に呼んだ操作口の名前を添える（失敗したときはその操作口）。起動命令の段の間で `stop` が
+/// 真になったら、残りの段を始めずに `None` を返す。
+fn deliver_from(
+  ports: &mut PortBundle<'_>,
+  payload: &OutboxPayload,
+  stop: &mut dyn FnMut() -> bool,
+) -> Option<(DeliveryOutcome, &'static str)> {
+  let (result, port) = match payload {
+    | OutboxPayload::Launch(order) => return launch(ports, order, stop),
+    | OutboxPayload::Interrupt(order) => (interrupt(ports, order), "orca"),
+    | OutboxPayload::Notice(message) => (send_notice(ports, message), "notifier"),
   };
   match result {
-    | Ok(()) => DeliveryOutcome::Completed,
-    | Err(error) => DeliveryOutcome::Failed(error),
+    | Ok(()) => Some((DeliveryOutcome::Completed, port)),
+    | Err(error) => Some((DeliveryOutcome::Failed(error), port)),
+  }
+}
+
+/// 配送の対象のタスクと世代（通知はタスクに属さない）。
+fn payload_target(payload: &OutboxPayload) -> (Option<crate::TaskUlid>, Option<u64>) {
+  match payload {
+    | OutboxPayload::Launch(order) => (Some(order.launch.task.clone()), Some(order.launch.epoch.get())),
+    | OutboxPayload::Interrupt(order) => (Some(order.task.clone()), Some(order.stale_epoch.get())),
+    | OutboxPayload::Notice(_) => (None, None),
   }
 }
 
 /// REV36-011：子作業ツリーは Git ポートが作り（`prepare_child_worktree`）、防護を置いてから、作った作業ツリーを
 /// 既存の作業ツリーとして `start_worker` に渡す（Orca には作業ツリーを作らせない）。ゲート対象なら起動を記録する。
-fn launch(ports: &mut PortBundle<'_>, order: &LaunchOrder) -> DeliveryOutcome {
+/// RR46-003：`start_worker` を始める前の段の間で停止を受けたら打ち切る（各段は冪等なので再起動の復旧で最初から
+/// やり直せる）。起動を返した後は、起動した dispatch を失わないよう記録まで行って結果を返す。
+fn launch(
+  ports: &mut PortBundle<'_>,
+  order: &LaunchOrder,
+  stop: &mut dyn FnMut() -> bool,
+) -> Option<(DeliveryOutcome, &'static str)> {
   let launch = &order.launch;
   let worktree = match &launch.worktree {
     | WorktreeAssignment::Existing(path) => path.clone(),
     | WorktreeAssignment::NewChild(plan) => match ports.git.prepare_child_worktree(plan) {
       | Ok(path) => path,
-      | Err(error) => return DeliveryOutcome::Failed(error),
+      | Err(error) => return Some((DeliveryOutcome::Failed(error), "git")),
     },
   };
+  if stop() {
+    return None;
+  }
   if let Err(error) = ports.git.install_push_guard(&worktree, &launch.task, launch.epoch) {
-    return DeliveryOutcome::Failed(error);
+    return Some((DeliveryOutcome::Failed(error), "git"));
+  }
+  if stop() {
+    return None;
   }
   let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
   let dispatch = match ports.orca.start_worker(&started) {
     | Ok(dispatch) => dispatch,
-    | Err(error) => return DeliveryOutcome::Failed(error),
+    | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
   };
   if order.record_start
     && let Err(error) = ports.orca.record_start(&launch.repo)
   {
-    return DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error };
+    return Some((DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error }, "orca"));
   }
-  DeliveryOutcome::Launched { dispatch, worktree }
+  Some((DeliveryOutcome::Launched { dispatch, worktree }, "orca"))
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。

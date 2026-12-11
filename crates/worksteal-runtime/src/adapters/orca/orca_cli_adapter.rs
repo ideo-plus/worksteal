@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use super::super::git::ChildWorktreeLayout;
 use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
 use crate::{
-  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, StartGateVerdict,
-  WorkerLaunch, WorktreeAssignment, WorktreePath,
+  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, SocketPath,
+  StartGateVerdict, WorkerLaunch, WorktreeAssignment, WorktreePath,
 };
 
 const MARKER_PREFIX: &str = "ws-idem:";
@@ -38,6 +38,7 @@ pub struct OrcaCliAdapter {
   gate: StartGateClient,
   agent: String,
   layouts: BTreeMap<RepoId, ChildWorktreeLayout>,
+  control_socket: Option<SocketPath>,
 }
 
 impl OrcaCliAdapter {
@@ -52,13 +53,20 @@ impl OrcaCliAdapter {
     if !valid {
       return Err(PortError::new(PortErrorKind::Rejected, "orca agent id must match [a-z0-9][a-z0-9_-]{0,31}"));
     }
-    Ok(Self { caller, gate, agent: agent.to_string(), layouts: BTreeMap::new() })
+    Ok(Self { caller, gate, agent: agent.to_string(), layouts: BTreeMap::new(), control_socket: None })
   }
 
   /// 子作業ツリーの置き場を登録する（`NewChild` の起動先を Git アダプタと同じパスに決める）。
   #[must_use]
   pub fn with_repo(mut self, repo: RepoId, layout: ChildWorktreeLayout) -> Self {
     self.layouts.insert(repo, layout);
+    self
+  }
+
+  /// ワーカーが `worksteal report-status`・`report-complete` に渡す制御ソケットを起動指示文へ書く（PR #42 CR #14）。
+  #[must_use]
+  pub fn with_control_socket(mut self, socket: SocketPath) -> Self {
+    self.control_socket = Some(socket);
     self
   }
 
@@ -164,18 +172,37 @@ impl OrcaCliAdapter {
     ])
   }
 
-  /// ワーカーへ渡す指示文。作業内容は担当タスクの Issue・PR から読ませ、ここには識別子だけを書く。
-  fn spec_text(launch: &WorkerLaunch) -> String {
+  /// ワーカーへ渡す指示文。作業内容は担当タスクの Issue・PR から読ませ、ここには識別子と報告の手順だけを書く
+  /// （Issue の本文・秘密は書かない）。
+  pub fn spec_text(&self, launch: &WorkerLaunch) -> String {
     let mode = if launch.resume { "再開" } else { "着手" };
-    format!(
-      "worksteal が割り当てたタスクに{mode}してください。\nrepo: {}\ntask: {}\nepoch: {}\nworker: {}\n\
-       CI・レビューの結果待ちはバックグラウンドの待ち（Monitor など）で行い、手番を終えないでください。\n\
-       push は worksteal の pre-push 防護を通るものだけにしてください。\n",
+    let issues = if launch.issues.is_empty() {
+      "なし".to_string()
+    } else {
+      launch.issues.iter().map(|issue| format!("#{}", issue.get())).collect::<Vec<_>>().join(", ")
+    };
+    let pr = launch.pr.map_or_else(|| "なし".to_string(), |pr| format!("#{}", pr.get()));
+    let socket =
+      self.control_socket.as_ref().and_then(|s| s.as_path().to_str()).map(|s| format!(" --socket {}", shell_quote(s)));
+    let target = format!(" --repo {} --task {} --epoch {}", launch.repo, launch.task, launch.epoch.get());
+    let mut text = format!(
+      "worksteal が割り当てたタスクに{mode}してください。\nrepo: {}\ntask: {}\nepoch: {}\nworker: {}\nissues: {issues}\npr: {pr}\n",
       launch.repo,
       launch.task,
       launch.epoch.get(),
       launch.worker.as_str(),
-    )
+    );
+    if let Some(socket) = socket {
+      text.push_str(&format!(
+        "PR を作ったら `worksteal report-status{socket}{target} --pr <番号>` で報告してください。\n\
+         完了したら `worksteal report-complete{socket}{target}` で報告してください。\n"
+      ));
+    }
+    text.push_str(
+      "CI・レビューの結果待ちはバックグラウンドの待ち（Monitor など）で行い、手番を終えないでください。\n\
+       push は worksteal の pre-push 防護を通るものだけにしてください。\n",
+    );
+    text
   }
 }
 
@@ -194,6 +221,11 @@ fn started_dispatch(result: &Value) -> Option<DispatchId> {
     .iter()
     .find_map(|pointer| result.pointer(pointer).and_then(Value::as_str))
     .and_then(|id| DispatchId::parse(id).ok())
+}
+
+/// POSIX シェルの単一引用符で囲む（`'` は `'\''` にする）。`work_dir` に空白があっても 1 つの引数のまま渡る。
+fn shell_quote(value: &str) -> String {
+  format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn malformed(why: &str) -> PortError {
@@ -224,7 +256,7 @@ impl OrcaPort for OrcaCliAdapter {
     if let Some(existing) = self.find_marked_dispatch(&marker).map_err(undecidable)? {
       return Ok(existing);
     }
-    let stdin = Some(Self::spec_text(launch).into_bytes());
+    let stdin = Some(self.spec_text(launch).into_bytes());
     let started = match self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin) {
       | Ok(result) => started_dispatch(&result),
       | Err(error) if error.kind() == PortErrorKind::Malformed => None,

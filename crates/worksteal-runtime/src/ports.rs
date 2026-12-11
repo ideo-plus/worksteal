@@ -1,5 +1,6 @@
 //! 外部システムとの 6 つの同期ポートと、その境界の型（外部 ID だけを使い、ドメインの内部キーを持たない）。
 
+mod activity_probe;
 mod boundary_value_error;
 mod child_worktree_plan;
 mod clock_port;
@@ -33,6 +34,7 @@ mod worktree_base;
 mod worktree_inspection;
 mod worktree_path;
 
+pub use activity_probe::ActivityProbe;
 pub use boundary_value_error::BoundaryValueError;
 pub use child_worktree_plan::ChildWorktreePlan;
 pub use clock_port::ClockPort;

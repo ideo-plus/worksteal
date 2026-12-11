@@ -4,6 +4,7 @@ use serde_json::json;
 use worksteal_domain::{DomainError, FencingEpoch, TimestampSecs, verify_fencing};
 
 use super::commit_flow::rejection_audit;
+use super::metric_tally::Series;
 use super::{CommitSink, ControlReply, ReportControl, RuntimeCore, RuntimeOutputs};
 use crate::{CommitBatch, FencedReport, GatewayCommand, GatewayError, RepoId, TaskCommand, TaskUlid};
 
@@ -49,6 +50,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       | Err(error) => {
         if error == DomainError::StaleEpoch {
           self.counters.stale_epoch_rejections = self.counters.stale_epoch_rejections.saturating_add(1);
+          if self.settings(repo).is_some() {
+            self.tally.bump(Series::StaleEpoch, repo, "stale_epoch");
+          }
         }
         let error = GatewayError::Rejected(error);
         let mut audit = rejection_audit(Some(repo), Some(task), &error);

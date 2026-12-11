@@ -8,10 +8,14 @@
 
 mod adapters;
 mod config;
+mod control;
 mod core_gateway;
+mod daemon;
 mod fakes;
 mod http;
 mod ids;
+mod logging;
+mod metrics;
 mod outbox;
 mod ports;
 mod process;
@@ -35,9 +39,17 @@ pub use config::{
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings, read_config_bounded,
 };
+pub use control::{
+  ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlFrame, ControlRequest, ControlResponse,
+  ControlSocketServer, SocketPath,
+};
 pub use core_gateway::{
   CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
   TaskCommand, TickCommand, WorkerCommand,
+};
+pub use daemon::{
+  ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
+  LoopMessage, ProductionPorts, ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence, SystemClock,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -48,12 +60,14 @@ pub use ids::{
   EntropySource, IdError, InternStaging, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId,
   TaskUlid, UlidError, WorkerId,
 };
+pub use logging::{LogEvent, LogRecord, LogSink};
+pub use metrics::{MetricFamily, MetricsHttpServer, MetricsSnapshot, PROMETHEUS_CONTENT_TYPE, render_prometheus};
 pub use outbox::{
   DeliveryOutcome, InterruptOrder, LaunchOrder, OutboxLedger, OutboxPayload, OutboxRecord, OutboxStatus,
   OutboxTransition, RetrySchedule,
 };
 pub use ports::{
-  BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
+  ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
   HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort,
   OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot,
   ReportedViolation, StartGateVerdict, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch,
@@ -73,4 +87,4 @@ pub use storage::{
   AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep,
   PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, TaskRecord,
 };
-pub use sync_driver::{DriveReport, SyncDriver, deliver};
+pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

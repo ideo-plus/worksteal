@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 26] = [
   "CFG_SYNTAX",
   "CFG_TOO_LARGE",
   "CFG_ALIAS_FORBIDDEN",
@@ -28,6 +28,7 @@ const NAMES: [&str; 25] = [
   "CFG_RESTART_REQUIRED",
   "CFG_REPO_REMOVAL_BUSY",
   "CFG_SHRINK_BELOW_BUSY",
+  "CFG_SOCKET_PATH_TOO_LONG",
 ];
 
 /// 設定違反の種別（`docs/design/config-schema.md` §3.3 と 1 対 1 に対応する）。
@@ -83,11 +84,13 @@ pub enum ConfigErrorCode {
   RepoRemovalBusy,
   /// 再読込で `max_workers` を現行 `Busy` 数未満へ縮小しようとした。
   ShrinkBelowBusy,
+  /// 正規化した `daemon.work_dir` に `/worksteal.sock` を足したパスが macOS の `AF_UNIX` 上限 103 バイトを超える。
+  SocketPathTooLong,
 }
 
 impl ConfigErrorCode {
   /// 全変種（`NAMES` と同じ順）。
-  pub(crate) const ALL: [Self; 25] = [
+  pub(crate) const ALL: [Self; 26] = [
     Self::Syntax,
     Self::TooLarge,
     Self::AliasForbidden,
@@ -113,6 +116,7 @@ impl ConfigErrorCode {
     Self::RestartRequired,
     Self::RepoRemovalBusy,
     Self::ShrinkBelowBusy,
+    Self::SocketPathTooLong,
   ];
 
   /// `CFG_*` 形式の識別子から復元する。

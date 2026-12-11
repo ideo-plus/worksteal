@@ -13,4 +13,6 @@ pub enum TimerInput {
   ScheduleRound,
   /// 再試行の時刻が来た Outbox 行を配送する（配送は毎入力の後にも試みる）。
   OutboxDue,
+  /// 保持期限を過ぎた Webhook の処理済み記録と監査行を刈り込み、WAL をチェックポイントする。
+  Maintenance,
 }

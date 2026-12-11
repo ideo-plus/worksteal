@@ -68,6 +68,11 @@ impl RateLimitWindow {
     self.last_reset_below(now, Self::PAUSE_BELOW).max(self.active_cooldown(now))
   }
 
+  /// 期限前の窓の最小の残り（`worksteal_github_rate_limit_remaining`。観測がなければ `None`）。
+  pub fn min_remaining(&self, now: TimestampSecs) -> Option<u64> {
+    self.remaining_by_reset.range(now..).filter(|(reset_at, _)| **reset_at > now).map(|(_, remaining)| *remaining).min()
+  }
+
   /// 直前のポーリングを `now` に終えたとき、次の定期ポーリングの時刻。
   pub fn next_poll_at(&self, now: TimestampSecs, interval: DurationSecs) -> TimestampSecs {
     let regular = now.saturating_add(interval);

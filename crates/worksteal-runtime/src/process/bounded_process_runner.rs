@@ -14,6 +14,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 8 * 1024;
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
+/// `ETXTBSY` での起動の試行回数の上限と、n 回目の失敗の後に待つ時間（n 倍）。
+const BUSY_ATTEMPTS: u32 = 10;
+const BUSY_BACKOFF: Duration = Duration::from_millis(10);
 
 /// 有界サブプロセス実行器（状態なし）。
 ///
@@ -28,6 +31,8 @@ const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
 /// - 標準出力・標準エラーは切り離したスレッドが上限まで保持し、超えた分は読み捨てる（パイプを詰まらせない）。
 /// - 標準入力は切り離したスレッドが書き込み、その完了も期限まで追跡する。スレッドを起動できなければ子を止めて
 ///   `SpawnFailed` を返す（入力を渡せないまま空の入力で走らせない）。
+/// - 起動が `ETXTBSY`（`ExecutableFileBusy`）で失敗したら、少し待って期限内で数回だけやり直す。別スレッドが
+///   実行ファイルを書き込み中に `fork` すると書き込みの記述子が一瞬引き継がれる競合で、`execve` は走っていない。
 /// - 引数・出力の本文はどこにも記録しない。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BoundedProcessRunner;
@@ -64,7 +69,8 @@ impl BoundedProcessRunner {
 fn run_with(spec: &ProcessSpec, writer_spawn: WriterSpawn) -> ProcessOutcome {
   let start = Instant::now();
   let deadline = start.checked_add(spec.timeout.min(MAX_TIMEOUT)).unwrap_or(start);
-  let mut child = match build_command(spec).spawn() {
+  let mut command = build_command(spec);
+  let mut child = match spawn_retrying_busy(deadline, || command.spawn()) {
     | Ok(child) => child,
     | Err(error) => return ProcessOutcome::SpawnFailed(error.kind()),
   };
@@ -111,6 +117,23 @@ fn build_command(spec: &ProcessSpec) -> Command {
   let stdin = if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() };
   command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
   command
+}
+
+/// `attempt` が `ExecutableFileBusy` で失敗する間、`BUSY_ATTEMPTS` 回まで、期限を越えない範囲で待ってやり直す。
+fn spawn_retrying_busy<T>(deadline: Instant, mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+  let mut failures = 0;
+  loop {
+    let error = match attempt() {
+      | Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => error,
+      | other => return other,
+    };
+    failures += 1;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if failures >= BUSY_ATTEMPTS || remaining.is_zero() {
+      return Err(error);
+    }
+    thread::sleep(BUSY_BACKOFF.saturating_mul(failures).min(remaining));
+  }
 }
 
 fn start_writer(child: &mut Child, spec: &ProcessSpec, writer_spawn: WriterSpawn) -> io::Result<Option<Receiver<()>>> {
@@ -242,7 +265,7 @@ mod tests {
   use std::sync::mpsc::Receiver;
   use std::time::{Duration, Instant};
 
-  use super::{existing_programs, run_with};
+  use super::{BUSY_ATTEMPTS, existing_programs, run_with, spawn_retrying_busy};
   use crate::{AbsoluteProgram, ProcessOutcome, ProcessSpec};
 
   fn writer_cannot_start(_: ChildStdin, _: Vec<u8>) -> io::Result<Receiver<()>> {
@@ -257,6 +280,47 @@ mod tests {
     let started = Instant::now();
     assert_eq!(run_with(&spec, writer_cannot_start), ProcessOutcome::SpawnFailed(io::ErrorKind::WouldBlock));
     assert!(started.elapsed() < Duration::from_secs(10), "the child must be stopped, not awaited");
+  }
+
+  fn busy_until(clears_after: u32) -> (impl FnMut() -> io::Result<u32>, std::rc::Rc<std::cell::Cell<u32>>) {
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = calls.clone();
+    let attempt = move || {
+      counter.set(counter.get() + 1);
+      if counter.get() > clears_after { Ok(counter.get()) } else { Err(io::ErrorKind::ExecutableFileBusy.into()) }
+    };
+    (attempt, calls)
+  }
+
+  #[test]
+  fn a_busy_executable_is_retried_until_it_clears() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (attempt, calls) = busy_until(3);
+    assert_eq!(spawn_retrying_busy(deadline, attempt).expect("spawned"), 4);
+    assert_eq!(calls.get(), 4);
+  }
+
+  #[test]
+  fn a_busy_executable_that_never_clears_fails_after_the_attempt_limit() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (attempt, calls) = busy_until(u32::MAX);
+    let error = spawn_retrying_busy(deadline, attempt).expect_err("still busy");
+    assert_eq!(error.kind(), io::ErrorKind::ExecutableFileBusy);
+    assert_eq!(calls.get(), BUSY_ATTEMPTS);
+  }
+
+  #[test]
+  fn busy_retries_stop_at_the_deadline_and_other_errors_are_not_retried() {
+    let (attempt, calls) = busy_until(u32::MAX);
+    assert!(spawn_retrying_busy(Instant::now(), attempt).is_err());
+    assert_eq!(calls.get(), 1, "no retry past the deadline");
+    let mut other = 0;
+    let result = spawn_retrying_busy(Instant::now() + Duration::from_secs(30), || {
+      other += 1;
+      Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
+    });
+    assert_eq!(result.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+    assert_eq!(other, 1);
   }
 
   #[test]

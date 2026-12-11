@@ -10,14 +10,16 @@ use crate::{
 impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_heartbeat(&mut self, input: HeartbeatInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
-      | HeartbeatInput::WorkerSampled { repo, worker, status, activity } => {
-        if let Some(epoch) = self.sampled_epoch(&repo, &worker) {
-          self.samples.insert((repo.clone(), worker.clone()), (epoch, status));
-        }
+      | HeartbeatInput::WorkerSampled { repo, worker, epoch, status, activity } => {
+        self.remember_sample(&repo, &worker, epoch, status);
         let OrcaStatusSample::Known(orca_status) = status else {
           self.counters.unknown_status_samples = self.counters.unknown_status_samples.saturating_add(1);
           return;
         };
+        if self.leased_epoch(&repo, &worker) != Some(epoch) {
+          self.counters.stale_samples = self.counters.stale_samples.saturating_add(1);
+          return;
+        }
         let Some(settings) = self.settings(&repo) else { return };
         let command = WorkerCommand::EvaluateHeartbeat {
           worker,
@@ -38,16 +40,26 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
-  /// 標本が表す世代：ワーカーが今リースを持つならその世代、なければ最後に配送へ出したそのワーカーの世代
-  /// （サンプラーはその dispatch の状態を見ている）。N13 の終了判定は、旧担当の世代の標本でだけ行う。
-  fn sampled_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Option<FencingEpoch> {
-    let worker_key = self.gateway.interns().worker_key(worker);
-    let leased = self.pool(repo).and_then(|pool| {
-      pool.tasks.iter().filter_map(|task| task.active_lease).find(|lease| Some(lease.worker_key) == worker_key)
+  /// 標本を `(repo, worker, epoch)` ごとに覚える（REV46-015。スロットのワーカー ID はタスクをまたいで使い回すので、
+  /// 今の担当の標本で旧担当の終了の標本を上書きしない）。どの担当の記録にもない世代の標本は捨てる。
+  fn remember_sample(&mut self, repo: &RepoId, worker: &WorkerId, epoch: FencingEpoch, status: OrcaStatusSample) {
+    self.samples.insert((repo.clone(), worker.clone(), epoch), status);
+    let dispatches = &self.dispatches;
+    self.samples.retain(|(repo, worker, epoch), _| {
+      dispatches.values().any(|record| record.repo == *repo && record.worker == *worker && record.epoch == *epoch)
     });
-    leased
+  }
+
+  /// ワーカーが今持つリースの世代（なければ `None`）。標本の世代と一致したときだけ複合ハートビートを評価する。
+  fn leased_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Option<FencingEpoch> {
+    let worker_key = self.gateway.interns().worker_key(worker)?;
+    self
+      .pool(repo)?
+      .tasks
+      .iter()
+      .filter_map(|task| task.active_lease)
+      .find(|lease| lease.worker_key == worker_key)
       .map(|lease| lease.epoch)
-      .or_else(|| self.dispatches.values().filter(|d| &d.repo == repo && &d.worker == worker).map(|d| d.epoch).max())
   }
 
   /// 標本と設定の上限から予算を組む。取得に失敗したら割当を止める上限値を置く（安全側）。
