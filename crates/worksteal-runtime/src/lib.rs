@@ -48,8 +48,8 @@ pub use core_gateway::{
   TaskCommand, TickCommand, WorkerCommand,
 };
 pub use daemon::{
-  DaemonExit, DaemonProcess, DaemonRunner, InstanceLock, ListenerSet, LoopMessage, ProductionPorts, ShutdownPlan,
-  SignalThread, StartupSequence, SystemClock,
+  ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
+  LoopMessage, ProductionPorts, ShutdownPlan, SignalThread, StartupSequence, SystemClock,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -87,4 +87,4 @@ pub use storage::{
   AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep,
   PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, TaskRecord,
 };
-pub use sync_driver::{DriveReport, SyncDriver, deliver};
+pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

@@ -10,7 +10,7 @@ use serde_json::json;
 use worksteal_domain::{DomainError, IssueNumber, PrNumber, PriorityTier, RestrictedAction};
 use worksteal_runtime::{
   ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, ControlResponse,
-  ControlSocketServer, RepoId, SocketPath, TaskUlid,
+  ControlSocketServer, InstanceLock, RepoId, SocketPath, TaskUlid,
 };
 
 const TASK: &str = "01JF0000000000000000000000";
@@ -160,6 +160,44 @@ fn a_world_readable_work_dir_is_refused() {
     ControlSocketServer::bind(&path).map(|_| ()).map_err(|e| e.kind()),
     Err(std::io::ErrorKind::PermissionDenied)
   );
+}
+
+/// REV46-017：置き場がシンボリックリンクなら、リンク先が 0700 のディレクトリでも拒否する。ロックのファイルも
+/// 作らない（置き場の検査はロックの取得より前）。
+#[test]
+fn a_symlinked_work_dir_is_refused_before_the_lock_is_created() {
+  let dir = short_dir();
+  let target = dir.path().join("real");
+  std::fs::create_dir(&target).expect("dir");
+  std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+  let path = socket_in(&dir);
+  std::os::unix::fs::symlink(&target, path.dir()).expect("symlink");
+  assert_eq!(InstanceLock::acquire(&path).map(|_| ()).map_err(|e| e.kind()), Err(std::io::ErrorKind::PermissionDenied));
+  assert!(!target.join("worksteal.lock").exists(), "no lock file is created through the link");
+  assert_eq!(
+    ControlSocketServer::bind(&path).map(|_| ()).map_err(|e| e.kind()),
+    Err(std::io::ErrorKind::PermissionDenied)
+  );
+  let world_readable = short_dir();
+  let open = socket_in(&world_readable);
+  std::fs::create_dir(open.dir()).expect("dir");
+  std::fs::set_permissions(open.dir(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+  assert!(InstanceLock::acquire(&open).is_err());
+  assert!(!open.lock_path().exists(), "the permission check runs before the lock file is created");
+}
+
+/// REV46-017：ソケットの場所にソケット以外のファイルがあれば消さずに拒否する（古いソケットだけを置き換える）。
+#[test]
+fn a_non_socket_file_at_the_socket_path_is_never_removed() {
+  let dir = short_dir();
+  let path = socket_in(&dir);
+  drop(InstanceLock::acquire(&path).expect("lock prepares the private dir"));
+  std::fs::write(path.as_path(), b"not a socket").expect("file");
+  assert_eq!(
+    ControlSocketServer::bind(&path).map(|_| ()).map_err(|e| e.kind()),
+    Err(std::io::ErrorKind::AlreadyExists)
+  );
+  assert_eq!(std::fs::read(path.as_path()).expect("kept"), b"not a socket");
 }
 
 fn fake_server(path: &SocketPath, reply: Option<&'static str>) -> thread::JoinHandle<()> {

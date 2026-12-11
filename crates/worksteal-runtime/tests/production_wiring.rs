@@ -6,10 +6,14 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use tempfile::TempDir;
+use worksteal_domain::FencingEpoch;
 use worksteal_runtime::{
-  EnvSnapshot, ProductionPorts, SecretValue, ShutdownPlan, SocketPath, StartupOutcome, StartupSequence, ValidatedConfig,
+  ChildWorktreePlan, ConfigErrorCode, DaemonPorts, DaemonProcess, EnvSnapshot, IdempotencyKey, LieutenantMessage,
+  LieutenantNotice, ProductionPorts, RepoId, SecretValue, ShutdownPlan, SocketPath, StartupOutcome, StartupSequence,
+  TaskUlid, ValidatedConfig, WorktreeBase,
 };
 
 const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -93,10 +97,13 @@ fn production_bind_starts_control_webhook_and_metrics_listeners() {
   assert!(listeners.stop(&ShutdownPlan::within(std::time::Duration::from_secs(10))));
   let missing = StartupSequence::bind(&config, &socket(dir.path()), &inbox, false, None);
   assert_eq!(missing.err().map(|outcome| outcome.exit_code()), Some(3), "no secret, no webhook listener");
+  assert!(!socket(dir.path()).as_path().exists(), "REV46-008: the control socket bound before the failure is removed");
+  let again = StartupSequence::bind(&config, &socket(dir.path()), &inbox, false, SecretValue::from_string("s".into()));
+  assert!(again.expect("the control socket can be bound again").stop(&ShutdownPlan::within(Duration::from_secs(10))));
 }
 
 #[test]
-fn a_non_loopback_metrics_address_stops_startup_with_exit_code_3() {
+fn a_non_loopback_metrics_address_is_still_refused_by_the_listener_with_exit_code_3() {
   let dir = tempfile::Builder::new().prefix("wsp").tempdir_in("/tmp").expect("tempdir");
   let config = config(dir.path(), "", "claude");
   let open = fs::read_to_string(dir.path().join("worksteal.yaml")).expect("yaml");
@@ -110,4 +117,180 @@ fn a_non_loopback_metrics_address_stops_startup_with_exit_code_3() {
   let secret = SecretValue::from_string("test-only-secret".into());
   let refused = StartupSequence::bind(&config_exposed, &socket(dir.path()), &inbox, false, secret);
   assert_eq!(refused.err().map(|outcome| outcome.exit_code()), Some(3));
+}
+
+fn write_config(dir: &Path, body: &str) -> std::path::PathBuf {
+  let path = dir.join("worksteal.yaml");
+  fs::write(&path, body).expect("config");
+  path
+}
+
+/// `extra` は `orca:` の直前に入れるトップレベルの節、`repos` は `repositories:` の要素。
+fn production_yaml(dir: &Path, extra: &str, orca: &str, repos: &str) -> String {
+  format!(
+    "schema_version: 1\ndaemon:\n  work_dir: {w}\nstorage:\n  sqlite_path: {db}\nwebhook:\n  enabled: false\n\
+     metrics:\n  port: {mp}\n{extra}orca:\n  caller_handle: orca_session_id:test\n{orca}repositories:\n{repos}",
+    w = dir.join("w").display(),
+    db = dir.join("s").join("worksteal.db").display(),
+    mp = free_port(),
+  )
+}
+
+fn repo_yaml(name: &str, n: u8, clone: &str, agent: &str, tail: &str) -> String {
+  format!(
+    "  - repo: {name}\n    orca_repo_id: 00000000-0000-4000-8000-00000000000{n}\n    local_clone_path: {clone}\n    \
+     lieutenant_bot: lieutenant\n    max_workers: 1\n    allowed_agents: [{agent}]\n    allowed_models: [claude-opus-5-5]\n{tail}"
+  )
+}
+
+/// REV46-007：設定だけで判定できる本番の前提の違反は、DB・ソケット・Orca に触れる前に終了コード 2 で止める。
+#[test]
+fn production_preconditions_from_the_configuration_stop_startup_with_exit_code_2() {
+  let cases = [
+    ("metrics.bind_addr", "metrics:\n  bind_addr: 0.0.0.0\n", "", repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "")),
+    (
+      "orca.start_gate_command",
+      "",
+      "  start_gate_command: bin/gate\n",
+      repo_yaml("acme/alpha", 0, "/srv/r0", "claude", ""),
+    ),
+    ("repositories[0].local_clone_path", "", "", repo_yaml("acme/alpha", 0, "srv/r0", "claude", "")),
+    (
+      "repositories[1].allowed_agents",
+      "",
+      "",
+      repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "") + &repo_yaml("acme/beta", 1, "/srv/r1", "antigravity", ""),
+    ),
+  ];
+  for (field, extra, orca, repos) in cases {
+    let dir = tempfile::Builder::new().prefix("wsv").tempdir_in("/tmp").expect("tempdir");
+    let yaml = production_yaml(dir.path(), "", orca, &repos)
+      .replace("metrics:\n", if extra.is_empty() { "metrics:\n" } else { extra });
+    let path = write_config(dir.path(), &yaml);
+    let config = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("a valid configuration");
+    let violations = StartupSequence::production_violations(&config);
+    assert!(violations.iter().any(|v| v.path().to_string() == field), "{field}: {violations:?}");
+    assert_eq!(StartupSequence::admit(config.clone(), false).err().map(|o| o.exit_code()), Some(2), "{field}");
+    assert!(StartupSequence::admit(config, true).is_ok(), "{field}: dry-run does not need production ports");
+    assert_eq!(DaemonProcess::new(&path, false).run(), 2, "{field}");
+    assert!(!dir.path().join("s").exists() && !dir.path().join("w").exists(), "{field}: no database, no work_dir");
+  }
+  let relative = tempfile::Builder::new().prefix("wsv").tempdir_in("/tmp").expect("tempdir");
+  let yaml = production_yaml(relative.path(), "", "", &repo_yaml("acme/alpha", 0, "/srv/r0", "claude", ""))
+    .replace(&format!("work_dir: {}", relative.path().join("w").display()), "work_dir: relative/w");
+  let config = StartupOutcome::validate_config(&write_config(relative.path(), &yaml), &EnvSnapshot::default())
+    .expect("a relative work_dir is a valid configuration");
+  let violations = StartupSequence::production_violations(&config);
+  assert!(violations.iter().any(|v| v.path().to_string() == "daemon.work_dir"), "{violations:?}");
+  assert!(violations.iter().all(|v| v.code() != ConfigErrorCode::MissingField));
+}
+
+const FAKE_ORCA: &str = "printf '%s\\n' \"$*\" >> \"${0%/*}/orca.log\"\n\
+  printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"runId\":\"run_1\"}}\\n'";
+
+/// どの呼び出しにも、ラベル `urgent` の Issue 1 件と PR 0 件を返す偽の `gh`。
+const FAKE_GH: &str = r#"printf '%s\n' '{"data":{"rateLimit":{"cost":1,"remaining":4000,"resetAt":"2026-12-11T23:51:53Z"},"repository":{"id":"R_x","issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":1,"state":"OPEN","updatedAt":"2026-12-01T00:00:00Z","labels":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"name":"urgent"}]},"parent":null,"blockedBy":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}]},"pullRequests":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}'"#;
+
+fn notice_for(repo: &str) -> LieutenantMessage {
+  LieutenantMessage {
+    idempotency_key: IdempotencyKey::parse("notify:acme/alpha:01ARZ3NDEKTSV4RRFFQ69G5FAV:abandoned:2").expect("key"),
+    repo: RepoId::parse(repo).expect("repo"),
+    target_bot: "lieutenant".to_string(),
+    body: LieutenantNotice::DeliveryAbandoned {
+      abandoned_key: IdempotencyKey::parse("orca:acme/alpha:01ARZ3NDEKTSV4RRFFQ69G5FAV:spawn:2").expect("key"),
+      task: None,
+      detail: "test-only".to_string(),
+    },
+  }
+}
+
+fn child_plan(repo: &str) -> ChildWorktreePlan {
+  ChildWorktreePlan {
+    repo: RepoId::parse(repo).expect("repo"),
+    base: WorktreeBase::DefaultBranch,
+    task: TaskUlid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("task"),
+    epoch: FencingEpoch::new(2).expect("epoch"),
+  }
+}
+
+/// REV46-002：再読込で本番のポートを新しい設定から組み直す。追加したリポジトリへポーリング・起動ができ、
+/// ラベル方針・連絡の経路・`child_worktree_prefix` の変更が効く。`run-current` は呼び直さない。
+#[test]
+fn a_hot_reload_rebuilds_the_production_ports_from_the_new_configuration() {
+  let dir = tempfile::Builder::new().prefix("wsr").tempdir_in("/tmp").expect("tempdir");
+  let bin = tempfile::tempdir().expect("bin");
+  script(bin.path(), "orca", FAKE_ORCA);
+  script(bin.path(), "gh", FAKE_GH);
+  for name in ["git", "lsof", "sysctl", "heavy-queue"] {
+    script(bin.path(), name, "exit 0");
+  }
+  let search = OsString::from(bin.path());
+  let alpha_before = "    escalation:\n      channel: stdout\n    worktree:\n      child_worktree_prefix: old\n";
+  let alpha_after = "    escalation:\n      channel: orca-mail\n    worktree:\n      child_worktree_prefix: new\n    \
+                     priority:\n      bug_first_labels: [urgent]\n";
+  let before = production_yaml(dir.path(), "", "", &repo_yaml("acme/alpha", 0, "/srv/r0", "claude", alpha_before));
+  let path = write_config(dir.path(), &before);
+  let config = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
+  let socket = socket(dir.path());
+  let mut ports =
+    ProductionPorts::assemble_with(&config, &socket, &search, Some("/nonexistent".into())).expect("ports");
+  let gamma = RepoId::parse("acme/gamma").expect("repo");
+  let alpha = RepoId::parse("acme/alpha").expect("repo");
+  let unknown = ports.bundle().github.fetch_repo_snapshot(&gamma).err().map(|e| e.detail().to_string());
+  assert_eq!(unknown.as_deref(), Some("label_policy_missing"));
+  let snapshot = ports.bundle().github.fetch_repo_snapshot(&alpha).expect("snapshot");
+  assert!(!snapshot.issues[0].is_bug, "`urgent` is not a bug label before the reload");
+  let path_before = ports.bundle().git.prepare_child_worktree(&child_plan("acme/alpha")).expect("child");
+  assert!(path_before.as_path().display().to_string().contains("/old"), "{}", path_before.as_path().display());
+  assert!(ports.bundle().git.prepare_child_worktree(&child_plan("acme/gamma")).is_err(), "no layout before the reload");
+  let run_current_calls = fs::read_to_string(bin.path().join("orca.log")).expect("log").lines().count();
+
+  let after = production_yaml(
+    dir.path(),
+    "",
+    "",
+    &(repo_yaml("acme/alpha", 0, "/srv/r0", "claude", alpha_after)
+      + &repo_yaml("acme/gamma", 2, "/srv/r2", "claude", "")),
+  );
+  let path = write_config(dir.path(), &after);
+  let next = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
+  let mut ports = ports.rebuild(&next).expect("rebuilt").expect("production ports are rebuilt");
+  assert!(ports.bundle().github.fetch_repo_snapshot(&gamma).is_ok(), "the added repository is polled");
+  let snapshot = ports.bundle().github.fetch_repo_snapshot(&alpha).expect("snapshot");
+  assert!(snapshot.issues[0].is_bug, "the reloaded label policy is used");
+  let path_after = ports.bundle().git.prepare_child_worktree(&child_plan("acme/alpha")).expect("child");
+  assert!(path_after.as_path().display().to_string().contains("/new"), "{}", path_after.as_path().display());
+  assert!(
+    ports.bundle().git.prepare_child_worktree(&child_plan("acme/gamma")).is_ok(),
+    "the added repository launches"
+  );
+  let _ = ports.bundle().notifier.deliver(&notice_for("acme/alpha"));
+  let log = fs::read_to_string(bin.path().join("orca.log")).expect("log");
+  assert!(log.lines().skip(run_current_calls).any(|line| line.contains("--type=escalation")), "{log}");
+  assert!(
+    log.lines().skip(run_current_calls).all(|line| !line.contains("run-current")),
+    "run-current is not called again"
+  );
+}
+
+/// REV46-002：本番の前提を満たさない再読込は、組み直しの段で拒否する（呼び出し側は旧ポートを使い続ける）。
+#[test]
+fn a_reload_that_breaks_production_preconditions_is_refused_before_the_ports_change() {
+  let dir = tempfile::Builder::new().prefix("wsr").tempdir_in("/tmp").expect("tempdir");
+  let bin = bin_dir("\"run_1\"");
+  let search = OsString::from(bin.path());
+  let before = production_yaml(dir.path(), "", "", &repo_yaml("acme/alpha", 0, "/srv/r0", "claude", ""));
+  let config =
+    StartupOutcome::validate_config(&write_config(dir.path(), &before), &EnvSnapshot::default()).expect("valid");
+  let ports = ProductionPorts::assemble_with(&config, &socket(dir.path()), &search, None).expect("ports");
+  let mixed = production_yaml(
+    dir.path(),
+    "",
+    "",
+    &(repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "") + &repo_yaml("acme/beta", 1, "/srv/r1", "antigravity", "")),
+  );
+  let next =
+    StartupOutcome::validate_config(&write_config(dir.path(), &mixed), &EnvSnapshot::default()).expect("valid");
+  let refused = ports.rebuild(&next).err().expect("refused");
+  assert_eq!(refused.path().to_string(), "repositories[1].allowed_agents");
 }

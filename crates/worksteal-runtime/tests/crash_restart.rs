@@ -447,7 +447,7 @@ impl Harness {
     std::fs::write(self.config_path(), config_yaml(&self.db(), self.max_workers)).expect("rewrite config");
     let replies = self.run(RuntimeInput::Config(ConfigInput::ReloadRequested), None);
     assert!(
-      replies.iter().all(|reply| matches!(reply, ControlReply::Reloaded(_))),
+      replies.iter().all(|reply| matches!(reply, ControlReply::Reloaded(..))),
       "a growing reload is accepted: {replies:?}"
     );
   }

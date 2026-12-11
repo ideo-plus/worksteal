@@ -17,6 +17,9 @@ impl ControlClient {
   /// 既定の応答待ち（サーバ側の読み取りと応答待ちの期限の和）。
   pub const DEFAULT_REPLY_WITHIN: Duration = Duration::from_secs(15);
 
+  /// 要求 1 行（64 KiB 以下）を書き終えるまでの期限。応答待ちとは分ける。
+  pub const WRITE_WITHIN: Duration = Duration::from_secs(5);
+
   /// `socket` へ送るクライアント。
   pub const fn new(socket: SocketPath) -> Self {
     Self { socket, reply_within: Self::DEFAULT_REPLY_WITHIN }
@@ -32,7 +35,7 @@ impl ControlClient {
   /// 送って応答を返す。応答の相関 ID が要求と違えば破損として扱う。
   pub fn send(&self, request: &ControlRequest) -> Result<ControlResponse, ControlClientError> {
     let mut stream = UnixStream::connect(self.socket.as_path()).map_err(|_| ControlClientError::Unreachable)?;
-    ControlFrame::write_line(&mut stream, &request.encode(), self.reply_within)
+    ControlFrame::write_line(&mut stream, &request.encode(), Self::WRITE_WITHIN)
       .map_err(|_| ControlClientError::Unreachable)?;
     let line = ControlFrame::read_line(&mut stream, self.reply_within).map_err(|error| match error.kind() {
       | io::ErrorKind::TimedOut => ControlClientError::Timeout,

@@ -231,7 +231,7 @@ fn reload_grow_and_add_remove_pool_atomic() {
   assert_eq!(world.lease_epoch("acme/beta", &beta_task), None, "the failed worker's lease expired");
 
   let replies = reload(&mut world);
-  assert!(matches!(replies.as_slice(), [ControlReply::Reloaded(_)]), "{replies:?}");
+  assert!(matches!(replies.as_slice(), [ControlReply::Reloaded(..)]), "{replies:?}");
   let view = world.core().view();
   let names: Vec<&str> =
     view.scheduler().pools.iter().map(|p| view.interns().repo_id(p.repo_key).expect("repo").as_str()).collect();

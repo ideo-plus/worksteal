@@ -131,16 +131,20 @@ fn probe_activity_sees_worktree_processes_and_tickets() {
   assert!(monitor.probe_activity(&worktree).expect("probe").has_heavy_queue_job);
 }
 
+/// REV46-016：`lsof` が実行できなければ「プロセスなし」に倒さず失敗として返す（デーモンは
+/// `worksteal_host_sample_failures_total{source="lsof"}` を数え、既定値で続ける）。
 #[test]
-fn a_failing_lsof_means_no_worktree_process() {
+fn a_failing_lsof_is_reported_as_a_failure() {
   let host = Host::new();
   let worktree = WorktreePath::parse(&host.root.join("wt")).expect("absolute");
   let mut sleeper = Command::new("/bin/sleep").arg("60").current_dir(worktree.as_path()).spawn().expect("sleep");
   let mut monitor = host.monitor(SYSCTL_OK, "/nonexistent/lsof");
   let activity = monitor.probe_activity(&worktree);
+  let many = monitor.probe_activities(std::slice::from_ref(&worktree));
   sleeper.kill().expect("kill");
   sleeper.wait().expect("reap");
-  assert!(!activity.expect("probe").has_worktree_process);
+  assert_eq!(activity.map_err(|e| e.kind()), Err(worksteal_runtime::PortErrorKind::Unavailable));
+  assert_eq!(many.map_err(|e| e.kind()), Err(worksteal_runtime::PortErrorKind::Unavailable));
 }
 
 /// REV31-006：作業ツリーがいくつあっても `lsof` は 1 回だけ実行し、その出力を全作業ツリーへ分ける。

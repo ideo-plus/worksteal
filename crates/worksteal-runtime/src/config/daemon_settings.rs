@@ -36,7 +36,7 @@ impl DaemonSettings {
       | Err(len) => {
         let message = format!(
           "work_dir + `/{}` is {len} bytes; the unix socket path must fit in {} bytes",
-          SocketPath::FILE_NAME,
+          SocketPath::DRY_RUN_FILE_NAME,
           SocketPath::MAX_BYTES
         );
         ctx.reject(ConfigErrorCode::SocketPathTooLong, section.path("work_dir"), message);
@@ -62,5 +62,10 @@ impl DaemonSettings {
   /// 制御ソケットの場所（検証で長さを確かめ済み。上限を超える値はここまで来ない）。
   pub fn socket_path(&self) -> Option<SocketPath> {
     SocketPath::for_work_dir(&self.work_dir).ok()
+  }
+
+  /// `--dry-run` のデーモンの制御ソケットの場所（本番と別名）。
+  pub fn dry_run_socket_path(&self) -> Option<SocketPath> {
+    SocketPath::dry_run_for_work_dir(&self.work_dir).ok()
   }
 }

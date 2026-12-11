@@ -17,8 +17,8 @@ pub enum ControlReply {
   Planned(Vec<DomainEffect>),
   /// 提示された世代は有効である。
   EpochValid,
-  /// 設定を再読込した。
-  Reloaded(ConfigHash),
+  /// 設定を再読込した（新しい `config_hash` と、ホット再読込で変わったフィールドのパス。値は含めない）。
+  Reloaded(ConfigHash, Vec<String>),
   /// 設定の再読込を拒否した（現行の設定のまま）。
   ReloadRejected(Vec<ReportedViolation>),
   /// `/metrics` の数値。

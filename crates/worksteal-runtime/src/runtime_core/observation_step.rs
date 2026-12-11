@@ -32,6 +32,8 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_observation(&mut self, input: ObservationInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | ObservationInput::RepoSnapshotFetched(snapshot) => {
+        let seen: Vec<_> = snapshot.pull_requests.iter().map(|pr| pr.number).collect();
+        self.pr_heads.retain(|(repo, pr), _| repo != &snapshot.repo || seen.contains(pr));
         self.remember_pr_heads(&snapshot.repo, &snapshot.pull_requests);
         let fetch = Fetch { source: ObservationSource::GraphQlPoll, started_at: snapshot.fetch_started_at };
         let observations =
@@ -199,6 +201,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     if self.webhooks.contains_key(&delivery.delivery_id_hash) {
       self.counters.duplicate_webhooks = self.counters.duplicate_webhooks.saturating_add(1);
       return;
+    }
+    if !matches!(delivery.event, WebhookEvent::Ignored) {
+      self.counters.accepted_webhooks = self.counters.accepted_webhooks.saturating_add(1);
     }
     let mark =
       CommitBatch { webhook: Some((delivery.delivery_id_hash, delivery.received_at)), ..CommitBatch::default() };

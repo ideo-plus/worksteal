@@ -30,6 +30,8 @@ struct StoredLaunch {
   model: String,
   worktree: StoredWorktree,
   record_start: bool,
+  /// `issues`・`pr_number` は確定した時点のスナップショット。再試行で出し直すときも更新しないので、確定の後に
+  /// PR が紐付いても起動指示文は `pr: なし` のまま出る（`serde(default)` は旧形式の行を読むため）。
   #[serde(default)]
   issues: Vec<u64>,
   #[serde(default)]

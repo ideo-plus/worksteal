@@ -195,3 +195,49 @@ fn render_metrics_reports_workers_queue_steals_and_rejections() {
   let snapshot = metrics(&mut world);
   assert!(!snapshot.stale_epoch_rejections.contains_key("ghost/repo"), "unconfigured repos never become labels");
 }
+
+/// REV46-009：`RepoSnapshotFetched` に現れなくなった PR の head は忘れる（閉じた PR の古い head から作らない）。
+#[test]
+fn rev46_009_a_pr_missing_from_the_repo_snapshot_forgets_its_head() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.enqueue(ALPHA, &[5]);
+  observe_pr(&mut world, Some("feature-x"));
+  let at = TimestampSecs::new(world.now);
+  let without_pr = RepoSnapshot { repo: repo(ALPHA), fetch_started_at: at, issues: vec![], pull_requests: vec![] };
+  world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(without_pr)));
+  world.timer(TimerInput::ScheduleRound);
+  let bases: Vec<WorktreeBase> = world
+    .git
+    .calls()
+    .iter()
+    .filter_map(|call| match call {
+      | worksteal_runtime::GitCall::PrepareChild(plan) => Some(plan.base.clone()),
+      | _ => None,
+    })
+    .collect();
+  assert_eq!(bases, vec![WorktreeBase::Pr(PrNumber::new(40).expect("pr"))], "the stale head is not reused");
+}
+
+/// REV46-010：`worksteal_queue_depth` は設定済みのリポジトリの 4 つの `tier` を 0 件でも出す。
+#[test]
+fn rev46_010_queue_depth_reports_every_tier_even_when_empty() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let snapshot = metrics(&mut world);
+  for tier in ["merge_queue_recovery", "stale_pr_recovery", "bug_first", "normal"] {
+    assert_eq!(snapshot.queue_depth.get(&(ALPHA.to_string(), tier)), Some(&0), "{tier}");
+  }
+}
+
+/// REV46-011：`/metrics` のために確定済みの Outbox の行数を読めなくても、核は止まらない（応答を返さず、
+/// 受信口が 503 にする）。読めるようになれば数値が戻る。
+#[test]
+fn rev46_011_an_unreadable_outbox_count_does_not_stop_the_core() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let raw = world.raw();
+  raw.execute_batch("ALTER TABLE outbox_entries RENAME TO outbox_entries_hidden").expect("hide");
+  let report = world.control(worksteal_runtime::ControlInput::RenderMetrics);
+  assert!(report.fatal.is_none(), "a scrape never stops the daemon: {:?}", report.fatal);
+  assert!(report.replies.is_empty(), "no snapshot is answered: {:?}", report.replies);
+  raw.execute_batch("ALTER TABLE outbox_entries_hidden RENAME TO outbox_entries").expect("restore");
+  assert_eq!(metrics(&mut world).outbox_entries.len(), 6, "the next scrape answers again");
+}

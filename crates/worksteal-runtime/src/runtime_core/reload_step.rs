@@ -29,10 +29,14 @@ impl<S: CommitSink> RuntimeCore<S> {
   fn reload(&mut self, bytes: &[u8], env: &EnvSnapshot, now: TimestampSecs, out: &mut RuntimeOutputs) {
     let mut staged = self.config.clone();
     let busy = |repo: &str| self.busy_count_by_name(repo);
-    if let Err(report) = staged.try_reload(bytes, env, busy) {
-      self.reject_reload(None, report.violations().to_vec(), now, out);
-      return;
-    }
+    let plan = match staged.try_reload(bytes, env, busy) {
+      | Ok(plan) => plan,
+      | Err(report) => {
+        self.reject_reload(None, report.violations().to_vec(), now, out);
+        return;
+      },
+    };
+    let changed = plan.hot_reload().iter().map(ToString::to_string).collect();
     let attempted = staged.current().config_hash();
     let prepared = reconcile_commands(&self.gateway, staged.current())
       .and_then(|commands| self.gateway.prepare_batch(commands, now));
@@ -47,7 +51,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     if self.commit_step(step, batch, out).is_some() {
       self.config = staged;
       self.prune_gates(now);
-      out.replies.push(ControlReply::Reloaded(attempted));
+      out.replies.push(ControlReply::Reloaded(attempted, changed));
     }
   }
 

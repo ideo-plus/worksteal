@@ -6,12 +6,15 @@ use std::sync::mpsc::{self, SyncSender};
 
 use worksteal_domain::{GlobalHostBudget, Permille};
 
-use super::{InstanceLock, ListenerSet, LoopMessage, SystemClock};
+use super::{InstanceLock, ListenerSet, LoopMessage, ShutdownPlan, SystemClock};
 use crate::{
   ConfigErrorCode, ConfigViolation, ControlSocketServer, DryRunSink, EnvLookup, FieldPath, LocalWebhookServer,
   MetricsHttpServer, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore, StartupOutcome,
   ValidatedConfig, build_dry_run,
 };
+
+/// bind の途中で失敗したときに、起動済みの受信口の終了を待つ上限。
+const BIND_ROLLBACK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Webhook のスレッドとループの間の容量。
 const WEBHOOK_QUEUE: usize = 64;
@@ -21,27 +24,81 @@ const WEBHOOK_QUEUE: usize = 64;
 pub struct StartupSequence;
 
 impl StartupSequence {
-  /// 1：設定の有界読込と検証。本番モードでは `orca.caller_handle` を必須にする（`CFG_MISSING_FIELD`）。
-  pub fn validate(path: &Path, env: &dyn EnvLookup, dry_run: bool) -> Result<ValidatedConfig, StartupOutcome> {
-    let config = StartupOutcome::validate_config(path, env)?;
-    if !dry_run && config.orca().caller_handle.is_none() {
-      let path = FieldPath::root().key("orca").key("caller_handle");
-      let violation =
-        ConfigViolation::new(ConfigErrorCode::MissingField, path, "a production daemon needs orca.caller_handle");
-      return Err(StartupOutcome::config_rejected(&[violation]));
+  /// 1：設定の有界読込と検証。dry-run は CLI の `--dry-run` か設定の `daemon.dry_run` のどちらかで決まる
+  /// （REV46-001）。本番モードでは、設定だけで判定できる本番の前提（`production_violations`）も確かめる。
+  /// どれも終了コード 2 で、DB・ソケット・Orca に触れる前に止まる。返す真偽は合成した dry-run。
+  pub fn validate(
+    path: &Path,
+    env: &dyn EnvLookup,
+    cli_dry_run: bool,
+  ) -> Result<(ValidatedConfig, bool), StartupOutcome> {
+    Self::admit(StartupOutcome::validate_config(path, env)?, cli_dry_run)
+  }
+
+  /// 検証済みの設定に dry-run の合成と本番の前提の検査を行う（`validate` の後半）。
+  pub fn admit(config: ValidatedConfig, cli_dry_run: bool) -> Result<(ValidatedConfig, bool), StartupOutcome> {
+    let dry_run = cli_dry_run || config.daemon().dry_run;
+    if !dry_run {
+      let violations = Self::production_violations(&config);
+      if !violations.is_empty() {
+        return Err(StartupOutcome::config_rejected(&violations));
+      }
     }
-    Ok(config)
+    Ok((config, dry_run))
   }
 
-  /// 制御ソケットの場所（検証済みの設定なので必ずある）。
-  pub fn socket_path(config: &ValidatedConfig) -> Result<SocketPath, StartupOutcome> {
-    config.daemon().socket_path().ok_or_else(|| StartupOutcome::runtime_failure("socket path is unavailable", false))
+  /// 本番モードの前提のうち設定だけで判定できるもの（REV46-007）。起動時と、本番のポートを組み直す再読込の
+  /// 両方で使う：`orca.caller_handle` がある、`metrics.bind_addr` がループバック、全リポジトリの
+  /// `allowed_agents` の先頭が同じ、`daemon.work_dir`・`orca.start_gate_command`・`local_clone_path` が絶対パス。
+  pub fn production_violations(config: &ValidatedConfig) -> Vec<ConfigViolation> {
+    let mut violations = Vec::new();
+    let mut reject = |code, path: FieldPath, message: &str| violations.push(ConfigViolation::new(code, path, message));
+    if config.orca().caller_handle.is_none() {
+      let path = FieldPath::root().key("orca").key("caller_handle");
+      reject(ConfigErrorCode::MissingField, path, "a production daemon needs orca.caller_handle");
+    }
+    let metrics = config.metrics();
+    if metrics.enabled && !is_loopback(metrics.bind_addr) {
+      let path = FieldPath::root().key("metrics").key("bind_addr");
+      reject(ConfigErrorCode::ForbiddenValue, path, "metrics.bind_addr must be a loopback address");
+    }
+    if !Path::new(&config.daemon().work_dir).is_absolute() {
+      reject(ConfigErrorCode::ForbiddenValue, FieldPath::root().key("daemon").key("work_dir"), "must be absolute");
+    }
+    if config.orca().start_gate_command.as_deref().is_some_and(|command| !Path::new(command).is_absolute()) {
+      let path = FieldPath::root().key("orca").key("start_gate_command");
+      reject(ConfigErrorCode::ForbiddenValue, path, "must be an absolute path");
+    }
+    let first = config.repositories().first().and_then(|repo| repo.allowed_agents.first());
+    for (i, repo) in config.repositories().iter().enumerate() {
+      let base = FieldPath::root().key("repositories").index(i);
+      if !Path::new(&repo.local_clone_path).is_absolute() {
+        reject(ConfigErrorCode::ForbiddenValue, base.key("local_clone_path"), "must be an absolute path");
+      }
+      if repo.allowed_agents.first() != first {
+        let message = "every repository must list the same first allowed_agents entry";
+        reject(ConfigErrorCode::Inconsistent, base.key("allowed_agents"), message);
+      }
+    }
+    violations
   }
 
-  /// 2：多重起動の防止（失敗は終了コード 3）。
+  /// 制御ソケットの場所（検証済みの設定なので必ずある）。dry-run は本番と別名のソケットを使う（REV46-005）。
+  pub fn socket_path(config: &ValidatedConfig, dry_run: bool) -> Result<SocketPath, StartupOutcome> {
+    let daemon = config.daemon();
+    let socket = if dry_run { daemon.dry_run_socket_path() } else { daemon.socket_path() };
+    socket
+      .ok_or_else(|| StartupOutcome::runtime_failure("socket_path_unavailable", "socket path is unavailable", false))
+  }
+
+  /// 2：多重起動の防止（ソケットと同じモードのロック。失敗は終了コード 3）。置き場の検査もここで行う。
   pub fn lock(socket: &SocketPath) -> Result<InstanceLock, StartupOutcome> {
-    InstanceLock::acquire(socket.dir())
-      .map_err(|_| StartupOutcome::runtime_failure("another daemon holds the instance lock", false))
+    InstanceLock::acquire(socket).map_err(|error| match error.kind() {
+      | std::io::ErrorKind::WouldBlock => {
+        StartupOutcome::runtime_failure("instance_locked", "another daemon holds the instance lock", false)
+      },
+      | _ => StartupOutcome::runtime_failure("work_dir_unsafe", "work_dir is not a private directory", false),
+    })
   }
 
   /// 3：SQLite（スキーマ指紋・hydrate・`WellFormed`）。ホスト資源は最初の標本までは割当を止める上限値を置く。
@@ -53,10 +110,10 @@ impl StartupSequence {
   /// 3'：`--dry-run` は DB を読み取り専用で読み、書き込み口を持たない核を組む。
   pub fn open_dry_run(config: ValidatedConfig) -> Result<RuntimeCore<DryRunSink>, StartupOutcome> {
     let db = PathBuf::from(&config.storage().sqlite_path);
-    let (input, shell) =
-      ReadOnlySnapshot::load(&db).map_err(|_| StartupOutcome::runtime_failure("the database cannot be read", false))?;
+    let (input, shell) = ReadOnlySnapshot::load(&db)
+      .map_err(|_| StartupOutcome::runtime_failure("database_unreadable", "the database cannot be read", false))?;
     build_dry_run(input, shell, config)
-      .map_err(|_| StartupOutcome::runtime_failure("the stored state is not well formed", false))
+      .map_err(|_| StartupOutcome::runtime_failure("state_malformed", "the stored state is not well formed", false))
   }
 
   /// `webhook.secret_env` が指す環境変数の値（未設定・空は `None`）。
@@ -66,6 +123,7 @@ impl StartupSequence {
   }
 
   /// 4：受信口の bind とスレッドの起動。制御ソケットは常に、Webhook と `/metrics` は本番モードで有効なときだけ。
+  /// 途中で失敗したら、起動済みの受信口を止めて（制御ソケットのファイルも消して）から返す（REV46-008）。
   pub fn bind(
     config: &ValidatedConfig,
     socket: &SocketPath,
@@ -73,34 +131,61 @@ impl StartupSequence {
     dry_run: bool,
     webhook_secret: Option<SecretValue>,
   ) -> Result<ListenerSet, StartupOutcome> {
-    let failed = |reason: &str| StartupOutcome::runtime_failure(reason, true);
     let mut listeners = ListenerSet::new();
-    let control = ControlSocketServer::bind(socket).map_err(|_| failed("the control socket cannot be bound"))?;
-    listeners.spawn_control(control, inbox.clone()).map_err(|_| failed("the control thread cannot start"))?;
-    if dry_run {
-      return Ok(listeners);
+    match bind_into(&mut listeners, config, socket, inbox, dry_run, webhook_secret) {
+      | Ok(()) => Ok(listeners),
+      | Err((code, reason)) => {
+        let _ = listeners.stop(&ShutdownPlan::within(BIND_ROLLBACK));
+        Err(StartupOutcome::runtime_failure(code, reason, true))
+      },
     }
-    let webhook = config.webhook();
-    if webhook.enabled {
-      let secret = webhook_secret.ok_or_else(|| failed("the webhook secret is not set"))?;
-      let (sender, deliveries) = mpsc::sync_channel(WEBHOOK_QUEUE);
-      let addr = SocketAddr::new(webhook.bind_addr, webhook.port);
-      let server = LocalWebhookServer::bind(addr, u64::from(webhook.max_body_bytes), secret, sender, SystemClock)
-        .map_err(|_| failed("the webhook port cannot be bound"))?;
-      listeners
-        .spawn_webhook(server, deliveries, inbox.clone())
-        .map_err(|_| failed("the webhook thread cannot start"))?;
-    }
-    let metrics = config.metrics();
-    if metrics.enabled {
-      if !is_loopback(metrics.bind_addr) {
-        return Err(failed("metrics.bind_addr must be a loopback address"));
-      }
-      let server = MetricsHttpServer::bind(SocketAddr::new(metrics.bind_addr, metrics.port), &metrics.path)
-        .map_err(|_| failed("the metrics port cannot be bound"))?;
-      listeners.spawn_metrics(server, inbox.clone()).map_err(|_| failed("the metrics thread cannot start"))?;
-    }
-    Ok(listeners)
+  }
+}
+
+type BindFailure = (&'static str, &'static str);
+
+fn bind_into(
+  listeners: &mut ListenerSet,
+  config: &ValidatedConfig,
+  socket: &SocketPath,
+  inbox: &SyncSender<LoopMessage>,
+  dry_run: bool,
+  webhook_secret: Option<SecretValue>,
+) -> Result<(), BindFailure> {
+  let control =
+    ControlSocketServer::bind(socket).map_err(|_| ("control_bind_failed", "the control socket cannot be bound"))?;
+  listeners
+    .spawn_control(control, inbox.clone())
+    .map_err(|_| ("listener_spawn_failed", "the control thread cannot start"))?;
+  if dry_run {
+    return Ok(());
+  }
+  let webhook = config.webhook();
+  if webhook.enabled {
+    let secret = webhook_secret.ok_or(("webhook_secret_missing", "the webhook secret is not set"))?;
+    let (sender, deliveries) = mpsc::sync_channel(WEBHOOK_QUEUE);
+    let addr = SocketAddr::new(webhook.bind_addr, webhook.port);
+    let server = LocalWebhookServer::bind(addr, u64::from(webhook.max_body_bytes), secret, sender, SystemClock)
+      .map_err(|_| ("webhook_bind_failed", "the webhook port cannot be bound"))?;
+    listeners
+      .spawn_webhook(server, deliveries, inbox.clone())
+      .map_err(|_| ("listener_spawn_failed", "the webhook thread cannot start"))?;
+  }
+  let metrics = config.metrics();
+  if metrics.enabled {
+    let server = MetricsHttpServer::bind(SocketAddr::new(metrics.bind_addr, metrics.port), &metrics.path)
+      .map_err(|_| ("metrics_bind_failed", "the metrics port cannot be bound"))?;
+    listeners
+      .spawn_metrics(server, inbox.clone())
+      .map_err(|_| ("listener_spawn_failed", "the metrics thread cannot start"))?;
+  }
+  Ok(())
+}
+
+impl StartupSequence {
+  /// `metrics.bind_addr` がループバックでないか（起動時に `MetricsNonLoopback` をログに出す判定）。
+  pub fn metrics_non_loopback(config: &ValidatedConfig) -> bool {
+    config.metrics().enabled && !is_loopback(config.metrics().bind_addr)
   }
 }
 

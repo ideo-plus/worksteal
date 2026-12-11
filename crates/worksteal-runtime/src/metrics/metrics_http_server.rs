@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use super::PROMETHEUS_CONTENT_TYPE;
 use crate::{HttpLimits, HttpResponse, LoopbackHttpListener, RequestHead};
 
-/// `GET <path>` だけに 200 で答え、ほかの経路は 404、`GET` 以外は 405（`Allow: GET`）にする。
+/// `GET <path>` だけに 200 で答え、ほかの経路は 404、`POST` は 405（`Allow: GET`）にする。`GET`・`POST` 以外の
+/// メソッドは受信口（`LoopbackHttpListener`）が先に 501 で返す。
 #[derive(Debug)]
 pub struct MetricsHttpServer {
   listener: LoopbackHttpListener,

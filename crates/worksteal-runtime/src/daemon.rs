@@ -2,6 +2,7 @@
 
 mod control_route;
 mod daemon_exit;
+mod daemon_ports;
 mod daemon_process;
 mod daemon_runner;
 mod instance_lock;
@@ -14,11 +15,12 @@ mod startup_sequence;
 mod system_clock;
 
 pub use daemon_exit::DaemonExit;
+pub use daemon_ports::DaemonPorts;
 pub use daemon_process::DaemonProcess;
 pub use daemon_runner::DaemonRunner;
 pub use instance_lock::InstanceLock;
-pub use listener_set::ListenerSet;
-pub use loop_message::LoopMessage;
+pub use listener_set::{ListenerCloser, ListenerSet};
+pub use loop_message::{ControlTicket, LoopMessage};
 pub use production_ports::ProductionPorts;
 pub use shutdown_plan::ShutdownPlan;
 pub use signal_thread::SignalThread;

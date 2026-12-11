@@ -10,11 +10,12 @@ use crate::{
   ValidatedConfig, read_config_bounded,
 };
 
-/// 起動を止めたときの終了コード・標準エラーの文・DB を作ったか。
+/// 起動を止めたときの終了コード・標準エラーの文・構造化ログの固定の理由・DB を作ったか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupOutcome {
   exit_code: u8,
   stderr: String,
+  code: &'static str,
   database_created: bool,
 }
 
@@ -25,12 +26,18 @@ impl StartupOutcome {
     for violation in violations {
       let _ = writeln!(stderr, "{} {}: {}", violation.code(), violation.path(), violation.message());
     }
-    Self { exit_code: exit_code(ConfigReport::EXIT_CODE), stderr, database_created: false }
+    let code = violations.first().map_or("CFG_INVALID", |violation| violation.code().as_str());
+    Self { exit_code: exit_code(ConfigReport::EXIT_CODE), stderr, code, database_created: false }
   }
 
-  /// 実行環境の異常で止めた（終了コード 3、固定の理由 1 行。DB を作ったかどうかを添える）。
-  pub fn runtime_failure(reason: &str, database_created: bool) -> Self {
-    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), database_created }
+  /// 実行環境の異常で止めた（終了コード 3、固定の理由 1 行。`code` は構造化ログの固定の識別子。DB を作ったかを添える）。
+  pub fn runtime_failure(code: &'static str, reason: &str, database_created: bool) -> Self {
+    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), code, database_created }
+  }
+
+  /// 構造化ログ（`StartupFailed` の `code`）に入れる固定の識別子。設定の違反なら最初の違反の `CFG_*`。
+  pub const fn code(&self) -> &'static str {
+    self.code
   }
 
   /// 終了コード。
@@ -76,11 +83,21 @@ impl StartupOutcome {
 }
 
 fn store_failed(error: &StoreError) -> StartupOutcome {
-  StartupOutcome { exit_code: error.exit_code(), stderr: format!("{error}\n"), database_created: true }
+  StartupOutcome {
+    exit_code: error.exit_code(),
+    stderr: format!("{error}\n"),
+    code: "store_failed",
+    database_created: true,
+  }
 }
 
 fn hydrate_failed(error: &HydrateError) -> StartupOutcome {
-  StartupOutcome { exit_code: error.exit_code(), stderr: format!("{error}\n"), database_created: true }
+  StartupOutcome {
+    exit_code: error.exit_code(),
+    stderr: format!("{error}\n"),
+    code: "hydrate_failed",
+    database_created: true,
+  }
 }
 
 fn exit_code(code: i32) -> u8 {

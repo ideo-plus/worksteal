@@ -540,9 +540,31 @@ fn the_spec_names_the_assigned_issues_pr_and_report_commands() {
   assigned.pr = Some(worksteal_domain::PrNumber::new(40).expect("pr"));
   let spec = adapter.spec_text(&assigned);
   assert!(spec.contains("issues: #12, #15") && spec.contains("pr: #40"), "{spec}");
-  let target = format!("--socket /var/lib/worksteal/worksteal.sock --repo o/r --task {TASK} --epoch 3");
+  let target = format!("--socket '/var/lib/worksteal/worksteal.sock' --repo o/r --task {TASK} --epoch 3");
   assert!(spec.contains(&format!("worksteal report-status {target} --pr <番号>")), "{spec}");
   assert!(spec.contains(&format!("worksteal report-complete {target}")), "{spec}");
   let bare = orca.adapter().spec_text(&launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x")))));
   assert!(bare.contains("issues: なし") && bare.contains("pr: なし") && !bare.contains("--socket"), "{bare}");
+}
+
+/// REV46-014：`work_dir` に空白や単一引用符があっても、`--socket` の値は POSIX シェルで 1 つの引数のまま渡る。
+#[test]
+fn the_report_socket_is_single_quoted_for_posix_shells() {
+  let orca = FakeOrca::new();
+  let socket = worksteal_runtime::SocketPath::for_work_dir("/srv/x/Application Support/it's").expect("socket");
+  let spec = orca
+    .adapter()
+    .with_control_socket(socket)
+    .spec_text(&launch(3, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x")))));
+  let quoted = "--socket '/srv/x/Application Support/it'\\''s/worksteal.sock' --repo";
+  assert!(spec.contains(quoted), "{spec}");
+  let line = spec.lines().find(|line| line.contains("report-complete")).expect("report line");
+  let command = line.split('`').nth(1).expect("quoted command");
+  let output = std::process::Command::new("/bin/sh")
+    .arg("-c")
+    .arg(format!("set -- {}; printf '%s\\n' \"$3\"", command.trim_start_matches("worksteal ")))
+    .output()
+    .expect("sh");
+  let third = String::from_utf8(output.stdout).expect("utf8");
+  assert_eq!(third.trim_end(), "/srv/x/Application Support/it's/worksteal.sock");
 }

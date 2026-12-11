@@ -86,7 +86,9 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.absorb(batch, &receipt.skipped);
         if let Some(repo) = repo.filter(|repo| self.settings(repo).is_some()) {
           let samples = &self.samples;
-          let sample_of = |worker: &crate::WorkerId| samples.get(&(repo.clone(), worker.clone())).map(|(_, s)| *s);
+          let sample_of = |worker: &crate::WorkerId| {
+            samples.iter().rev().find(|((r, w, _), _)| r == &repo && w == worker).map(|(_, sample)| *sample)
+          };
           self.tally.absorb_events(&repo, &events, self.gateway.interns(), sample_of);
         }
         Some(outcome)

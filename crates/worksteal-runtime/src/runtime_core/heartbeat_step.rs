@@ -11,7 +11,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_heartbeat(&mut self, input: HeartbeatInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | HeartbeatInput::WorkerSampled { repo, worker, epoch, status, activity } => {
-        self.samples.insert((repo.clone(), worker.clone()), (epoch, status));
+        self.remember_sample(&repo, &worker, epoch, status);
         let OrcaStatusSample::Known(orca_status) = status else {
           self.counters.unknown_status_samples = self.counters.unknown_status_samples.saturating_add(1);
           return;
@@ -38,6 +38,16 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.apply_command(GatewayCommand::Pool(PoolCommand::SetHostBudget { budget }), now, out);
       },
     }
+  }
+
+  /// 標本を `(repo, worker, epoch)` ごとに覚える（REV46-015。スロットのワーカー ID はタスクをまたいで使い回すので、
+  /// 今の担当の標本で旧担当の終了の標本を上書きしない）。どの担当の記録にもない世代の標本は捨てる。
+  fn remember_sample(&mut self, repo: &RepoId, worker: &WorkerId, epoch: FencingEpoch, status: OrcaStatusSample) {
+    self.samples.insert((repo.clone(), worker.clone(), epoch), status);
+    let dispatches = &self.dispatches;
+    self.samples.retain(|(repo, worker, epoch), _| {
+      dispatches.values().any(|record| record.repo == *repo && record.worker == *worker && record.epoch == *epoch)
+    });
   }
 
   /// ワーカーが今持つリースの世代（なければ `None`）。標本の世代と一致したときだけ複合ハートビートを評価する。

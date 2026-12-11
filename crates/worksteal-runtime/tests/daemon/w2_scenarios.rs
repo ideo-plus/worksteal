@@ -85,7 +85,8 @@ fn sc_031_duplicate_delivery_is_applied_once_end_to_end() {
   assert_eq!(outcome.exit, DaemonExit::Stopped);
   let (text, status) = outcome.client;
   assert!(text.contains("worksteal_webhook_requests_total{result=\"duplicate\"} 1\n"), "{text}");
-  assert!(text.contains("worksteal_webhook_requests_total{result=\"accepted\"} 3\n"), "{text}");
+  assert!(text.contains("worksteal_webhook_requests_total{result=\"accepted\"} 1\n"), "REV46-010: exclusive: {text}");
+  assert!(text.contains("worksteal_webhook_requests_total{result=\"ignored\"} 1\n"), "{text}");
   assert!(text.contains("worksteal_webhook_requests_total{result=\"bad_signature\"} 1\n"), "{text}");
   assert_eq!(tasks_in(&status, "InMergeQueue"), 1, "the duplicate did not move the task again");
 }

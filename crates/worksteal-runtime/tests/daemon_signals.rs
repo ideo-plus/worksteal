@@ -3,14 +3,15 @@
 
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use worksteal_domain::{DomainError, GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
   ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, ControlSocketServer, DaemonExit,
-  DaemonProcess, DaemonRunner, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier,
-  FakeOrca, HostBudgetSample, ListenerSet, LogLevel, LogSink, PortBundle, RepoId, ShutdownPlan, SignalThread,
-  SocketPath, StartupOutcome, SyncDriver, TaskUlid, WorktreePath,
+  DaemonMode, DaemonProcess, DaemonRunner, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget,
+  FakeNotifier, FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, InstanceLock, ListenerSet, LogLevel, LogSink,
+  PortBundle, PortError, RepoId, RepoSnapshot, ShutdownPlan, SignalThread, SocketPath, StartupOutcome, SyncDriver,
+  TaskSnapshot, TaskSnapshotRequest, TaskUlid, WorktreeActivity, WorktreePath,
 };
 
 fn config(dir: &std::path::Path, caller_handle: bool) -> String {
@@ -53,17 +54,131 @@ fn kill(signal: &str) {
 fn signals_reload_and_stop_the_daemon() {
   dry_run_process_survives_sighup_and_stops_cleanly_on_sigterm();
   sighup_reloads_the_configuration_of_a_running_loop();
+  dry_run_from_the_configuration_alone_needs_no_caller_handle();
+  sigterm_during_a_slow_tick_stops_well_within_the_grace();
+}
+
+fn wait_until_answered(socket: &SocketPath) {
+  let mut status = Err(ControlClientError::Unreachable);
+  for _ in 0..100 {
+    status = send(socket, ControlCommand::Status { repo: None });
+    if status.is_ok() {
+      break;
+    }
+    thread::sleep(Duration::from_millis(50));
+  }
+  assert!(status.expect("status").outcome.is_ok());
+}
+
+fn stop_with_sigterm(running: thread::JoinHandle<u8>) -> u8 {
+  kill("-TERM");
+  let (done, finished) = std::sync::mpsc::channel();
+  thread::spawn(move || done.send(running.join().expect("daemon thread")));
+  finished.recv_timeout(Duration::from_secs(30)).expect("stopped within the shutdown plan")
+}
+
+/// REV46-001：設定の `daemon.dry_run: true` だけで dry-run として起動する（`caller_handle` は要らない）。
+fn dry_run_from_the_configuration_alone_needs_no_caller_handle() {
+  let dir = tempfile::Builder::new().prefix("wsd").tempdir_in("/tmp").expect("tempdir");
+  let path = dir.path().join("worksteal.yaml");
+  let yaml = config(dir.path(), false).replace("  tick_interval_sec: 1\n", "  tick_interval_sec: 1\n  dry_run: true\n");
+  std::fs::write(&path, yaml).expect("config");
+  let validated = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
+  drop(StartupOutcome::open(validated, budget()).expect("create the database"));
+  let socket = SocketPath::dry_run_for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
+  let daemon = DaemonProcess::new(&path, false);
+  let running = thread::spawn(move || daemon.run());
+  wait_until_answered(&socket);
+  let pause = send(&socket, ControlCommand::Pause { repo: None }).expect("answered");
+  assert_eq!(pause.outcome, Err(ControlErrorCode::DryRun), "state-changing commands are refused");
+  assert_eq!(stop_with_sigterm(running), 0);
+}
+
+struct SlowHost(FakeHostBudget, Duration);
+
+impl HostBudgetPort for SlowHost {
+  fn sample_budget(&mut self) -> Result<HostBudgetSample, PortError> {
+    thread::sleep(self.1);
+    self.0.sample_budget()
+  }
+
+  fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError> {
+    self.0.probe_activity(worktree)
+  }
+}
+
+struct SlowGitHub(FakeGitHub, Duration);
+
+impl GitHubPort for SlowGitHub {
+  fn fetch_repo_snapshot(&mut self, repo: &RepoId) -> Result<RepoSnapshot, PortError> {
+    thread::sleep(self.1);
+    self.0.fetch_repo_snapshot(repo)
+  }
+
+  fn fetch_task_snapshot(&mut self, request: &TaskSnapshotRequest) -> Result<TaskSnapshot, PortError> {
+    self.0.fetch_task_snapshot(request)
+  }
+}
+
+/// REV46-004：1 呼び出し 3 秒の偽ポートでティックが詰まっている間に `SIGTERM` を受けると、進行中の段の確定だけを
+/// 終えて残りの段（GitHub の観測など）を飛ばし、25 秒の上限より十分早く終了コード 0 で止まる。
+fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
+  let dir = tempfile::Builder::new().prefix("wst").tempdir_in("/tmp").expect("tempdir");
+  let path = dir.path().join("worksteal.yaml");
+  std::fs::write(&path, config(dir.path(), false)).expect("config");
+  let validated = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
+  let core = StartupOutcome::open(validated, budget()).expect("open");
+  let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(64);
+  let signals = SignalThread::spawn(inbox_sender, DaemonMode::Launchd).expect("signals");
+  let slow = Duration::from_secs(3);
+  let sample = HostBudgetSample {
+    kern_num_files_ratio: Permille::new(100).expect("p"),
+    active_lean_builds: 0,
+    active_apalache_runs: 0,
+  };
+  let root = WorktreePath::parse(&dir.path().join("trees")).expect("root");
+  let (mut github, mut host) = (SlowGitHub(FakeGitHub::new(), slow), SlowHost(FakeHostBudget::new(sample), slow));
+  let (mut orca, mut git, mut notifier) = (FakeOrca::new(), FakeGitWorktree::new(root), FakeNotifier::new());
+  let client = thread::spawn(|| {
+    thread::sleep(Duration::from_millis(500));
+    let sent = Instant::now();
+    kill("-TERM");
+    sent
+  });
+  let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());
+  let mut runner =
+    DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
+  let mut ports =
+    PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
+  let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
+  let ended = Instant::now();
+  signals.stop();
+  let sent = client.join().expect("client");
+  assert_eq!(exit.exit_code(), 0, "SIGTERM stops the loop normally");
+  let took = ended.duration_since(sent);
+  assert!(took < Duration::from_millis(4_500), "only the running stage finishes: {took:?}");
+  assert!(
+    runner.shutdown_plan().is_some_and(|plan| plan.remaining() > Duration::from_secs(19)),
+    "the plan started at SIGTERM"
+  );
 }
 
 /// 起動順序（設定 → ロック → DB 読み取り専用 → 制御ソケット）・`--dry-run` の拒否・`SIGHUP`・`SIGTERM` の正常停止
 /// （終了コード 0、ソケット掃除、ロック解放）を 1 本の流れで確かめる。
+/// REV46-005：本番のデーモン（ロックと制御ソケット）が同じ `work_dir` で動いていても、dry-run は別名のソケットと
+/// ロックで並んで動き、本番のソケットもロックも奪わない。
 fn dry_run_process_survives_sighup_and_stops_cleanly_on_sigterm() {
   let dir = tempfile::Builder::new().prefix("wss").tempdir_in("/tmp").expect("tempdir");
   let path = dir.path().join("worksteal.yaml");
   std::fs::write(&path, config(dir.path(), false)).expect("config");
   let validated = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
   drop(StartupOutcome::open(validated, budget()).expect("create the database"));
-  let socket = SocketPath::for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
+  let work_dir = dir.path().join("w").display().to_string();
+  let production = SocketPath::for_work_dir(&work_dir).expect("socket");
+  let production_lock = InstanceLock::acquire(&production).expect("the production daemon holds its lock");
+  let production_socket = ControlSocketServer::bind(&production).expect("the production socket");
+  let socket = SocketPath::dry_run_for_work_dir(&work_dir).expect("socket");
+  assert_ne!(socket.as_path(), production.as_path());
 
   let daemon = DaemonProcess::new(&path, true);
   let running = thread::spawn(move || daemon.run());
@@ -95,7 +210,11 @@ fn dry_run_process_survives_sighup_and_stops_cleanly_on_sigterm() {
   assert_eq!(code, 0);
   assert!(!socket.as_path().exists(), "the socket file is removed");
   assert_eq!(send(&socket, ControlCommand::Status { repo: None }).map(|_| ()), Err(ControlClientError::Unreachable));
-  drop(worksteal_runtime::InstanceLock::acquire(socket.dir()).expect("the lock is released"));
+  drop(InstanceLock::acquire(&socket).expect("the dry-run lock is released"));
+  assert!(production.as_path().exists(), "the production socket is untouched");
+  assert!(std::os::unix::net::UnixStream::connect(production.as_path()).is_ok(), "the production socket still listens");
+  assert!(InstanceLock::acquire(&production).is_err(), "the production lock is still held");
+  drop((production_socket, production_lock));
 }
 
 /// 本番モードで `orca.caller_handle` がなければ、DB を作らずに終了コード 2 で止まる。
@@ -119,7 +238,7 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
   let core = StartupOutcome::open(validated, budget()).expect("open");
   let socket = SocketPath::for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
   let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(64);
-  let signals = SignalThread::spawn(inbox_sender.clone()).expect("signals");
+  let signals = SignalThread::spawn(inbox_sender.clone(), DaemonMode::Launchd).expect("signals");
   let mut listeners = ListenerSet::new();
   listeners.spawn_control(ControlSocketServer::bind(&socket).expect("bind"), inbox_sender).expect("control");
   let client_socket = socket.clone();
@@ -165,8 +284,8 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
   let mut runner =
     DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
   let mut ports =
-    Some(PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier });
-  let exit = runner.run(&mut ports, &FakeClock::new(TimestampSecs::new(1_800_000_000)));
+    PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
+  let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
   drop(runner);
   signals.stop();
   assert!(listeners.stop(&ShutdownPlan::within(Duration::from_secs(10))));

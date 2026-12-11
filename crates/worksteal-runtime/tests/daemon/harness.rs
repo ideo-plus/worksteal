@@ -14,9 +14,10 @@ use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
   ControlClient, ControlCommand, ControlRequest, ControlResponse, ControlSocketServer, DaemonExit, DaemonRunner,
-  EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, HostBudgetSample,
-  ListenerSet, LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer, PortBundle, SecretValue,
-  ShutdownPlan, SocketPath, StartupOutcome, SyncDriver, WorktreePath,
+  EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort,
+  HostBudgetPort, HostBudgetSample, ListenerSet, LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer,
+  PortBundle, PortError, RepoId, RepoSnapshot, SecretValue, ShutdownPlan, SocketPath, StartupOutcome, SyncDriver,
+  TaskSnapshot, TaskSnapshotRequest, WorktreeActivity, WorktreePath,
 };
 
 pub const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -76,6 +77,53 @@ pub struct Outcome<T> {
   pub stopped_in_time: bool,
 }
 
+/// 遅い外部コマンドの代わり。`host_first` は最初のホスト資源の標本だけ、`host`・`github` は毎回の呼び出しを遅らせる。
+#[derive(Clone, Copy, Default)]
+pub struct Delays {
+  pub host_first: Duration,
+  pub host: Duration,
+  pub github: Duration,
+}
+
+struct SlowHost<'a> {
+  inner: &'a mut FakeHostBudget,
+  delays: Delays,
+  sampled: bool,
+}
+
+impl HostBudgetPort for SlowHost<'_> {
+  fn sample_budget(&mut self) -> Result<HostBudgetSample, PortError> {
+    let first = if self.sampled { Duration::ZERO } else { self.delays.host_first };
+    self.sampled = true;
+    thread::sleep(first + self.delays.host);
+    self.inner.sample_budget()
+  }
+
+  fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError> {
+    self.inner.probe_activity(worktree)
+  }
+
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
+    self.inner.probe_activities(worktrees)
+  }
+}
+
+struct SlowGitHub<'a> {
+  inner: &'a mut FakeGitHub,
+  delay: Duration,
+}
+
+impl GitHubPort for SlowGitHub<'_> {
+  fn fetch_repo_snapshot(&mut self, repo: &RepoId) -> Result<RepoSnapshot, PortError> {
+    thread::sleep(self.delay);
+    self.inner.fetch_repo_snapshot(repo)
+  }
+
+  fn fetch_task_snapshot(&mut self, request: &TaskSnapshotRequest) -> Result<TaskSnapshot, PortError> {
+    self.inner.fetch_task_snapshot(request)
+  }
+}
+
 #[derive(Clone)]
 struct Captured(Sender<Vec<u8>>);
 
@@ -104,6 +152,15 @@ fn healthy() -> GlobalHostBudget {
 /// 受信口を立て、`client` を別スレッドで走らせながら、このスレッドでループを回す。`client` は最後に停止を送る。
 pub fn run_daemon<T: Send + 'static>(
   daemon: &Daemon,
+  client: impl FnOnce(Endpoints) -> T + Send + 'static,
+) -> Outcome<T> {
+  run_daemon_with(daemon, Delays::default(), client)
+}
+
+/// `run_daemon` に、遅い外部コマンドの代わり（`delays`）を挟む。
+pub fn run_daemon_with<T: Send + 'static>(
+  daemon: &Daemon,
+  delays: Delays,
   client: impl FnOnce(Endpoints) -> T + Send + 'static,
 ) -> Outcome<T> {
   let env = EnvSnapshot::from_names([SECRET_ENV]);
@@ -136,7 +193,7 @@ pub fn run_daemon<T: Send + 'static>(
   let (log_sender, log_lines) = mpsc::channel();
   let log = LogSink::new(Box::new(Captured(log_sender)), LogLevel::Debug);
   let driver = SyncDriver::new(daemon.config_path(), env);
-  let mut runner = DaemonRunner::new(core, driver, inbox, log, false);
+  let mut runner = DaemonRunner::new(core, driver, inbox, log, false).with_closer(listeners.closer());
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("permille"),
@@ -151,14 +208,16 @@ pub fn run_daemon<T: Send + 'static>(
     notifier: FakeNotifier::new(),
   };
   let exit = {
-    let mut bundle = Some(PortBundle {
-      github: &mut ports.github,
+    let mut host = SlowHost { inner: &mut ports.host, delays, sampled: false };
+    let mut github = SlowGitHub { inner: &mut ports.github, delay: delays.github };
+    let mut bundle = PortBundle {
+      github: &mut github,
       orca: &mut ports.orca,
       git: &mut ports.git,
-      host: &mut ports.host,
+      host: &mut host,
       notifier: &mut ports.notifier,
-    });
-    runner.run(&mut bundle, &FakeClock::new(NOW))
+    };
+    runner.run(Some(&mut bundle), &FakeClock::new(NOW))
   };
   drop(runner);
   let stopped_in_time = listeners.stop(&ShutdownPlan::within(Duration::from_secs(10)));
@@ -222,5 +281,5 @@ pub fn metrics_text(addr: SocketAddr) -> String {
 }
 
 pub fn shutdown(endpoints: &Endpoints) {
-  endpoints.inbox.send(LoopMessage::Shutdown).expect("loop is alive");
+  endpoints.inbox.send(LoopMessage::Shutdown(ShutdownPlan::start())).expect("loop is alive");
 }

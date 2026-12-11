@@ -96,7 +96,9 @@ pub(crate) fn response(
       let code = if restart { ControlErrorCode::RestartRequired } else { ControlErrorCode::ConfigInvalid };
       ControlResponse::error(Some(id), code)
     },
-    | ControlReply::Reloaded(hash) => ControlResponse::ok(id, json!({ "config_hash": hash.to_hex() })),
+    | ControlReply::Reloaded(hash, changed) => {
+      ControlResponse::ok(id, json!({ "config_hash": hash.to_hex(), "changed": changed }))
+    },
     | ControlReply::EpochValid => ControlResponse::ok(id, json!({ "verified": true })),
     | ControlReply::Enqueued(task) => ControlResponse::ok(id, json!({ "task": task.as_str() })),
     | ControlReply::Accepted => ControlResponse::ok(id, accepted(command, view)),

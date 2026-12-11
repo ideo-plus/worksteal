@@ -1,26 +1,38 @@
 //! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::SystemClock;
+use super::{DaemonPorts, StartupSequence, SystemClock};
 use crate::{
-  AbsoluteProgram, ChildWorktreeLayout, EnvVarName, GitHubGraphQlAdapter, GitWorktreeAdapter, HostBudgetMonitor,
-  LabelPolicy, LieutenantNotifier, OrcaCaller, OrcaCliAdapter, PollingAuthSource, PortBundle, RepoDisplayNames, RepoId,
-  SecretValue, SocketPath, StartGateClient, ValidatedConfig, WorktreePath,
+  AbsoluteProgram, ChildWorktreeLayout, ConfigErrorCode, ConfigViolation, EnvVarName, FieldPath, GitHubGraphQlAdapter,
+  GitWorktreeAdapter, HostBudgetMonitor, LabelPolicy, LieutenantNotifier, OrcaCaller, OrcaCliAdapter,
+  PollingAuthSource, PortBundle, RepoDisplayNames, RepoId, SecretValue, SocketPath, StartGateClient, ValidatedConfig,
+  WorktreePath,
 };
 
 /// ゲートを設定していないときの、呼ばれない起動前判定の置き場（`is_gated` が偽なら使われない）。
 const UNUSED_GATE: &str = "/usr/bin/false";
 
-/// 組み上がった本番のポート。`bundle` でループに貸す。
+/// 組み上がった本番のポート。`bundle` でループに貸す。再読込では、起動時に確かめた呼び出し元ハンドルと Run
+/// （`OrcaCaller`）を引き継いで、新しい設定から組み直す（`run-current` はやり直さない。REV46-002）。
 pub struct ProductionPorts {
   github: GitHubGraphQlAdapter<SystemClock>,
   orca: OrcaCliAdapter,
   git: GitWorktreeAdapter,
   host: HostBudgetMonitor,
   notifier: LieutenantNotifier,
+  origin: Origin,
+}
+
+/// 組み直しに要る、設定以外の材料。
+#[derive(Clone)]
+struct Origin {
+  caller: OrcaCaller,
+  socket: SocketPath,
+  search: OsString,
+  home: Option<String>,
 }
 
 impl ProductionPorts {
@@ -39,10 +51,21 @@ impl ProductionPorts {
     search: &OsStr,
     home: Option<String>,
   ) -> Result<Self, &'static str> {
+    shared_agent(config)?;
+    let env = child_env(search, home.as_deref());
+    let orca = AbsoluteProgram::resolve("orca", search).map_err(|_| "a required command is not on PATH")?;
+    let caller = orca_caller(config, orca, &env)?;
+    let origin = Origin { caller, socket: socket.clone(), search: search.to_os_string(), home };
+    Self::build(config, origin)
+  }
+
+  /// 引き継いだ `origin` と設定から組む（起動と再読込の共通部分。Orca の Run は確かめ直さない）。
+  fn build(config: &ValidatedConfig, origin: Origin) -> Result<Self, &'static str> {
+    let Origin { caller, socket, search, home } = origin.clone();
+    let search = search.as_os_str();
     let env = child_env(search, home.as_deref());
     let resolve = |name: &str| AbsoluteProgram::resolve(name, search).map_err(|_| "a required command is not on PATH");
     let agent = shared_agent(config)?;
-    let caller = orca_caller(config, resolve("orca")?, &env)?;
     let work_dir = socket.dir().to_path_buf();
     let (lsof, sysctl, worksteal) = fixed_programs(search)?;
     let parts = Parts {
@@ -68,11 +91,12 @@ impl ProductionPorts {
       orca = orca.with_repo(repo, layout);
     }
     let host = host_monitor(config, (sysctl, lsof), env, home.as_deref(), search)?;
-    Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier })
+    Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier, origin })
   }
+}
 
-  /// ループに貸すポートの束。
-  pub fn bundle(&mut self) -> PortBundle<'_> {
+impl DaemonPorts for ProductionPorts {
+  fn bundle(&mut self) -> PortBundle<'_> {
     PortBundle {
       github: &mut self.github,
       orca: &mut self.orca,
@@ -80,6 +104,16 @@ impl ProductionPorts {
       host: &mut self.host,
       notifier: &mut self.notifier,
     }
+  }
+
+  /// 本番の前提（起動時と同じ `production_violations`）を確かめてから、新しい設定で全ポートを組み直す。
+  fn rebuild(&self, config: &ValidatedConfig) -> Result<Option<Self>, ConfigViolation> {
+    if let Some(violation) = StartupSequence::production_violations(config).into_iter().next() {
+      return Err(violation);
+    }
+    Self::build(config, self.origin.clone())
+      .map(Some)
+      .map_err(|why| ConfigViolation::new(ConfigErrorCode::Inconsistent, FieldPath::root(), why))
   }
 }
 

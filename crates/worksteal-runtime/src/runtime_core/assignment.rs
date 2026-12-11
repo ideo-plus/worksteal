@@ -145,9 +145,8 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 別の世代の標本・`Unknown`・標本なしは偽（安全側）。
   fn prior_exited(&self, prior: &DispatchRecord) -> bool {
     matches!(
-      self.samples.get(&(prior.repo.clone(), prior.worker.clone())),
-      Some(&(epoch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored)))
-        if epoch == prior.epoch
+      self.samples.get(&(prior.repo.clone(), prior.worker.clone(), prior.epoch)),
+      Some(OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored))
     )
   }
 

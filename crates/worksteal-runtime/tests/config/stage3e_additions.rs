@@ -37,9 +37,10 @@ fn caller_handle_change_requires_restart() {
 
 #[test]
 fn socket_path_over_103_bytes_is_rejected_with_its_own_code() {
-  let fits = format!("/{}", "w".repeat(SocketPath::MAX_BYTES - 1 - 15));
+  let fits = format!("/{}", "w".repeat(SocketPath::MAX_BYTES - 2 - SocketPath::DRY_RUN_FILE_NAME.len()));
   let config = load(&ConfigDoc::valid(1).top("daemon.work_dir", &fits).render()).expect("103 bytes fits");
-  assert_eq!(config.daemon().socket_path().map(|p| p.as_path().as_os_str().len()), Some(103));
+  assert_eq!(config.daemon().dry_run_socket_path().map(|p| p.as_path().as_os_str().len()), Some(103));
+  assert_eq!(config.daemon().socket_path().map(|p| p.as_path().as_os_str().len()), Some(95));
   let too_long = format!("{fits}x");
   assert_rejects(
     &ConfigDoc::valid(1).top("daemon.work_dir", &too_long).render(),

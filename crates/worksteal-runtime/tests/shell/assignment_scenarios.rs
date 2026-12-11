@@ -444,3 +444,57 @@ fn unknown_sample_after_the_prior_exit_blocks_the_handover() {
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "an Unknown prior worker is not handed over");
 }
+
+/// REV46-015：標本は `(repo, worker, epoch)` ごとに覚える。旧担当の世代で `Errored` を見た後、同じスロットの
+/// ワーカーが別のタスクの新しい世代で `Working` と報告しても、旧担当の終了の標本は上書きされず、引き継げる。
+#[test]
+fn a_later_sample_of_the_same_worker_slot_keeps_the_prior_exit() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let first = world.enqueue(ALPHA, &[5]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &first);
+  let first_epoch = world.lease_epoch(ALPHA, &first).expect("first lease");
+  let sample = |epoch, status| {
+    RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+      repo: repo(ALPHA),
+      worker: worker.clone(),
+      epoch,
+      status: OrcaStatusSample::Known(status),
+      activity: WorktreeActivity::default(),
+    })
+  };
+  world.drive(sample(first_epoch, OrcaWorkerStatus::Errored));
+  assert_eq!(world.lease_epoch(ALPHA, &first), None, "the prior lease failed");
+  world.control(ControlInput::Pool(PoolControl::RecoverWorker { repo: repo(ALPHA), worker: worker.clone() }));
+  world.advance(3_600);
+  world.timer(TimerInput::CooldownSweep);
+  world.control(ControlInput::Task(TaskControl::Exclude { repo: repo(ALPHA), task: first.clone() }));
+  let second = world.enqueue(ALPHA, &[6]);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.task_worker(ALPHA, &second), worker, "the same worker slot now holds another epoch");
+  let second_epoch = world.lease_epoch(ALPHA, &second).expect("second lease");
+  world.drive(sample(second_epoch, OrcaWorkerStatus::Working));
+  let report = ReportControl::ReportComplete {
+    repo: repo(ALPHA),
+    task: second.clone(),
+    epoch: second_epoch.get(),
+    closed_issues: vec![],
+  };
+  world.control(ControlInput::Report(report));
+  world.control(ControlInput::Task(TaskControl::Unexclude { repo: repo(ALPHA), task: first.clone() }));
+  assert_eq!(world.state(ALPHA, &first), TaskState::Queued);
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_ne!(world.state(ALPHA, &first), TaskState::Escalated, "the prior exit sample still allows the handover");
+  assert!(world.lease_epoch(ALPHA, &first).is_some_and(|epoch| epoch > second_epoch), "the task is reassigned");
+}

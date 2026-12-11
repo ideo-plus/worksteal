@@ -5,6 +5,8 @@
 pub struct RuntimeCounters {
   /// 設定の再読込の失敗（`worksteal_config_reload_failures_total`）。
   pub config_reload_failures: u64,
+  /// 新規に受理した Webhook の配送（重複・対象外を除く）。
+  pub accepted_webhooks: u64,
   /// 重複した Webhook の配送。
   pub duplicate_webhooks: u64,
   /// 処理の対象外として記録だけした Webhook の配送。

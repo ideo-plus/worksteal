@@ -89,7 +89,7 @@ pub struct RuntimeCore<S: CommitSink> {
   pending: PendingAssignments,
   counters: RuntimeCounters,
   dispatches: BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
-  samples: BTreeMap<(RepoId, WorkerId), (FencingEpoch, OrcaStatusSample)>,
+  samples: BTreeMap<(RepoId, WorkerId, FencingEpoch), OrcaStatusSample>,
   malformed_fetches: BTreeMap<(RepoId, TaskUlid), u32>,
   webhooks: BTreeMap<u64, TimestampSecs>,
   tally: MetricTally,

@@ -1,10 +1,16 @@
 //! 制御ソケットの結合試験：実デーモンのループに対する正常応答・`StaleEpoch`・`RepoNotFound`・再読込・一時停止。
 
+use std::thread;
+use std::time::Duration;
+
 use serde_json::json;
 use worksteal_domain::{DomainError, IssueNumber, PriorityTier, RestrictedAction};
-use worksteal_runtime::{ControlCommand, ControlErrorCode, DaemonExit, HostCall, RepoId, TaskUlid};
+use worksteal_runtime::{
+  ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, DaemonExit, HostCall, RepoId,
+  TaskUlid,
+};
 
-use crate::harness::{Daemon, control, run_daemon, shutdown, tasks_in, wait_status};
+use crate::harness::{Daemon, Delays, control, run_daemon, run_daemon_with, shutdown, tasks_in, wait_status};
 
 fn repo() -> RepoId {
   RepoId::parse("acme/alpha").expect("repo")
@@ -66,6 +72,58 @@ fn control_requests_are_answered_by_the_running_loop() {
   let calls = outcome.ports.host.calls();
   let ticks = calls.iter().filter(|call| matches!(call, HostCall::Budget)).count();
   let probes = calls.iter().filter(|call| matches!(call, HostCall::Activities(_))).count();
-  assert!(ticks >= 1 && probes == ticks, "REV31-006: one batched probe per tick ({calls:?})");
+  let cut_by_shutdown = ticks.saturating_sub(probes);
+  assert!(ticks >= 1 && probes <= ticks && cut_by_shutdown <= 1, "REV31-006: one batched probe per tick ({calls:?})");
   assert!(!calls.iter().any(|call| matches!(call, HostCall::Activity(_))), "no per-worktree lsof runs");
+}
+
+fn enqueue_seven() -> ControlCommand {
+  ControlCommand::Enqueue {
+    repo: repo(),
+    issues: vec![IssueNumber::new(7).expect("issue")],
+    parent_issue: None,
+    priority: PriorityTier::Normal,
+  }
+}
+
+/// REV46-003：ループが詰まっている間に応答の期限（10 秒）を過ぎた制御要求は `Timeout` で返り、ループが動き出した
+/// 後も核へは通らない（`Timeout` なら未適用）。
+#[test]
+fn a_control_request_answered_with_timeout_is_never_applied() {
+  let daemon = Daemon::new();
+  let delays = Delays { host_first: Duration::from_secs(11), ..Delays::default() };
+  let outcome = run_daemon_with(&daemon, delays, |endpoints| {
+    thread::sleep(Duration::from_millis(200));
+    let request = ControlRequest { id: "late".into(), command: enqueue_seven() };
+    let answer = ControlClient::new(endpoints.socket.clone()).send(&request);
+    let status = wait_status(&endpoints, |_| true);
+    shutdown(&endpoints);
+    (answer, status)
+  });
+  assert_eq!(outcome.exit, DaemonExit::Stopped);
+  let (answer, status) = outcome.client;
+  let timed_out = match &answer {
+    | Ok(response) => response.outcome == Err(ControlErrorCode::Timeout),
+    | Err(error) => *error == ControlClientError::Timeout,
+  };
+  assert!(timed_out, "{answer:?}");
+  let total: u64 = status["pools"][0]["tasks"].as_object().expect("tasks").values().filter_map(|v| v.as_u64()).sum();
+  assert_eq!(total, 0, "the timed-out enqueue was discarded: {status}");
+}
+
+/// REV46-013：`reload` の応答は新しい `config_hash` と、ホット再読込で変わったフィールドのパス（値は含めない）。
+#[test]
+fn a_reload_answers_the_changed_field_paths_without_values() {
+  let daemon = Daemon::new();
+  let path = daemon.config_path();
+  let outcome = run_daemon(&daemon, move |endpoints| {
+    let yaml = std::fs::read_to_string(&path).expect("yaml").replace("max_workers: 1", "max_workers: 2");
+    std::fs::write(&path, yaml).expect("rewrite");
+    let reloaded = control(&endpoints, "rl", ControlCommand::Reload).outcome;
+    shutdown(&endpoints);
+    reloaded
+  });
+  let reloaded = outcome.client.expect("reloaded");
+  assert_eq!(reloaded["changed"], json!(["repositories[0].max_workers"]), "{reloaded}");
+  assert_eq!(reloaded["config_hash"].as_str().map(str::len), Some(64));
 }

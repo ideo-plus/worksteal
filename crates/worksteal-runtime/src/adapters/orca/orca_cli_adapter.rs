@@ -182,7 +182,8 @@ impl OrcaCliAdapter {
       launch.issues.iter().map(|issue| format!("#{}", issue.get())).collect::<Vec<_>>().join(", ")
     };
     let pr = launch.pr.map_or_else(|| "なし".to_string(), |pr| format!("#{}", pr.get()));
-    let socket = self.control_socket.as_ref().and_then(|s| s.as_path().to_str()).map(|s| format!(" --socket {s}"));
+    let socket =
+      self.control_socket.as_ref().and_then(|s| s.as_path().to_str()).map(|s| format!(" --socket {}", shell_quote(s)));
     let target = format!(" --repo {} --task {} --epoch {}", launch.repo, launch.task, launch.epoch.get());
     let mut text = format!(
       "worksteal が割り当てたタスクに{mode}してください。\nrepo: {}\ntask: {}\nepoch: {}\nworker: {}\nissues: {issues}\npr: {pr}\n",
@@ -220,6 +221,11 @@ fn started_dispatch(result: &Value) -> Option<DispatchId> {
     .iter()
     .find_map(|pointer| result.pointer(pointer).and_then(Value::as_str))
     .and_then(|id| DispatchId::parse(id).ok())
+}
+
+/// POSIX シェルの単一引用符で囲む（`'` は `'\''` にする）。`work_dir` に空白があっても 1 つの引数のまま渡る。
+fn shell_quote(value: &str) -> String {
+  format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn malformed(why: &str) -> PortError {
