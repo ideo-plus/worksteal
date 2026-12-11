@@ -45,6 +45,11 @@ pub(crate) fn reload_failed_key(active_hash: &ConfigHash, attempt_seq: u64) -> R
   IdempotencyKey::parse(&format!("reload-failed:{active_hash}:{attempt_seq}"))
 }
 
+/// 取り直しの失敗が続いたタスクの通知（タスクごとに 1 通。再起動で数え直しても重ならない）。
+pub(crate) fn snapshot_unavailable_key(repo: &RepoId, task: &TaskUlid) -> Result<IdempotencyKey, IdError> {
+  IdempotencyKey::parse(&format!("snapshot-unavailable:{repo}:{task}"))
+}
+
 /// 配送をあきらめた行を担当中将へ知らせる通知。
 pub(crate) fn dead_letter_key(abandoned: &IdempotencyKey) -> Result<IdempotencyKey, IdError> {
   IdempotencyKey::parse(&format!("dead-letter:{abandoned}"))
@@ -54,7 +59,7 @@ pub(crate) fn dead_letter_key(abandoned: &IdempotencyKey) -> Result<IdempotencyK
 mod tests {
   use worksteal_domain::{DomainEffect, EscalationReason, FencingEpoch, RestrictedAction, TaskKey, WorkerKey};
 
-  use super::{dead_letter_key, effect_key, handover_key, interrupt_key, reload_failed_key};
+  use super::{dead_letter_key, effect_key, handover_key, interrupt_key, reload_failed_key, snapshot_unavailable_key};
   use crate::{ConfigHash, IdempotencyKey, RepoId, TaskUlid};
 
   /// GitHub の上限いっぱいの名前（owner 39・repo 100）。
@@ -92,6 +97,7 @@ mod tests {
     keys.push(interrupt_key(&repo, &task, epoch).expect("interrupt"));
     keys.push(handover_key(&repo, &task, epoch).expect("handover"));
     keys.push(reload_failed_key(&ConfigHash::of_entries(&[]), u64::MAX).expect("reload"));
+    keys.push(snapshot_unavailable_key(&repo, &task).expect("snapshot unavailable"));
     let longest = keys.iter().map(|key| key.as_str().len()).max().unwrap_or(0);
     assert_eq!(longest, 258);
     let longest_dead =

@@ -1,16 +1,24 @@
 //! GitHub の観測：ポーリングのスナップショット、即時リコンシリエーション、Webhook（N1）。
 
+use std::cmp::Ordering;
+
 use serde_json::json;
 use worksteal_domain::{
   GitHubObservation, IssueNumber, ObservationSource, ObservedGitHubState, PrNumber, TaskState, TimestampSecs,
 };
 
 use super::observation_mapping::{Fetch, closed_issues, label_exclusions, owning_task, snapshot_observations};
+use super::outbox_rendering::notice;
 use super::{CommitSink, ObservationInput, PortRequest, RuntimeCore, RuntimeOutputs};
+use crate::outbox::snapshot_unavailable_key;
 use crate::{
-  AuditRecord, CommitBatch, GatewayCommand, ObservationCommand, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest,
-  TaskUlid, WebhookDelivery, WebhookEvent,
+  AuditRecord, CommitBatch, GatewayCommand, LieutenantNotice, ObservationCommand, OutboxPayload, OutboxRecord,
+  PortError, PortErrorKind, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest, TaskUlid, WebhookDelivery,
+  WebhookEvent,
 };
+
+/// タスクの取り直しの `Malformed` を続けて許す回数。
+const MALFORMED_FETCH_LIMIT: u32 = 3;
 
 impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_observation(&mut self, input: ObservationInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
@@ -23,20 +31,71 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.sync_label_exclusions(&snapshot.repo, &snapshot.issues, now, out);
       },
       | ObservationInput::TaskSnapshotFetched { repo, task, snapshot } => {
+        if let Some(task) = &task {
+          self.malformed_fetches.remove(&(repo.clone(), task.clone()));
+        }
         self.on_task_snapshot(&repo, task, &snapshot, now, out)
       },
       | ObservationInput::WebhookReceived(delivery) => self.on_webhook(delivery, now, out),
-      | ObservationInput::FetchFailed { repo, error } => {
-        let audit = AuditRecord {
-          event_type: "GitHubFetchFailed",
-          repo: Some(repo),
-          task: None,
-          epoch: None,
-          summary: json!({ "kind": format!("{:?}", error.kind()) }),
-        };
-        self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out);
-      },
+      | ObservationInput::FetchFailed { repo, task, error } => self.on_fetch_failed(repo, task, &error, now, out),
     }
+  }
+
+  /// 取得の失敗を監査する。タスクの取り直しが `Malformed` で `MALFORMED_FETCH_LIMIT` 回続いたら（REV30-002）、
+  /// PR が紐付いたマージ前のタスクは PR だけを 1 回取り直してマージを確かめ、それ以外（閉じ確認待ちを含む）は
+  /// 担当中将へ 1 回知らせる。上限に達したタスクは閉じ確認の取り直し（`IssueCloseSweep`）から外す。
+  fn on_fetch_failed(
+    &mut self,
+    repo: RepoId,
+    task: Option<TaskUlid>,
+    error: &PortError,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let audit = AuditRecord {
+      event_type: "GitHubFetchFailed",
+      repo: Some(repo.clone()),
+      task: task.clone(),
+      epoch: None,
+      summary: json!({ "kind": format!("{:?}", error.kind()) }),
+    };
+    let mut batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
+    let mut fallback = None;
+    if let Some(task) = task.filter(|_| error.kind() == PortErrorKind::Malformed) {
+      let failures = self.malformed_fetches.entry((repo.clone(), task.clone())).or_insert(0);
+      *failures = failures.saturating_add(1);
+      let failures = *failures;
+      let current = self.pool(&repo).and_then(|pool| pool.tasks.iter().find(|t| t.key == task.to_key()));
+      let pr = current.filter(|t| t.state != TaskState::AwaitingIssueClose).and_then(|t| t.pr_number);
+      match (failures.cmp(&MALFORMED_FETCH_LIMIT), pr) {
+        | (Ordering::Equal, Some(pr)) => {
+          fallback = Some(PortRequest::FetchTaskSnapshot {
+            task: Some(task),
+            request: TaskSnapshotRequest { repo: repo.clone(), issues: Vec::new(), pr: Some(pr) },
+          });
+        },
+        | (Ordering::Equal, None) | (Ordering::Greater, Some(_)) => {
+          batch.outbox.extend(self.snapshot_unavailable(&repo, task, failures, error.detail()));
+        },
+        | _ => {},
+      }
+    }
+    if self.record_side(batch, now, out) {
+      out.requests.extend(fallback);
+    }
+  }
+
+  /// 取り直しをあきらめたタスクの通知（キーはタスクごとに 1 つなので、数え直しても重ならない）。
+  fn snapshot_unavailable(&self, repo: &RepoId, task: TaskUlid, failures: u32, detail: &str) -> Option<OutboxRecord> {
+    let settings = self.settings(repo)?;
+    let key = snapshot_unavailable_key(repo, &task).ok()?;
+    let body = LieutenantNotice::SnapshotUnavailable { task, failures, detail: detail.to_string() };
+    Some(OutboxRecord::pending(key.clone(), repo.clone(), OutboxPayload::Notice(notice(&key, repo, settings, body))))
+  }
+
+  /// 取り直しの `Malformed` が上限まで続いたタスクか（閉じ確認の取り直しから外す）。
+  pub(super) fn fetch_given_up(&self, repo: &RepoId, task: &TaskUlid) -> bool {
+    self.malformed_fetches.get(&(repo.clone(), task.clone())).is_some_and(|n| *n >= MALFORMED_FETCH_LIMIT)
   }
 
   /// 取り直した 1 タスク：閉じ確認待ちなら閉じた Issue で `verify_merged_issue_closures`、それ以外は観測として適用する。
@@ -107,7 +166,8 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// N1：`MergeQueue` は直接適用、`Reconcile` は対象タスクを取り直し、`Ignored` は処理済みの記録だけ。
-  /// 同じ `delivery_id_hash` の 2 回目以降は捨てて数える。
+  /// 同じ `delivery_id_hash` の 2 回目以降は捨てて数える。設定にないリポジトリの Webhook は GitHub を呼ばず、
+  /// 処理済みの記録と監査行を 1 つのトランザクションで書いて捨てる（REV30-008）。
   fn on_webhook(&mut self, delivery: WebhookDelivery, now: TimestampSecs, out: &mut RuntimeOutputs) {
     if self.webhooks.contains(&delivery.delivery_id_hash) {
       self.counters.duplicate_webhooks = self.counters.duplicate_webhooks.saturating_add(1);
@@ -116,9 +176,11 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mark =
       CommitBatch { webhook: Some((delivery.delivery_id_hash, delivery.received_at)), ..CommitBatch::default() };
     match delivery.event {
-      | WebhookEvent::MergeQueue { repo, pr, state, .. } => self.on_merge_queue(&repo, pr, state, mark, now, out),
+      | WebhookEvent::MergeQueue { repo, pr, state, .. } => self.on_merge_queue(repo, pr, state, mark, now, out),
       | WebhookEvent::Reconcile { repo, pr, issues } => {
-        if self.record_side(mark, now, out) {
+        if self.settings(&repo).is_none() {
+          self.drop_unknown_repo(repo, mark, now, out);
+        } else if self.record_side(mark, now, out) {
           self.request_reconcile(&repo, pr, &issues, out);
         }
       },
@@ -128,19 +190,30 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
+  fn drop_unknown_repo(&mut self, repo: RepoId, mut mark: CommitBatch, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let delivery = mark.webhook.map(|(hash, _)| format!("{hash:016x}"));
+    mark.audits.push(AuditRecord {
+      event_type: "WebhookUnknownRepo",
+      repo: Some(repo),
+      task: None,
+      epoch: None,
+      summary: json!({ "delivery": delivery }),
+    });
+    self.record_side(mark, now, out);
+  }
+
   /// 時刻はループの `now` を使う（ペイロードの `at` は GitHub 側の更新時刻で、冷却や猶予の起点にしない）。
   fn on_merge_queue(
     &mut self,
-    repo: &RepoId,
+    repo: RepoId,
     pr: PrNumber,
     state: ObservedGitHubState,
     mark: CommitBatch,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) {
-    let Some(retry_policy) = self.settings(repo).map(|settings| settings.retry.clone()) else {
-      self.record_side(mark, now, out);
-      return;
+    let Some(retry_policy) = self.settings(&repo).map(|settings| settings.retry.clone()) else {
+      return self.drop_unknown_repo(repo, mark, now, out);
     };
     let command = match state {
       | ObservedGitHubState::InMergeQueue => ObservationCommand::MergeQueueEntered { pr },
@@ -148,14 +221,14 @@ impl<S: CommitSink> RuntimeCore<S> {
       | ObservedGitHubState::Merged => ObservationCommand::MergeQueueMerged { pr, closed_issues: Vec::new() },
       | ObservedGitHubState::Open => {
         if self.record_side(mark, now, out) {
-          self.request_reconcile(repo, Some(pr), &[], out);
+          self.request_reconcile(&repo, Some(pr), &[], out);
         }
         return;
       },
     };
     let applied = self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, now, out);
     if applied.is_some() && state == ObservedGitHubState::Merged {
-      self.request_reconcile(repo, Some(pr), &[], out);
+      self.request_reconcile(&repo, Some(pr), &[], out);
     }
   }
 

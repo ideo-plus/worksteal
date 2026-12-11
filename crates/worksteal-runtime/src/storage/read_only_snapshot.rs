@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 
 use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
-use super::{HydrationInput, StoreBinding, StoreError, state_reader};
+use super::{HydrationInput, ShellRecords, StoreBinding, StoreError, shell_reader, state_reader};
 
 /// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
 ///
@@ -16,8 +16,9 @@ use super::{HydrationInput, StoreBinding, StoreError, state_reader};
 pub struct ReadOnlySnapshot;
 
 impl ReadOnlySnapshot {
-  /// 全表を 1 つの読み取りトランザクションで読み、行データを返す。`worksteal` の DB でなければ拒否する。
-  pub fn load(path: &Path) -> Result<HydrationInput, StoreError> {
+  /// 全表を 1 つの読み取りトランザクションで読み、ドメインの行データと Shell 側の行（未完了の Outbox・担当の履歴・
+  /// Webhook の処理済み記録）を返す。`worksteal` の DB でなければ拒否する。
+  pub fn load(path: &Path) -> Result<(HydrationInput, ShellRecords), StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
     let connection = Connection::open_with_flags(path, flags)?;
     let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -27,8 +28,9 @@ impl ReadOnlySnapshot {
     }
     let tx = connection.unchecked_transaction()?;
     let input = state_reader::read_all(&tx, StoreBinding::fresh())?;
+    let shell = shell_reader::read_shell(&tx)?;
     tx.finish()?;
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
-    Ok(input)
+    Ok((input, shell))
   }
 }

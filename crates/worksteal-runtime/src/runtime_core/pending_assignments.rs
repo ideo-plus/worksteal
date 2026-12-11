@@ -6,37 +6,77 @@ use worksteal_domain::TimestampSecs;
 
 use crate::{PortError, RepoId, TaskUlid, WorktreeInspection};
 
-/// 作業ツリー検査の状態。
+/// 作業ツリー検査の状態。どちらも核の時刻を持ち、`tick_interval_sec` を過ぎたら捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InspectionSlot {
   /// 検査を要求した。
-  Requested,
+  Requested {
+    /// 要求した時刻。
+    at: TimestampSecs,
+  },
   /// 結果が来た（次にそのタスクを割り当てるときに消費する）。
-  Done(Result<WorktreeInspection, PortError>),
+  Done {
+    /// 結果を受け取った時刻。
+    at: TimestampSecs,
+    /// 検査結果。
+    result: Result<WorktreeInspection, PortError>,
+  },
 }
 
-/// プールごとのゲートの問い合わせ中の時刻と、タスクごとの作業ツリー検査。
+impl InspectionSlot {
+  const fn at(&self) -> TimestampSecs {
+    match self {
+      | Self::Requested { at } | Self::Done { at, .. } => *at,
+    }
+  }
+}
+
+/// 問い合わせ中のゲート。通し番号で、遅れて届いた古い問い合わせの判定を区別する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GateInquiry {
+  pub(crate) seq: u64,
+  pub(crate) at: TimestampSecs,
+}
+
+/// ゲートの問い合わせ中のプールと、タスクごとの作業ツリー検査。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PendingAssignments {
-  gates: BTreeMap<RepoId, TimestampSecs>,
+  gates: BTreeMap<RepoId, GateInquiry>,
+  next_gate_seq: u64,
   inspections: BTreeMap<(RepoId, TaskUlid), InspectionSlot>,
 }
 
 impl PendingAssignments {
-  pub(crate) fn gate_requested_at(&self, repo: &RepoId) -> Option<TimestampSecs> {
+  pub(crate) fn gate(&self, repo: &RepoId) -> Option<GateInquiry> {
     self.gates.get(repo).copied()
   }
 
-  pub(crate) fn request_gate(&mut self, repo: &RepoId, now: TimestampSecs) {
-    self.gates.insert(repo.clone(), now);
+  /// どこかのプールでゲートを問い合わせ中か（ゲートの間隔は全体なので、問い合わせは全体で 1 本にする）。
+  pub(crate) fn any_gate(&self) -> bool {
+    !self.gates.is_empty()
   }
 
-  pub(crate) fn clear_gate(&mut self, repo: &RepoId) -> Option<TimestampSecs> {
-    self.gates.remove(repo)
+  /// 新しい問い合わせを登録し、その通し番号を返す。
+  pub(crate) fn request_gate(&mut self, repo: &RepoId, now: TimestampSecs) -> u64 {
+    self.next_gate_seq = self.next_gate_seq.saturating_add(1);
+    self.gates.insert(repo.clone(), GateInquiry { seq: self.next_gate_seq, at: now });
+    self.next_gate_seq
   }
 
-  pub(crate) fn take_inspection(&mut self, repo: &RepoId, task: &TaskUlid) -> Option<InspectionSlot> {
-    self.inspections.remove(&(repo.clone(), task.clone()))
+  /// 通し番号が一致する問い合わせだけを取り出す（古い問い合わせへの判定では今の問い合わせを消さない）。
+  pub(crate) fn take_gate(&mut self, repo: &RepoId, seq: u64) -> Option<GateInquiry> {
+    let inquiry = self.gate(repo).filter(|inquiry| inquiry.seq == seq)?;
+    self.gates.remove(repo);
+    Some(inquiry)
+  }
+
+  pub(crate) fn clear_gate(&mut self, repo: &RepoId) {
+    self.gates.remove(repo);
+  }
+
+  /// 期限内の検査の状態を取り出す。期限切れは捨てて `None` を返す（呼び出し側が検査し直す）。
+  pub(crate) fn take_inspection(&mut self, repo: &RepoId, task: &TaskUlid, fresh_since: u64) -> Option<InspectionSlot> {
+    self.inspections.remove(&(repo.clone(), task.clone())).filter(|slot| slot.at().get() >= fresh_since)
   }
 
   pub(crate) fn set_inspection(&mut self, repo: &RepoId, task: &TaskUlid, slot: InspectionSlot) {
@@ -44,6 +84,11 @@ impl PendingAssignments {
   }
 
   pub(crate) fn is_inspection_requested(&self, repo: &RepoId, task: &TaskUlid) -> bool {
-    matches!(self.inspections.get(&(repo.clone(), task.clone())), Some(InspectionSlot::Requested))
+    matches!(self.inspections.get(&(repo.clone(), task.clone())), Some(InspectionSlot::Requested { .. }))
+  }
+
+  /// 消費されないまま期限を過ぎた検査を捨てる。
+  pub(crate) fn drop_stale_inspections(&mut self, fresh_since: u64) {
+    self.inspections.retain(|_, slot| slot.at().get() >= fresh_since);
   }
 }

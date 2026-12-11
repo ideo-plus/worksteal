@@ -96,7 +96,8 @@ impl<S: CommitSink> RuntimeCore<S> {
             | Assignment::Assigned | Assignment::Parked | Assignment::Nothing | Assignment::Escalated => {
               ControlReply::Accepted
             },
-            | Assignment::Failed => return,
+            | Assignment::Failed(error) => ControlReply::Rejected(error),
+            | Assignment::Aborted => return,
           }
         };
         out.replies.push(reply);

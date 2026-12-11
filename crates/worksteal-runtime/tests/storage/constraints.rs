@@ -199,3 +199,17 @@ fn store_creates_private_parent_directory_and_enforces_pragmas() {
     db.query_row("SELECT config_hash FROM scheduler_meta", [], |row| row.get(0)).expect("config hash");
   assert_eq!(config_hash, "");
 }
+
+/// REV37-009：`worker_dispatches` の DDL を変えた版より前（`user_version = 1`）の DB は、起動時に `ForeignDatabase` で拒否する。
+#[test]
+fn version_one_database_is_rejected_at_startup() {
+  let fixture = Fixture::new();
+  let path = fixture.path();
+  drop(fixture.store);
+  Connection::open(&path).expect("open").pragma_update(None, "user_version", 1).expect("downgrade");
+  assert!(matches!(SqliteStore::open(&path, 1_000), Err(StoreError::ForeignDatabase { user_version: 1, .. })));
+  assert!(matches!(
+    worksteal_runtime::ReadOnlySnapshot::load(&path),
+    Err(StoreError::ForeignDatabase { user_version: 1, .. })
+  ));
+}

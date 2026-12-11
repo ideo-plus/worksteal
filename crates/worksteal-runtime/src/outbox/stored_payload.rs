@@ -55,6 +55,7 @@ enum StoredNotice {
   Handover { task_ulid: String, old_worker: String, stale_epoch: u64, new_worker: String, new_epoch: u64 },
   ReloadFailed { attempted_hash: Option<String>, active_hash: String, violations: Vec<StoredViolation> },
   DeliveryAbandoned { abandoned_key: String, task_ulid: Option<String>, detail: String },
+  SnapshotUnavailable { task_ulid: String, failures: u32, detail: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,6 +202,11 @@ fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
       task_ulid: task.as_ref().map(|t| t.as_str().to_string()),
       detail: detail.clone(),
     },
+    | LieutenantNotice::SnapshotUnavailable { task, failures, detail } => StoredNotice::SnapshotUnavailable {
+      task_ulid: task.as_str().to_string(),
+      failures: *failures,
+      detail: detail.clone(),
+    },
   }
 }
 
@@ -226,6 +232,9 @@ fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
       task: task_ulid.map(|t| ulid(&t)).transpose()?,
       detail,
     }),
+    | StoredNotice::SnapshotUnavailable { task_ulid, failures, detail } => {
+      Ok(LieutenantNotice::SnapshotUnavailable { task: ulid(&task_ulid)?, failures, detail })
+    },
   }
 }
 
@@ -390,7 +399,12 @@ mod tests {
         new_epoch: FencingEpoch::new(8).expect("epoch"),
       },
       LieutenantNotice::reload_failed(Some(hash), hash, &[violation]),
-      LieutenantNotice::DeliveryAbandoned { abandoned_key: key.clone(), task: Some(task), detail: "gone".to_string() },
+      LieutenantNotice::DeliveryAbandoned {
+        abandoned_key: key.clone(),
+        task: Some(task.clone()),
+        detail: "gone".to_string(),
+      },
+      LieutenantNotice::SnapshotUnavailable { task, failures: 3, detail: "graphql_not_found:issue".to_string() },
     ];
     for body in notices {
       let message =

@@ -22,12 +22,17 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// `AwaitingIssueClose` のタスクの Issue を取り直す。閉じ確認は取り直した結果（`TaskSnapshotFetched`）で行う。
+  /// 取り直しの `Malformed` が上限まで続いたタスクは外す（担当中将へ知らせ済み。手動の完了は Q16）。
   pub(super) fn sweep_issue_closures(&mut self, out: &mut RuntimeOutputs) {
     for repo in self.configured_repos() {
       let Some(pool) = self.pool(&repo) else { continue };
       for task in pool.tasks.iter().filter(|task| task.state == TaskState::AwaitingIssueClose) {
+        let ulid = TaskUlid::from_key(task.key);
+        if self.fetch_given_up(&repo, &ulid) {
+          continue;
+        }
         out.requests.push(PortRequest::FetchTaskSnapshot {
-          task: Some(TaskUlid::from_key(task.key)),
+          task: Some(ulid),
           request: TaskSnapshotRequest { repo: repo.clone(), issues: task.linked_issues.clone(), pr: task.pr_number },
         });
       }

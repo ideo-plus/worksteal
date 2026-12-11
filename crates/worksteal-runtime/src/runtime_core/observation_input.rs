@@ -18,10 +18,12 @@ pub enum ObservationInput {
   },
   /// 署名検証を通った Webhook。
   WebhookReceived(WebhookDelivery),
-  /// 取得に失敗した（監査だけ。状態は変えない）。
+  /// 取得に失敗した（監査する。タスクの取り直しの `Malformed` が続けば取り直しを止めて担当中将へ知らせる）。
   FetchFailed {
     /// 対象リポジトリ。
     repo: RepoId,
+    /// 取り直しの対象タスク（リポジトリ単位の取得や未知の Issue なら `None`）。
+    task: Option<TaskUlid>,
     /// 失敗。
     error: PortError,
   },

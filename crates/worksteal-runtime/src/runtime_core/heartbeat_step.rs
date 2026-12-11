@@ -1,15 +1,19 @@
 //! ワーカーの標本（複合ハートビート）とホスト資源の標本。
 
-use worksteal_domain::{CompositeHeartbeatSignal, GlobalHostBudget, Permille, TimestampSecs};
+use worksteal_domain::{CompositeHeartbeatSignal, FencingEpoch, GlobalHostBudget, Permille, TimestampSecs};
 
 use super::{CommitSink, HeartbeatInput, RuntimeCore, RuntimeOutputs};
-use crate::{GatewayCommand, HostBudgetSample, OrcaStatusSample, PoolCommand, PortError, WorkerCommand};
+use crate::{
+  GatewayCommand, HostBudgetSample, OrcaStatusSample, PoolCommand, PortError, RepoId, WorkerCommand, WorkerId,
+};
 
 impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_heartbeat(&mut self, input: HeartbeatInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | HeartbeatInput::WorkerSampled { repo, worker, status, activity } => {
-        self.samples.insert((repo.clone(), worker.clone()), status);
+        if let Some(epoch) = self.leased_epoch(&repo, &worker) {
+          self.samples.insert((repo.clone(), worker.clone()), (epoch, status));
+        }
         let OrcaStatusSample::Known(orca_status) = status else {
           self.counters.unknown_status_samples = self.counters.unknown_status_samples.saturating_add(1);
           return;
@@ -32,6 +36,13 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.apply_command(GatewayCommand::Pool(PoolCommand::SetHostBudget { budget }), now, out);
       },
     }
+  }
+
+  /// ワーカーが今リースを持つ世代（N13 の終了判定は、この世代の標本でだけ行う）。
+  fn leased_epoch(&self, repo: &RepoId, worker: &WorkerId) -> Option<FencingEpoch> {
+    let worker_key = self.gateway.interns().worker_key(worker)?;
+    let pool = self.pool(repo)?;
+    pool.tasks.iter().filter_map(|task| task.active_lease).find(|lease| lease.worker_key == worker_key).map(|l| l.epoch)
   }
 
   /// 標本と設定の上限から予算を組む。取得に失敗したら割当を止める上限値を置く（安全側）。

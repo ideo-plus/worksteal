@@ -1,13 +1,14 @@
 //! Outbox の配送：配送前のフェンシング検査、`InFlight` の永続化、結果の記録、再起動時の復旧。
 
+use serde_json::json;
 use worksteal_domain::TimestampSecs;
 
 use super::outbox_rendering::notice;
 use super::{CommitSink, DeliveryInput, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::dead_letter_key;
 use crate::{
-  CommitBatch, DeliveryOutcome, DispatchRecord, LieutenantNotice, OutboxPayload, OutboxRecord, OutboxStatus,
-  OutboxTransition, RetrySchedule,
+  AuditRecord, CommitBatch, DeliveryOutcome, DispatchId, DispatchRecord, LieutenantNotice, OutboxPayload, OutboxRecord,
+  OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
 };
 
 impl<S: CommitSink> RuntimeCore<S> {
@@ -23,6 +24,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       let Some(row) = self.outbox.get(&key).cloned() else { continue };
       if row.is_launch() && !self.lease_matches(&row) {
         batch.transitions.push(transition(&row, OutboxStatus::Superseded, row.attempts, None));
+        batch.audits.extend(superseded_after_attempt(&row));
         continue;
       }
       let attempt = row.attempts.saturating_add(1);
@@ -53,31 +55,42 @@ impl<S: CommitSink> RuntimeCore<S> {
     match input.outcome {
       | DeliveryOutcome::Launched { dispatch, worktree } => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
-        if let OutboxPayload::Launch(order) = &row.payload {
-          batch.dispatches.push(DispatchRecord {
-            repo: row.repo.clone(),
-            worker: order.launch.worker.clone(),
-            epoch: order.launch.epoch,
-            task: order.launch.task.clone(),
-            dispatch: Some(dispatch),
-            worktree: Some(worktree),
-            started_at: now,
-          });
-        }
+        batch.dispatches.extend(started(&row, dispatch, worktree, now));
+      },
+      | DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error } => {
+        batch.dispatches.extend(started(&row, dispatch.clone(), worktree, now));
+        batch.audits.push(AuditRecord {
+          event_type: "GateRecordStartFailed",
+          repo: Some(row.repo.clone()),
+          task: row.task.clone(),
+          epoch: row.epoch.map(|epoch| epoch.get()),
+          summary: json!({ "key": row.key.as_str(), "dispatch": dispatch.as_str(), "kind": format!("{:?}", error.kind()) }),
+        });
+        self.fail_delivery(&row, attempt, &error, now, &mut batch);
       },
       | DeliveryOutcome::Completed => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
       },
-      | DeliveryOutcome::Failed(error) => {
-        let status = RetrySchedule::after_failure(attempt, &error, now);
-        batch.transitions.push(transition(&row, status, attempt, Some(format!("{:?}", error.kind()))));
-        if status == OutboxStatus::DeadLetter {
-          self.counters.outbox_dead_letters = self.counters.outbox_dead_letters.saturating_add(1);
-          batch.outbox.extend(self.dead_letter_notice(&row, error.detail()));
-        }
-      },
+      | DeliveryOutcome::Failed(error) => self.fail_delivery(&row, attempt, &error, now, &mut batch),
     }
     self.record_side(batch, now, out);
+  }
+
+  /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
+  fn fail_delivery(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    error: &PortError,
+    now: TimestampSecs,
+    batch: &mut CommitBatch,
+  ) {
+    let status = RetrySchedule::after_failure(attempt, error, now);
+    batch.transitions.push(transition(row, status, attempt, Some(format!("{:?}", error.kind()))));
+    if status == OutboxStatus::DeadLetter {
+      self.counters.outbox_dead_letters = self.counters.outbox_dead_letters.saturating_add(1);
+      batch.outbox.extend(self.dead_letter_notice(row, error.detail()));
+    }
   }
 
   /// 再起動の直後：配送中だった行を `FailedRetry(next_at = now)` に戻す（直後の配送で出し直す）。
@@ -128,6 +141,37 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 }
 
+/// 起動した dispatch と作業ツリーの記録（`Launch` の行だけ）。
+fn started(
+  row: &OutboxRecord,
+  dispatch: DispatchId,
+  worktree: WorktreePath,
+  now: TimestampSecs,
+) -> Option<DispatchRecord> {
+  let OutboxPayload::Launch(order) = &row.payload else { return None };
+  Some(DispatchRecord {
+    repo: row.repo.clone(),
+    worker: order.launch.worker.clone(),
+    epoch: order.launch.epoch,
+    task: order.launch.task.clone(),
+    dispatch: Some(dispatch),
+    worktree: Some(worktree),
+    started_at: now,
+  })
+}
+
 fn transition(row: &OutboxRecord, status: OutboxStatus, attempts: u32, last_error: Option<String>) -> OutboxTransition {
   OutboxTransition { key: row.key.clone(), status, attempts, last_error }
+}
+
+/// 一度でも配送に出した起動命令を `Superseded` にするときの監査行。応答を失った配送で Orca が起動していれば、
+/// 核はその dispatch を知らないので中断を出せない。運用者が残ったワーカーを探せるよう、キーと試行回数を残す。
+pub(super) fn superseded_after_attempt(row: &OutboxRecord) -> Option<AuditRecord> {
+  (row.is_launch() && row.attempts >= 1).then(|| AuditRecord {
+    event_type: "LaunchSupersededAfterAttempt",
+    repo: Some(row.repo.clone()),
+    task: row.task.clone(),
+    epoch: row.epoch.map(|epoch| epoch.get()),
+    summary: json!({ "key": row.key.as_str(), "attempts": row.attempts }),
+  })
 }

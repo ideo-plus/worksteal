@@ -50,6 +50,15 @@ pub enum LieutenantNotice {
     /// 最後の失敗の内容。
     detail: String,
   },
+  /// タスクの取り直しが `Malformed`（Issue や PR を引けない）で上限まで続いたので、自動の取り直しを止めた。
+  SnapshotUnavailable {
+    /// 対象タスク。
+    task: TaskUlid,
+    /// 続けて失敗した回数。
+    failures: u32,
+    /// 最後の失敗の内容。
+    detail: String,
+  },
 }
 
 impl LieutenantNotice {

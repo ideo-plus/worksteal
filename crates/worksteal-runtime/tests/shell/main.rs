@@ -4,5 +4,6 @@ mod assignment_scenarios;
 mod config_scenarios;
 mod control_scenarios;
 mod dry_run_scenarios;
+mod observation_scenarios;
 mod outbox_scenarios;
 mod support;

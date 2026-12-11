@@ -12,6 +12,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct DryRunSink {
   planned: Vec<PlannedOperation>,
+  last_commit: u64,
 }
 
 impl DryRunSink {
@@ -26,24 +27,41 @@ impl CommitSink for DryRunSink {
 
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError> {
     let repo = step.outcome_repo().and_then(|key| step.interns().repo_id(key).cloned());
+    self.last_commit = step.base_seq().saturating_add(1);
     self.planned.push(PlannedOperation {
-      commit: step.base_seq().saturating_add(1),
+      commit: self.last_commit,
       repo,
       events: step.events().to_vec(),
       outbox: batch.outbox.clone(),
+      audits: batch.audits.clone(),
     });
     Ok(CommitReceipt { step: PersistedStep::planned(step), skipped: Vec::new() })
   }
 
-  fn persist_side(&mut self, _batch: &CommitBatch, _at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
+  /// Shell だけの書き込みのうち、計画として読む価値のある行（Outbox 行と監査行）を積む。
+  fn persist_side(&mut self, batch: &CommitBatch, _at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
+    if !batch.outbox.is_empty() || !batch.audits.is_empty() {
+      self.planned.push(PlannedOperation {
+        commit: self.last_commit,
+        repo: None,
+        events: Vec::new(),
+        outbox: batch.outbox.clone(),
+        audits: batch.audits.clone(),
+      });
+    }
     Ok(Vec::new())
   }
 }
 
-/// dry-run の核を組む。ポートを 1 つも受け取らず、DB は `ReadOnlySnapshot::load` が読んだ行だけを使う。
+/// dry-run の核を組む。ポートを 1 つも受け取らず、DB は `ReadOnlySnapshot::load` が読んだ行（ドメインの状態と
+/// Shell 側の行。前の担当があるタスクは D3 の検査待ちとして計画に出る）だけを使う。
 ///
 /// ホスト資源は観測しないので、設定の上限に対して使用 0 の予算を置く（割当できる場合の計画を出す）。
-pub fn build_dry_run(input: HydrationInput, config: ValidatedConfig) -> Result<RuntimeCore<DryRunSink>, HydrateError> {
+pub fn build_dry_run(
+  input: HydrationInput,
+  shell: ShellRecords,
+  config: ValidatedConfig,
+) -> Result<RuntimeCore<DryRunSink>, HydrateError> {
   let limits = config.global_limits();
   let budget = GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(0).unwrap_or(limits.max_kern_num_files_ratio),
@@ -54,5 +72,6 @@ pub fn build_dry_run(input: HydrationInput, config: ValidatedConfig) -> Result<R
     max_apalache_runs: u16::from(limits.max_concurrent_apalache_runs),
   };
   let gateway = CoreGateway::hydrate(input, budget)?;
-  Ok(RuntimeCore::new(gateway, DryRunSink::default(), config, ShellRecords::default()))
+  let sink = DryRunSink { planned: Vec::new(), last_commit: gateway.commit_seq() };
+  Ok(RuntimeCore::new(gateway, sink, config, shell))
 }

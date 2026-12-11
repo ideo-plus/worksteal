@@ -256,6 +256,26 @@ impl World {
     out
   }
 
+  /// `audit_events` のうち `event_type` の行数。
+  pub fn audit_count(&self, event_type: &str) -> i64 {
+    self
+      .raw()
+      .query_row("SELECT count(*) FROM audit_events WHERE event_type = ?1", [event_type], |row| row.get(0))
+      .expect("audit count")
+  }
+
+  /// `worker_dispatches` に記録した dispatch（`(repo, task, epoch)` の行）。
+  pub fn recorded_dispatch(&self, name: &str, task: &TaskUlid, epoch: FencingEpoch) -> Option<String> {
+    self
+      .raw()
+      .query_row(
+        "SELECT dispatch_id FROM worker_dispatches WHERE repo_id = ?1 AND task_key = ?2 AND epoch = ?3",
+        rusqlite::params![name, task.as_str(), i64::try_from(epoch.get()).expect("epoch")],
+        |row| row.get(0),
+      )
+      .expect("dispatch row")
+  }
+
   pub fn config_hash_in_db(&self) -> String {
     self.raw().query_row("SELECT config_hash FROM scheduler_meta", [], |row| row.get(0)).expect("config hash")
   }

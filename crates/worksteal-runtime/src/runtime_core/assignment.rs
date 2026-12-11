@@ -13,13 +13,13 @@ use super::pending_assignments::InspectionSlot;
 use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::{handover_key, interrupt_key};
 use crate::{
-  AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, InterruptOrder, LieutenantNotice,
-  OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand, TaskUlid, TickCommand,
-  WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection,
+  AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, InterruptOrder,
+  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand,
+  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection,
 };
 
 /// 1 本割当の結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Assignment {
   /// 世代を発行して確定した。
   Assigned,
@@ -29,8 +29,10 @@ pub(super) enum Assignment {
   Parked,
   /// 引き継げないのでタスクを `Escalated` にした（世代は進めない）。
   Escalated,
-  /// 拒否か確定の失敗。
-  Failed,
+  /// 準備を拒否した（監査行を書いた。状態は変わらない）。
+  Failed(GatewayError),
+  /// 確定できなかった（`fatal`、またはエスカレーションの拒否の応答を出力済み）。
+  Aborted,
 }
 
 /// 割り当てられる起動命令（`SpawnWorker`・`ResumeWorker`）。
@@ -53,11 +55,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       GatewayCommand::Tick { repo: repo.clone(), command: TickCommand::ScheduleOne { worker: worker.clone() } };
     let step = match self.gateway.prepare(command, now) {
       | Ok(step) => step,
-      | Err(error) => {
-        let batch = CommitBatch { audits: vec![rejection_audit(Some(repo), None, &error)], ..CommitBatch::default() };
-        self.record_side(batch, now, out);
-        return Assignment::Failed;
-      },
+      | Err(error) => return self.reject(repo, None, error, now, out),
     };
     let Some(granted) = granted(&step) else { return Assignment::Nothing };
     let task = TaskUlid::from_key(granted.task);
@@ -65,14 +63,27 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(prior) = prior else {
       return self.commit_assignment(step, None, out);
     };
-    match self.pending.take_inspection(repo, &task) {
-      | Some(InspectionSlot::Done(result)) => self.decide_handover(step, &granted, prior, result, now, out),
-      | Some(InspectionSlot::Requested) => {
-        self.pending.set_inspection(repo, &task, InspectionSlot::Requested);
+    match self.pending.take_inspection(repo, &task, self.fresh_since(now)) {
+      | Some(InspectionSlot::Done { result, .. }) => self.decide_handover(step, &granted, prior, result, now, out),
+      | Some(slot @ InspectionSlot::Requested { .. }) => {
+        self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
       | None => self.request_inspection(repo, &task, &prior, now, out),
     }
+  }
+
+  /// 拒否を監査行に残して `Failed` を返す（`ScheduleWorker` はこれを `Rejected` で応答する）。
+  fn reject(
+    &mut self,
+    repo: &RepoId,
+    task: Option<&TaskUlid>,
+    error: GatewayError,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let batch = CommitBatch { audits: vec![rejection_audit(Some(repo), task, &error)], ..CommitBatch::default() };
+    if self.record_side(batch, now, out) { Assignment::Failed(error) } else { Assignment::Aborted }
   }
 
   fn request_inspection(
@@ -86,9 +97,19 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(worktree) = prior.worktree.clone() else {
       return self.escalate_unsafe(repo, task, "prior worktree is unknown", now, out);
     };
+    let audit = AuditRecord {
+      event_type: "WorktreeInspectionRequested",
+      repo: Some(repo.clone()),
+      task: Some(task.clone()),
+      epoch: Some(prior.epoch.get()),
+      summary: json!({ "worktree": worktree.as_path().display().to_string(), "prior_worker": prior.worker.as_str() }),
+    };
+    if !self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out) {
+      return Assignment::Aborted;
+    }
     if S::EMITS_REQUESTS {
       out.requests.push(PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
-      self.pending.set_inspection(repo, task, InspectionSlot::Requested);
+      self.pending.set_inspection(repo, task, InspectionSlot::Requested { at: now });
     }
     Assignment::Parked
   }
@@ -109,7 +130,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       return self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out);
     };
     let Some(policy) = self.settings(&repo).map(|settings| settings.worktree.unpushed_diff_policy) else {
-      return Assignment::Failed;
+      return self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out);
     };
     let safe = inspection.unpushed_safe && self.prior_exited(&prior);
     let decision = decide_worktree_handover(inspection.state, policy, safe);
@@ -119,11 +140,13 @@ impl<S: CommitSink> RuntimeCore<S> {
     self.commit_assignment(step, Some((prior, assignment)), out)
   }
 
-  /// 旧ワーカーの直近の Orca 状態が終了（`Completed`・`Errored`）なら真。`Unknown`・標本なしは偽（安全側）。
+  /// 旧ワーカーの、旧担当の世代で採った直近の Orca 状態が終了（`Completed`・`Errored`）なら真。
+  /// 別の世代の標本・`Unknown`・標本なしは偽（安全側）。
   fn prior_exited(&self, prior: &DispatchRecord) -> bool {
     matches!(
       self.samples.get(&(prior.repo.clone(), prior.worker.clone())),
-      Some(OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored))
+      Some(&(epoch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored)))
+        if epoch == prior.epoch
     )
   }
 
@@ -160,20 +183,20 @@ impl<S: CommitSink> RuntimeCore<S> {
     handover: Option<(DispatchRecord, WorktreeAssignment)>,
     out: &mut RuntimeOutputs,
   ) -> Assignment {
-    let Some(new) = granted(&step) else { return Assignment::Failed };
+    let Some(new) = granted(&step) else { return Assignment::Aborted };
     let worktree = handover.as_ref().map(|(_, assignment)| (new.task, assignment.clone()));
-    let Some(mut rows) = self.render_effects(&step, worktree, out) else { return Assignment::Failed };
+    let Some(mut rows) = self.render_effects(&step, worktree, out) else { return Assignment::Aborted };
     if let Some((prior, _)) = &handover {
       match self.handover_rows(&step, prior) {
         | Ok(extra) => rows.extend(extra),
         | Err(detail) => {
           out.fatal = Some(FatalError::Inconsistent(detail));
-          return Assignment::Failed;
+          return Assignment::Aborted;
         },
       }
     }
     let batch = CommitBatch { outbox: rows, ..CommitBatch::default() };
-    if self.commit_step(step, batch, out).is_some() { Assignment::Assigned } else { Assignment::Failed }
+    if self.commit_step(step, batch, out).is_some() { Assignment::Assigned } else { Assignment::Aborted }
   }
 
   fn handover_rows(&self, step: &PreparedStep, prior: &DispatchRecord) -> Result<Vec<OutboxRecord>, String> {
@@ -224,7 +247,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
     match self.apply_command_with(command, batch, now, out) {
       | Some(_) => Assignment::Escalated,
-      | None => Assignment::Failed,
+      | None => Assignment::Aborted,
     }
   }
 }

@@ -90,3 +90,28 @@ fn unknown_orca_status_does_not_extend_or_fail() {
   let extended = world.task(ALPHA, &task).active_lease.expect("still leased");
   assert!(extended.effective_activity_at > lease.effective_activity_at, "a known Working sample extends the lease");
 }
+
+/// REV37-008：`start_worker` の後に `record_start` だけが失敗しても dispatch と作業ツリーを記録し、後の中断が届く。
+#[test]
+fn record_start_failure_keeps_the_started_dispatch() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+  let task = world.enqueue(ALPHA, &[21]);
+  world.orca.fail_next_record(PortError::new(PortErrorKind::Unavailable, "gate state is locked"));
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+  let spawn = worksteal_runtime::IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+  let dispatch = world.orca.dispatch_for(&spawn).cloned().expect("the worker was started");
+  assert_eq!(
+    world.recorded_dispatch(ALPHA, &task, epoch).as_deref(),
+    Some(dispatch.as_str()),
+    "the started dispatch is recorded even though record_start failed"
+  );
+  assert_ne!(world.outbox_status(spawn.as_str()), vec!["dead_letter".to_string()]);
+
+  let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+  world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert!(world.orca.is_stopped(&dispatch), "the interrupt reaches the worker whose start was not recorded");
+  assert_eq!(world.orca.distinct_starts(), 1);
+}

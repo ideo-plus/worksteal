@@ -5,10 +5,10 @@ use worksteal_domain::{
   WorktreeState,
 };
 use worksteal_runtime::{
-  ControlInput, GateDenial, GateInput, GitCall, HeartbeatInput, IssueSnapshot, LieutenantNotice, ObservationInput,
-  OrcaCall, OrcaStatusSample, PoolControl, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot, ReportControl,
-  RuntimeInput, StartGateVerdict, TaskControl, TimerInput, WebhookDelivery, WebhookEvent, WorktreeActivity,
-  WorktreeInspection, WorktreePath,
+  ControlInput, ControlReply, GateDenial, GateInput, GitCall, HeartbeatInput, IssueSnapshot, LieutenantNotice,
+  ObservationInput, OrcaCall, OrcaStatusSample, PoolControl, PortError, PortErrorKind, PullRequestSnapshot,
+  RepoSnapshot, ReportControl, RuntimeInput, StartGateVerdict, TaskControl, TimerInput, WebhookDelivery, WebhookEvent,
+  WorktreeActivity, WorktreeInspection, WorktreePath,
 };
 
 use crate::support::{RepoSpec, World, issue, repo};
@@ -228,4 +228,163 @@ fn worktree_inspection_precedes_reassignment() {
 
 fn key(text: &str) -> worksteal_runtime::IdempotencyKey {
   worksteal_runtime::IdempotencyKey::parse(text).expect("key")
+}
+
+fn gate_and_start_calls(world: &World, from: usize) -> (usize, usize) {
+  let round = &world.orca.calls()[from..];
+  let gates = round.iter().filter(|c| matches!(c, OrcaCall::Gate(_))).count();
+  let starts = round.iter().filter(|c| matches!(c, OrcaCall::Start(_))).count();
+  (gates, starts)
+}
+
+/// REV37-001：ゲート対象の起動命令が未完了（再試行待ち）の間はゲートを問い直さない（120 秒間隔を破らない）。
+#[test]
+fn gate_is_not_reasked_while_a_gated_launch_is_unfinished() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 2)], true);
+  world.enqueue(ALPHA, &[1]);
+  world.enqueue(ALPHA, &[2]);
+  world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is busy"));
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(gate_and_start_calls(&world, 0), (1, 1));
+  world.advance(30);
+  let from = world.orca.calls().len();
+  world.timer(TimerInput::ScheduleRound);
+  let (gates, starts) = gate_and_start_calls(&world, from);
+  assert_eq!(gates, 0, "no gate inquiry while the first gated launch is unfinished");
+  assert!(starts <= 1, "at most one Claude start in the second round, got {starts}");
+}
+
+/// REV37-001：ゲートの間隔は全体なので、ゲート対象のプールが複数あっても 1 巡で問い合わせるのは 1 本だけ。
+#[test]
+fn gate_inquiries_are_serialized_across_gated_pools() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1), RepoSpec::claude("acme/beta", 1)], true);
+  world.enqueue(ALPHA, &[1]);
+  world.enqueue("acme/beta", &[2]);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(gate_and_start_calls(&world, 0), (1, 1), "one gated start per round across pools");
+  let from = world.orca.calls().len();
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(gate_and_start_calls(&world, from), (1, 1), "the next pool is asked once the first launch is recorded");
+}
+
+/// REV37-006：旧担当の終了は、その世代の標本でだけ判定する。同じワーカーが別の世代で `Completed` を報告しても、
+/// 旧世代の終了とはみなさない（`unpushed_safe` が真でも既存の作業ツリーを引き継がない）。
+#[test]
+fn prior_exit_requires_a_sample_of_the_prior_epoch() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let first = world.enqueue(ALPHA, &[5]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &first);
+  let first_epoch = world.lease_epoch(ALPHA, &first).expect("first lease");
+  let action = worksteal_domain::RequestedAction::Restricted(worksteal_domain::RestrictedAction::ForcePush);
+  world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: first.clone(), action }));
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: first.clone() }));
+  let second = world.enqueue(ALPHA, &[6]);
+  world.control(ControlInput::Task(TaskControl::Exclude { repo: repo(ALPHA), task: first.clone() }));
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.task_worker(ALPHA, &second), worker, "the same worker now holds another epoch");
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Completed),
+    activity: WorktreeActivity::default(),
+  }));
+  if let Some(epoch) = world.lease_epoch(ALPHA, &second).map(|e| e.get()) {
+    let report =
+      ReportControl::ReportComplete { repo: repo(ALPHA), task: second.clone(), epoch, closed_issues: vec![] };
+    world.control(ControlInput::Report(report));
+  }
+  world.control(ControlInput::Task(TaskControl::Unexclude { repo: repo(ALPHA), task: first.clone() }));
+  assert_eq!(world.state(ALPHA, &first), TaskState::Queued);
+
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert!(
+    world.lease_epoch(ALPHA, &first).is_none_or(|epoch| epoch == first_epoch),
+    "a Completed sample of another epoch does not prove the prior worker exited"
+  );
+  assert_eq!(world.state(ALPHA, &first), TaskState::Escalated);
+}
+
+/// REV37-007：作業ツリー検査の結果は `tick_interval_sec` を過ぎたら使わずに検査し直す。
+#[test]
+fn stale_worktree_inspection_is_redone() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[5]);
+  world.timer(TimerInput::ScheduleRound);
+  let action = worksteal_domain::RequestedAction::Restricted(worksteal_domain::RestrictedAction::ForcePush);
+  world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+  let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
+  world.git.set_inspection(
+    prior_worktree,
+    WorktreeInspection {
+      state: WorktreeState::HasExistingPr { pr_number: pr(80) },
+      unpushed_safe: false,
+      inspected_at: TimestampSecs::new(world.now),
+    },
+  );
+  let inspections = |world: &World| world.git.calls().iter().filter(|c| matches!(c, GitCall::Inspect(_))).count();
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(inspections(&world), 1);
+  world.advance(11);
+  let before = world.next_epoch();
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(inspections(&world), 2, "a result older than tick_interval_sec is discarded and inspected again");
+  assert_eq!(world.next_epoch(), before, "no epoch is issued on a stale inspection");
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.next_epoch(), before + 1, "the fresh inspection result is consumed");
+}
+
+/// REV37-010：`ScheduleWorker` の準備が拒否されたら `Rejected` を返す（「何も起きなかった」と区別する）。
+#[test]
+fn schedule_worker_rejection_is_replied() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.enqueue(ALPHA, &[1]);
+  let worker = worksteal_runtime::WorkerId::parse("no-such-worker").expect("worker id");
+  let report = world.control(ControlInput::Pool(PoolControl::ScheduleWorker { repo: repo(ALPHA), worker }));
+  assert!(matches!(report.replies.as_slice(), [ControlReply::Rejected(_)]), "{:?}", report.replies);
+}
+
+fn handle(world: &mut World, input: RuntimeInput) -> worksteal_runtime::RuntimeOutputs {
+  let now = TimestampSecs::new(world.now);
+  world.core.as_mut().expect("core").handle(worksteal_runtime::RuntimeEnvelope { now, input })
+}
+
+fn gate_seq(out: &worksteal_runtime::RuntimeOutputs) -> Option<u64> {
+  out.requests.iter().find_map(|request| match request {
+    | worksteal_runtime::PortRequest::CheckStartGate { seq, .. } => Some(*seq),
+    | _ => None,
+  })
+}
+
+/// REV37-007：捨てた古い問い合わせへの判定が遅れて届いても、今の問い合わせの結果として消費しない。
+#[test]
+fn late_verdict_of_a_dropped_gate_inquiry_is_discarded() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+  world.enqueue(ALPHA, &[1]);
+  let first = gate_seq(&handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound))).expect("first inquiry");
+  world.advance(11);
+  let dropped = handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound));
+  assert_eq!(gate_seq(&dropped), None, "the stale inquiry is dropped first");
+  let second = gate_seq(&handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound))).expect("second inquiry");
+  assert_ne!(first, second);
+  let before = world.next_epoch();
+  let verdict = |seq| {
+    RuntimeInput::Gate(GateInput::StartGateChecked { repo: repo(ALPHA), seq, verdict: StartGateVerdict::Allowed })
+  };
+  handle(&mut world, verdict(first));
+  assert_eq!(world.next_epoch(), before, "the late verdict of the dropped inquiry is discarded");
+  handle(&mut world, verdict(second));
+  assert_eq!(world.next_epoch(), before + 1, "the current inquiry is still answered");
 }

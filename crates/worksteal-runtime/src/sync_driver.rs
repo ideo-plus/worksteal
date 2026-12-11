@@ -66,9 +66,9 @@ impl SyncDriver {
         let outcome = deliver(ports, &payload);
         RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
-      | PortRequest::CheckStartGate { repo } => {
+      | PortRequest::CheckStartGate { repo, seq } => {
         let verdict = ports.orca.check_start_gate(&repo);
-        RuntimeInput::Gate(GateInput::StartGateChecked { repo, verdict })
+        RuntimeInput::Gate(GateInput::StartGateChecked { repo, seq, verdict })
       },
       | PortRequest::InspectWorktree { repo, task, worktree } => {
         let result = ports.git.inspect_worktree(&worktree);
@@ -78,7 +78,7 @@ impl SyncDriver {
         | Ok(snapshot) => {
           RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo: request.repo, task, snapshot })
         },
-        | Err(error) => RuntimeInput::Observation(ObservationInput::FetchFailed { repo: request.repo, error }),
+        | Err(error) => RuntimeInput::Observation(ObservationInput::FetchFailed { repo: request.repo, task, error }),
       },
       | PortRequest::ReadConfig => {
         let _ = now;
@@ -92,6 +92,7 @@ impl SyncDriver {
 }
 
 /// 1 行の配送。どこかで失敗したら配送全体を失敗として返す（各段は冪等なので再配送で最初からやり直せる）。
+/// 起動した後の `record_start` の失敗だけは、起動した dispatch を失わないよう `LaunchedUnrecorded` で返す。
 pub fn deliver(ports: &mut PortBundle<'_>, payload: &OutboxPayload) -> DeliveryOutcome {
   let result = match payload {
     | OutboxPayload::Launch(order) => return launch(ports, order),
@@ -126,7 +127,7 @@ fn launch(ports: &mut PortBundle<'_>, order: &LaunchOrder) -> DeliveryOutcome {
   if order.record_start
     && let Err(error) = ports.orca.record_start(&launch.repo)
   {
-    return DeliveryOutcome::Failed(error);
+    return DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error };
   }
   DeliveryOutcome::Launched { dispatch, worktree }
 }

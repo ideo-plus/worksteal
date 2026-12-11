@@ -9,6 +9,8 @@ pub enum GateInput {
   StartGateChecked {
     /// 対象リポジトリ。
     repo: RepoId,
+    /// 問い合わせの通し番号（`PortRequest::CheckStartGate` の値。古い問い合わせへの判定は捨てる）。
+    seq: u64,
     /// 判定。
     verdict: StartGateVerdict,
   },

@@ -1,10 +1,15 @@
-//! クラッシュ再起動の性質試験（R1〜R8）。4 つのクラッシュ点で核を捨て、同じ SQLite から復元して続ける。
+//! クラッシュ再起動の性質試験（R1〜R8）。5 つのクラッシュ点で核を捨て、同じ SQLite から復元して続ける。
 //!
 //! 外部の世界（フェイク）はクラッシュしない。再起動は `SqliteStore::open` → `load` → `CoreGateway::hydrate` →
 //! `load_shell` → `RuntimeCore::new` → `Restarted`。
+//!
+//! R5・R6 の除外集合：`AfterDeliveryBeforeRecord` で Orca が実際に起動した後に応答を失い、その後に `Superseded` で
+//! 終わった起動命令（`lost_delivery_then_superseded`）だけ。核は起動を知らないまま世代を失うので、Orca には
+//! 起動したワーカーが残りうる。この集合には補償の性質（`LaunchSupersededAfterAttempt` の監査行が残る、または
+//! 起動したワーカーへ中断が届く）を別に確かめる。
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -18,10 +23,12 @@ use worksteal_domain::{
 use worksteal_runtime::{
   CommitBatch, CommitReceipt, CommitSink, ControlInput, ControlReply, CoreGateway, EnvSnapshot, FakeGitHub,
   FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GatewayError, HeartbeatInput, HostBudgetSample,
-  IdempotencyKey, KeyInternTable, OrcaCall, OrcaStatusSample, PortBundle, PortRequest, PreparedStep, RepoId,
-  ReportControl, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore, StoreError, SyncDriver, TaskControl,
+  IdempotencyKey, KeyInternTable, OrcaCall, OrcaStatusSample, OutboxPayload, PortBundle, PortRequest, PreparedStep,
+  RepoId, ReportControl, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore, StoreError, SyncDriver, TaskControl,
   TaskUlid, TimerInput, ValidatedConfig, WorktreeActivity, WorktreeInspection, WorktreePath, deliver,
 };
+use worksteal_runtime::{ConfigInput, IssueSnapshot, ObservationInput, PortError, PortErrorKind, RepoSnapshot};
+use worksteal_runtime::{WebhookDelivery, WebhookEvent};
 
 const REPO: &str = "acme/alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
@@ -34,8 +41,22 @@ enum CrashPoint {
   AfterCommitBeforeSwap,
   /// `InFlight` を書いた配送要求をフェイクへ渡さずに核を捨てる。
   AfterInFlightBeforeDelivery,
-  /// フェイクで配送を実行し、結果を核へ返さずに核を捨てる。
-  AfterDeliveryBeforeRecord,
+  /// フェイクで配送を実行し、結果を核へ返さずに核を捨てる。`fail_redelivery` なら再起動直後の再配送を失敗させる。
+  AfterDeliveryBeforeRecord { fail_redelivery: bool },
+  /// Shell だけの小さなトランザクション（`InFlight` の先書き・監査行）が失敗し `fatal` になる。
+  PersistSide,
+}
+
+impl CrashPoint {
+  const fn name(self) -> &'static str {
+    match self {
+      | Self::BeforeCommit => "BeforeCommit",
+      | Self::AfterCommitBeforeSwap => "AfterCommitBeforeSwap",
+      | Self::AfterInFlightBeforeDelivery => "AfterInFlightBeforeDelivery",
+      | Self::AfterDeliveryBeforeRecord { .. } => "AfterDeliveryBeforeRecord",
+      | Self::PersistSide => "PersistSide",
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +67,8 @@ enum Op {
   Fail(usize),
   Advance(u64),
   Due,
+  Observe(usize),
+  Reload,
   Crash(CrashPoint),
 }
 
@@ -93,7 +116,16 @@ impl CommitSink for CrashingSink {
   }
 
   fn persist_side(&mut self, batch: &CommitBatch, at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
-    self.inner.persist_side(batch, at)
+    match self.armed.take() {
+      | Some(CrashPoint::PersistSide) => {
+        self.crashed.set(true);
+        Err(StoreError::Io(std::io::Error::other("crash in a side transaction")))
+      },
+      | other => {
+        self.armed.set(other);
+        self.inner.persist_side(batch, at)
+      },
+    }
   }
 }
 
@@ -110,8 +142,13 @@ struct Harness {
   notifier: FakeNotifier,
   now: u64,
   next_issue: u64,
+  closed_issues: BTreeSet<u64>,
+  next_delivery: u64,
+  max_workers: u16,
   max_committed_epoch: u64,
   crash_points: BTreeSet<&'static str>,
+  /// `AfterDeliveryBeforeRecord` で Orca が起動したのに核へ結果が戻らなかった起動命令のキー。
+  lost_deliveries: BTreeSet<String>,
   armed: Rc<Cell<Option<CrashPoint>>>,
   crashed: Rc<Cell<bool>>,
   committed: Rc<RefCell<Option<Committed>>>,
@@ -132,11 +169,11 @@ fn repo() -> RepoId {
   RepoId::parse(REPO).expect("repo")
 }
 
-fn config_yaml(db: &Path) -> String {
+fn config_yaml(db: &Path, max_workers: u16) -> String {
   format!(
     "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: {}\nwebhook:\n  secret_env: {SECRET_ENV}\n\
      repositories:\n  - repo: {REPO}\n    orca_repo_id: 00000000-0000-4000-8000-000000000000\n    local_clone_path: /srv/r\n    \
-     lieutenant_bot: lieutenant\n    max_workers: 2\n    allowed_agents: [antigravity]\n    allowed_models: [gemini-4-neon-medium]\n",
+     lieutenant_bot: lieutenant\n    max_workers: {max_workers}\n    allowed_agents: [antigravity]\n    allowed_models: [gemini-4-neon-medium]\n",
     db.display()
   )
 }
@@ -150,8 +187,9 @@ impl Harness {
   fn new() -> Self {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("worksteal.db");
-    let env = EnvSnapshot::from_names([SECRET_ENV]);
-    let config = ValidatedConfig::from_yaml(config_yaml(&db).as_bytes(), &env).expect("config");
+    let config_path = dir.path().join("worksteal.yaml");
+    std::fs::write(&config_path, config_yaml(&db, 2)).expect("write config");
+    let config = ValidatedConfig::from_yaml(config_yaml(&db, 2).as_bytes(), &env()).expect("config");
     let root = WorktreePath::parse(&dir.path().join("worktrees")).expect("root");
     let sample = HostBudgetSample {
       kern_num_files_ratio: Permille::new(100).expect("permille"),
@@ -169,8 +207,12 @@ impl Harness {
       notifier: FakeNotifier::new(),
       now: 1_000_000,
       next_issue: 1,
+      closed_issues: BTreeSet::new(),
+      next_delivery: 1,
+      max_workers: 2,
       max_committed_epoch: 1,
       crash_points: BTreeSet::new(),
+      lost_deliveries: BTreeSet::new(),
       armed: Rc::new(Cell::new(None)),
       crashed: Rc::new(Cell::new(false)),
       committed: Rc::new(RefCell::new(None)),
@@ -192,6 +234,10 @@ impl Harness {
     self.dir.path().join("worksteal.db")
   }
 
+  fn config_path(&self) -> PathBuf {
+    self.dir.path().join("worksteal.yaml")
+  }
+
   fn core(&self) -> &RuntimeCore<CrashingSink> {
     self.core.as_ref().expect("core")
   }
@@ -203,6 +249,8 @@ impl Harness {
     let gateway = CoreGateway::hydrate(store.load().expect("load"), budget());
     let gateway = gateway.expect("R7: hydrate never fails after a crash");
     let shell = store.load_shell().expect("shell records");
+    let yaml = std::fs::read(self.config_path()).expect("read config");
+    self.config = ValidatedConfig::from_yaml(&yaml, &env()).expect("config");
     self.armed.set(None);
     self.crashed.set(false);
     let sink = CrashingSink {
@@ -237,7 +285,9 @@ impl Harness {
 
   /// 入力を処理し、要求を実行して戻す。`crash` の点に来たら核を捨てて再起動する。
   fn run(&mut self, input: RuntimeInput, crash: Option<CrashPoint>) -> Vec<ControlReply> {
-    if let Some(point @ (CrashPoint::BeforeCommit | CrashPoint::AfterCommitBeforeSwap)) = crash {
+    if let Some(point @ (CrashPoint::BeforeCommit | CrashPoint::AfterCommitBeforeSwap | CrashPoint::PersistSide)) =
+      crash
+    {
       self.armed.set(Some(point));
     }
     let mut queue = vec![input];
@@ -246,9 +296,10 @@ impl Harness {
       let out = self.core.as_mut().expect("core").handle(RuntimeEnvelope { now: TimestampSecs::new(self.now), input });
       replies.extend(out.replies);
       self.note_committed();
-      if out.fatal.is_some() || self.crashed.get() {
+      if self.crashed.get() {
         return self.crash(crash, replies);
       }
+      assert!(out.fatal.is_none(), "fatal without an injected crash: {:?}", out.fatal);
       for request in out.requests {
         if let Some(input) = self.execute(request, crash) {
           queue.insert(0, input);
@@ -258,13 +309,14 @@ impl Harness {
       }
     }
     if crash.is_some() {
-      return self.crash(crash, replies);
+      self.restart();
     }
     replies
   }
 
   /// 要求を実行する。配送のクラッシュ点では `None`（核を捨てる）。
   fn execute(&mut self, request: PortRequest, crash: Option<CrashPoint>) -> Option<RuntimeInput> {
+    let driver = SyncDriver::new(self.config_path(), env());
     let mut ports = PortBundle {
       github: &mut self.github,
       orca: &mut self.orca,
@@ -272,29 +324,29 @@ impl Harness {
       host: &mut self.host,
       notifier: &mut self.notifier,
     };
-    if let PortRequest::Deliver { payload, .. } = &request {
-      match crash {
-        | Some(CrashPoint::AfterInFlightBeforeDelivery) => return None,
-        | Some(CrashPoint::AfterDeliveryBeforeRecord) => {
-          let _ = deliver(&mut ports, payload);
-          return None;
-        },
-        | _ => {},
-      }
+    let PortRequest::Deliver { key, payload } = &request else {
+      return Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now)));
+    };
+    match crash {
+      | Some(CrashPoint::AfterInFlightBeforeDelivery) => None,
+      | Some(CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery }) => {
+        let _ = deliver(&mut ports, payload);
+        if matches!(payload, OutboxPayload::Launch(_)) && self.orca.dispatch_for(key).is_some() {
+          self.lost_deliveries.insert(key.as_str().to_string());
+        }
+        if fail_redelivery {
+          self.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca restarts too"));
+        }
+        None
+      },
+      | _ => Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now))),
     }
-    let driver = SyncDriver::new(self.dir.path().join("unused.yaml"), EnvSnapshot::default());
-    Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now)))
   }
 
+  /// 仕掛けたクラッシュ点が実際に発火したときだけ呼ぶ（発火した点を記録して再起動する）。
   fn crash(&mut self, crash: Option<CrashPoint>, replies: Vec<ControlReply>) -> Vec<ControlReply> {
-    if let Some(point) = crash {
-      self.crash_points.insert(match point {
-        | CrashPoint::BeforeCommit => "BeforeCommit",
-        | CrashPoint::AfterCommitBeforeSwap => "AfterCommitBeforeSwap",
-        | CrashPoint::AfterInFlightBeforeDelivery => "AfterInFlightBeforeDelivery",
-        | CrashPoint::AfterDeliveryBeforeRecord => "AfterDeliveryBeforeRecord",
-      });
-    }
+    let point = crash.expect("a crash fired only where one was armed");
+    self.crash_points.insert(point.name());
     self.restart();
     replies
   }
@@ -328,6 +380,8 @@ impl Harness {
       | Op::Due => {
         self.run(RuntimeInput::Timer(TimerInput::OutboxDue), None);
       },
+      | Op::Observe(pick) => self.observe(*pick),
+      | Op::Reload => self.reload(),
       | Op::Crash(point) => self.crash_at(*point),
     }
   }
@@ -343,12 +397,53 @@ impl Harness {
         self.next_issue += 1;
         self.run(RuntimeInput::Timer(TimerInput::ScheduleRound), Some(point));
       },
-      | CrashPoint::AfterInFlightBeforeDelivery | CrashPoint::AfterDeliveryBeforeRecord => {
+      | CrashPoint::AfterInFlightBeforeDelivery
+      | CrashPoint::AfterDeliveryBeforeRecord { .. }
+      | CrashPoint::PersistSide => {
         self.run(enqueue(self.next_issue), None);
         self.next_issue += 1;
         self.run(RuntimeInput::Timer(TimerInput::ScheduleRound), Some(point));
       },
     }
+  }
+
+  /// 既存の Issue を 1 つ閉じ、その Issue の部分データの Webhook を流す（取り直しで観測として適用される）。
+  fn observe(&mut self, pick: usize) {
+    let issued = self.next_issue.saturating_sub(1);
+    if issued == 0 {
+      return;
+    }
+    let target = u64::try_from(pick).expect("pick") % issued + 1;
+    self.closed_issues.insert(target);
+    let at = TimestampSecs::new(self.now);
+    let issues = (1..=issued)
+      .map(|n| IssueSnapshot {
+        number: IssueNumber::new(n).expect("issue"),
+        closed: self.closed_issues.contains(&n),
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: Vec::new(),
+        updated_at: at,
+      })
+      .collect();
+    self.github.put_repo(RepoSnapshot { repo: repo(), fetch_started_at: at, issues, pull_requests: Vec::new() });
+    let event =
+      WebhookEvent::Reconcile { repo: repo(), pr: None, issues: vec![IssueNumber::new(target).expect("issue")] };
+    let delivery = WebhookDelivery { delivery_id_hash: self.next_delivery, received_at: at, event };
+    self.next_delivery += 1;
+    self.run(RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery)), None);
+  }
+
+  /// `max_workers` を 1 増やした設定（上限 4）を書いて再読込する。縮小はしないので拒否されない。
+  fn reload(&mut self) {
+    self.max_workers = (self.max_workers + 1).min(4);
+    std::fs::write(self.config_path(), config_yaml(&self.db(), self.max_workers)).expect("rewrite config");
+    let replies = self.run(RuntimeInput::Config(ConfigInput::ReloadRequested), None);
+    assert!(
+      replies.iter().all(|reply| matches!(reply, ControlReply::Reloaded(_))),
+      "a growing reload is accepted: {replies:?}"
+    );
   }
 
   fn leased(&self, pick: usize) -> Option<(TaskUlid, FencingEpoch)> {
@@ -411,8 +506,8 @@ impl Harness {
     }
   }
 
-  /// 最後にクラッシュなしで配送を流し切ってから、R2・R4・R5・R6 を確かめる。
-  fn finish(mut self) -> (BTreeSet<&'static str>, usize) {
+  /// 最後にクラッシュなしで配送を流し切ってから、R2・R4・R5・R6 と除外集合の補償の性質を確かめる。
+  fn finish(mut self) -> Finished {
     for _ in 0..12 {
       self.now += 300;
       self.run(RuntimeInput::Timer(TimerInput::OutboxDue), None);
@@ -444,13 +539,18 @@ impl Harness {
       if row.status == "delivered" && is_launch {
         assert!(self.orca.dispatch_for(&key).is_some(), "R4: delivered launch {} started a worker", row.key);
       }
-      if row.status == "superseded" && row.attempt == 0 {
-        assert!(!started.contains(&row.key), "R6: never-dispatched superseded launch {} reached Orca", row.key);
-      }
       assert_ne!(row.status, "dead_letter", "no failure was injected, so nothing is abandoned");
     }
     let launch_rows: Vec<&Row> =
       rows.iter().filter(|r| r.effect_type == "SpawnWorker" || r.effect_type == "ResumeWorker").collect();
+    let excluded: BTreeSet<String> = launch_rows
+      .iter()
+      .filter(|r| r.status == "superseded" && self.lost_deliveries.contains(&r.key))
+      .map(|r| r.key.clone())
+      .collect();
+    for row in launch_rows.iter().filter(|r| r.status == "superseded" && !excluded.contains(&r.key)) {
+      assert!(!started.contains(&row.key), "R6: superseded launch {} (attempt {}) reached Orca", row.key, row.attempt);
+    }
     let delivered: BTreeSet<String> =
       launch_rows.iter().filter(|r| r.status == "delivered").map(|r| r.key.clone()).collect();
     let dispatched: BTreeSet<String> = launch_rows.iter().filter(|r| r.attempt >= 1).map(|r| r.key.clone()).collect();
@@ -462,9 +562,15 @@ impl Harness {
     assert!(delivered.is_subset(&issued), "R5: every delivered launch started exactly one worker");
     assert!(issued.is_subset(&dispatched), "R5: Orca started only launches the core put in flight");
     assert_eq!(self.orca.distinct_starts(), issued.len(), "R5: one worker per launch key");
-    for key in issued.difference(&delivered) {
-      let status = &launch_rows.iter().find(|r| &r.key == key).expect("row").status;
-      assert_eq!(status, "superseded", "R5: a started but unrecorded launch {key} can only end superseded");
+    let unrecorded: BTreeSet<String> = issued.difference(&delivered).cloned().collect();
+    assert!(unrecorded.is_subset(&excluded), "R5: a started launch is delivered unless it is excluded: {unrecorded:?}");
+    let audited = superseded_after_attempt_audits(&self.db());
+    for key in &excluded {
+      let dispatch = self.orca.dispatch_for(&IdempotencyKey::parse(key).expect("key")).expect("started");
+      assert!(
+        audited.contains_key(key) || self.orca.is_stopped(dispatch),
+        "compensation: the started but superseded launch {key} is audited or interrupted"
+      );
     }
     let delivered_notices =
       rows.iter().filter(|r| r.effect_type == "NotifyLieutenant" && r.status == "delivered").count();
@@ -474,8 +580,36 @@ impl Harness {
       assert!(notice_keys.contains(row.key.as_str()), "R4: delivered notice {} reached the notifier", row.key);
     }
     let handovers = rows.iter().filter(|r| r.key.starts_with("handover:")).count();
-    (std::mem::take(&mut self.crash_points), handovers)
+    Finished { crash_points: std::mem::take(&mut self.crash_points), handovers, excluded: excluded.len() }
   }
+}
+
+/// 性質試験 1 回の観測（性質が空振りしていないことの確認に使う）。
+struct Finished {
+  crash_points: BTreeSet<&'static str>,
+  handovers: usize,
+  excluded: usize,
+}
+
+fn env() -> EnvSnapshot {
+  EnvSnapshot::from_names([SECRET_ENV])
+}
+
+/// `LaunchSupersededAfterAttempt` の監査行（冪等キー → 件数）。
+fn superseded_after_attempt_audits(db: &Path) -> BTreeMap<String, usize> {
+  let connection = rusqlite::Connection::open(db).expect("raw");
+  let mut statement = connection
+    .prepare("SELECT summary FROM audit_events WHERE event_type = 'LaunchSupersededAfterAttempt'")
+    .expect("query");
+  let summaries: Vec<String> =
+    statement.query_map([], |row| row.get(0)).expect("rows").collect::<Result<_, _>>().expect("collect");
+  let mut out = BTreeMap::new();
+  for summary in summaries {
+    let json: serde_json::Value = serde_json::from_str(&summary).expect("summary json");
+    let key = json["key"].as_str().expect("key in summary").to_string();
+    *out.entry(key).or_insert(0) += 1;
+  }
+  out
 }
 
 fn enqueue(n: u64) -> RuntimeInput {
@@ -535,7 +669,8 @@ fn crash_point() -> impl Strategy<Value = CrashPoint> {
     Just(CrashPoint::BeforeCommit),
     Just(CrashPoint::AfterCommitBeforeSwap),
     Just(CrashPoint::AfterInFlightBeforeDelivery),
-    Just(CrashPoint::AfterDeliveryBeforeRecord),
+    any::<bool>().prop_map(|fail_redelivery| CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery }),
+    Just(CrashPoint::PersistSide),
   ]
 }
 
@@ -547,11 +682,13 @@ fn op() -> impl Strategy<Value = Op> {
     2 => (0_usize..4).prop_map(Op::Fail),
     2 => (1_u64..400).prop_map(Op::Advance),
     1 => Just(Op::Due),
+    2 => (0_usize..8).prop_map(Op::Observe),
+    1 => Just(Op::Reload),
     3 => crash_point().prop_map(Op::Crash),
   ]
 }
 
-fn run_ops(ops: &[Op]) -> (BTreeSet<&'static str>, usize) {
+fn run_ops(ops: &[Op]) -> Finished {
   let mut harness = Harness::new();
   for op in ops {
     harness.apply(op);
@@ -568,20 +705,40 @@ proptest! {
   }
 }
 
-/// 4 つのクラッシュ点すべてで実際に核を捨てて復元したこと（性質が空振りしていないこと）を確かめる。
+/// 5 つのクラッシュ点それぞれが、空きワーカーに割り当てる仕事の途中で実際に発火し、核を捨てて復元したこと
+/// （性質が空振りしていないこと）を確かめる。応答を失った起動命令がその後に `Superseded` になる経路（除外集合）と、
+/// Q13 の行を伴う再割当もそれぞれ 1 件以上通す。
 #[test]
 fn every_crash_point_is_exercised_with_work_in_flight() {
   let points = [
     CrashPoint::BeforeCommit,
     CrashPoint::AfterCommitBeforeSwap,
     CrashPoint::AfterInFlightBeforeDelivery,
-    CrashPoint::AfterDeliveryBeforeRecord,
+    CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery: true },
+    CrashPoint::PersistSide,
   ];
-  let mut ops = vec![Op::Enqueue, Op::Schedule];
+  let (mut handovers, mut excluded) = (0, 0);
   for point in points {
-    ops.extend([Op::Crash(point), Op::Enqueue, Op::Schedule, Op::Fail(0), Op::Advance(399), Op::Due, Op::Complete(0)]);
+    let ops = [
+      Op::Enqueue,
+      Op::Schedule,
+      Op::Crash(point),
+      Op::Fail(0),
+      Op::Fail(1),
+      Op::Advance(399),
+      Op::Advance(399),
+      Op::Schedule,
+      Op::Schedule,
+      Op::Observe(0),
+      Op::Reload,
+      Op::Due,
+      Op::Complete(0),
+    ];
+    let finished = run_ops(&ops);
+    assert_eq!(finished.crash_points, BTreeSet::from([point.name()]), "{point:?} fired with work in flight");
+    handovers += finished.handovers;
+    excluded += finished.excluded;
   }
-  let (exercised, handovers) = run_ops(&ops);
-  assert_eq!(exercised.len(), 4, "{exercised:?}");
   assert!(handovers > 0, "a reassignment with Q13 rows happened between crashes");
+  assert!(excluded > 0, "a lost delivery was superseded, so the exclusion set is exercised");
 }

@@ -56,9 +56,9 @@ impl OutboxRecord {
 
 fn notice_task(message: &crate::LieutenantMessage) -> Option<TaskUlid> {
   match &message.body {
-    | crate::LieutenantNotice::Escalated { task, .. } | crate::LieutenantNotice::Handover { task, .. } => {
-      Some(task.clone())
-    },
+    | crate::LieutenantNotice::Escalated { task, .. }
+    | crate::LieutenantNotice::Handover { task, .. }
+    | crate::LieutenantNotice::SnapshotUnavailable { task, .. } => Some(task.clone()),
     | crate::LieutenantNotice::DeliveryAbandoned { task, .. } => task.clone(),
     | crate::LieutenantNotice::ReloadFailed { .. } => None,
   }

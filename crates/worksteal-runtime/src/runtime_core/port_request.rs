@@ -16,6 +16,8 @@ pub enum PortRequest {
   CheckStartGate {
     /// 対象リポジトリ。
     repo: RepoId,
+    /// 問い合わせの通し番号（判定の入力にそのまま載せて返す）。
+    seq: u64,
   },
   /// D3：前の担当の作業ツリーを検査する。
   InspectWorktree {

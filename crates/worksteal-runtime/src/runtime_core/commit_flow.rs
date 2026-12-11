@@ -3,9 +3,10 @@
 use serde_json::json;
 use worksteal_domain::{TimestampSecs, TransitionOutcome};
 
+use super::outbox_step::superseded_after_attempt;
 use super::{CommitSink, ControlReply, FatalError, RuntimeCore, RuntimeOutputs};
 use crate::{
-  AuditRecord, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, IdempotencyKey, OutboxStatus,
+  AuditRecord, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, IdempotencyKey, OutboxRecord, OutboxStatus,
   OutboxTransition, PreparedStep, RepoId, TaskUlid,
 };
 
@@ -52,7 +53,15 @@ impl<S: CommitSink> RuntimeCore<S> {
     mut batch: CommitBatch,
     out: &mut RuntimeOutputs,
   ) -> Option<TransitionOutcome> {
-    batch.transitions.extend(self.supersede_removed(&step));
+    for row in self.removed_launches(&step) {
+      batch.transitions.push(OutboxTransition {
+        key: row.key.clone(),
+        status: OutboxStatus::Superseded,
+        attempts: row.attempts,
+        last_error: None,
+      });
+      batch.audits.extend(superseded_after_attempt(&row));
+    }
     let receipt = match self.sink.persist(step, &batch) {
       | Ok(receipt) => receipt,
       | Err(error) => {
@@ -124,21 +133,10 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
-  /// RR27-003：削除するプールの未配送の起動命令を `superseded` にする（中断と通知は届ける）。
-  fn supersede_removed(&self, step: &PreparedStep) -> Vec<OutboxTransition> {
+  /// RR27-003：削除するプールの未配送の起動命令（`superseded` にする。中断と通知は届ける）。
+  fn removed_launches(&self, step: &PreparedStep) -> Vec<OutboxRecord> {
     let removed: Vec<&RepoId> = step.removed().iter().map(|(_, repo)| repo).collect();
-    self
-      .outbox
-      .rows()
-      .iter()
-      .filter(|row| row.is_launch() && removed.contains(&&row.repo))
-      .map(|row| OutboxTransition {
-        key: row.key.clone(),
-        status: OutboxStatus::Superseded,
-        attempts: row.attempts,
-        last_error: None,
-      })
-      .collect()
+    self.outbox.rows().iter().filter(|row| row.is_launch() && removed.contains(&&row.repo)).cloned().collect()
   }
 }
 

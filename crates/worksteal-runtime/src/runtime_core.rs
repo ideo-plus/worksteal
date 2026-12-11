@@ -68,7 +68,7 @@ pub use runtime_view::RuntimeView;
 use step_entropy::StepEntropy;
 pub use task_control::TaskControl;
 pub use timer_input::TimerInput;
-use worksteal_domain::{TaskKey, TimestampSecs};
+use worksteal_domain::{FencingEpoch, TaskKey, TimestampSecs};
 
 use crate::{
   ActiveConfig, CoreGateway, DispatchRecord, MonotonicUlidGenerator, OrcaStatusSample, OutboxLedger, RepoId,
@@ -85,7 +85,8 @@ pub struct RuntimeCore<S: CommitSink> {
   pending: PendingAssignments,
   counters: RuntimeCounters,
   dispatches: BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
-  samples: BTreeMap<(RepoId, WorkerId), OrcaStatusSample>,
+  samples: BTreeMap<(RepoId, WorkerId), (FencingEpoch, OrcaStatusSample)>,
+  malformed_fetches: BTreeMap<(RepoId, TaskUlid), u32>,
   webhooks: BTreeSet<u64>,
   reload_failures: u64,
   applied_hash: String,
@@ -110,6 +111,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       counters: RuntimeCounters::default(),
       dispatches,
       samples: BTreeMap::new(),
+      malformed_fetches: BTreeMap::new(),
       webhooks: shell.webhook_deliveries.into_iter().collect(),
       reload_failures: shell.reload_failures,
       applied_hash: shell.config_hash,
@@ -133,9 +135,6 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     if out.fatal.is_none() {
       self.dispatch_due(now, &mut out);
-    }
-    if !S::EMITS_REQUESTS {
-      out.requests.clear();
     }
     out
   }
