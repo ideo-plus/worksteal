@@ -18,6 +18,10 @@ mod runtime_bootstrap;
 mod secret;
 mod storage;
 
+pub use adapters::{
+  ChildWorktreeLayout, ExitedOutput, GitWorktreeAdapter, HostBudgetMonitor, LieutenantNotifier, OrcaCaller,
+  OrcaCliAdapter, RepoDisplayNames, StartGateClient,
+};
 pub use config::{
   ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonMode, DaemonSettings, EnvLookup,
   EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings, LogFormat,
