@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,12 @@ def fail(message: str) -> None:
 
 
 def resolve_quint(explicit: str | None, root: Path) -> str:
-    """Quint の実行ファイルを決め、版が 0.35.0 であることを確かめる。"""
+    """Quint の実行ファイルを決め、版が 0.35.0 であることを確かめる。
+
+    `--quint` で明示したパスが存在しなければ、ほかの候補へ進まずに失敗する。
+    """
+    if explicit is not None and not Path(explicit).is_file():
+        fail(f"--quint に指定した {explicit} がありません")
     candidates = [
         explicit,
         os.environ.get("QUINT_BIN"),
@@ -291,13 +297,11 @@ def write_manifest(out: Path) -> None:
 
 
 def prepare_out(out: Path) -> None:
+    """出力先を空にする。生成物でないファイルが紛れていても消すので、追跡済みなら CI の差分検査で現れる。"""
+    if out.exists():
+        shutil.rmtree(out)
     for sub in ("main", RANDOM_DIR.as_posix()):
         (out / sub).mkdir(parents=True, exist_ok=True)
-    for stale in list(out.rglob("*.itf.json")) + list(out.rglob("*.steps.json")):
-        stale.unlink()
-    manifest = out / "MANIFEST.json"
-    if manifest.exists():
-        manifest.unlink()
 
 
 def generate(quint: str, root: Path, out: Path) -> None:
