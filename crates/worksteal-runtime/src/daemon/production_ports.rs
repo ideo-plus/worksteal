@@ -86,7 +86,7 @@ impl ProductionPorts {
     let parts = register_repositories(config, &caller, &work_dir, parts)?;
     let mut orca = OrcaCliAdapter::new(caller, parts.gate, agent)
       .map_err(|_| "the orca adapter cannot be built")?
-      .with_control_socket(socket.clone());
+      .with_control_socket(socket);
     for (repo, layout) in parts.orca {
       orca = orca.with_repo(repo, layout);
     }

@@ -291,6 +291,6 @@ fn a_reload_that_breaks_production_preconditions_is_refused_before_the_ports_cha
   );
   let next =
     StartupOutcome::validate_config(&write_config(dir.path(), &mixed), &EnvSnapshot::default()).expect("valid");
-  let refused = ports.rebuild(&next).err().expect("refused");
+  let refused = ports.rebuild(&next).expect_err("refused");
   assert_eq!(refused.path().to_string(), "repositories[1].allowed_agents");
 }
