@@ -8,7 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use worksteal_domain::{FencingEpoch, TimestampSecs};
+use worksteal_domain::{FencingEpoch, TimestampSecs, WorktreeState};
 
 use super::super::exited_output::plain_spec;
 use super::super::host::probe_worktree_processes;
@@ -304,7 +304,9 @@ impl GitWorktreePort for GitWorktreeAdapter {
     let no_process = self.no_worktree_process(dir);
     let markers = OperationMarkers::from_git_paths(&self.run_text(dir, &GitArg::OperationMarkerPaths)?)?;
     let unpushed_safe = no_process && !markers.index_lock && !markers.in_progress && !facts.status.is_detached();
-    Ok(WorktreeInspection { state: UnpushedCategory::classify(&facts), unpushed_safe, inspected_at })
+    let state = UnpushedCategory::classify(&facts);
+    let pushed_branch = (state == WorktreeState::NoPrWithPushedBranch).then_some(facts.status.branch).flatten();
+    Ok(WorktreeInspection { state, unpushed_safe, inspected_at, pushed_branch })
   }
 
   fn prepare_child_worktree(&mut self, plan: &ChildWorktreePlan) -> Result<WorktreePath, PortError> {

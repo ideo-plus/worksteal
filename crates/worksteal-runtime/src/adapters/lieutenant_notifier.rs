@@ -22,7 +22,7 @@ const MAX_BOT_NAME_CHARS: usize = 64;
 ///   で本文を標準入力から渡す。
 ///
 /// どちらも `idempotency_key` を載せ（メールでは本文の 1 行目）、受け手が重複を除けるようにする。本文には識別子・番号・理由の種類・
-/// 設定違反のコードと位置だけを書き、差分・Issue の本文・設定違反のメッセージ・秘密は書かない。
+/// 設定違反のコードと位置だけを書き、差分・Issue の本文・設定違反のメッセージ・失敗の内容（`detail`）・秘密は書かない。
 pub struct LieutenantNotifier {
   caller: Option<OrcaCaller>,
   sink: Box<dyn Write>,
@@ -48,6 +48,8 @@ impl LieutenantNotifier {
       | LieutenantNotice::Escalated { .. } => "worksteal: タスクをエスカレーションしました",
       | LieutenantNotice::Handover { .. } => "worksteal: タスクを別のワーカーへ引き継ぎました",
       | LieutenantNotice::ReloadFailed { .. } => "worksteal: 設定の再読込に失敗しました",
+      | LieutenantNotice::DeliveryAbandoned { .. } => "worksteal: 外部への配送をあきらめました",
+      | LieutenantNotice::SnapshotUnavailable { .. } => "worksteal: タスクの取り直しを止めました",
     }
   }
 
@@ -149,6 +151,16 @@ fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {
       ("attempted_hash", attempted_hash.as_ref().map_or(Value::Null, |h| json!(h.to_hex()))),
       ("active_hash", json!(active_hash.to_hex())),
       ("violations", json!(violations.iter().map(|v| format!("{} {}", v.code, v.path)).collect::<Vec<_>>())),
+    ],
+    | LieutenantNotice::DeliveryAbandoned { abandoned_key, task, detail: _ } => vec![
+      ("kind", json!("delivery_abandoned")),
+      ("abandoned_key", json!(abandoned_key.as_str())),
+      ("task", task.as_ref().map_or(Value::Null, |t| json!(t.as_str()))),
+    ],
+    | LieutenantNotice::SnapshotUnavailable { task, failures, detail: _ } => vec![
+      ("kind", json!("snapshot_unavailable")),
+      ("task", json!(task.as_str())),
+      ("failures", json!(failures)),
     ],
   }
 }
