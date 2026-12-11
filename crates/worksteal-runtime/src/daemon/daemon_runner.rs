@@ -160,7 +160,8 @@ impl<S: CommitSink> DaemonRunner<S> {
   }
 
   /// 1 回り。停止の要求があれば止める。ティックの期限が過ぎていれば、受け口に入力が続いていても必ず 1 回
-  /// ティックを回す（N4）。
+  /// ティックを回す（N4）。次の期限はティックを終えた時刻から数える（外部コマンドが遅くティックが周期より
+  /// 長引いても、ティックの間に受け口の入力を処理する時間を必ず空ける）。
   fn turn<P: DaemonPorts>(
     &mut self,
     ports: &mut Option<&mut P>,
@@ -173,8 +174,10 @@ impl<S: CommitSink> DaemonRunner<S> {
     }
     let now = Instant::now();
     if now >= *next_tick {
-      *next_tick = now.checked_add(self.tick_interval()).unwrap_or(now);
-      return self.tick(ports, clock);
+      let flow = self.tick(ports, clock);
+      let ended = Instant::now();
+      *next_tick = ended.checked_add(self.tick_interval()).unwrap_or(ended);
+      return flow;
     }
     match self.inbox.next(next_tick.saturating_duration_since(now)) {
       | Ok(message) => self.on_message(message, ports, clock),

@@ -137,30 +137,28 @@ fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
     active_apalache_runs: 0,
   };
   let root = WorktreePath::parse(&dir.path().join("trees")).expect("root");
-  let (mut github, mut host) = (SlowGitHub(FakeGitHub::new(), slow), SlowHost(FakeHostBudget::new(sample), slow));
-  let (mut orca, mut git, mut notifier) = (FakeOrca::new(), FakeGitWorktree::new(root), FakeNotifier::new());
-  let client = thread::spawn(|| {
-    thread::sleep(Duration::from_millis(500));
-    let sent = Instant::now();
-    kill("-TERM");
-    sent
-  });
   let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());
-  let mut runner =
-    DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
-  let mut ports =
-    PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
-  let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
-  let ended = Instant::now();
+  let (finished, done) = std::sync::mpsc::channel();
+  thread::spawn(move || {
+    let (mut github, mut host) = (SlowGitHub(FakeGitHub::new(), slow), SlowHost(FakeHostBudget::new(sample), slow));
+    let (mut orca, mut git, mut notifier) = (FakeOrca::new(), FakeGitWorktree::new(root), FakeNotifier::new());
+    let mut runner =
+      DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
+    let mut ports =
+      PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
+    let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
+    let _ = finished.send((exit, Instant::now(), runner.shutdown_plan()));
+  });
+  thread::sleep(Duration::from_millis(500));
+  let sent = Instant::now();
+  kill("-TERM");
+  let outcome = done.recv_timeout(Duration::from_secs(30));
   signals.stop();
-  let sent = client.join().expect("client");
+  let (exit, ended, plan) = outcome.expect("the loop stops within 30 seconds of SIGTERM");
   assert_eq!(exit.exit_code(), 0, "SIGTERM stops the loop normally");
   let took = ended.duration_since(sent);
   assert!(took < Duration::from_millis(4_500), "only the running stage finishes: {took:?}");
-  assert!(
-    runner.shutdown_plan().is_some_and(|plan| plan.remaining() > Duration::from_secs(19)),
-    "the plan started at SIGTERM"
-  );
+  assert!(plan.is_some_and(|plan| plan.remaining() > Duration::from_secs(19)), "the plan started at SIGTERM");
 }
 
 /// 起動順序（設定 → ロック → DB 読み取り専用 → 制御ソケット）・`--dry-run` の拒否・`SIGHUP`・`SIGTERM` の正常停止
