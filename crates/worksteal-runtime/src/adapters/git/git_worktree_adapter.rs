@@ -14,7 +14,7 @@ use super::super::exited_output::plain_spec;
 use super::super::host::probe_worktree_processes;
 use super::{
   ChildWorktreeLayout, GitArg, OperationMarkers, RemoteDivergence, UnpushedCategory, WorktreeFacts,
-  attributed_stash_count, local_branches, parse_porcelain_v2, render_push_guard,
+  attributed_stash_count, checked_out_branches, parse_porcelain_v2, render_push_guard,
 };
 use crate::{
   AbsoluteProgram, BoundedProcessRunner, ChildWorktreePlan, EnvVarName, ExitedOutput, GitWorktreePort, PortError,
@@ -141,9 +141,9 @@ impl GitWorktreeAdapter {
 
   fn collect_facts(&self, dir: &Path) -> Result<WorktreeFacts, PortError> {
     let status = parse_porcelain_v2(&self.run_text(dir, &GitArg::Status)?)?;
-    let branches = local_branches(&self.run_text(dir, &GitArg::LocalBranches)?);
+    let owned_elsewhere = checked_out_branches(&self.run_text(dir, &GitArg::WorktreeList)?);
     let stash_list = self.run_text(dir, &GitArg::StashList)?;
-    let attributed_stashes = attributed_stash_count(&stash_list, status.branch.as_deref(), &branches)?;
+    let attributed_stashes = attributed_stash_count(&stash_list, status.branch.as_deref(), &owned_elsewhere)?;
     let unpushed_commits = self.count(dir, &GitArg::UnpushedCommitCount)?;
     let same_name_remote = match status.branch.as_deref() {
       | Some(branch) => self.same_name_remote(dir, branch)?,

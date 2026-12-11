@@ -35,8 +35,6 @@ pub enum GitArg {
   SharedCoreBare,
   /// `worktree list --porcelain`。
   WorktreeList,
-  /// ローカルブランチの完全な参照名（`for-each-ref --format=%(refname) refs/heads/`）。
-  LocalBranches,
   /// 新しいブランチで作業ツリーを足す（`worktree add [--track] -b <branch> -- <path> <start>`）。
   WorktreeAddNewBranch {
     /// 作業ツリーのパス。
@@ -114,7 +112,6 @@ impl GitArg {
       | Self::SharedCoreWorktree => &["config", "--local", "--get", "core.worktree"],
       | Self::SharedCoreBare => &["config", "--local", "--type=bool", "--get", "core.bare"],
       | Self::WorktreeList => &["worktree", "list", "--porcelain"],
-      | Self::LocalBranches => &["for-each-ref", "--format=%(refname)", "refs/heads/"],
       | Self::EnableWorktreeConfig => &["config", "extensions.worktreeConfig", "true"],
       | _ => &[],
     }

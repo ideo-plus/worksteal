@@ -1,21 +1,22 @@
-//! リポジトリ全体で共有される stash を作業ツリーへ帰属させる（未決 N4 の決定を、ブランチ名の変更に耐えるよう改めた）。
+//! リポジトリ全体で共有される stash を作業ツリーへ帰属させる（未決 N4 の決定を、ブランチ名の変更・作り直しに耐えるよう改めた）。
 
 use std::collections::BTreeSet;
 
 use crate::{PortError, PortErrorKind};
 
-const HEADS_PREFIX: &str = "refs/heads/";
+const BRANCH_LINE_PREFIX: &str = "branch refs/heads/";
 
 /// `git stash list --format=%gd%x09%H%x09%gs` の出力から、`branch` の作業ツリーに帰属させる stash を数える。
 ///
-/// 件名が `On <name>: …` か `WIP on <name>: …` で、`<name>` が対象とは別の、いまも存在するローカルブランチ
-/// （`branches` に含まれ `branch` と異なる）のときだけ、そのブランチの stash として数えない。
-/// それ以外（対象のブランチ、改名・削除で消えた名前、`(no branch)`、どちらの形でもない件名）は持ち主を示せないので、
-/// 差分を黙殺しないよう対象に数える。タブ区切り 3 欄でない行は `Malformed`。
+/// 件名が `On <name>: …` か `WIP on <name>: …` で、`<name>` を対象とは別の作業ツリーがチェックアウトしている
+/// （`owned_elsewhere` に含まれ `branch` と異なる）ときだけ、その作業ツリーの stash として数えない。
+/// ブランチが存在するだけでは持ち主の証拠にならない（改名後に同じ名前を作り直せる）。それ以外（対象のブランチ、
+/// 休眠・改名・削除されたブランチ、`(no branch)`、どちらの形でもない件名）は差分を黙殺しないよう対象に数える。
+/// タブ区切り 3 欄でない行は `Malformed`。
 pub fn attributed_stash_count(
   stash_list: &str,
   branch: Option<&str>,
-  branches: &BTreeSet<String>,
+  owned_elsewhere: &BTreeSet<String>,
 ) -> Result<usize, PortError> {
   let mut count = 0_usize;
   for line in stash_list.split('\n').filter(|line| !line.is_empty()) {
@@ -27,15 +28,21 @@ pub fn attributed_stash_count(
       return Err(PortError::new(PortErrorKind::Malformed, "git stash list: unexpected selector"));
     }
     let owner = subject.strip_prefix("WIP on ").or_else(|| subject.strip_prefix("On ")).and_then(|s| s.split_once(':'));
-    let elsewhere = owner.is_some_and(|(name, _)| Some(name) != branch && branches.contains(name));
+    let elsewhere = owner.is_some_and(|(name, _)| Some(name) != branch && owned_elsewhere.contains(name));
     count = count.saturating_add(usize::from(!elsewhere));
   }
   Ok(count)
 }
 
-/// `git for-each-ref --format=%(refname) refs/heads/` の出力から、ローカルブランチ名を集める。
-pub fn local_branches(listing: &str) -> BTreeSet<String> {
-  listing.lines().filter_map(|line| line.strip_prefix(HEADS_PREFIX)).map(str::to_string).collect()
+/// `git worktree list --porcelain` の出力から、いずれかの作業ツリーがチェックアウトしているブランチ名を集める。
+/// 実体の無い（`prunable`）登録は持ち主として扱わない（その stash は安全側で数える）。
+pub fn checked_out_branches(listing: &str) -> BTreeSet<String> {
+  listing
+    .split("\n\n")
+    .filter(|entry| !entry.lines().any(|line| line.starts_with("prunable")))
+    .flat_map(|entry| entry.lines().filter_map(|line| line.strip_prefix(BRANCH_LINE_PREFIX)))
+    .map(str::to_string)
+    .collect()
 }
 
 #[cfg(test)]
@@ -44,7 +51,7 @@ mod tests {
 
   use proptest::prelude::*;
 
-  use super::{attributed_stash_count, local_branches};
+  use super::{attributed_stash_count, checked_out_branches};
 
   const LIST: &str = "stash@{0}\tabc\tOn topic: wip\nstash@{1}\tdef\tWIP on other: 1234 subject\n\
 stash@{2}\tghi\tWIP on topic: 5678 x: y\nstash@{3}\tjkl\tOn (no branch): detached\nstash@{4}\tmno\tcustom message\n\
@@ -55,7 +62,7 @@ stash@{5}\tpqr\tOn renamed-away: saved\n";
   }
 
   #[test]
-  fn excludes_only_stashes_of_other_existing_branches() {
+  fn excludes_only_stashes_of_branches_checked_out_elsewhere() {
     let live = set(&["topic", "other"]);
     assert_eq!(attributed_stash_count(LIST, Some("topic"), &live).expect("list"), 5, "all but `other`");
     assert_eq!(attributed_stash_count(LIST, Some("other"), &live).expect("list"), 4, "all but the two `topic`");
@@ -72,8 +79,10 @@ stash@{5}\tpqr\tOn renamed-away: saved\n";
   }
 
   #[test]
-  fn collects_local_branch_names() {
-    assert_eq!(local_branches("refs/heads/main\nrefs/heads/feature/x\n"), set(&["main", "feature/x"]));
+  fn collects_branches_checked_out_by_live_worktrees() {
+    let listing = "worktree /w/main\nHEAD abc\nbranch refs/heads/main\n\nworktree /w/a\nHEAD def\nbranch refs/heads/feature/x\n\n\
+worktree /w/d\nHEAD 123\ndetached\n\nworktree /w/gone\nHEAD 456\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location\n";
+    assert_eq!(checked_out_branches(listing), set(&["main", "feature/x"]));
   }
 
   proptest! {

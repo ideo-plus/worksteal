@@ -157,11 +157,9 @@ fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {
       ("abandoned_key", json!(abandoned_key.as_str())),
       ("task", task.as_ref().map_or(Value::Null, |t| json!(t.as_str()))),
     ],
-    | LieutenantNotice::SnapshotUnavailable { task, failures, detail: _ } => vec![
-      ("kind", json!("snapshot_unavailable")),
-      ("task", json!(task.as_str())),
-      ("failures", json!(failures)),
-    ],
+    | LieutenantNotice::SnapshotUnavailable { task, failures, detail: _ } => {
+      vec![("kind", json!("snapshot_unavailable")), ("task", json!(task.as_str())), ("failures", json!(failures))]
+    },
   }
 }
 

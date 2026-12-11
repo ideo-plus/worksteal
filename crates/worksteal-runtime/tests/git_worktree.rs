@@ -221,7 +221,23 @@ fn pushed_branch_without_local_diff_is_pushed() {
   sandbox.commit(&child, "a.txt");
   let branch = sandbox.branch(&child);
   sandbox.git(&child, &["push", "origin", &format!("HEAD:refs/heads/{branch}")]);
-  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithPushedBranch);
+  let inspection = sandbox.inspect(&child);
+  assert_eq!(inspection.state, WorktreeState::NoPrWithPushedBranch);
+  assert_eq!(inspection.pushed_branch, Some(branch), "the continuation base is the inspected branch");
+}
+
+/// push 済みブランチ以外の状態では、続行の起点になるブランチ名を返さない。
+#[test]
+fn only_a_pushed_branch_carries_its_name() {
+  let mut sandbox = Sandbox::new();
+  let clean = sandbox.child(1);
+  let unpushed = sandbox.child(2);
+  sandbox.commit(&unpushed, "local.txt");
+  for (path, state) in [(&clean, WorktreeState::NoPrClean), (&unpushed, WorktreeState::NoPrWithUnpushedLocalDiff)] {
+    let inspection = sandbox.inspect(path);
+    assert_eq!(inspection.state, state);
+    assert_eq!(inspection.pushed_branch, None, "{state:?}");
+  }
 }
 
 #[test]
@@ -482,6 +498,36 @@ fn divergence_from_the_same_name_branch_is_not_masked_by_another_remote_ref() {
   assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
 }
 
+/// 同名のリモートブランチより先行した HEAD は、別のリモート参照が含んでいても未 push 差分（続行すると最新のコミットを落とす）。
+#[test]
+fn a_head_ahead_of_the_same_name_branch_is_not_masked_by_another_remote_ref() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let branch = sandbox.branch(&child);
+  sandbox.commit(&child, "pushed.txt");
+  sandbox.git(&child, &["push", "origin", &format!("HEAD:refs/heads/{branch}")]);
+  sandbox.commit(&child, "newest.txt");
+  sandbox.git(&child, &["push", "origin", "HEAD:refs/heads/backup"]);
+  let inspection = sandbox.inspect(&child);
+  assert_eq!(inspection.state, WorktreeState::NoPrWithUnpushedLocalDiff);
+  assert_eq!(inspection.pushed_branch, None);
+}
+
+/// 同名のリモートブランチが HEAD より先行しているだけなら、HEAD のコミットは失われないので push 済み。
+#[test]
+fn a_same_name_branch_ahead_of_head_stays_pushed() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let branch = sandbox.branch(&child);
+  sandbox.commit(&child, "a.txt");
+  sandbox.commit(&child, "b.txt");
+  sandbox.git(&child, &["push", "origin", &format!("HEAD:refs/heads/{branch}")]);
+  sandbox.git(&child, &["reset", "--hard", "HEAD~1"]);
+  let inspection = sandbox.inspect(&child);
+  assert_eq!(inspection.state, WorktreeState::NoPrWithPushedBranch);
+  assert_eq!(inspection.pushed_branch, Some(branch));
+}
+
 /// upstream 未設定は未 push 差分（REQ-WS-023）。同名のリモートブランチがあっても push 済みとしない。
 #[test]
 fn a_branch_without_an_upstream_is_unpushed_local_diff() {
@@ -526,9 +572,21 @@ fn a_fresh_child_tracks_its_start_regardless_of_user_config() {
   assert_eq!(sandbox.state(&child), WorktreeState::NoPrClean);
 }
 
-/// 主クローンに残った、まだ存在する別ブランチの stash は、どの子作業ツリーの分類も変えない。
+/// 別の作業ツリーがチェックアウトしているブランチの stash は、その作業ツリーのものとして子の分類を変えない。
 #[test]
-fn a_leftover_stash_of_another_existing_branch_does_not_taint_children() {
+fn a_stash_of_a_branch_checked_out_elsewhere_does_not_taint_children() {
+  let mut sandbox = Sandbox::new();
+  let clone = sandbox.root.join("clone");
+  sandbox.git(&clone, &["checkout", "-b", "side"]);
+  fs::write(clone.join("README.md"), "side\n").expect("write");
+  sandbox.git(&clone, &["stash", "push", "-m", "side-wip"]);
+  let child = sandbox.child(1);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrClean);
+}
+
+/// どの作業ツリーもチェックアウトしていない休眠ブランチの stash は持ち主を示せないので、子の未 push 差分として数える。
+#[test]
+fn a_stash_of_a_dormant_branch_is_counted_conservatively() {
   let mut sandbox = Sandbox::new();
   let clone = sandbox.root.join("clone");
   sandbox.git(&clone, &["checkout", "-b", "side"]);
@@ -536,5 +594,18 @@ fn a_leftover_stash_of_another_existing_branch_does_not_taint_children() {
   sandbox.git(&clone, &["stash", "push", "-m", "side-wip"]);
   sandbox.git(&clone, &["checkout", "main"]);
   let child = sandbox.child(1);
-  assert_eq!(sandbox.state(&child), WorktreeState::NoPrClean);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
+}
+
+/// stash した後にブランチを改名し、元の名前を作り直しても（チェックアウトしなければ）stash を黙殺しない。
+#[test]
+fn a_stash_survives_a_rename_and_recreation_of_its_branch_name() {
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  let original = sandbox.branch(&child);
+  fs::write(child.join("README.md"), "saved\n").expect("write");
+  sandbox.git(&child, &["stash", "push", "-m", "saved"]);
+  sandbox.git(&child, &["branch", "-m", "renamed"]);
+  sandbox.git(&child, &["branch", &original]);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
 }

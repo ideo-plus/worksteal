@@ -8,10 +8,3 @@ pub struct RemoteDivergence {
   /// リモートにだけあるコミットの数（`HEAD..<ref>`）。
   pub remote_only: u64,
 }
-
-impl RemoteDivergence {
-  /// 両方向に差がある（diverged）か。
-  pub const fn is_diverged(&self) -> bool {
-    self.local_only > 0 && self.remote_only > 0
-  }
-}

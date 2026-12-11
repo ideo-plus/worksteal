@@ -17,7 +17,8 @@ pub enum UnpushedCategory {
   DetachedHead,
   /// U5：この作業ツリーに帰属する stash。
   Stash,
-  /// U6：同名のリモートブランチと diverged、または upstream 未設定（detached HEAD は U4 が受け持つ）。
+  /// U6：同名のリモートブランチに無いコミットが HEAD にある（先行・diverged。別のリモート参照が含んでいても当たる）、
+  /// または upstream 未設定（detached HEAD は U4 が受け持つ）。同名のリモートブランチが先行しているだけなら当たらない。
   Diverged,
 }
 
@@ -35,7 +36,7 @@ impl UnpushedCategory {
       | Self::DetachedHead => facts.status.is_detached(),
       | Self::Stash => facts.attributed_stashes > 0,
       | Self::Diverged => {
-        facts.same_name_remote.is_some_and(|d| d.is_diverged())
+        facts.same_name_remote.is_some_and(|d| d.local_only > 0)
           || (!facts.status.is_detached() && facts.status.upstream.is_none())
       },
     }
@@ -78,13 +79,14 @@ mod tests {
   #[test]
   fn each_category_is_detected_and_means_unpushed() {
     type Case = (UnpushedCategory, fn(&mut WorktreeFacts));
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
       (UnpushedCategory::UncommittedChanges, |f| f.status.tracked_changes = 1),
       (UnpushedCategory::UnpushedCommits, |f| f.unpushed_commits = 1),
       (UnpushedCategory::Untracked, |f| f.status.untracked = 1),
       (UnpushedCategory::DetachedHead, |f| f.status.branch = None),
       (UnpushedCategory::Stash, |f| f.attributed_stashes = 1),
       (UnpushedCategory::Diverged, |f| f.same_name_remote = Some(RemoteDivergence { local_only: 1, remote_only: 1 })),
+      (UnpushedCategory::Diverged, |f| f.same_name_remote = Some(RemoteDivergence { local_only: 1, remote_only: 0 })),
       (UnpushedCategory::Diverged, |f| f.status.upstream = None),
     ];
     for (category, apply) in cases {

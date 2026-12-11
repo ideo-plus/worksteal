@@ -20,6 +20,6 @@ pub use operation_markers::OperationMarkers;
 pub use porcelain_summary::PorcelainSummary;
 pub use push_guard_script::render_push_guard;
 pub use remote_divergence::RemoteDivergence;
-pub use stash_attribution::{attributed_stash_count, local_branches};
+pub use stash_attribution::{attributed_stash_count, checked_out_branches};
 pub use unpushed_category::UnpushedCategory;
 pub use worktree_facts::WorktreeFacts;
