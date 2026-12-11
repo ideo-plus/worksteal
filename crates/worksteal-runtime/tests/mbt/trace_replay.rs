@@ -1,0 +1,160 @@
+//! 1 本のトレースの再生：各ステップを Rust に写し、射影・計数の増分・Outbox の中断（D2）を比べる。
+
+use std::collections::BTreeSet;
+
+use worksteal_domain::DomainError;
+use worksteal_runtime::{ControlReply, GatewayError, RuntimeCounters};
+
+use crate::action_call::ActionCall;
+use crate::action_driver::ActionDriver;
+use crate::applied::Applied;
+use crate::harness_mirror::HarnessMirror;
+use crate::harness_world::HarnessWorld;
+use crate::projection::{ProjectedState, keeps_recovery_tier};
+use crate::quint_metrics::QuintMetrics;
+use crate::quint_state::QuintState;
+use crate::step_record::StepRecord;
+use crate::undecidable::Undecidable;
+use crate::verdict::Verdict;
+
+/// 再生する 1 ステップ（呼び出しと `.fail()` の有無）。
+pub type PlannedStep = (ActionCall, bool);
+
+/// 1 本のトレースの再生。
+pub struct TraceReplay {
+  world: HarnessWorld,
+  mirror: HarnessMirror,
+  truncated: bool,
+}
+
+/// ステップの前に取る Rust 側の計数。
+struct Before {
+  counters: RuntimeCounters,
+  notices: Vec<(String, String)>,
+}
+
+impl TraceReplay {
+  /// Quint の `init` に合わせた世界で始める。
+  pub fn start() -> Result<Self, String> {
+    Ok(Self { world: HarnessWorld::start()?, mirror: HarnessMirror::default(), truncated: false })
+  }
+
+  /// トレースを再生する。`states[0]` は `init`、`states[i + 1]` はステップ `i` の次状態（`.fail()` なら `None`）。
+  pub fn run(name: &str, steps: &[PlannedStep], states: &[Option<QuintState>]) -> Result<Vec<StepRecord>, String> {
+    let mut replay = Self::start()?;
+    let first = states.first().and_then(Option::as_ref).ok_or("missing init state")?;
+    replay.check_init(first).map_err(|error| format!("{name} init: {error}"))?;
+    let mut current = first.clone();
+    let mut records = Vec::new();
+    for (index, (call, expect_fail)) in steps.iter().enumerate() {
+      let post = states.get(index + 1).ok_or_else(|| format!("{name}: missing state {}", index + 1))?.as_ref();
+      let at = format!("{name}#{index}");
+      let verdict = replay.step(call, &current, post).map_err(|error| format!("{at} {}: {error}", call.name()))?;
+      let changed = post.is_some_and(|p| p.changed_from(&current));
+      records.push(StepRecord { at, action: call.name(), changed, expect_fail: *expect_fail, verdict });
+      if let Some(post) = post {
+        current = post.clone();
+      }
+    }
+    Ok(records)
+  }
+
+  fn check_init(&self, init: &QuintState) -> Result<(), String> {
+    let quint = ProjectedState::from_quint(init, &BTreeSet::new(), &BTreeSet::new());
+    let rust = ProjectedState::from_rust(&self.world, init, &self.mirror.held)?;
+    quint.diff(&rust).map_or(Ok(()), Err)
+  }
+
+  fn step(&mut self, call: &ActionCall, pre: &QuintState, post: Option<&QuintState>) -> Result<Verdict, String> {
+    if self.truncated {
+      return Ok(Verdict::Undecidable(Undecidable::AfterTruncation));
+    }
+    let before = Before { counters: self.world.core()?.view().counters(), notices: self.world.escalation_notices() };
+    let applied = ActionDriver { world: &mut self.world, mirror: &mut self.mirror, pre, post }.apply(call)?;
+    match applied {
+      | Applied::Skipped(reason) => {
+        self.truncated = reason.truncates();
+        Ok(Verdict::Undecidable(reason))
+      },
+      | Applied::Mismatch(detail) => {
+        self.truncated = true;
+        Ok(Verdict::Mismatch(detail))
+      },
+      | Applied::Sent(replies) => {
+        let verdict = self.compare(pre, post, &before, &replies)?;
+        // 不一致の後の比較は連鎖した差分しか示さないので、最初の不一致でトレースを打ち切る。
+        self.truncated = matches!(verdict, Verdict::Mismatch(_));
+        Ok(verdict)
+      },
+    }
+  }
+
+  fn compare(
+    &self,
+    pre: &QuintState,
+    post: Option<&QuintState>,
+    before: &Before,
+    replies: &[ControlReply],
+  ) -> Result<Verdict, String> {
+    let expected = post.unwrap_or(pre);
+    let kept: BTreeSet<u64> = expected
+      .tasks
+      .keys()
+      .copied()
+      .filter(|k| self.world.task(*k).is_some_and(|(_, t)| keeps_recovery_tier(t)))
+      .collect();
+    let quint = ProjectedState::from_quint(expected, &kept, &self.mirror.detached);
+    let rust = ProjectedState::from_rust(&self.world, expected, &self.mirror.held)?;
+    let mut problems: Vec<String> = quint.diff(&rust).into_iter().collect();
+    let quint_delta = post.map_or_else(QuintMetrics::default, |post| post.metrics.since(pre.metrics));
+    let rust_delta = self.rust_delta(before, replies)?;
+    if quint_delta != rust_delta {
+      problems.push(format!("counter increments: quint {quint_delta:?} rust {rust_delta:?}"));
+    }
+    problems.extend(self.interrupt_problems(expected)?);
+    Ok(if problems.is_empty() { Verdict::Match } else { Verdict::Mismatch(problems.join("; ")) })
+  }
+
+  /// Rust 側の計数の増分（Quint の 7 計数の形。キー重複は Rust に入力がないので常に 0）。
+  fn rust_delta(&self, before: &Before, replies: &[ControlReply]) -> Result<QuintMetrics, String> {
+    let after = self.world.core()?.view().counters();
+    let rejected = |error: DomainError| {
+      replies.iter().filter(|r| **r == ControlReply::Rejected(GatewayError::Rejected(error))).count() as u64
+    };
+    let new_notices: Vec<(String, String)> =
+      self.world.escalation_notices().into_iter().filter(|n| !before.notices.contains(n)).collect();
+    Ok(QuintMetrics {
+      stale_epoch_rejections: after.stale_epoch_rejections.saturating_sub(before.counters.stale_epoch_rejections),
+      duplicate_key_rejections: 0,
+      issue_conflict_rejections: rejected(DomainError::IssueAlreadyOwned),
+      pr_conflict_rejections: rejected(DomainError::PrAlreadyLinked),
+      reload_failures: after.config_reload_failures.saturating_sub(before.counters.config_reload_failures),
+      lieutenant_notifications: new_notices.len() as u64,
+      close_leak_warnings: new_notices.iter().filter(|(_, reason)| reason == "UnclosedIssuesAfterMerge").count() as u64,
+    })
+  }
+
+  /// D2：Quint が中断した世代 ⊆ Rust の Outbox の `InterruptWorker` の世代。Rust が中断した世代は有効なリースの世代でない。
+  fn interrupt_problems(&self, expected: &QuintState) -> Result<Vec<String>, String> {
+    let rust: BTreeSet<u64> = self.world.interrupt_epochs()?.into_iter().collect();
+    let quint: BTreeSet<u64> = expected.workers.values().flat_map(|w| w.interrupted_epochs.iter().copied()).collect();
+    let mut out = Vec::new();
+    let missing: Vec<&u64> = quint.difference(&rust).collect();
+    if !missing.is_empty() {
+      out.push(format!("D2: Quint interrupted epochs {missing:?} have no InterruptWorker row"));
+    }
+    let core = self.world.core()?;
+    let live: BTreeSet<u64> = core
+      .view()
+      .scheduler()
+      .pools
+      .iter()
+      .flat_map(|pool| pool.tasks.iter().filter_map(|t| t.active_lease.map(|l| l.epoch.get())))
+      .collect();
+    let interrupted_live: Vec<&u64> = rust.intersection(&live).collect();
+    if !interrupted_live.is_empty() {
+      out.push(format!("D2: InterruptWorker for live lease epochs {interrupted_live:?}"));
+    }
+    Ok(out)
+  }
+}

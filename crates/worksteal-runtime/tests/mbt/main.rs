@@ -1,0 +1,121 @@
+//! Quint 0.35.0 の ITF コーパスを、実物の `RuntimeCore`＋`SyncDriver`＋決定論フェイク＋一時 SQLite に再生する MBT。
+//!
+//! コーパスは `scripts/gen_mbt_corpus.py` が生成してコミットしたもの（`verification/quint/traces/`）を読むので、
+//! この試験は Quint なしで動く。対応の詳細は `action_driver.rs`・`projection.rs`・`undecidable.rs` を参照。
+
+mod action_call;
+mod action_decoder;
+mod action_driver;
+mod applied;
+mod assignment_driver;
+mod corpus;
+mod coverage;
+mod github_driver;
+mod harness_mirror;
+mod harness_world;
+mod itf_state;
+mod itf_trace;
+mod itf_value;
+mod key_map;
+mod observation_kind;
+mod projection;
+mod quint_github;
+mod quint_metrics;
+mod quint_repo;
+mod quint_state;
+mod quint_tags;
+mod quint_task;
+mod quint_worker;
+mod quint_worktree;
+mod step_args;
+mod step_record;
+mod trace_replay;
+mod undecidable;
+mod verdict;
+
+use corpus::Corpus;
+use coverage::Coverage;
+use step_record::StepRecord;
+use trace_replay::TraceReplay;
+use undecidable::Undecidable;
+use verdict::Verdict;
+use worksteal_domain::TaskState;
+
+const MAIN_TRACES: usize = 47;
+const RANDOM_TRACES: usize = 20;
+const FAIL_STEPS: usize = 11;
+/// 主コーパスに 1 回しか現れない action（Q-3c-3）。
+const SINGLE_SHOT: [&str; 5] =
+  ["promoteStalePr", "heartbeatObserveIdle", "dryRunEvaluate", "daemonRestart", "checkIssueCloseGrace"];
+
+fn replay_all(corpora: &[Corpus]) -> Vec<StepRecord> {
+  corpora
+    .iter()
+    .flat_map(|corpus| TraceReplay::run(&corpus.name, &corpus.steps, &corpus.states).unwrap_or_else(|e| panic!("{e}")))
+    .collect()
+}
+
+fn coverage_of(records: &[StepRecord]) -> Coverage {
+  let mut coverage = Coverage::default();
+  coverage.add(records);
+  coverage
+}
+
+#[test]
+fn main_corpus_replays_without_mismatch() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  assert_eq!(corpora.len(), MAIN_TRACES);
+  let records = replay_all(&corpora);
+  let coverage = coverage_of(&records);
+  eprintln!("main corpus\n{}", coverage.report());
+  assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
+  let failing: Vec<&StepRecord> = records.iter().filter(|r| r.expect_fail).collect();
+  assert_eq!(failing.len(), FAIL_STEPS, "the .fail() steps of the main corpus");
+  for record in failing {
+    let rejected = record.verdict == Verdict::Match;
+    let not_an_input =
+      record.action == "stealTask" && record.verdict == Verdict::Undecidable(Undecidable::OldWorkerNotAnInput);
+    assert!(rejected || not_an_input, "{}: .fail() step was not rejected: {:?}", record.at, record.verdict);
+  }
+  for action in SINGLE_SHOT {
+    assert!(coverage.decidable_of(action) >= 1, "{action} is not decidably replayed in the main corpus");
+  }
+}
+
+#[test]
+fn random_corpus_replays_without_mismatch() {
+  let corpora = Corpus::random().unwrap_or_else(|e| panic!("{e}"));
+  assert_eq!(corpora.len(), RANDOM_TRACES);
+  let coverage = coverage_of(&replay_all(&corpora));
+  eprintln!("random corpus\n{}", coverage.report());
+  assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
+}
+
+#[test]
+fn every_action_is_decidably_replayed() {
+  let mut records = replay_all(&Corpus::main().unwrap_or_else(|e| panic!("{e}")));
+  records.extend(replay_all(&Corpus::random().unwrap_or_else(|e| panic!("{e}"))));
+  let coverage = coverage_of(&records);
+  eprintln!("main + random corpus\n{}", coverage.report());
+  assert!(coverage.undecided_actions().is_empty(), "never decidably replayed: {:?}", coverage.undecided_actions());
+  let (numerator, denominator) = coverage.undecidable_ratio();
+  assert!(denominator > 0);
+  assert!(numerator * 5 < denominator, "undecidable rate {numerator}/{denominator} is not below 20%");
+}
+
+/// ネガティブ対照：期待（Quint の次状態）を 1 か所壊すと、射影の比較が不一致を返す。
+#[test]
+fn a_corrupted_expectation_is_reported_as_a_mismatch() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc001NormalFlowTest").expect("sc001");
+  let mut states = corpus.states.clone();
+  let assigned = states[3].as_mut().and_then(|s| s.tasks.get_mut(&2)).expect("task 2 after the first assignment");
+  assigned.state = TaskState::Queued;
+  let records = TraceReplay::run(&corpus.name, &corpus.steps, &states).expect("replay");
+  assert!(matches!(records[2].verdict, Verdict::Mismatch(_)), "got {:?}", records[2].verdict);
+
+  let mut states = corpus.states.clone();
+  states[3].as_mut().expect("state").metrics.stale_epoch_rejections += 1;
+  let records = TraceReplay::run(&corpus.name, &corpus.steps, &states).expect("replay");
+  assert!(matches!(&records[2].verdict, Verdict::Mismatch(d) if d.contains("counter")), "got {:?}", records[2].verdict);
+}
