@@ -12,11 +12,15 @@ mod core_gateway;
 mod fakes;
 mod http;
 mod ids;
+mod outbox;
 mod ports;
 mod process;
 mod runtime_bootstrap;
+mod runtime_core;
 mod secret;
+mod startup_outcome;
 mod storage;
+mod sync_driver;
 
 pub use adapters::{
   GitHubGraphQlAdapter, LabelPolicy, LocalWebhookServer, PaginationLedger, Q_ISSUES, Q_MORE, Q_PRS, RateLimitWindow,
@@ -28,7 +32,7 @@ pub use config::{
   EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings, LogFormat,
   LogLevel, MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings,
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
-  WorktreeSettings,
+  WorktreeSettings, read_config_bounded,
 };
 pub use core_gateway::{
   CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
@@ -40,8 +44,12 @@ pub use fakes::{
 };
 pub use http::{HeadParse, HttpLimits, HttpReject, HttpResponse, LoopbackHttpListener, RequestHead, parse_head};
 pub use ids::{
-  EntropySource, IdError, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId, TaskUlid, UlidError,
-  WorkerId,
+  EntropySource, IdError, InternStaging, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId,
+  TaskUlid, UlidError, WorkerId,
+};
+pub use outbox::{
+  DeliveryOutcome, InterruptOrder, LaunchOrder, OutboxLedger, OutboxPayload, OutboxRecord, OutboxStatus,
+  OutboxTransition, RetrySchedule,
 };
 pub use ports::{
   BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
@@ -52,9 +60,16 @@ pub use ports::{
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
 pub use runtime_bootstrap::RuntimeBootstrap;
+pub use runtime_core::{
+  CommitSink, ConfigInput, ControlInput, ControlReply, DeliveryInput, DryRunSink, EnvSnapshot, FatalError, GateInput,
+  HeartbeatInput, ObservationInput, PlannedOperation, PoolControl, PortRequest, ReportControl, RuntimeCore,
+  RuntimeCounters, RuntimeEnvelope, RuntimeInput, RuntimeOutputs, RuntimeView, TaskControl, TimerInput, build_dry_run,
+};
 pub use secret::SecretValue;
+pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
-  HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep, PoolRecord, SlotRecord, SqliteStore, StoreError,
-  TaskRecord,
+  AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep,
+  PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, TaskRecord,
 };
+pub use sync_driver::{DriveReport, SyncDriver, deliver};

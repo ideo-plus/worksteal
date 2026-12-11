@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::{RepoKey, WorkerKey};
 
-use super::{IdError, RepoId, WorkerId};
+use super::{IdError, InternStaging, RepoId, WorkerId};
 
 /// 外部識別子と不透明整数キーの双方向対応。`WorkerKey` はプールをまたいで一意に発行する。
 ///
@@ -41,6 +41,11 @@ impl KeyInternTable {
   /// `WorkerKey` の識別子を返す。
   pub fn worker_id(&self, key: WorkerKey) -> Option<&WorkerId> {
     self.worker_ids.get(&key)
+  }
+
+  /// 複製に仮登録を始める（`self` は変えない）。
+  pub fn begin_staging(&self) -> InternStaging {
+    InternStaging::new(self.clone())
   }
 
   /// 既存のキーを返すか、新しいキーを発行する。
@@ -113,6 +118,27 @@ mod tests {
     assert_eq!(table.worker_id(kb), Some(&b));
     let c = WorkerId::parse("worker-c").expect("id");
     assert!(matches!(table.bind_worker(c, ka), Err(IdError::ConflictingMapping { .. })));
+  }
+
+  #[test]
+  fn staging_commits_or_discards_new_mappings_without_touching_the_original() {
+    let mut table = KeyInternTable::new();
+    let a = WorkerId::parse("worker-a").expect("id");
+    let ka = table.intern_worker(&a).expect("a");
+    let repo = RepoId::parse("o/r").expect("repo");
+    let b = WorkerId::parse("worker-b").expect("id");
+    let mut staging = table.begin_staging();
+    assert_eq!(staging.stage_worker(&a), Ok(ka));
+    let kb = staging.stage_worker(&b).expect("b");
+    staging.stage_repo(&repo).expect("repo");
+    assert_eq!(staging.staged_workers(), std::slice::from_ref(&b));
+    assert_eq!(staging.staged_repos(), std::slice::from_ref(&repo));
+    assert_eq!(staging.clone().rollback(), (1, 1));
+    assert_eq!(table.worker_key(&b), None);
+    let committed = staging.commit();
+    assert_eq!(committed.worker_key(&b), Some(kb));
+    assert!(committed.repo_key(&repo).is_some());
+    assert_eq!(table.repo_key(&repo), None);
   }
 
   #[test]

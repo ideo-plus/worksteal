@@ -26,6 +26,8 @@ pub enum GatewayError {
   },
   /// `PersistedStep` が、このゲートウェイを復元したストアとは別のストアで永続化された。
   ForeignStep,
+  /// `prepare_batch` の複数のコマンドが、別々のプールでイベントや効果を出した（1 ステップの効果は 1 プールに限る）。
+  MixedOutcomes,
 }
 
 impl fmt::Display for GatewayError {
@@ -39,6 +41,7 @@ impl fmt::Display for GatewayError {
         write!(f, "prepared step is based on commit {prepared_at}, but commit {current} is current")
       },
       | Self::ForeignStep => f.write_str("persisted step belongs to another store"),
+      | Self::MixedOutcomes => f.write_str("a batch produced events or effects in more than one pool"),
     }
   }
 }

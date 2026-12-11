@@ -86,6 +86,40 @@ pub enum ConfigErrorCode {
 }
 
 impl ConfigErrorCode {
+  /// 全変種（`NAMES` と同じ順）。
+  pub(crate) const ALL: [Self; 25] = [
+    Self::Syntax,
+    Self::TooLarge,
+    Self::AliasForbidden,
+    Self::TagForbidden,
+    Self::DepthExceeded,
+    Self::DuplicateKey,
+    Self::UnknownField,
+    Self::MissingField,
+    Self::TypeMismatch,
+    Self::OutOfRange,
+    Self::InvalidEnum,
+    Self::InvalidFormat,
+    Self::ForbiddenValue,
+    Self::EmptyCollection,
+    Self::Inconsistent,
+    Self::PortConflict,
+    Self::DuplicateRepo,
+    Self::DuplicateOrcaRepoId,
+    Self::DuplicateClonePath,
+    Self::InvalidGlob,
+    Self::ForbiddenModel,
+    Self::EnvVarUnset,
+    Self::RestartRequired,
+    Self::RepoRemovalBusy,
+    Self::ShrinkBelowBusy,
+  ];
+
+  /// `CFG_*` 形式の識別子から復元する。
+  pub(crate) fn from_name(name: &str) -> Option<Self> {
+    Self::ALL.into_iter().find(|code| code.as_str() == name)
+  }
+
   /// 標準エラーやログへ出力する `CFG_*` 形式の識別子を返す。
   pub const fn as_str(self) -> &'static str {
     NAMES[self as usize]
@@ -100,39 +134,11 @@ impl fmt::Display for ConfigErrorCode {
 
 #[cfg(test)]
 mod tests {
-  use super::ConfigErrorCode::{self, *};
-
-  const ALL: [ConfigErrorCode; 25] = [
-    Syntax,
-    TooLarge,
-    AliasForbidden,
-    TagForbidden,
-    DepthExceeded,
-    DuplicateKey,
-    UnknownField,
-    MissingField,
-    TypeMismatch,
-    OutOfRange,
-    InvalidEnum,
-    InvalidFormat,
-    ForbiddenValue,
-    EmptyCollection,
-    Inconsistent,
-    PortConflict,
-    DuplicateRepo,
-    DuplicateOrcaRepoId,
-    DuplicateClonePath,
-    InvalidGlob,
-    ForbiddenModel,
-    EnvVarUnset,
-    RestartRequired,
-    RepoRemovalBusy,
-    ShrinkBelowBusy,
-  ];
+  use super::ConfigErrorCode;
 
   #[test]
   fn every_code_name_is_the_screaming_snake_case_of_its_variant() {
-    for code in ALL {
+    for code in ConfigErrorCode::ALL {
       let mut expected = String::from("CFG");
       for c in format!("{code:?}").chars() {
         if c.is_ascii_uppercase() {

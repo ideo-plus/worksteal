@@ -44,3 +44,10 @@ pub enum GatewayCommand {
   /// プールの追加・削除・停止とデーモン全体の設定。
   Pool(PoolCommand),
 }
+
+impl GatewayCommand {
+  /// タスク操作（`core_gateway` の外では列挙子 `Task` の構造体リテラルを書かずにこの関数で作る）。
+  pub const fn task(repo: RepoId, command: TaskCommand) -> Self {
+    Self::Task { repo, command }
+  }
+}

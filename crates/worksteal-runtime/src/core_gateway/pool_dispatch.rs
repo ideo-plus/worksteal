@@ -111,8 +111,26 @@ pub(super) fn apply_tick(
       steal_task(pool, worker_key_of(interns, &worker)?, budget, global_paused, next_epoch, now)?
     },
     | TickCommand::ScheduleAndSteal => schedule_and_steal(pool, budget, global_paused, next_epoch, now)?,
+    | TickCommand::ScheduleOne { worker } => {
+      schedule_one(pool, worker_key_of(interns, &worker)?, (budget, global_paused), next_epoch, now)?
+    },
   };
   Ok(outcome)
+}
+
+/// `schedule_and_steal` の 1 スロット分：割り当てられず空きがあれば同じプールから盗む。
+fn schedule_one(
+  pool: &mut RepoPool,
+  worker_key: WorkerKey,
+  (budget, global_paused): (&GlobalHostBudget, bool),
+  next_epoch: &mut FencingEpoch,
+  now: TimestampSecs,
+) -> Result<TransitionOutcome, worksteal_domain::DomainError> {
+  let scheduled = schedule_next(pool, worker_key, budget, global_paused, next_epoch, now)?;
+  if !scheduled.effects.is_empty() || pool.busy_count() >= pool.max_workers.as_usize() {
+    return Ok(scheduled);
+  }
+  steal_task(pool, worker_key, budget, global_paused, next_epoch, now)
 }
 
 fn worker_key_of(interns: &KeyInternTable, worker: &WorkerId) -> Result<WorkerKey, GatewayError> {

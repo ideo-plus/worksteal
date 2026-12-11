@@ -1,0 +1,263 @@
+//! 1 本割当：前の担当があるタスクは作業ツリー検査の結果が来るまで確定せず（D3）、確定と同じトランザクションで
+//! 旧担当への中断と担当中将への引き継ぎ通知を積む（Q13）。
+
+use serde_json::json;
+use worksteal_domain::{
+  DomainEffect, ExternalEscalationCause, FencingEpoch, OrcaWorkerStatus, TaskKey, TimestampSecs,
+  WorktreeHandoverDecision, decide_worktree_handover,
+};
+
+use super::commit_flow::rejection_audit;
+use super::outbox_rendering::notice;
+use super::pending_assignments::InspectionSlot;
+use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
+use crate::outbox::{handover_key, interrupt_key};
+use crate::{
+  AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, InterruptOrder,
+  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand,
+  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection,
+};
+
+/// 1 本割当の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Assignment {
+  /// 世代を発行して確定した。
+  Assigned,
+  /// 割り当てるタスクがなかった。
+  Nothing,
+  /// 作業ツリー検査の結果を待つ（確定していない）。
+  Parked,
+  /// 引き継げないのでタスクを `Escalated` にした（世代は進めない）。
+  Escalated,
+  /// 準備を拒否した（監査行を書いた。状態は変わらない）。
+  Failed(GatewayError),
+  /// 確定できなかった（`fatal`、またはエスカレーションの拒否の応答を出力済み）。
+  Aborted,
+}
+
+/// 割り当てられる起動命令（`SpawnWorker`・`ResumeWorker`）。
+struct Granted {
+  task: TaskKey,
+  epoch: FencingEpoch,
+  worker: WorkerId,
+}
+
+impl<S: CommitSink> RuntimeCore<S> {
+  /// `ScheduleOne` を準備し、前の担当の有無で確定・検査待ち・エスカレーションを選ぶ。
+  pub(super) fn assign_one(
+    &mut self,
+    repo: &RepoId,
+    worker: &WorkerId,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let command =
+      GatewayCommand::Tick { repo: repo.clone(), command: TickCommand::ScheduleOne { worker: worker.clone() } };
+    let step = match self.gateway.prepare(command, now) {
+      | Ok(step) => step,
+      | Err(error) => return self.reject(repo, None, error, now, out),
+    };
+    let Some(granted) = granted(&step) else { return Assignment::Nothing };
+    let task = TaskUlid::from_key(granted.task);
+    let prior = self.dispatches.get(&(repo.clone(), task.clone())).filter(|prior| prior.epoch < granted.epoch).cloned();
+    let Some(prior) = prior else {
+      return self.commit_assignment(step, None, out);
+    };
+    match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
+      | Some(InspectionSlot::Done { result, .. }) => self.decide_handover(step, &granted, prior, result, now, out),
+      | Some(slot @ InspectionSlot::Requested { .. }) => {
+        self.pending.set_inspection(repo, &task, slot);
+        Assignment::Parked
+      },
+      | None => self.request_inspection(repo, &task, &prior, now, out),
+    }
+  }
+
+  /// 拒否を監査行に残して `Failed` を返す（`ScheduleWorker` はこれを `Rejected` で応答する）。
+  fn reject(
+    &mut self,
+    repo: &RepoId,
+    task: Option<&TaskUlid>,
+    error: GatewayError,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let batch = CommitBatch { audits: vec![rejection_audit(Some(repo), task, &error)], ..CommitBatch::default() };
+    if self.record_side(batch, now, out) { Assignment::Failed(error) } else { Assignment::Aborted }
+  }
+
+  fn request_inspection(
+    &mut self,
+    repo: &RepoId,
+    task: &TaskUlid,
+    prior: &DispatchRecord,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let Some(worktree) = prior.worktree.clone() else {
+      return self.escalate_unsafe(repo, task, "prior worktree is unknown", now, out);
+    };
+    let audit = AuditRecord {
+      event_type: "WorktreeInspectionRequested",
+      repo: Some(repo.clone()),
+      task: Some(task.clone()),
+      epoch: Some(prior.epoch.get()),
+      summary: json!({ "worktree": worktree.as_path().display().to_string(), "prior_worker": prior.worker.as_str() }),
+    };
+    if !self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out) {
+      return Assignment::Aborted;
+    }
+    if S::EMITS_REQUESTS {
+      Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
+      self.pending.set_inspection(repo, task, InspectionSlot::Requested { at: now });
+    }
+    Assignment::Parked
+  }
+
+  /// N13：`existing_worktree_handover_safe = inspection.unpushed_safe ∧ 旧ワーカーの exited` で判定する。
+  fn decide_handover(
+    &mut self,
+    step: PreparedStep,
+    granted: &Granted,
+    prior: DispatchRecord,
+    result: Result<WorktreeInspection, PortError>,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let repo = prior.repo.clone();
+    let task = prior.task.clone();
+    let Ok(inspection) = result else {
+      return self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out);
+    };
+    let Some(policy) = self.settings(&repo).map(|settings| settings.worktree.unpushed_diff_policy) else {
+      return self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out);
+    };
+    let safe = inspection.unpushed_safe && self.prior_exited(&prior);
+    let decision = decide_worktree_handover(inspection.state, policy, safe);
+    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch) else {
+      return self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out);
+    };
+    self.commit_assignment(step, Some((prior, assignment)), out)
+  }
+
+  /// 旧ワーカーの、旧担当の世代で採った直近の Orca 状態が終了（`Completed`・`Errored`）なら真。
+  /// 別の世代の標本・`Unknown`・標本なしは偽（安全側）。
+  fn prior_exited(&self, prior: &DispatchRecord) -> bool {
+    matches!(
+      self.samples.get(&(prior.repo.clone(), prior.worker.clone())),
+      Some(&(epoch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored)))
+        if epoch == prior.epoch
+    )
+  }
+
+  /// 割当を確定する。前の担当があれば、旧世代の中断と引き継ぎ通知を同じトランザクションで積む（Q13）。
+  fn commit_assignment(
+    &mut self,
+    step: PreparedStep,
+    handover: Option<(DispatchRecord, WorktreeAssignment)>,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let Some(new) = granted(&step) else { return Assignment::Aborted };
+    let worktree = handover.as_ref().map(|(_, assignment)| (new.task, assignment.clone()));
+    let Some(mut rows) = self.render_effects(&step, worktree, out) else { return Assignment::Aborted };
+    if let Some((prior, _)) = &handover {
+      match self.handover_rows(&step, prior) {
+        | Ok(extra) => rows.extend(extra),
+        | Err(detail) => {
+          out.fatal = Some(FatalError::Inconsistent(detail));
+          return Assignment::Aborted;
+        },
+      }
+    }
+    let batch = CommitBatch { outbox: rows, ..CommitBatch::default() };
+    if self.commit_step(step, batch, out).is_some() { Assignment::Assigned } else { Assignment::Aborted }
+  }
+
+  fn handover_rows(&self, step: &PreparedStep, prior: &DispatchRecord) -> Result<Vec<OutboxRecord>, String> {
+    let new = granted(step).ok_or("assignment has no launch effect")?;
+    let settings = self.settings(&prior.repo).ok_or("repository is not configured")?;
+    let interrupt = InterruptOrder {
+      worker: prior.worker.clone(),
+      dispatch: prior.dispatch.clone(),
+      task: prior.task.clone(),
+      stale_epoch: prior.epoch,
+    };
+    let interrupt_key = interrupt_key(&prior.repo, &prior.task, prior.epoch).map_err(|e| e.to_string())?;
+    let handover_key = handover_key(&prior.repo, &prior.task, new.epoch).map_err(|e| e.to_string())?;
+    let body = LieutenantNotice::Handover {
+      task: prior.task.clone(),
+      old_worker: prior.worker.clone(),
+      stale_epoch: prior.epoch,
+      new_worker: new.worker,
+      new_epoch: new.epoch,
+    };
+    let message = notice(&handover_key, &prior.repo, settings, body);
+    Ok(vec![
+      OutboxRecord::pending(interrupt_key, prior.repo.clone(), OutboxPayload::Interrupt(interrupt)),
+      OutboxRecord::pending(handover_key, prior.repo.clone(), OutboxPayload::Notice(message)),
+    ])
+  }
+
+  /// 引き継げないタスクを `escalate_task(UnpushedDiffUnsafe)` で `Escalated` にする（世代は進めない）。
+  fn escalate_unsafe(
+    &mut self,
+    repo: &RepoId,
+    task: &TaskUlid,
+    reason: &str,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
+    let command = GatewayCommand::task(
+      repo.clone(),
+      TaskCommand::Escalate { task: task.to_key(), cause: ExternalEscalationCause::UnpushedDiffUnsafe },
+    );
+    let audit = AuditRecord {
+      event_type: "WorktreeHandoverEscalated",
+      repo: Some(repo.clone()),
+      task: Some(task.clone()),
+      epoch: None,
+      summary: json!({ "reason": reason }),
+    };
+    let batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
+    match self.apply_command_with(command, batch, now, out) {
+      | Some(_) => Assignment::Escalated,
+      | None => Assignment::Aborted,
+    }
+  }
+}
+
+/// 引き継ぎの判定を作業ツリーの割当にする。push 済みブランチからの続行は、検査で見つけたブランチの実名を使い、
+/// 名前が分からなければ引き継がない（`None`。呼び出し側がエスカレーションする）。
+fn handover_worktree(
+  decision: WorktreeHandoverDecision,
+  prior: &DispatchRecord,
+  granted: &Granted,
+  pushed_branch: Option<String>,
+) -> Option<WorktreeAssignment> {
+  let plan =
+    |base| ChildWorktreePlan { repo: prior.repo.clone(), base, task: prior.task.clone(), epoch: granted.epoch };
+  match decision {
+    | WorktreeHandoverDecision::NewChildWorktreeFromPr { pr_number } => {
+      Some(WorktreeAssignment::NewChild(plan(WorktreeBase::Pr(pr_number))))
+    },
+    | WorktreeHandoverDecision::NewChildWorktreeFromPushedBranch => {
+      pushed_branch.map(|branch| WorktreeAssignment::NewChild(plan(WorktreeBase::PushedBranch(branch))))
+    },
+    | WorktreeHandoverDecision::HandoverExistingWorktree => prior.worktree.clone().map(WorktreeAssignment::Existing),
+    | WorktreeHandoverDecision::NewChildWorktreeFromBase => {
+      Some(WorktreeAssignment::NewChild(plan(WorktreeBase::DefaultBranch)))
+    },
+    | WorktreeHandoverDecision::EscalatePreservingDiff => None,
+  }
+}
+
+/// ステップの起動命令（`SpawnWorker`・`ResumeWorker`）。
+fn granted(step: &PreparedStep) -> Option<Granted> {
+  step.effects().iter().find_map(|effect| match effect {
+    | DomainEffect::SpawnWorker { worker_key, task_key, epoch }
+    | DomainEffect::ResumeWorker { worker_key, task_key, epoch } => {
+      Some(Granted { task: *task_key, epoch: *epoch, worker: step.interns().worker_id(*worker_key).cloned()? })
+    },
+    | _ => None,
+  })
+}

@@ -1,0 +1,97 @@
+//! `RuntimeCore` を再構築するための Shell 側の行を読む。
+
+use rusqlite::Connection;
+use worksteal_domain::{FencingEpoch, TimestampSecs};
+
+use super::column_codec::{corrupt, from_sql_int, opt_time_from_sql};
+use super::{DispatchRecord, ShellRecords, StoreError};
+use crate::outbox::decode_payload;
+use crate::{DispatchId, IdempotencyKey, OutboxRecord, OutboxStatus, RepoId, TaskUlid, WorkerId, WorktreePath};
+
+/// 監査行のうち、設定の再読込失敗を表す種類。
+pub(crate) const RELOAD_REJECTED_EVENT: &str = "ConfigReloadRejected";
+
+pub(crate) fn read_shell(connection: &Connection) -> Result<ShellRecords, StoreError> {
+  let config_hash: String =
+    connection.query_row("SELECT config_hash FROM scheduler_meta WHERE id = 1", [], |row| row.get(0))?;
+  let failures: i64 = connection.query_row(
+    "SELECT count(*) FROM audit_events WHERE event_type = ?1",
+    [RELOAD_REJECTED_EVENT],
+    |row| row.get(0),
+  )?;
+  Ok(ShellRecords {
+    outbox: read_open_outbox(connection)?,
+    dispatches: read_latest_dispatches(connection)?,
+    webhook_deliveries: read_webhooks(connection)?,
+    reload_failures: from_sql_int(failures, "audit_events")?,
+    config_hash,
+  })
+}
+
+type OutboxColumns = (String, String, String, i64, Option<i64>, String);
+
+fn read_open_outbox(connection: &Connection) -> Result<Vec<OutboxRecord>, StoreError> {
+  let mut statement = connection.prepare(
+    "SELECT idempotency_key, repo_id, status, attempt, next_at, payload_json FROM outbox_entries
+       WHERE status IN ('pending', 'in_flight', 'failed_retry') ORDER BY commit_seq, effect_index",
+  )?;
+  let rows = statement
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
+  rows.collect::<Result<Vec<OutboxColumns>, _>>()?.into_iter().map(outbox_record).collect()
+}
+
+fn outbox_record((key, repo, status, attempt, next_at, json): OutboxColumns) -> Result<OutboxRecord, StoreError> {
+  let key = IdempotencyKey::parse(&key).map_err(|_| corrupt("outbox_entries.idempotency_key", &key))?;
+  let repo = RepoId::parse(&repo).map_err(|_| corrupt("outbox_entries.repo_id", &repo))?;
+  let attempts = u32::try_from(attempt).map_err(|_| corrupt("outbox_entries.attempt", attempt))?;
+  let next_at = opt_time_from_sql(next_at, "outbox_entries.next_at")?;
+  let status =
+    OutboxStatus::from_columns(&status, attempts, next_at).ok_or_else(|| corrupt("outbox_entries.status", &status))?;
+  let payload = decode_payload(&key, &repo, &json)?;
+  let mut record = OutboxRecord::pending(key, repo, payload);
+  record.status = status;
+  record.attempts = attempts;
+  Ok(record)
+}
+
+type DispatchColumns = (String, String, i64, String, Option<String>, Option<String>, i64);
+
+fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
+  let mut statement = connection.prepare(
+    "SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at
+       FROM worker_dispatches d
+       WHERE d.epoch = (SELECT MAX(epoch) FROM worker_dispatches l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
+       ORDER BY d.repo_id, d.task_key",
+  )?;
+  let rows = statement.query_map([], |row| {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+  })?;
+  rows.collect::<Result<Vec<DispatchColumns>, _>>()?.into_iter().map(dispatch_record).collect()
+}
+
+fn dispatch_record(
+  (repo, worker, epoch, task, dispatch, worktree, started_at): DispatchColumns,
+) -> Result<DispatchRecord, StoreError> {
+  const TABLE: &str = "worker_dispatches";
+  let epoch = FencingEpoch::new(from_sql_int(epoch, TABLE)?).map_err(|_| corrupt(TABLE, epoch))?;
+  let dispatch = dispatch.map(|d| DispatchId::parse(&d).map_err(|_| corrupt(TABLE, &d))).transpose()?;
+  let worktree = worktree.map(|w| WorktreePath::from_stored(&w).map_err(|_| corrupt(TABLE, &w))).transpose()?;
+  Ok(DispatchRecord {
+    repo: RepoId::parse(&repo).map_err(|_| corrupt(TABLE, &repo))?,
+    worker: WorkerId::parse(&worker).map_err(|_| corrupt(TABLE, &worker))?,
+    epoch,
+    task: TaskUlid::parse(&task).map_err(|_| corrupt(TABLE, &task))?,
+    dispatch,
+    worktree,
+    started_at: TimestampSecs::new(from_sql_int(started_at, TABLE)?),
+  })
+}
+
+fn read_webhooks(connection: &Connection) -> Result<Vec<u64>, StoreError> {
+  let mut statement = connection.prepare("SELECT delivery_id FROM webhook_dedup ORDER BY delivery_id")?;
+  let ids = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+  ids
+    .into_iter()
+    .map(|id| u64::from_str_radix(&id, 16).map_err(|_| corrupt("webhook_dedup.delivery_id", &id)))
+    .collect()
+}
