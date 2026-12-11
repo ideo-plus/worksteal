@@ -184,6 +184,19 @@ impl HarnessWorld {
     rows.map(|row| row.map_err(|e| e.to_string()).and_then(|v| u64::try_from(v).map_err(|e| e.to_string()))).collect()
   }
 
+  /// Outbox に積んだ起動命令（`SpawnWorker`・`ResumeWorker`）の数。
+  pub fn launch_count(&self) -> Result<u64, String> {
+    let db = rusqlite::Connection::open(self.db_path()).map_err(|e| e.to_string())?;
+    let count: i64 = db
+      .query_row(
+        "SELECT count(*) FROM outbox_entries WHERE effect_type IN ('SpawnWorker', 'ResumeWorker')",
+        [],
+        |row| row.get(0),
+      )
+      .map_err(|e| e.to_string())?;
+    u64::try_from(count).map_err(|e| e.to_string())
+  }
+
   /// タスクの最後の `TaskEscalated` の理由（監査行の `reason`）。
   pub fn last_escalation_reason(&self, task: &TaskUlid) -> Result<Option<String>, String> {
     let db = rusqlite::Connection::open(self.db_path()).map_err(|e| e.to_string())?;

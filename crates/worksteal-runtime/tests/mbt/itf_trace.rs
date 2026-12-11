@@ -57,5 +57,7 @@ mod tests {
     assert_eq!(trace.states[1], ItfState::Disabled);
     assert!(ItfTrace::parse(&json!({"vars": ["x"], "states": [{"y": true}]})).is_err(), "undeclared variable");
     assert!(ItfTrace::parse(&json!({"vars": ["x"], "states": [{"#meta": {}}]})).is_err(), "disabled initial state");
+    let empty = json!({"vars": ["x"], "states": [{"#meta": {"index": 0}, "x": true}, {}]});
+    assert!(ItfTrace::parse(&empty).is_err(), "an empty object is not a disabled state");
   }
 }

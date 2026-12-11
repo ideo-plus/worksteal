@@ -21,4 +21,6 @@ pub struct StepRecord {
   pub inputs: usize,
   /// 送った入力への応答。
   pub replies: Vec<ControlReply>,
+  /// このステップで Outbox に増えた起動命令の数（割当が起きたか）。
+  pub launches: u64,
 }

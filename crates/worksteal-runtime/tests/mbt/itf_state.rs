@@ -29,6 +29,9 @@ impl ItfState {
   /// JSON の状態を読む。`#meta` 以外のキーは `vars` に宣言されたものだけを許す。
   pub fn parse(value: &Value, declared: &[String]) -> Result<Self, String> {
     let Value::Object(map) = value else { return Err(format!("state is not an object: {value}")) };
+    if !map.contains_key("#meta") {
+      return Err(format!("state without #meta: {value}"));
+    }
     if map.keys().all(|key| key == "#meta") {
       return Ok(Self::Disabled);
     }

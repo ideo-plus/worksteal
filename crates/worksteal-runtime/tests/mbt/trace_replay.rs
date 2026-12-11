@@ -44,6 +44,14 @@ impl TraceReplay {
 
   /// トレースを再生する。`states[0]` は `init`、`states[i + 1]` はステップ `i` の次状態（`.fail()` なら `None`）。
   pub fn run(name: &str, steps: &[PlannedStep], states: &[Option<QuintState>]) -> Result<Vec<StepRecord>, String> {
+    if states.len() != steps.len() + 1 {
+      return Err(format!("{name}: {} states for {} steps", states.len(), steps.len()));
+    }
+    for (index, (_, expect_fail)) in steps.iter().enumerate() {
+      if *expect_fail != states[index + 1].is_none() {
+        return Err(format!("{name}#{index}: expect_fail is {expect_fail} but the next state is disabled: {}", !expect_fail));
+      }
+    }
     let mut replay = Self::start()?;
     let first = states.first().and_then(Option::as_ref).ok_or("missing init state")?;
     replay.check_init(first).map_err(|error| format!("{name} init: {error}"))?;
@@ -52,10 +60,13 @@ impl TraceReplay {
     for (index, (call, expect_fail)) in steps.iter().enumerate() {
       let post = states.get(index + 1).ok_or_else(|| format!("{name}: missing state {}", index + 1))?.as_ref();
       let at = format!("{name}#{index}");
+      let launched_before = replay.world.launch_count()?;
       let (verdict, inputs, replies) =
         replay.step(call, &current, post).map_err(|error| format!("{at} {}: {error}", call.name()))?;
+      let launches = replay.world.launch_count()?.saturating_sub(launched_before);
       let changed = post.is_some_and(|p| p.changed_from(&current));
-      records.push(StepRecord { at, action: call.name(), changed, expect_fail: *expect_fail, verdict, inputs, replies });
+      let action = call.name();
+      records.push(StepRecord { at, action, changed, expect_fail: *expect_fail, verdict, inputs, replies, launches });
       if let Some(post) = post {
         current = post.clone();
       }

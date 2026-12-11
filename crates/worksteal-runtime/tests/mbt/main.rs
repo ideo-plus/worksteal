@@ -42,10 +42,15 @@ use trace_replay::TraceReplay;
 use undecidable::Undecidable;
 use verdict::Verdict;
 use worksteal_domain::{PriorityTier, TaskState};
+use worksteal_runtime::ControlReply;
 
 const MAIN_TRACES: usize = 47;
 const RANDOM_TRACES: usize = 20;
-const FAIL_STEPS: usize = 11;
+/// 主コーパスの `.fail()` 11 ステップの内訳：Rust も拒否する（状態不変で、応答は `Rejected` か割当なし）9 件と、
+/// 構造上写せない名前付きの 2 件。
+const REJECTED_FAIL_STEPS: usize = 9;
+const DRY_RUN_ASSIGN: &str = "sc026DryRunAssignFailTest#2";
+const STEAL_WRONG_OLD_WORKER: &str = "stealWrongOldWorkerFailTest#5";
 /// 主コーパスに 1 回しか現れない action（Q-3c-3）。
 const SINGLE_SHOT: [&str; 5] =
   ["promoteStalePr", "heartbeatObserveIdle", "dryRunEvaluate", "daemonRestart", "checkIssueCloseGrace"];
@@ -72,13 +77,40 @@ fn main_corpus_replays_without_mismatch() {
   eprintln!("main corpus\n{}", coverage.report());
   assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
   let failing: Vec<&StepRecord> = records.iter().filter(|r| r.expect_fail).collect();
-  assert_eq!(failing.len(), FAIL_STEPS, "the .fail() steps of the main corpus");
+  assert_eq!(failing.len(), REJECTED_FAIL_STEPS + 2, "the .fail() steps of the main corpus");
+  let mut rejected = 0;
   for record in failing {
-    let rejected = record.verdict == Verdict::Match;
-    let not_an_input =
-      record.action == "stealTask" && record.verdict == Verdict::Undecidable(Undecidable::OldWorkerNotAnInput);
-    assert!(rejected || not_an_input, "{}: .fail() step was not rejected: {:?}", record.at, record.verdict);
+    match record.at.as_str() {
+      // dry-run 中の割当は読み取り専用の計画に替えるので、状態が変わらないのは構造上当然（拒否の一致ではない）。
+      | DRY_RUN_ASSIGN => assert!(
+        record.verdict == Verdict::Match && record.replies.iter().all(|r| matches!(r, ControlReply::Planned(_))),
+        "{DRY_RUN_ASSIGN}: {:?} {:?}",
+        record.verdict,
+        record.replies
+      ),
+      // Rust の割当の入力には旧担当の指定がない。
+      | STEAL_WRONG_OLD_WORKER => assert_eq!(
+        record.verdict,
+        Verdict::Undecidable(Undecidable::OldWorkerNotAnInput),
+        "{STEAL_WRONG_OLD_WORKER}"
+      ),
+      | at => {
+        let refused = record.inputs > 0
+          && record.launches == 0
+          && (record.replies.iter().any(|r| matches!(r, ControlReply::Rejected(_)))
+            || record.replies.iter().all(|r| *r == ControlReply::Accepted));
+        assert!(
+          record.verdict == Verdict::Match && refused,
+          "{at}: .fail() step was not rejected: {:?} {:?} launches {}",
+          record.verdict,
+          record.replies,
+          record.launches
+        );
+        rejected += 1;
+      },
+    }
   }
+  assert_eq!(rejected, REJECTED_FAIL_STEPS, "9 rejections + {DRY_RUN_ASSIGN} + {STEAL_WRONG_OLD_WORKER}");
   for action in SINGLE_SHOT {
     assert!(coverage.decidable_of(action) >= 1, "{action} is not decidably replayed in the main corpus");
   }
@@ -103,6 +135,21 @@ fn every_action_is_decidably_replayed() {
   let (numerator, denominator) = coverage.undecidable_ratio();
   assert!(denominator > 0);
   assert!(numerator * 5 < denominator, "undecidable rate {numerator}/{denominator} is not below 20%");
+}
+
+/// ステップ表と ITF の食い違い（状態数・`.fail()` の位置）は、再生の前にエラーにする（REV38-012）。
+#[test]
+fn a_step_table_out_of_line_with_the_trace_is_rejected() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc026DryRunAssignFailTest").expect("sc026");
+  let short = &corpus.states[..corpus.states.len() - 1];
+  assert!(TraceReplay::run(&corpus.name, &corpus.steps, short).is_err(), "states != steps + 1");
+  let mut steps = corpus.steps.clone();
+  steps[2].1 = false;
+  assert!(TraceReplay::run(&corpus.name, &steps, &corpus.states).is_err(), "a disabled state without .fail()");
+  steps[2].1 = true;
+  steps[1].1 = true;
+  assert!(TraceReplay::run(&corpus.name, &steps, &corpus.states).is_err(), ".fail() with an enabled state");
 }
 
 /// ネガティブ対照：期待（Quint の次状態）を 1 か所壊すと、射影の比較が不一致を返す。
