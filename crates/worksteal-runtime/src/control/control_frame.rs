@@ -29,7 +29,7 @@ impl ControlFrame {
       if remaining.is_zero() {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
       }
-      stream.set_read_timeout(Some(remaining))?;
+      set_timeout(stream.set_read_timeout(Some(remaining)))?;
       let read = match stream.read(&mut chunk) {
         | Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
         | Ok(read) => read,
@@ -53,11 +53,60 @@ impl ControlFrame {
 
   /// 1 行（改行を足す）を期限内に書く。
   pub fn write_line(stream: &mut UnixStream, line: &str, within: Duration) -> io::Result<()> {
-    stream.set_write_timeout(Some(within))?;
+    set_timeout(stream.set_write_timeout(Some(within)))?;
     let mut bytes = Vec::with_capacity(line.len().saturating_add(1));
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
     stream.flush()
+  }
+}
+
+/// macOS は、相手がすでに閉じたソケットへの期限の設定（`setsockopt`）を `EINVAL` で断る。そのときは読み書きが
+/// 塞がらない（残りの応答を読むか、すぐに EOF・EPIPE になる）ので、期限なしで続ける。デーモンが応答を書いて閉じた
+/// 後にクライアントが読み始める並びで、正しい応答を「破損」と誤って拒否しないため。
+fn set_timeout(result: io::Result<()>) -> io::Result<()> {
+  match result {
+    | Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+    | other => other,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::io::Write;
+  use std::os::unix::net::UnixStream;
+  use std::thread;
+  use std::time::Duration;
+
+  use super::ControlFrame;
+
+  fn read_after_sending(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let (mut writer, mut reader) = UnixStream::pair().expect("pair");
+    let sender = thread::spawn(move || {
+      let _ = writer.write_all(&bytes);
+    });
+    let line = ControlFrame::read_line(&mut reader, Duration::from_secs(5));
+    drop(reader);
+    sender.join().expect("sender");
+    line
+  }
+
+  #[test]
+  fn a_line_up_to_64_kib_including_the_newline_is_read_and_a_longer_one_is_refused() {
+    let mut fits = vec![b'a'; ControlFrame::MAX_BYTES - 1];
+    fits.push(b'\n');
+    assert_eq!(read_after_sending(fits).expect("fits").len(), ControlFrame::MAX_BYTES - 1);
+    let mut over = vec![b'a'; ControlFrame::MAX_BYTES];
+    over.push(b'\n');
+    assert_eq!(read_after_sending(over).map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::InvalidData));
+    assert_eq!(ControlFrame::MAX_BYTES, 65_536);
+  }
+
+  #[test]
+  fn a_short_line_is_returned_without_its_newline_and_eof_before_it_is_reported() {
+    assert_eq!(read_after_sending(b"{}\nrest".to_vec()).expect("line"), b"{}");
+    let eof = read_after_sending(b"{}".to_vec()).map_err(|e| e.kind());
+    assert_eq!(eof.err(), Some(std::io::ErrorKind::UnexpectedEof));
   }
 }

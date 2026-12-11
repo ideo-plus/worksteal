@@ -77,7 +77,8 @@ fn a_silent_server_refuses_all_three_with_exit_code_3() {
   server.join().expect("server");
 }
 
-/// `v:2` で答える偽サーバ（版ずれ）。`ok:true` と `verified:true` を返しても拒否する。
+/// `v:2` で答える偽サーバ（版ずれ）。`ok:true` と `verified:true` を返しても拒否する。応答を書いてすぐ閉じるので、
+/// クライアントが読み始める前に相手が閉じる並び（macOS の `EINVAL`）も通る。
 #[test]
 fn a_version_2_server_is_refused_with_exit_code_3() {
   let dir = Scratch::new();
@@ -96,7 +97,6 @@ fn a_version_2_server_is_refused_with_exit_code_3() {
           let reply = format!("{{\"v\":2,\"id\":\"{id}\",\"ok\":true,\"result\":{{\"verified\":true}}}}\n");
           let _ = stream.write_all(reply.as_bytes());
           let _ = stream.flush();
-          thread::sleep(Duration::from_millis(500));
         })
       })
       .collect();

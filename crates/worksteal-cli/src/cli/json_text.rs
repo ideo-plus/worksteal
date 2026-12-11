@@ -31,5 +31,6 @@ mod tests {
   fn quotes_escape_specials_and_control_characters() {
     assert_eq!(quote("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\u0001é\"");
     assert_eq!(quote(""), "\"\"");
+    assert_eq!(quote(" \u{1f}"), "\" \\u001f\"");
   }
 }
