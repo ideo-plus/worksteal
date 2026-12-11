@@ -67,7 +67,7 @@ pub use outbox::{
   OutboxTransition, RetrySchedule,
 };
 pub use ports::{
-  BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
+  ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
   HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort,
   OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot,
   ReportedViolation, StartGateVerdict, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch,

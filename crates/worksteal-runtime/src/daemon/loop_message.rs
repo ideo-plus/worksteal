@@ -29,10 +29,8 @@ pub enum LoopMessage {
   WebhookResult(&'static str),
   /// 受信口が受け付けに失敗し始めた（受信口の名前）。
   ListenerFailed(&'static str),
-  /// シグナルを受けた（`SIGHUP` などの名前。ログに出すだけ）。
+  /// シグナルを受けた（`SIGHUP` などの名前。ログに出し、ループを起こす。再読込の保留は `ShutdownSignal` で渡す）。
   SignalReceived(&'static str),
-  /// `SIGHUP`。
-  Reload,
   /// `SIGTERM`・`SIGINT`（`foreground` のとき）。停止の期限は受けた時刻から数える。
   Shutdown(ShutdownPlan),
 }

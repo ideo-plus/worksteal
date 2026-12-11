@@ -78,7 +78,8 @@ impl DaemonProcess {
 }
 
 /// シグナルのスレッドを起こしてから受信口を bind する。bind に失敗したらシグナルのスレッドも回収して返す
-/// （起動済みの受信口は `bind` が止める。REV46-008）。
+/// （起動済みの受信口は `bind` が止める。REV46-008）。bind した受信口は停止の印に登録し、停止のシグナルを受けた
+/// 時点で、ループの再開を待たずにシグナルのスレッドが新規受付を閉じる。
 fn listen(
   config: &ValidatedConfig,
   socket: &crate::SocketPath,
@@ -91,7 +92,10 @@ fn listen(
     .map_err(|_| StartupOutcome::runtime_failure("signals_unavailable", "signal handlers cannot be installed", true))?;
   let secret = StartupSequence::webhook_secret(config);
   match StartupSequence::bind(config, socket, &inbox_sender, dry_run, secret) {
-    | Ok(listeners) => Ok(Running { listeners, signals, lock, inbox, shutdown, dry_run }),
+    | Ok(listeners) => {
+      shutdown.attach_closer(listeners.closer());
+      Ok(Running { listeners, signals, lock, inbox, shutdown, dry_run })
+    },
     | Err(outcome) => {
       signals.stop();
       Err(outcome)

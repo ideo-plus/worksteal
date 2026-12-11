@@ -56,6 +56,55 @@ fn signals_reload_and_stop_the_daemon() {
   sighup_reloads_the_configuration_of_a_running_loop();
   dry_run_from_the_configuration_alone_needs_no_caller_handle();
   sigterm_during_a_slow_tick_stops_well_within_the_grace();
+  sigterm_closes_the_listeners_while_the_loop_is_busy();
+  a_sighup_on_a_full_inbox_never_holds_back_sigterm();
+}
+
+fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+  let started = Instant::now();
+  while started.elapsed() < limit {
+    if done() {
+      return true;
+    }
+    thread::sleep(Duration::from_millis(20));
+  }
+  done()
+}
+
+/// PRRT_kwDOWNkIuc7C_ykI：受け口が満杯でも `SIGHUP` はシグナルのスレッドを塞がず、続く `SIGTERM` の停止の印が
+/// すぐ立つ。再読込は保留として残る。
+fn a_sighup_on_a_full_inbox_never_holds_back_sigterm() {
+  let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(1);
+  let signal = ShutdownSignal::new();
+  let signals = SignalThread::spawn(inbox_sender, DaemonMode::Launchd, signal.clone()).expect("signals");
+  kill("-HUP");
+  thread::sleep(Duration::from_millis(300));
+  kill("-TERM");
+  let raised = wait_for(Duration::from_secs(3), || signal.plan().is_some());
+  drop(inbox);
+  signals.stop();
+  assert!(raised, "SIGTERM raised the shutdown signal while the inbox was full");
+  assert!(signal.take_reload(), "the SIGHUP stays pending for the loop");
+}
+
+/// PRRT_kwDOWNkIuc7C_yjq：ループが外部コマンドの呼び出しで止まっていても（受け口を読む者がいない）、`SIGTERM` を
+/// 受けた時点で受信口の新規受付が閉じる。
+fn sigterm_closes_the_listeners_while_the_loop_is_busy() {
+  let dir = tempfile::Builder::new().prefix("wsk").tempdir_in("/tmp").expect("tempdir");
+  let socket = SocketPath::for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
+  let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(64);
+  let signal = ShutdownSignal::new();
+  let signals = SignalThread::spawn(inbox_sender.clone(), DaemonMode::Launchd, signal.clone()).expect("signals");
+  let mut listeners = ListenerSet::new();
+  listeners.spawn_control(ControlSocketServer::bind(&socket).expect("bind"), inbox_sender).expect("control");
+  signal.attach_closer(listeners.closer());
+  assert!(std::os::unix::net::UnixStream::connect(socket.as_path()).is_ok(), "the control socket listens");
+  kill("-TERM");
+  let closed = wait_for(Duration::from_secs(3), || std::os::unix::net::UnixStream::connect(socket.as_path()).is_err());
+  signals.stop();
+  assert!(listeners.stop(&ShutdownPlan::within(Duration::from_secs(5))));
+  drop(inbox);
+  assert!(closed, "SIGTERM closed the control socket without waiting for the loop");
 }
 
 fn wait_until_answered(socket: &SocketPath) {

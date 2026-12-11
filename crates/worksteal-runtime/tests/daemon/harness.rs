@@ -15,12 +15,12 @@ use sha2::Sha256;
 use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
-  ControlClient, ControlCommand, ControlRequest, ControlResponse, ControlSocketServer, DaemonExit, DaemonRunner,
-  DispatchId, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort,
-  HostBudgetPort, HostBudgetSample, LieutenantMessage, LieutenantNotifierPort, ListenerSet, LocalWebhookServer,
-  LogLevel, LogSink, LoopMessage, MetricsHttpServer, OrcaPort, OrcaStatusSample, PortBundle, PortError, RepoId,
-  RepoSnapshot, SecretValue, ShutdownPlan, SocketPath, StartGateVerdict, StartupOutcome, SyncDriver, TaskSnapshot,
-  TaskSnapshotRequest, WorkerLaunch, WorktreeActivity, WorktreePath,
+  ActivityProbe, ControlClient, ControlCommand, ControlRequest, ControlResponse, ControlSocketServer, DaemonExit,
+  DaemonRunner, DispatchId, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier,
+  FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, LieutenantMessage, LieutenantNotifierPort, ListenerSet,
+  LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer, OrcaPort, OrcaStatusSample, PortBundle,
+  PortError, RepoId, RepoSnapshot, SecretValue, ShutdownPlan, ShutdownSignal, SocketPath, StartGateVerdict,
+  StartupOutcome, SyncDriver, TaskSnapshot, TaskSnapshotRequest, WorkerLaunch, WorktreeActivity, WorktreePath,
 };
 
 pub const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -178,7 +178,7 @@ impl HostBudgetPort for SlowHost<'_> {
     self.inner.probe_activity(worktree)
   }
 
-  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> ActivityProbe {
     self.inner.probe_activities(worktrees)
   }
 }
@@ -221,6 +221,18 @@ pub fn healthy() -> GlobalHostBudget {
     max_lean_builds: 1,
     active_apalache_runs: 0,
     max_apalache_runs: 1,
+  }
+}
+
+/// クライアントが停止を送る前に panic で抜けたら、停止の印を立ててループを止める（正常に抜けるときは、
+/// クライアントが送った停止の前に積んだ入力をループが処理し終えるよう、印を立てない）。
+struct StopOnExit(ShutdownSignal);
+
+impl Drop for StopOnExit {
+  fn drop(&mut self) {
+    if thread::panicking() {
+      self.0.raise(ShutdownPlan::start());
+    }
   }
 }
 
@@ -269,12 +281,18 @@ pub fn run_daemon_with<T: Send + 'static>(
     inbox: inbox_sender,
     slowdown: slowdown.clone(),
   };
-  let client = thread::spawn(move || client(endpoints));
+  let signal = ShutdownSignal::new();
+  let stop_on_exit = StopOnExit(signal.clone());
+  let client = thread::spawn(move || {
+    let _stop_on_exit = stop_on_exit;
+    client(endpoints)
+  });
 
   let (log_sender, log_lines) = mpsc::channel();
   let log = LogSink::new(Box::new(Captured(log_sender)), LogLevel::Debug);
   let driver = SyncDriver::new(daemon.config_path(), env);
-  let mut runner = DaemonRunner::new(core, driver, inbox, log, false).with_closer(listeners.closer());
+  let mut runner =
+    DaemonRunner::new(core, driver, inbox, log, false).with_closer(listeners.closer()).with_shutdown_signal(signal);
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("permille"),
@@ -304,7 +322,7 @@ pub fn run_daemon_with<T: Send + 'static>(
   };
   drop(runner);
   let stopped_in_time = listeners.stop(&ShutdownPlan::within(Duration::from_secs(10)));
-  let client = client.join().expect("client thread");
+  let client = client.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
   let log = String::from_utf8(log_lines.try_iter().flatten().collect()).expect("utf8 log");
   Outcome { exit, client, log, ports, stopped_in_time }
 }

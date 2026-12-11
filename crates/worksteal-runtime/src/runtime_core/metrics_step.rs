@@ -20,7 +20,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
-  fn metrics_snapshot(&self) -> Result<MetricsSnapshot, StoreError> {
+  /// `/metrics` の数値。読むだけで、時計・Outbox の状態を進めず、ポート要求も出さない（期限を迎えた配送は次の
+  /// 入力の確定で出る）。確定済みの Outbox の行数を読めなければ `Err`。
+  pub fn metrics_snapshot(&self) -> Result<MetricsSnapshot, StoreError> {
     let mut snapshot = MetricsSnapshot::default();
     for settings in self.config.current().repositories() {
       let Ok(repo) = RepoId::parse(&settings.repo) else { continue };

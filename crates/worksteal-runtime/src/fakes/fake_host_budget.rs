@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::HostCall;
-use crate::{HostBudgetPort, HostBudgetSample, PortError, WorktreeActivity, WorktreePath};
+use crate::{ActivityProbe, HostBudgetPort, HostBudgetSample, PortError, WorktreeActivity, WorktreePath};
 
 /// 台本どおりに答えるホスト資源。活動を置いていない作業ツリーは「活動なし」を返す。
 #[derive(Debug)]
@@ -67,11 +67,15 @@ impl HostBudgetPort for FakeHostBudget {
     Ok(self.activities.get(worktree).copied().unwrap_or_default())
   }
 
-  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> ActivityProbe {
     self.calls.push(HostCall::Activities(worktrees.to_vec()));
-    if let Some(error) = self.activity_failures.pop_front() {
-      return Err(error);
-    }
-    Ok(worktrees.iter().map(|worktree| self.activities.get(worktree).copied().unwrap_or_default()).collect())
+    let failure = self.activity_failures.pop_front();
+    let activities = worktrees.iter().map(|worktree| self.activities.get(worktree).copied().unwrap_or_default());
+    let activities = if failure.is_some() {
+      activities.map(|activity| WorktreeActivity { has_worktree_process: false, ..activity }).collect()
+    } else {
+      activities.collect()
+    };
+    ActivityProbe { activities, process_scan_failure: failure }
   }
 }

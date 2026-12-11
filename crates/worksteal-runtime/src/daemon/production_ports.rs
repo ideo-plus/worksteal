@@ -28,7 +28,7 @@ pub struct ProductionPorts {
   names: Option<GateNames>,
 }
 
-/// 起動前ゲートの表示名と、それを引いたときの `orca_repo_id` の集合。
+/// 起動前ゲートの表示名と、それで解決できた `orca_repo_id` の集合。
 type GateNames = (RepoDisplayNames, BTreeSet<String>);
 
 /// 再読込で前のポートから引き継ぐ観測の状態。
@@ -178,7 +178,8 @@ fn orca_caller(
 }
 
 /// 起動前ゲートの表示名。ゲートを設定していなければ引かない。前に引いた表示名がすべてのリポジトリを覆っていれば
-/// 引き継ぎ、新しいリポジトリがあるときだけ `orca repo list` を呼ぶ（RR46-009）。
+/// 引き継ぎ、新しいリポジトリがあるときだけ `orca repo list` を呼ぶ（RR46-009）。覆った集合には一覧で解決できた
+/// `orca_repo_id` だけを入れ、解決できなかったリポジトリは次の再読込で引き直す（解決するまでゲートは拒否する）。
 fn gate_names(
   config: &ValidatedConfig,
   caller: &OrcaCaller,
@@ -194,7 +195,8 @@ fn gate_names(
     return Ok(Some((names, covered)));
   }
   let names = RepoDisplayNames::load(caller).map_err(|_| "orca repo list failed")?;
-  Ok(Some((names, ids)))
+  let resolved = ids.into_iter().filter(|id| names.display_name(id).is_some()).collect();
+  Ok(Some((names, resolved)))
 }
 
 /// 各リポジトリの子作業ツリーの置き場・ラベル方針・連絡の経路・起動前ゲートの表示名を登録する。

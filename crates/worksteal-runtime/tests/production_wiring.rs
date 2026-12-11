@@ -362,6 +362,37 @@ fn a_reload_reuses_the_gate_display_names_unless_a_repository_is_added() {
   assert_eq!(repo_list_calls(bin.path()), 2, "an added repository lists the names again");
 }
 
+/// `orca.log` に引数を残し、`repo list` には alpha の表示名を、同じ場所に `beta` があれば beta の表示名も返す偽の `orca`。
+const LATE_LISTING_ORCA: &str = "printf '%s\\n' \"$*\" >> \"${0%/*}/orca.log\"\n\
+  beta=''; if [ -e \"${0%/*}/beta\" ]; then beta=',{\"id\":\"00000000-0000-4000-8000-000000000001\",\"displayName\":\"beta\"}'; fi\n\
+  case \"$*\" in *'repo list'*) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"repos\":[\
+{\"id\":\"00000000-0000-4000-8000-000000000000\",\"displayName\":\"alpha\"}%s]}}\\n' \"$beta\" ;; \
+  *) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"runId\":\"run_1\"}}\\n' ;; esac";
+
+/// PRRT_kwDOWNkIuc7C_yj_：`orca repo list` が解決しなかった `orca_repo_id` は引き継ぎの集合に入れない。同じ設定の
+/// 再読込で引き直し、Orca に現れたら解決してから引き継ぐ。
+#[test]
+fn an_unresolved_orca_repo_id_is_listed_again_on_reload() {
+  let dir = tempfile::Builder::new().prefix("wsu").tempdir_in("/tmp").expect("tempdir");
+  let bin = bin_dir("\"run_1\"");
+  script(bin.path(), "orca", LATE_LISTING_ORCA);
+  let search = OsString::from(bin.path());
+  let gate = "  start_gate_command: /usr/bin/true\n";
+  let repos = repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "") + &repo_yaml("acme/beta", 1, "/srv/r1", "claude", "");
+  let yaml = production_yaml(dir.path(), "", gate, &repos);
+  let config =
+    StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid");
+  let ports = ProductionPorts::assemble_with(&config, &socket(dir.path()), &search, None).expect("ports");
+  assert_eq!(repo_list_calls(bin.path()), 1, "the display names are listed at startup");
+  let ports = ports.rebuild(&config).expect("rebuilt").expect("production ports are rebuilt");
+  assert_eq!(repo_list_calls(bin.path()), 2, "beta was not resolved, so the reload lists again");
+  fs::write(bin.path().join("beta"), "").expect("beta appears in orca");
+  let ports = ports.rebuild(&config).expect("rebuilt").expect("production ports are rebuilt");
+  assert_eq!(repo_list_calls(bin.path()), 3, "the reload resolves beta");
+  let _ports = ports.rebuild(&config).expect("rebuilt").expect("production ports are rebuilt");
+  assert_eq!(repo_list_calls(bin.path()), 3, "every id is resolved, so the names are reused");
+}
+
 /// RR46-005：起動時の設定違反は、違反ごとに `code` と `path` を持つ `startup_failed` の JSON 1 行になる。
 /// 設定の生の値（相対パスに埋めた番兵）は出さない。
 #[test]

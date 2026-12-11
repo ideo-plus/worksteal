@@ -1,6 +1,6 @@
 //! ホスト資源の観測口。
 
-use super::{HostBudgetSample, PortError, WorktreeActivity, WorktreePath};
+use super::{ActivityProbe, HostBudgetSample, PortError, WorktreeActivity, WorktreePath};
 
 /// ホスト資源と作業ツリーの活動を読む。
 pub trait HostBudgetPort {
@@ -10,8 +10,17 @@ pub trait HostBudgetPort {
   fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError>;
 
   /// 複数の作業ツリーの活動を `worktrees` と同じ順で返す（REV31-006）。実装は 1 ティックに 1 回だけ呼ばれる前提で、
-  /// 外部コマンド（`lsof`）の実行を作業ツリーの数だけ重ねない。既定の実装は `probe_activity` を順に呼ぶ。
-  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
-    worktrees.iter().map(|worktree| self.probe_activity(worktree)).collect()
+  /// 外部コマンド（`lsof`）の実行を作業ツリーの数だけ重ねない。プロセスの走査の失敗は結果の中で別に返し、
+  /// 読めた活動は捨てない。既定の実装は `probe_activity` を順に呼び、失敗した作業ツリーは活動なしにする。
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> ActivityProbe {
+    let mut probe = ActivityProbe::default();
+    for worktree in worktrees {
+      let activity = self.probe_activity(worktree).unwrap_or_else(|error| {
+        probe.process_scan_failure.get_or_insert(error);
+        WorktreeActivity::default()
+      });
+      probe.activities.push(activity);
+    }
+    probe
   }
 }

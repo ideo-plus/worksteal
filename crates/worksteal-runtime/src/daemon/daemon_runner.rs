@@ -9,11 +9,10 @@ use worksteal_domain::{TaskState, TimestampSecs};
 use super::control_route::{response, status, to_inputs};
 use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ShutdownPlan, ShutdownSignal};
 use crate::{
-  ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlInput, ControlReply, ControlRequest, ControlResponse,
+  ActivityProbe, ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlReply, ControlRequest, ControlResponse,
   DispatchRecord, DriveReport, HeartbeatInput, LogEvent, LogRecord, LogSink, MetricsSnapshot, ObservationInput,
   OrcaStatusSample, PortBundle, PortError, PortErrorKind, PortFailure, PortRequest, RepoId, RuntimeCore,
-  RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, WorktreeActivity,
-  render_prometheus,
+  RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, render_prometheus,
 };
 
 /// 保持期限の刈り込みの間隔。
@@ -207,6 +206,10 @@ impl<S: CommitSink> DaemonRunner<S> {
       self.emit(clock, LogEvent::ShutdownRequested);
       return Flow::Stop(DaemonExit::Stopped);
     }
+    if self.inbox.signal.take_reload() {
+      let handled = self.reload(ports, clock);
+      return self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
+    }
     let now = Instant::now();
     if now >= *next_tick {
       let flow = self.tick(ports, clock);
@@ -314,7 +317,7 @@ impl<S: CommitSink> DaemonRunner<S> {
         let _ = reply.try_send(answer);
         self.deliver(ports, clock, handled.now, handled.requests, handled.flow)
       },
-      | LoopMessage::Metrics { reply } => self.metrics(&reply, ports, clock),
+      | LoopMessage::Metrics { reply } => self.metrics(&reply, clock),
       | LoopMessage::Webhook(delivery) => {
         self.input(ports, clock, RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery))).1
       },
@@ -324,10 +327,6 @@ impl<S: CommitSink> DaemonRunner<S> {
       },
       | LoopMessage::ListenerFailed(name) => self.note(clock, LogEvent::ListenerFailed, name),
       | LoopMessage::SignalReceived(name) => self.note(clock, LogEvent::SignalReceived, name),
-      | LoopMessage::Reload => {
-        let handled = self.reload(ports, clock);
-        self.deliver(ports, clock, handled.now, handled.requests, handled.flow)
-      },
       | LoopMessage::Shutdown(plan) => {
         self.inbox.begin_shutdown(plan);
         Flow::Continue
@@ -342,26 +341,20 @@ impl<S: CommitSink> DaemonRunner<S> {
     Flow::Continue
   }
 
-  /// `/metrics` を描く。核が数値を組めなければ（DB の一時的な失敗など）応答せず、受信口が 503 を返す（REV46-011）。
-  fn metrics<P: DaemonPorts>(
-    &mut self,
-    reply: &std::sync::mpsc::SyncSender<String>,
-    ports: &mut Option<&mut P>,
-    clock: &dyn ClockPort,
-  ) -> Flow {
-    let (replies, flow) = self.input(ports, clock, RuntimeInput::Control(ControlInput::RenderMetrics));
-    match replies.into_iter().next() {
-      | Some(ControlReply::Metrics(snapshot)) => {
-        let mut snapshot = *snapshot;
+  /// `/metrics` を描く。核の状態を読むだけで、核へ入力を通さない（期限を迎えた配送を起こさず、遅い配送で描画を
+  /// 待たせない）。核が数値を組めなければ（DB の一時的な失敗など）応答せず、受信口が 503 を返す（REV46-011）。
+  fn metrics(&mut self, reply: &std::sync::mpsc::SyncSender<String>, clock: &dyn ClockPort) -> Flow {
+    match self.core.metrics_snapshot() {
+      | Ok(mut snapshot) => {
         self.tally.merge_into(&mut snapshot);
         let _ = reply.try_send(render_prometheus(&snapshot));
       },
-      | _ => {
+      | Err(_) => {
         let record = LogRecord::new(clock.now_millis(), LogEvent::PortFailed).with_port("store");
         self.log.emit(&record.with_code("metrics_unavailable"));
       },
     }
-    flow
+    Flow::Continue
   }
 
   /// 再読込。設定ファイルを 1 回だけ読み、本番のポートをその内容から先に組み直す。組めなければ核へは
@@ -515,7 +508,8 @@ impl<S: CommitSink> DaemonRunner<S> {
   }
 
   /// ホスト資源と、今のリースの担当・引き継ぎ判定待ちの旧担当の標本を採る。`lsof` は 1 ティックに 1 回だけ
-  /// （REV31-006）。`lsof` が失敗したら数えてログに出し、活動なしとして続ける（REV46-016）。
+  /// （REV31-006）。`lsof` が失敗したら数えてログに出し、プロセスなしとして続ける（REV46-016）。heavy-queue の札は
+  /// `lsof` と別に読めるので、`lsof` が失敗しても捨てない。
   fn sample(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort) -> Flow {
     let host = ports.host.sample_budget();
     if let Err(error) = &host {
@@ -529,12 +523,12 @@ impl<S: CommitSink> DaemonRunner<S> {
     }
     let targets = self.sample_targets();
     let worktrees: Vec<_> = targets.iter().filter_map(|t| t.worktree.clone()).collect();
-    let activities = ports.host.probe_activities(&worktrees).unwrap_or_else(|error| {
+    let ActivityProbe { activities, process_scan_failure } = ports.host.probe_activities(&worktrees);
+    if let Some(error) = process_scan_failure {
       bump(&mut self.tally.sample_failures, "lsof");
       let record = LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port("lsof");
       self.log.emit(&record.with_code(kind_name(error.kind())));
-      vec![WorktreeActivity::default(); worktrees.len()]
-    });
+    }
     for target in targets {
       if self.inbox.stop_requested() {
         return Flow::Continue;

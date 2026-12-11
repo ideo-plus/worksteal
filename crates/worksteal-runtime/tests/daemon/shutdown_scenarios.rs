@@ -147,3 +147,20 @@ fn rr46_003_an_expired_shutdown_starts_no_further_launch_step() {
   let in_flight = view.outbox().iter().filter(|row| row.status.column() == "in_flight").count();
   assert_eq!(in_flight, 2, "both launch rows stay in flight for the restart recovery");
 }
+
+/// PRRT_kwDOWNkIuc7C_ykP：クライアントのスレッドが停止を送る前に panic しても、ハーネスはループを止めて後始末を
+/// 済ませ、クライアントの panic をそのまま試験へ伝える。
+#[test]
+fn a_panicking_client_stops_the_runner_and_its_panic_reaches_the_test() {
+  let (done, finished) = mpsc::channel();
+  thread::spawn(move || {
+    let daemon = Daemon::new();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      crate::harness::run_daemon(&daemon, |_| -> () { panic!("the client failed on purpose") })
+    }));
+    let message = outcome.err().and_then(|payload| payload.downcast_ref::<&str>().map(|text| (*text).to_string()));
+    let _ = done.send(message);
+  });
+  let message = finished.recv_timeout(Duration::from_secs(30)).expect("the runner stopped after the client panicked");
+  assert_eq!(message.as_deref(), Some("the client failed on purpose"));
+}
