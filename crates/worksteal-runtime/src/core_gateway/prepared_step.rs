@@ -21,12 +21,12 @@ pub struct PreparedStep {
   pub(super) interns: KeyInternTable,
   pub(super) outcome_repo: Option<RepoKey>,
   pub(super) outcome: TransitionOutcome,
-  pub(super) audit: Option<GatewayAudit>,
+  pub(super) audits: Vec<GatewayAudit>,
 }
 
 impl PreparedStep {
   pub(super) fn with_audit(mut self, audit: GatewayAudit) -> Self {
-    self.audit = Some(audit);
+    self.audits.push(audit);
     self
   }
 
@@ -75,9 +75,9 @@ impl PreparedStep {
     self.outcome_repo
   }
 
-  /// ドメインのイベントを出さないゲートウェイ操作の監査記録。
-  pub(crate) const fn gateway_audit(&self) -> Option<&GatewayAudit> {
-    self.audit.as_ref()
+  /// ドメインのイベントを出さないゲートウェイ操作の監査記録（`prepare_batch` では操作の順）。
+  pub(crate) fn gateway_audits(&self) -> &[GatewayAudit] {
+    &self.audits
   }
 
   /// 遷移が出したイベント。

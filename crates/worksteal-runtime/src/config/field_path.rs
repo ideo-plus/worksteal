@@ -22,6 +22,11 @@ impl FieldPath {
     Self(format!("{}[{index}]", self.0))
   }
 
+  /// 永続化した文字列表現（`as_str` の値）から復元する。
+  pub(crate) const fn from_raw(raw: String) -> Self {
+    Self(raw)
+  }
+
   /// `repositories[0].max_workers` 形式の文字列表現を返す。
   pub fn as_str(&self) -> &str {
     &self.0

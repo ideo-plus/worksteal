@@ -2,8 +2,9 @@
 
 /// `PRAGMA application_id`（`'WST1'`）。
 pub(crate) const APPLICATION_ID: i64 = 0x5753_5431;
-/// `PRAGMA user_version`。
-pub(crate) const USER_VERSION: i64 = 1;
+/// `PRAGMA user_version`。`2` で `worker_dispatches` の `dispatch_id` を NULL 可にし `worktree_path` を足した
+/// （それより前の DB は `ForeignDatabase` で起動時に拒否する。未リリースのためマイグレーションはない）。
+pub(crate) const USER_VERSION: i64 = 2;
 
 /// 全表・索引・トリガの定義。`WellFormed` の条件の一部（Issue 排他・PR 一意・`next_epoch` 単調・
 /// リース世代 < `next_epoch`・プール横断の `worker_key` 一意）を DB 制約でも多重に守る。
@@ -138,9 +139,10 @@ CREATE TABLE worker_dispatches (
   worker_id   TEXT    NOT NULL,
   epoch       INTEGER NOT NULL,
   task_key    TEXT    NOT NULL CHECK (length(task_key) = 26),
-  dispatch_id TEXT    NOT NULL,
-  request_id  TEXT,
-  started_at  INTEGER NOT NULL,
+  dispatch_id   TEXT,
+  worktree_path TEXT,
+  request_id    TEXT,
+  started_at    INTEGER NOT NULL,
   PRIMARY KEY (repo_id, worker_id, epoch)
 ) STRICT;
 CREATE INDEX worker_dispatches_task ON worker_dispatches(repo_id, task_key, epoch);

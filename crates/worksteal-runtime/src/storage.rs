@@ -1,14 +1,21 @@
 //! SQLite（WAL）による永続化。1 ステップ＝1 トランザクションで、状態・Outbox・監査を原子的に書く。
 
+mod audit_record;
 mod audit_row;
+mod batch_writer;
 mod column_codec;
+mod commit_batch;
+mod commit_receipt;
+mod dispatch_record;
 mod hydration_input;
 mod idempotency_key;
 mod lease_record;
-mod outbox_payload;
 mod persisted_step;
 mod pool_record;
+mod read_only_snapshot;
 mod schema_ddl;
+mod shell_reader;
+mod shell_records;
 mod slot_record;
 mod sqlite_store;
 mod state_reader;
@@ -17,11 +24,19 @@ mod store_binding;
 mod store_error;
 mod task_record;
 
+pub use audit_record::AuditRecord;
+pub(crate) use audit_row::reason_code;
+pub use commit_batch::CommitBatch;
+pub use commit_receipt::CommitReceipt;
+pub use dispatch_record::DispatchRecord;
 pub use hydration_input::HydrationInput;
 pub use idempotency_key::IdempotencyKey;
 pub use lease_record::LeaseRecord;
 pub use persisted_step::PersistedStep;
 pub use pool_record::PoolRecord;
+pub use read_only_snapshot::ReadOnlySnapshot;
+pub(crate) use shell_reader::RELOAD_REJECTED_EVENT;
+pub use shell_records::ShellRecords;
 pub use slot_record::SlotRecord;
 pub use sqlite_store::SqliteStore;
 pub(crate) use store_binding::StoreBinding;

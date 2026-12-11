@@ -171,13 +171,17 @@ fn orca_status_and_stop_failures_are_scripted_per_method() {
 fn git_failures_are_scripted_per_method() {
   let mut git = FakeGitWorktree::new(path("/work"));
   let target = path("/work/old");
-  let inspection =
-    WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at: TimestampSecs::new(9) };
-  git.set_inspection(target.clone(), inspection);
+  let inspection = WorktreeInspection {
+    state: WorktreeState::NoPrClean,
+    unpushed_safe: true,
+    inspected_at: TimestampSecs::new(9),
+    pushed_branch: None,
+  };
+  git.set_inspection(target.clone(), inspection.clone());
   let task = TaskUlid::parse(ULID).expect("ulid");
 
   git.fail_next_prepare(unavailable());
-  assert_eq!(git.inspect_worktree(&target), Ok(inspection));
+  assert_eq!(git.inspect_worktree(&target), Ok(inspection.clone()));
   assert!(git.install_push_guard(&target, &task, epoch(1)).is_ok());
   assert!(git.prepare_child_worktree(&plan(1)).is_err());
   assert_eq!(git.prepared_count(), 0);
@@ -226,9 +230,13 @@ fn git_inspection_is_scripted_and_unscripted_paths_fail_safe() {
   let mut git = FakeGitWorktree::new(path("/work"));
   let target = path("/work/old");
   assert_eq!(git.inspect_worktree(&target).map_err(|e| e.kind()), Err(PortErrorKind::Rejected));
-  let inspection =
-    WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at: TimestampSecs::new(9) };
-  git.set_inspection(target.clone(), inspection);
+  let inspection = WorktreeInspection {
+    state: WorktreeState::NoPrClean,
+    unpushed_safe: true,
+    inspected_at: TimestampSecs::new(9),
+    pushed_branch: None,
+  };
+  git.set_inspection(target.clone(), inspection.clone());
   git.fail_next_inspect(unavailable());
   assert!(git.inspect_worktree(&target).is_err());
   assert_eq!(git.inspect_worktree(&target), Ok(inspection));

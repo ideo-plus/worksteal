@@ -1,5 +1,7 @@
 //! 作業ツリーの絶対パス。
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::BoundaryValueError;
@@ -42,6 +44,35 @@ impl WorktreePath {
   pub fn as_path(&self) -> &Path {
     &self.0
   }
+
+  /// 保存用の文字列。UTF-8 のパスはそのまま、それ以外は `bytes:` に続けてバイト列を 16 進で書く
+  /// （絶対パスは `/` で始まるので、接頭辞と区別できる）。`from_stored` で同じバイト列に戻る。
+  pub fn to_stored(&self) -> String {
+    match self.0.to_str() {
+      | Some(text) => text.to_string(),
+      | None => {
+        let hex: String = self.0.as_os_str().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("{STORED_BYTES_PREFIX}{hex}")
+      },
+    }
+  }
+
+  /// `to_stored` の逆。形が壊れていれば失敗する。
+  pub fn from_stored(text: &str) -> Result<Self, BoundaryValueError> {
+    let Some(hex) = text.strip_prefix(STORED_BYTES_PREFIX) else { return Self::parse(Path::new(text)) };
+    let bytes = decode_hex(hex).ok_or(BoundaryValueError::InvalidWorktreePath)?;
+    Self::parse(Path::new(OsStr::from_bytes(&bytes)))
+  }
+}
+
+/// UTF-8 でないパスの保存形式の接頭辞。
+const STORED_BYTES_PREFIX: &str = "bytes:";
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+  if !hex.len().is_multiple_of(2) {
+    return None;
+  }
+  (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok())).collect()
 }
 
 #[cfg(test)]
@@ -77,5 +108,20 @@ mod tests {
     assert!(!sibling.within(Path::new("/a/b")));
     assert!(!child.within(Path::new("/a/b/c")));
     assert!(!child.within(Path::new("/x")));
+  }
+
+  #[test]
+  fn stored_text_round_trips_utf8_and_non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let plain = WorktreePath::parse(Path::new("/tmp/worktree-a")).expect("utf8");
+    assert_eq!(plain.to_stored(), "/tmp/worktree-a", "UTF-8 paths are stored unchanged");
+    let raw = WorktreePath::parse(Path::new(OsStr::from_bytes(b"/tmp/worktree-\xFF"))).expect("non-utf8");
+    let stored = raw.to_stored();
+    assert_eq!(WorktreePath::from_stored(&stored).expect("decode"), raw, "{stored}");
+    assert_eq!(WorktreePath::from_stored("/tmp/worktree-a").expect("decode"), plain);
+    for bad in ["bytes:2f7", "bytes:zz", "bytes:", "relative"] {
+      assert!(WorktreePath::from_stored(bad).is_err(), "{bad}");
+    }
   }
 }

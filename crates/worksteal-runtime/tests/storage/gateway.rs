@@ -2,8 +2,8 @@
 
 use worksteal_domain::{DomainError, IssueNumber, PriorityTier, TaskKey, TimestampSecs};
 use worksteal_runtime::{
-  CoreGateway, GatewayCommand, GatewayError, HydrateError, PoolCommand, SqliteStore, StoreError, TaskCommand, TaskUlid,
-  TickCommand,
+  CommitBatch, CoreGateway, GatewayCommand, GatewayError, HydrateError, PoolCommand, SqliteStore, StoreError,
+  TaskCommand, TaskUlid, TickCommand,
 };
 
 use crate::support::{Fixture, add_pool, budget, register, repo, state_of};
@@ -86,7 +86,7 @@ fn failed_persistence_leaves_memory_and_database_untouched() {
 
   let step = fixture.gateway.prepare(register("acme/alpha", "w-2"), TimestampSecs::new(40)).expect("prepare");
   let expected_step = step.clone();
-  let Err(failure) = fixture.store.commit(step) else {
+  let Err(failure) = fixture.store.commit(step, &CommitBatch::default()) else {
     panic!("the conflicting row must make persistence fail");
   };
   let (error, returned) = *failure;
@@ -109,10 +109,11 @@ fn stale_prepared_step_is_rejected_by_store_and_gateway() {
   let mut fixture = seeded();
   let first = fixture.gateway.prepare(schedule(), TimestampSecs::new(50)).expect("prepare first");
   let second = fixture.gateway.prepare(enqueue(3, 13), TimestampSecs::new(50)).expect("prepare second");
-  let persisted = fixture.store.commit(first).map_err(|failure| failure.0).expect("persist first");
+  let persisted =
+    fixture.store.commit(first, &CommitBatch::default()).map_err(|failure| failure.0).expect("persist first").step;
   fixture.gateway.commit(persisted).expect("commit first");
   let before = fixture.gateway.clone();
-  let stale = fixture.store.commit(second).map(|_| ()).map_err(|failure| failure.0);
+  let stale = fixture.store.commit(second, &CommitBatch::default()).map(|_| ()).map_err(|failure| failure.0);
   assert!(matches!(stale, Err(StoreError::StaleStep { expected: 4 })));
   assert_eq!(fixture.gateway, before);
   assert_eq!(fixture.reloaded(), fixture.gateway);
@@ -151,7 +152,11 @@ fn reopened_database_passes_schema_check_and_restores_state() {
   let mut gateway = CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate");
   assert_eq!(state_of(&gateway), expected);
   let step = gateway.prepare(enqueue(3, 13), TimestampSecs::new(71)).expect("prepare");
-  let persisted = store.commit(step).map_err(|failure| failure.0).expect("reopened store accepts its own gateway");
+  let persisted = store
+    .commit(step, &CommitBatch::default())
+    .map_err(|failure| failure.0)
+    .expect("reopened store accepts its own gateway")
+    .step;
   gateway.commit(persisted).expect("commit");
   assert_eq!(gateway.commit_seq(), 6);
 }
@@ -171,7 +176,7 @@ fn values_beyond_sqlite_integer_are_rejected_before_any_write() {
   let before = (fixture.gateway.clone(), fixture.store.load().expect("load"));
   let beyond = TimestampSecs::new(i64::MAX as u64 + 1);
   let step = fixture.gateway.prepare(schedule(), beyond).expect("prepare");
-  let failed = fixture.store.commit(step).map(|_| ()).map_err(|failure| failure.0);
+  let failed = fixture.store.commit(step, &CommitBatch::default()).map(|_| ()).map_err(|failure| failure.0);
   assert!(matches!(failed, Err(StoreError::OutOfRange { .. })));
   assert_eq!((fixture.gateway.clone(), fixture.store.load().expect("load")), before);
 }
@@ -193,7 +198,8 @@ fn persisted_step_with_another_base_is_rejected_by_gateway() {
   let mut lagging = fixture.reloaded();
   assert!(fixture.apply(schedule(), 80));
   let step = fixture.gateway.prepare(enqueue(3, 13), TimestampSecs::new(81)).expect("prepare");
-  let persisted = fixture.store.commit(step).map_err(|failure| failure.0).expect("persist");
+  let persisted =
+    fixture.store.commit(step, &CommitBatch::default()).map_err(|failure| failure.0).expect("persist").step;
   let before = lagging.clone();
   assert!(matches!(lagging.commit(persisted), Err(GatewayError::StaleStep { prepared_at: 5, current: 4 })));
   assert_eq!(lagging, before);
@@ -209,11 +215,16 @@ fn step_with_the_same_seq_from_another_store_is_rejected_by_store_and_gateway() 
   let before = (second.gateway.clone(), second.store.load().expect("load"));
 
   let step = first.gateway.prepare(add_pool("acme/alpha", 2), TimestampSecs::new(1)).expect("prepare");
-  let persisted = first.store.commit(step).map_err(|failure| failure.0).expect("persist into its own store");
+  let persisted = first
+    .store
+    .commit(step, &CommitBatch::default())
+    .map_err(|failure| failure.0)
+    .expect("persist into its own store")
+    .step;
   assert!(matches!(second.gateway.commit(persisted), Err(GatewayError::ForeignStep)));
 
   let step = first.gateway.prepare(add_pool("acme/beta", 2), TimestampSecs::new(2)).expect("prepare");
-  let foreign = second.store.commit(step).map(|_| ()).map_err(|failure| failure.0);
+  let foreign = second.store.commit(step, &CommitBatch::default()).map(|_| ()).map_err(|failure| failure.0);
   assert!(matches!(foreign, Err(StoreError::ForeignStep)));
   assert_eq!((second.gateway.clone(), second.store.load().expect("load")), before);
 }
@@ -318,4 +329,55 @@ fn reload_of_max_workers_is_audited() {
     .expect("reload audit row");
   assert_eq!(repo_id.as_deref(), Some("acme/alpha"));
   assert!(summary.contains("\"max_workers\":3"), "{summary}");
+}
+
+/// 削除で空いたワーカーのキーを、同じバッチの追加・拡大のワーカーが使い回しても書ける。失敗は全体を捨てる。
+#[test]
+fn prepare_batch_removes_grows_and_adds_atomically() {
+  let mut fixture = Fixture::new();
+  for command in [
+    add_pool("acme/alpha", 2),
+    register("acme/alpha", "a-1"),
+    register("acme/alpha", "a-2"),
+    add_pool("acme/beta", 1),
+    register("acme/beta", "b-1"),
+  ] {
+    assert!(fixture.apply(command, 1));
+  }
+  let reload = |busy_removal: bool| {
+    let mut commands = vec![GatewayCommand::Pool(PoolCommand::Remove { repo: repo("acme/beta") })];
+    if busy_removal {
+      commands.push(GatewayCommand::Pool(PoolCommand::Remove { repo: repo("acme/missing") }));
+    }
+    commands.extend([
+      GatewayCommand::Pool(PoolCommand::ReloadMaxWorkers {
+        repo: repo("acme/alpha"),
+        max_workers: worksteal_domain::MaxWorkers::new(3).expect("mw"),
+      }),
+      register("acme/alpha", "a-3"),
+      add_pool("acme/gamma", 1),
+      register("acme/gamma", "b-1"),
+    ]);
+    commands
+  };
+  let before = (fixture.gateway.clone(), fixture.store.load().expect("load"));
+  assert!(matches!(
+    fixture.gateway.prepare_batch(reload(true), TimestampSecs::new(2)),
+    Err(GatewayError::UnknownRepo(_))
+  ));
+  assert_eq!((fixture.gateway.clone(), fixture.store.load().expect("load")), before, "a failed batch changes nothing");
+
+  let step = fixture.gateway.prepare_batch(reload(false), TimestampSecs::new(2)).expect("batch");
+  let receipt = fixture.store.commit(step, &CommitBatch::default()).map_err(|failure| failure.0).expect("persist");
+  fixture.gateway.commit(receipt.step).expect("commit");
+  let scheduler = fixture.gateway.scheduler();
+  let names: Vec<&str> = scheduler
+    .pools
+    .iter()
+    .map(|pool| fixture.gateway.interns().repo_id(pool.repo_key).expect("repo").as_str())
+    .collect();
+  assert_eq!(names, vec!["acme/alpha", "acme/gamma"]);
+  assert_eq!(scheduler.pools[0].slots.len(), 3);
+  assert_eq!(fixture.gateway.commit_seq(), before.0.commit_seq() + 1, "one batch is one commit");
+  assert_eq!(state_of(&fixture.reloaded()), state_of(&fixture.gateway));
 }
