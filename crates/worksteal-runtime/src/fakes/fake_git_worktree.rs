@@ -80,7 +80,7 @@ impl GitWorktreePort for FakeGitWorktree {
     if let Some(error) = self.inspect_failures.pop_front() {
       return Err(error);
     }
-    self.inspections.get(target).copied().ok_or_else(|| PortError::new(PortErrorKind::Rejected, "unscripted worktree"))
+    self.inspections.get(target).cloned().ok_or_else(|| PortError::new(PortErrorKind::Rejected, "unscripted worktree"))
   }
 
   fn prepare_child_worktree(&mut self, plan: &ChildWorktreePlan) -> Result<WorktreePath, PortError> {

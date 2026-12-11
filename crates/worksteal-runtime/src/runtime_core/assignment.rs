@@ -63,7 +63,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(prior) = prior else {
       return self.commit_assignment(step, None, out);
     };
-    match self.pending.take_inspection(repo, &task, self.fresh_since(now)) {
+    match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
       | Some(InspectionSlot::Done { result, .. }) => self.decide_handover(step, &granted, prior, result, now, out),
       | Some(slot @ InspectionSlot::Requested { .. }) => {
         self.pending.set_inspection(repo, &task, slot);
@@ -108,7 +108,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       return Assignment::Aborted;
     }
     if S::EMITS_REQUESTS {
-      out.requests.push(PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
+      Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
       self.pending.set_inspection(repo, task, InspectionSlot::Requested { at: now });
     }
     Assignment::Parked
@@ -134,7 +134,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     };
     let safe = inspection.unpushed_safe && self.prior_exited(&prior);
     let decision = decide_worktree_handover(inspection.state, policy, safe);
-    let Some(assignment) = self.handover_worktree(decision, &prior, granted) else {
+    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch) else {
       return self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out);
     };
     self.commit_assignment(step, Some((prior, assignment)), out)
@@ -148,32 +148,6 @@ impl<S: CommitSink> RuntimeCore<S> {
       Some(&(epoch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed | OrcaWorkerStatus::Errored)))
         if epoch == prior.epoch
     )
-  }
-
-  fn handover_worktree(
-    &self,
-    decision: WorktreeHandoverDecision,
-    prior: &DispatchRecord,
-    granted: &Granted,
-  ) -> Option<WorktreeAssignment> {
-    let plan =
-      |base| ChildWorktreePlan { repo: prior.repo.clone(), base, task: prior.task.clone(), epoch: granted.epoch };
-    match decision {
-      | WorktreeHandoverDecision::NewChildWorktreeFromPr { pr_number } => {
-        Some(WorktreeAssignment::NewChild(plan(WorktreeBase::Pr(pr_number))))
-      },
-      | WorktreeHandoverDecision::NewChildWorktreeFromPushedBranch => {
-        let prefix = &self.settings(&prior.repo)?.worktree.child_worktree_prefix;
-        let ulid = prior.task.as_str();
-        let branch = format!("{prefix}-{}", ulid.get(ulid.len().saturating_sub(8)..).unwrap_or(ulid));
-        Some(WorktreeAssignment::NewChild(plan(WorktreeBase::PushedBranch(branch))))
-      },
-      | WorktreeHandoverDecision::HandoverExistingWorktree => prior.worktree.clone().map(WorktreeAssignment::Existing),
-      | WorktreeHandoverDecision::NewChildWorktreeFromBase => {
-        Some(WorktreeAssignment::NewChild(plan(WorktreeBase::DefaultBranch)))
-      },
-      | WorktreeHandoverDecision::EscalatePreservingDiff => None,
-    }
   }
 
   /// 割当を確定する。前の担当があれば、旧世代の中断と引き継ぎ通知を同じトランザクションで積む（Q13）。
@@ -249,6 +223,31 @@ impl<S: CommitSink> RuntimeCore<S> {
       | Some(_) => Assignment::Escalated,
       | None => Assignment::Aborted,
     }
+  }
+}
+
+/// 引き継ぎの判定を作業ツリーの割当にする。push 済みブランチからの続行は、検査で見つけたブランチの実名を使い、
+/// 名前が分からなければ引き継がない（`None`。呼び出し側がエスカレーションする）。
+fn handover_worktree(
+  decision: WorktreeHandoverDecision,
+  prior: &DispatchRecord,
+  granted: &Granted,
+  pushed_branch: Option<String>,
+) -> Option<WorktreeAssignment> {
+  let plan =
+    |base| ChildWorktreePlan { repo: prior.repo.clone(), base, task: prior.task.clone(), epoch: granted.epoch };
+  match decision {
+    | WorktreeHandoverDecision::NewChildWorktreeFromPr { pr_number } => {
+      Some(WorktreeAssignment::NewChild(plan(WorktreeBase::Pr(pr_number))))
+    },
+    | WorktreeHandoverDecision::NewChildWorktreeFromPushedBranch => {
+      pushed_branch.map(|branch| WorktreeAssignment::NewChild(plan(WorktreeBase::PushedBranch(branch))))
+    },
+    | WorktreeHandoverDecision::HandoverExistingWorktree => prior.worktree.clone().map(WorktreeAssignment::Existing),
+    | WorktreeHandoverDecision::NewChildWorktreeFromBase => {
+      Some(WorktreeAssignment::NewChild(plan(WorktreeBase::DefaultBranch)))
+    },
+    | WorktreeHandoverDecision::EscalatePreservingDiff => None,
   }
 }
 

@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 
 use serde_json::json;
 use worksteal_domain::{
-  GitHubObservation, IssueNumber, ObservationSource, ObservedGitHubState, PrNumber, TaskState, TimestampSecs,
+  DomainError, GitHubObservation, IssueNumber, ObservationSource, ObservedGitHubState, PrNumber, TaskState,
+  TimestampSecs,
 };
 
 use super::observation_mapping::{Fetch, closed_issues, label_exclusions, owning_task, snapshot_observations};
@@ -12,10 +13,17 @@ use super::outbox_rendering::notice;
 use super::{CommitSink, ObservationInput, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::snapshot_unavailable_key;
 use crate::{
-  AuditRecord, CommitBatch, GatewayCommand, LieutenantNotice, ObservationCommand, OutboxPayload, OutboxRecord,
-  PortError, PortErrorKind, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest, TaskUlid, WebhookDelivery,
-  WebhookEvent,
+  AuditRecord, CommitBatch, GatewayCommand, GatewayError, LieutenantNotice, ObservationCommand, OutboxPayload,
+  OutboxRecord, PortError, PortErrorKind, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest, TaskUlid,
+  WebhookDelivery, WebhookEvent,
 };
+
+/// Merge Queue の Webhook の中身。
+struct MergeQueueEvent {
+  pr: PrNumber,
+  state: ObservedGitHubState,
+  at: TimestampSecs,
+}
 
 /// タスクの取り直しの `Malformed` を続けて許す回数。
 const MALFORMED_FETCH_LIMIT: u32 = 3;
@@ -80,8 +88,10 @@ impl<S: CommitSink> RuntimeCore<S> {
         | _ => {},
       }
     }
-    if self.record_side(batch, now, out) {
-      out.requests.extend(fallback);
+    if self.record_side(batch, now, out)
+      && let Some(fallback) = fallback
+    {
+      Self::request(out, fallback);
     }
   }
 
@@ -176,7 +186,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mark =
       CommitBatch { webhook: Some((delivery.delivery_id_hash, delivery.received_at)), ..CommitBatch::default() };
     match delivery.event {
-      | WebhookEvent::MergeQueue { repo, pr, state, .. } => self.on_merge_queue(repo, pr, state, mark, now, out),
+      | WebhookEvent::MergeQueue { repo, pr, state, at } => {
+        self.on_merge_queue(repo, MergeQueueEvent { pr, state, at }, mark, now, out);
+      },
       | WebhookEvent::Reconcile { repo, pr, issues } => {
         if self.settings(&repo).is_none() {
           self.drop_unknown_repo(repo, mark, now, out);
@@ -202,33 +214,49 @@ impl<S: CommitSink> RuntimeCore<S> {
     self.record_side(mark, now, out);
   }
 
-  /// 時刻はループの `now` を使う（ペイロードの `at` は GitHub 側の更新時刻で、冷却や猶予の起点にしない）。
+  /// Merge Queue の遷移は、PR を持つタスクへの `GitHubObservation`（`source = Webhook`）として共通の観測経路で
+  /// 適用する。順序はペイロードの `at`（`github_updated_at`）で、Webhook の受信の障壁
+  /// （`last_webhook_observed_at`）はループの `now`（`fetch_started_at`）で記録し、冷却や猶予の起点もループの `now`
+  /// にする。紐付く Issue と依存はタスクの値をそのまま渡す（部分データで上書きしない）。
   fn on_merge_queue(
     &mut self,
     repo: RepoId,
-    pr: PrNumber,
-    state: ObservedGitHubState,
+    event: MergeQueueEvent,
     mark: CommitBatch,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) {
-    let Some(retry_policy) = self.settings(&repo).map(|settings| settings.retry.clone()) else {
+    let Some(settings) = self.settings(&repo) else {
       return self.drop_unknown_repo(repo, mark, now, out);
     };
-    let command = match state {
-      | ObservedGitHubState::InMergeQueue => ObservationCommand::MergeQueueEntered { pr },
-      | ObservedGitHubState::Ejected(reason) => ObservationCommand::MergeQueueEjected { pr, reason, retry_policy },
-      | ObservedGitHubState::Merged => ObservationCommand::MergeQueueMerged { pr, closed_issues: Vec::new() },
-      | ObservedGitHubState::Open => {
-        if self.record_side(mark, now, out) {
-          self.request_reconcile(&repo, Some(pr), &[], out);
-        }
-        return;
-      },
+    let (retry_policy, grace) = (settings.retry.clone(), settings.issue_close_verify_grace_sec);
+    if event.state == ObservedGitHubState::Open {
+      if self.record_side(mark, now, out) {
+        self.request_reconcile(&repo, Some(event.pr), &[], out);
+      }
+      return;
+    }
+    let Some(task) = owning_task(self.pool(&repo), Some(event.pr), &[]) else {
+      return self.reject_command(mark, GatewayError::Rejected(DomainError::TaskNotFound), now, out);
     };
+    let observation = GitHubObservation {
+      source: ObservationSource::Webhook,
+      task_key: Some(task.key),
+      linked_issues: task.linked_issues.clone(),
+      parent_issue: None,
+      base_priority: None,
+      blocked_by_issues: task.blocked_by_issues.clone(),
+      closed_issues: Vec::new(),
+      pr_number: Some(event.pr),
+      fetch_started_at: now,
+      github_updated_at: event.at,
+      delivery_id_hash: mark.webhook.map(|(hash, _)| hash),
+      observed_state: event.state,
+    };
+    let command = ObservationCommand::Apply { new_task_key: task.key, observation, retry_policy, grace };
     let applied = self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, now, out);
-    if applied.is_some() && state == ObservedGitHubState::Merged {
-      self.request_reconcile(&repo, Some(pr), &[], out);
+    if applied.is_some() && event.state == ObservedGitHubState::Merged {
+      self.request_reconcile(&repo, Some(event.pr), &[], out);
     }
   }
 
@@ -241,13 +269,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     wanted.sort_unstable();
     wanted.dedup();
-    out.requests.push(PortRequest::FetchTaskSnapshot {
-      task: task.map(|t| TaskUlid::from_key(t.key)),
-      request: TaskSnapshotRequest {
-        repo: repo.clone(),
-        issues: wanted,
-        pr: pr.or_else(|| task.and_then(|t| t.pr_number)),
-      },
-    });
+    let request =
+      TaskSnapshotRequest { repo: repo.clone(), issues: wanted, pr: pr.or_else(|| task.and_then(|t| t.pr_number)) };
+    Self::request(out, PortRequest::FetchTaskSnapshot { task: task.map(|t| TaskUlid::from_key(t.key)), request });
   }
 }

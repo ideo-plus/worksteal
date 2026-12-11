@@ -6,7 +6,7 @@ use worksteal_domain::TimestampSecs;
 
 use crate::{PortError, RepoId, TaskUlid, WorktreeInspection};
 
-/// 作業ツリー検査の状態。どちらも核の時刻を持ち、`tick_interval_sec` を過ぎたら捨てる。
+/// 作業ツリー検査の状態。どちらも核の時刻を持ち、`2 * tick_interval_sec` を過ぎたら捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InspectionSlot {
   /// 検査を要求した。
@@ -47,7 +47,7 @@ pub(crate) struct PendingAssignments {
 }
 
 impl PendingAssignments {
-  pub(crate) fn gate(&self, repo: &RepoId) -> Option<GateInquiry> {
+  fn gate(&self, repo: &RepoId) -> Option<GateInquiry> {
     self.gates.get(repo).copied()
   }
 
@@ -70,8 +70,9 @@ impl PendingAssignments {
     Some(inquiry)
   }
 
-  pub(crate) fn clear_gate(&mut self, repo: &RepoId) {
-    self.gates.remove(repo);
+  /// 条件を満たす問い合わせだけを残す。
+  pub(crate) fn retain_gates(&mut self, mut keep: impl FnMut(&RepoId, &GateInquiry) -> bool) {
+    self.gates.retain(|repo, inquiry| keep(repo, inquiry));
   }
 
   /// 期限内の検査の状態を取り出す。期限切れは捨てて `None` を返す（呼び出し側が検査し直す）。

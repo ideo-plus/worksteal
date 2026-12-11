@@ -20,7 +20,7 @@ use crate::{
 impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_config(&mut self, input: ConfigInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
-      | ConfigInput::ReloadRequested => out.requests.push(PortRequest::ReadConfig),
+      | ConfigInput::ReloadRequested => Self::request(out, PortRequest::ReadConfig),
       | ConfigInput::ConfigRead { bytes, env } => self.reload(&bytes, &env, now, out),
       | ConfigInput::ConfigReadFailed { violation } => self.reject_reload(None, vec![violation], now, out),
     }
@@ -46,6 +46,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let batch = CommitBatch { config_hash: Some(attempted), ..CommitBatch::default() };
     if self.commit_step(step, batch, out).is_some() {
       self.config = staged;
+      self.prune_gates(now);
       out.replies.push(ControlReply::Reloaded(attempted));
     }
   }

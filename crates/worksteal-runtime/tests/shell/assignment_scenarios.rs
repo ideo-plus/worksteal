@@ -128,6 +128,7 @@ fn sc_014_handover_interrupts_previous_worker() {
       state: WorktreeState::HasExistingPr { pr_number: pr(80) },
       unpushed_safe: false,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   world.timer(TimerInput::ScheduleRound);
@@ -202,6 +203,7 @@ fn worktree_inspection_precedes_reassignment() {
       state: WorktreeState::NoPrWithUnpushedLocalDiff,
       unpushed_safe: false,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   let before = world.next_epoch();
@@ -304,6 +306,7 @@ fn prior_exit_requires_a_sample_of_the_prior_epoch() {
       state: WorktreeState::NoPrWithUnpushedLocalDiff,
       unpushed_safe: true,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   world.timer(TimerInput::ScheduleRound);
@@ -315,7 +318,7 @@ fn prior_exit_requires_a_sample_of_the_prior_epoch() {
   assert_eq!(world.state(ALPHA, &first), TaskState::Escalated);
 }
 
-/// REV37-007：作業ツリー検査の結果は `tick_interval_sec` を過ぎたら使わずに検査し直す。
+/// REV37-007・RR37-001：作業ツリー検査の結果は `2 * tick_interval_sec` を過ぎたら使わずに検査し直す。
 #[test]
 fn stale_worktree_inspection_is_redone() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
@@ -332,23 +335,25 @@ fn stale_worktree_inspection_is_redone() {
       state: WorktreeState::HasExistingPr { pr_number: pr(80) },
       unpushed_safe: false,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   let inspections = |world: &World| world.git.calls().iter().filter(|c| matches!(c, GitCall::Inspect(_))).count();
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(inspections(&world), 1);
-  world.advance(11);
+  world.advance(21);
   world.git.set_inspection(
     prior_worktree,
     WorktreeInspection {
       state: WorktreeState::HasExistingPr { pr_number: pr(80) },
       unpushed_safe: false,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   let before = world.next_epoch();
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(inspections(&world), 2, "a result older than tick_interval_sec is discarded and inspected again");
+  assert_eq!(inspections(&world), 2, "a result older than two rounds is discarded and inspected again");
   assert_eq!(world.next_epoch(), before, "no epoch is issued on a stale inspection");
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(world.next_epoch(), before + 1, "the fresh inspection result is consumed");
@@ -383,9 +388,8 @@ fn late_verdict_of_a_dropped_gate_inquiry_is_discarded() {
   world.enqueue(ALPHA, &[1]);
   let first = gate_seq(&handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound))).expect("first inquiry");
   world.advance(11);
-  let dropped = handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound));
-  assert_eq!(gate_seq(&dropped), None, "the stale inquiry is dropped first");
-  let second = gate_seq(&handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound))).expect("second inquiry");
+  let second = gate_seq(&handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound)))
+    .expect("the stale inquiry is dropped at the head of the round and asked again");
   assert_ne!(first, second);
   let before = world.next_epoch();
   let verdict = |seq| {
@@ -427,6 +431,7 @@ fn unknown_sample_after_the_prior_exit_blocks_the_handover() {
       state: WorktreeState::NoPrWithUnpushedLocalDiff,
       unpushed_safe: true,
       inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
     },
   );
   world.timer(TimerInput::ScheduleRound);

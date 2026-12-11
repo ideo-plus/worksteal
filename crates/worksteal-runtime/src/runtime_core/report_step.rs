@@ -1,5 +1,6 @@
 //! ワーカーからのフェンシング付き報告。世代 `0` と旧世代は拒否して数える。
 
+use serde_json::json;
 use worksteal_domain::{DomainError, FencingEpoch, TimestampSecs, verify_fencing};
 
 use super::commit_flow::rejection_audit;
@@ -51,7 +52,12 @@ impl<S: CommitSink> RuntimeCore<S> {
         }
         let error = GatewayError::Rejected(error);
         let mut audit = rejection_audit(Some(repo), Some(task), &error);
-        audit.epoch = Some(raw);
+        // 監査の `epoch` 列は符号付き整数なので、入らない値は要約に文字列で残す（拒否を `fatal` にしない）。
+        if i64::try_from(raw).is_ok() {
+          audit.epoch = Some(raw);
+        } else {
+          audit.summary = json!({ "error": error.to_string(), "epoch": raw.to_string() });
+        }
         self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out);
         out.replies.push(ControlReply::Rejected(error));
         None

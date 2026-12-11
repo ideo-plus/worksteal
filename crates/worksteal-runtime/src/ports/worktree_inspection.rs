@@ -8,7 +8,7 @@ use worksteal_domain::{TimestampSecs, WorktreeState};
 /// Git アダプタは作業ツリー内で動くプロセスと進行中の Git 操作のマーカー（rebase・merge など）を調べ、
 /// その結果を `unpushed_safe` に含める。旧ワーカーが終了済み（exited）であることは Orca の状態を持つ核が確かめ、
 /// この検査結果と合成してから引き継ぎを判定する。アダプタ単独の `unpushed_safe == true` は S1 の成立を意味しない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeInspection {
   /// 作業ツリーの状態（PR の有無と未 push 差分）。
   pub state: WorktreeState,
@@ -16,4 +16,6 @@ pub struct WorktreeInspection {
   pub unpushed_safe: bool,
   /// 検査した時刻。
   pub inspected_at: TimestampSecs,
+  /// 最新の変更を push したリモート作業ブランチの実名（`NoPrWithPushedBranch` のとき。核は名前を推測しない）。
+  pub pushed_branch: Option<String>,
 }

@@ -5,7 +5,7 @@ use rusqlite::{Transaction, params};
 use super::column_codec::{from_sql_int, to_sql_int};
 use super::{AuditRecord, CommitBatch, DispatchRecord, StoreError};
 use crate::outbox::encode_payload;
-use crate::{IdempotencyKey, OutboxRecord, OutboxTransition};
+use crate::{IdempotencyKey, OutboxRecord, OutboxTransition, WorktreePath};
 
 /// 行の束を書き、既存のキーと重なって挿入しなかった Outbox 行のキーを返す。
 ///
@@ -136,7 +136,7 @@ fn write_dispatch(tx: &Transaction<'_>, dispatch: &DispatchRecord) -> Result<(),
     to_sql_int(dispatch.epoch.get(), "worker_dispatches.epoch")?,
     dispatch.task.as_str(),
     dispatch.dispatch.as_ref().map(|d| d.as_str().to_string()),
-    dispatch.worktree.as_ref().map(|w| w.as_path().display().to_string()),
+    dispatch.worktree.as_ref().map(WorktreePath::to_stored),
     to_sql_int(dispatch.started_at.get(), "worker_dispatches.started_at")?,
   ])?;
   Ok(())

@@ -1,7 +1,5 @@
 //! `RuntimeCore` を再構築するための Shell 側の行を読む。
 
-use std::path::Path;
-
 use rusqlite::Connection;
 use worksteal_domain::{FencingEpoch, TimestampSecs};
 
@@ -77,7 +75,7 @@ fn dispatch_record(
   const TABLE: &str = "worker_dispatches";
   let epoch = FencingEpoch::new(from_sql_int(epoch, TABLE)?).map_err(|_| corrupt(TABLE, epoch))?;
   let dispatch = dispatch.map(|d| DispatchId::parse(&d).map_err(|_| corrupt(TABLE, &d))).transpose()?;
-  let worktree = worktree.map(|w| WorktreePath::parse(Path::new(&w)).map_err(|_| corrupt(TABLE, &w))).transpose()?;
+  let worktree = worktree.map(|w| WorktreePath::from_stored(&w).map_err(|_| corrupt(TABLE, &w))).transpose()?;
   Ok(DispatchRecord {
     repo: RepoId::parse(&repo).map_err(|_| corrupt(TABLE, &repo))?,
     worker: WorkerId::parse(&worker).map_err(|_| corrupt(TABLE, &worker))?,

@@ -13,6 +13,7 @@ use crate::{
 
 impl<S: CommitSink> RuntimeCore<S> {
   /// 期限の来た行を配送へ出す。起動命令は有効リースの世代と照合し、違えば `Superseded` にする。
+  /// 起動済みで起動の記録だけが残った命令は、リースと関係なく記録だけを出し直す（起動はし直さない）。
   /// `InFlight` を書いてから要求を出すので、要求の後に落ちても再起動で再配送される（最低 1 回）。
   pub(super) fn dispatch_due(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
     if !S::EMITS_REQUESTS {
@@ -22,29 +23,51 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mut requests = Vec::new();
     for key in self.outbox.due_keys(now) {
       let Some(row) = self.outbox.get(&key).cloned() else { continue };
-      if row.is_launch() && !self.lease_matches(&row) {
-        batch.transitions.push(transition(&row, OutboxStatus::Superseded, row.attempts, None));
-        batch.audits.extend(superseded_after_attempt(&row));
-        continue;
-      }
-      let attempt = row.attempts.saturating_add(1);
-      batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
-      if let OutboxPayload::Launch(order) = &row.payload {
-        batch.dispatches.push(DispatchRecord {
-          repo: row.repo.clone(),
-          worker: order.launch.worker.clone(),
-          epoch: order.launch.epoch,
-          task: order.launch.task.clone(),
-          dispatch: None,
-          worktree: None,
-          started_at: now,
-        });
-      }
-      requests.push(PortRequest::Deliver { key: row.key.clone(), payload: row.payload });
+      requests.extend(self.plan_delivery(row, now, &mut batch));
     }
     if self.record_side(batch, now, out) {
-      out.requests.extend(requests);
+      for request in requests {
+        Self::request(out, request);
+      }
     }
+  }
+
+  /// 1 行の配送を計画する。配送しない行（`Superseded` にした起動命令）は `None`。
+  fn plan_delivery(&self, row: OutboxRecord, now: TimestampSecs, batch: &mut CommitBatch) -> Option<PortRequest> {
+    let attempt = row.attempts.saturating_add(1);
+    if self.launched_unrecorded(&row) {
+      batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
+      return Some(PortRequest::RecordStart { key: row.key, repo: row.repo });
+    }
+    if row.is_launch() && !self.lease_matches(&row) {
+      batch.transitions.push(transition(&row, OutboxStatus::Superseded, row.attempts, None));
+      batch.audits.extend(superseded_after_attempt(&row));
+      return None;
+    }
+    batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
+    if let OutboxPayload::Launch(order) = &row.payload {
+      batch.dispatches.push(DispatchRecord {
+        repo: row.repo.clone(),
+        worker: order.launch.worker.clone(),
+        epoch: order.launch.epoch,
+        task: order.launch.task.clone(),
+        dispatch: None,
+        worktree: None,
+        started_at: now,
+      });
+    }
+    Some(PortRequest::Deliver { key: row.key, payload: row.payload })
+  }
+
+  /// ゲート対象の起動命令で、その世代の起動（dispatch）を記録済みか。起動の記録（`record_start`）だけが
+  /// 失敗して再試行を待つ命令で、リースが外れても記録の義務は残る（`LaunchedUnrecorded` の後）。
+  fn launched_unrecorded(&self, row: &OutboxRecord) -> bool {
+    let OutboxPayload::Launch(order) = &row.payload else { return false };
+    order.record_start
+      && self
+        .dispatches
+        .get(&(row.repo.clone(), order.launch.task.clone()))
+        .is_some_and(|known| known.epoch == order.launch.epoch && known.dispatch.is_some())
   }
 
   /// 配送の結果を記録する。`InFlight` でない行への結果（重複・古い結果）は捨てる。

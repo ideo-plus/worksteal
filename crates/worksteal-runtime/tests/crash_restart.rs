@@ -309,7 +309,8 @@ impl Harness {
   fn execute(&mut self, request: PortRequest, crash: Option<CrashPoint>) -> Option<RuntimeInput> {
     if let PortRequest::InspectWorktree { worktree, .. } = &request {
       let inspected_at = TimestampSecs::new(self.now);
-      let inspection = WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at };
+      let inspection =
+        WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at, pushed_branch: None };
       self.git.set_inspection(worktree.clone(), inspection);
     }
     let driver = SyncDriver::new(self.config_path(), env());

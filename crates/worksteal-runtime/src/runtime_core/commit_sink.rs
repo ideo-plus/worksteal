@@ -4,7 +4,8 @@ use worksteal_domain::TimestampSecs;
 
 use crate::{CommitBatch, CommitReceipt, IdempotencyKey, PreparedStep, SqliteStore, StoreError};
 
-/// 確定の書き込み口。`EMITS_REQUESTS` が偽の核はポート要求を 1 つも出さない。
+/// 確定の書き込み口。`EMITS_REQUESTS` が偽の核は、どの入力でもポート要求を 1 つも出さない
+/// （要求はすべて `RuntimeCore::request` を通り、そこで落とす）。
 pub trait CommitSink {
   /// ポート要求を出すか（dry-run は `false`）。
   const EMITS_REQUESTS: bool;

@@ -12,9 +12,9 @@ mod drive_report;
 pub use drive_report::DriveReport;
 
 use crate::{
-  CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, GateInput, InterruptOrder, LaunchOrder,
-  LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest, RuntimeCore, RuntimeEnvelope,
-  RuntimeInput, WorkerLaunch, WorktreeAssignment, read_config_bounded,
+  CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,
+  LaunchOrder, LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest, RuntimeCore,
+  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, read_config_bounded,
 };
 
 /// 設定ファイルの場所を知っている同期ドライバ。
@@ -22,6 +22,7 @@ use crate::{
 pub struct SyncDriver {
   config_path: PathBuf,
   env: EnvSnapshot,
+  step_limit: usize,
 }
 
 impl SyncDriver {
@@ -30,10 +31,19 @@ impl SyncDriver {
 
   /// 再読込で読む設定ファイルと、そのときに渡す環境変数名の集合。
   pub const fn new(config_path: PathBuf, env: EnvSnapshot) -> Self {
-    Self { config_path, env }
+    Self { config_path, env, step_limit: Self::MAX_STEPS }
+  }
+
+  /// 1 回の `drive` で処理する入力の上限を変える（既定は `MAX_STEPS`）。
+  #[must_use]
+  pub const fn with_step_limit(mut self, step_limit: usize) -> Self {
+    self.step_limit = step_limit;
+    self
   }
 
   /// 入力を 1 つ処理し、出た要求を実行して結果を核へ戻すことを、要求がなくなるまで繰り返す（時刻は同じ）。
+  /// 上限に達した時点で処理していない入力（実行済みの要求の結果を含む）が残っていれば、捨てずに
+  /// `FatalError::StepLimitExceeded` を返す（配送中の行は再起動の復旧で出し直す）。
   pub fn drive<S: CommitSink>(
     &self,
     core: &mut RuntimeCore<S>,
@@ -44,8 +54,9 @@ impl SyncDriver {
     let mut queue = VecDeque::from([envelope.input]);
     let mut report = DriveReport::default();
     while let Some(input) = queue.pop_front() {
-      if report.steps >= Self::MAX_STEPS {
-        break;
+      if report.steps >= self.step_limit {
+        report.fatal = Some(FatalError::StepLimitExceeded { pending: queue.len().saturating_add(1) });
+        return report;
       }
       report.steps += 1;
       let outputs = core.handle(RuntimeEnvelope { now, input });
@@ -64,6 +75,13 @@ impl SyncDriver {
     match request {
       | PortRequest::Deliver { key, payload } => {
         let outcome = deliver(ports, &payload);
+        RuntimeInput::Delivery(DeliveryInput { key, outcome })
+      },
+      | PortRequest::RecordStart { key, repo } => {
+        let outcome = match ports.orca.record_start(&repo) {
+          | Ok(()) => DeliveryOutcome::Completed,
+          | Err(error) => DeliveryOutcome::Failed(error),
+        };
         RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
       | PortRequest::CheckStartGate { repo, seq } => {

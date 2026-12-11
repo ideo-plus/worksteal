@@ -37,13 +37,23 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.commit_step(step, batch, out)
       },
       | Err(error) => {
-        let mut batch = extra;
-        batch.audits.push(rejection_audit(None, None, &error));
-        self.record_side(batch, now, out);
-        out.replies.push(ControlReply::Rejected(error));
+        self.reject_command(extra, error, now, out);
         None
       },
     }
+  }
+
+  /// 拒否を監査行に残して `Rejected` で応答する。添えた行も書く。
+  pub(super) fn reject_command(
+    &mut self,
+    mut extra: CommitBatch,
+    error: GatewayError,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    extra.audits.push(rejection_audit(None, None, &error));
+    self.record_side(extra, now, out);
+    out.replies.push(ControlReply::Rejected(error));
   }
 
   /// 準備済みのステップと行の束を 1 トランザクションで書き、成功したときだけメモリを差し替える。

@@ -12,6 +12,14 @@ pub enum PortRequest {
     /// 配送内容。
     payload: OutboxPayload,
   },
+  /// 起動済みのゲート対象の起動命令の、起動の記録（`record_start`）だけを出し直す。結果は `key` の配送の結果
+  /// （`Completed` か `Failed`）として戻す。
+  RecordStart {
+    /// 起動命令の行の冪等キー。
+    key: IdempotencyKey,
+    /// 対象リポジトリ。
+    repo: RepoId,
+  },
   /// 起動前ゲートを問う（世代の発行の前）。
   CheckStartGate {
     /// 対象リポジトリ。

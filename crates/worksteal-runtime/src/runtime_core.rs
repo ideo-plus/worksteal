@@ -91,6 +91,7 @@ pub struct RuntimeCore<S: CommitSink> {
   reload_failures: u64,
   applied_hash: String,
   ulids: MonotonicUlidGenerator<StepEntropy>,
+  clock: TimestampSecs,
 }
 
 impl<S: CommitSink> RuntimeCore<S> {
@@ -116,13 +117,15 @@ impl<S: CommitSink> RuntimeCore<S> {
       reload_failures: shell.reload_failures,
       applied_hash: shell.config_hash,
       ulids,
+      clock: TimestampSecs::new(0),
     }
   }
 
   /// 1 入力を処理する。失敗は応答に載せ、確定の失敗だけを `fatal` で返す（ドライバは核を捨てる）。
   pub fn handle(&mut self, envelope: RuntimeEnvelope) -> RuntimeOutputs {
     let mut out = RuntimeOutputs::default();
-    let now = envelope.now;
+    let now = envelope.now.max(self.clock);
+    self.clock = now;
     match envelope.input {
       | RuntimeInput::Timer(input) => self.on_timer(input, now, &mut out),
       | RuntimeInput::Observation(input) => self.on_observation(input, now, &mut out),
@@ -161,6 +164,13 @@ impl<S: CommitSink> RuntimeCore<S> {
       | TimerInput::IssueCloseSweep => self.sweep_issue_closures(out),
       | TimerInput::ScheduleRound => self.schedule_round(now, out),
       | TimerInput::OutboxDue => {},
+    }
+  }
+
+  /// ポート要求を出す。要求はすべてここを通す。`EMITS_REQUESTS` が偽の核（dry-run）は出さない。
+  fn request(out: &mut RuntimeOutputs, request: PortRequest) {
+    if S::EMITS_REQUESTS {
+      out.requests.push(request);
     }
   }
 

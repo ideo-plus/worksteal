@@ -181,6 +181,7 @@ fn domain_and_handover_interrupts_collapse_into_one_row() {
     state: WorktreeState::NoPrClean,
     unpushed_safe: true,
     inspected_at: TimestampSecs::new(world.now),
+    pushed_branch: None,
   };
   world.git.set_inspection(child, inspection);
   world.timer(TimerInput::ScheduleRound);

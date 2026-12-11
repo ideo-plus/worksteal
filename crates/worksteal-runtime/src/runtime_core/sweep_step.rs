@@ -31,10 +31,9 @@ impl<S: CommitSink> RuntimeCore<S> {
         if self.fetch_given_up(&repo, &ulid) {
           continue;
         }
-        out.requests.push(PortRequest::FetchTaskSnapshot {
-          task: Some(ulid),
-          request: TaskSnapshotRequest { repo: repo.clone(), issues: task.linked_issues.clone(), pr: task.pr_number },
-        });
+        let request =
+          TaskSnapshotRequest { repo: repo.clone(), issues: task.linked_issues.clone(), pr: task.pr_number };
+        Self::request(out, PortRequest::FetchTaskSnapshot { task: Some(ulid), request });
       }
     }
   }

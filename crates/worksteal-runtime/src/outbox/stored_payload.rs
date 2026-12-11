@@ -1,7 +1,5 @@
 //! `outbox_entries.payload_json` の唯一の表現。配送内容をそのまま JSON にし、再起動後に同じ値へ戻す。
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 use worksteal_domain::{AttemptCount, EscalationReason, FencingEpoch, IssueNumber, PrNumber, RestrictedAction};
 
@@ -139,7 +137,7 @@ fn stored(payload: &OutboxPayload) -> Stored {
 
 fn stored_worktree(assignment: &WorktreeAssignment) -> StoredWorktree {
   match assignment {
-    | WorktreeAssignment::Existing(path) => StoredWorktree::Existing { path: path.as_path().display().to_string() },
+    | WorktreeAssignment::Existing(path) => StoredWorktree::Existing { path: path.to_stored() },
     | WorktreeAssignment::NewChild(plan) => match &plan.base {
       | WorktreeBase::Pr(pr) => StoredWorktree::ChildFromPr { pr_number: pr.get() },
       | WorktreeBase::PushedBranch(branch) => StoredWorktree::ChildFromPushedBranch { branch: branch.clone() },
@@ -156,7 +154,7 @@ fn decode_worktree(
 ) -> Result<WorktreeAssignment, StoreError> {
   let base = match stored {
     | StoredWorktree::Existing { path } => {
-      let parsed = WorktreePath::parse(Path::new(&path)).map_err(|_| corrupt(&path))?;
+      let parsed = WorktreePath::from_stored(&path).map_err(|_| corrupt(&path))?;
       return Ok(WorktreeAssignment::Existing(parsed));
     },
     | StoredWorktree::ChildFromPr { pr_number } => WorktreeBase::Pr(pr(pr_number)?),
@@ -321,6 +319,7 @@ fn corrupt(value: impl ToString) -> StoreError {
 
 #[cfg(test)]
 mod tests {
+  use std::os::unix::ffi::OsStrExt;
   use std::path::Path;
 
   use worksteal_domain::{
@@ -358,6 +357,8 @@ mod tests {
       })
       .collect();
     worktrees.push(WorktreeAssignment::Existing(WorktreePath::parse(Path::new("/w/c1")).expect("path")));
+    let non_utf8 = std::ffi::OsStr::from_bytes(b"/w/c-\xFF");
+    worktrees.push(WorktreeAssignment::Existing(WorktreePath::parse(Path::new(non_utf8)).expect("path")));
     for (resume, worktree) in worktrees.into_iter().enumerate() {
       let launch = WorkerLaunch {
         repo: repo.clone(),
