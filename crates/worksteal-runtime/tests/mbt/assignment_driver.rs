@@ -17,6 +17,7 @@ use worksteal_runtime::{
 use crate::action_driver::ActionDriver;
 use crate::applied::Applied;
 use crate::harness_world::rust_time;
+use crate::quint_state::QuintState;
 use crate::quint_worktree::QuintWorktree;
 use crate::undecidable::Undecidable;
 
@@ -40,24 +41,11 @@ impl ActionDriver<'_> {
     Ok(slot.and_then(|s| s.current_task).and_then(|task| self.world.keys.quint_task(task)))
   }
 
-  fn tier(&self, key: u64) -> Result<PriorityTier, String> {
-    Ok(self.pre.task(key)?.effective_priority())
-  }
-
-  fn in_other_deque(&self, worker: u64, key: u64) -> bool {
-    self.pre.workers.values().any(|w| w.id != worker && w.local_deque.contains(&key))
-  }
-
-  /// Quint が `key` を `worker` に割り当てたのに Rust が別のタスクを選んだときの分類。
   fn classify_choice(&self, worker: u64, key: u64, chosen: Option<u64>) -> Result<Option<Undecidable>, String> {
-    let Some(chosen) = chosen.filter(|c| *c != key) else { return Ok(None) };
-    if self.tier(chosen)? == self.tier(key)? {
-      return Ok(Some(Undecidable::SameTierTieBreak));
+    match chosen.filter(|c| *c != key) {
+      | Some(chosen) => classify_choice(self.pre, worker, key, chosen),
+      | None => Ok(None),
     }
-    if self.in_other_deque(worker, key) || self.in_other_deque(worker, chosen) {
-      return Ok(Some(Undecidable::D9OtherDequeHigherTier));
-    }
-    Ok(None)
   }
 
   /// `assignTask`。
@@ -83,7 +71,7 @@ impl ActionDriver<'_> {
 
   /// `stealTask`。
   pub fn steal(&mut self, new: u64, key: u64, old: u64) -> Result<Applied, String> {
-    if self.post.is_none() && self.pre.task(key)?.last_worker != Some(old) {
+    if self.post.is_none() && self.pre.task(key)?.last_worker != Some(old) && self.only_old_worker_fails(new, key)? {
       return Ok(Applied::Skipped(Undecidable::OldWorkerNotAnInput));
     }
     if self.mirror.dry_run {
@@ -102,6 +90,40 @@ impl ActionDriver<'_> {
       replies.extend(self.schedule(new)?);
     }
     self.after_assignment(new, key, replies)
+  }
+
+  /// `.fail()` の `stealTask` で、旧担当の不一致のほかに Quint の前提（全体・リポジトリの一時停止、`dry_run`、ホスト資源、
+  /// ワーカーが空き、同じリポジトリ、前の担当がある）がすべて満たされ、Rust の読み取り専用の計画も `new` に `key` を
+  /// 割り当てる（＝優先順の選択と同時実行数の上限も満たす）か。満たさなければ別の理由の失敗なので、入力を送って
+  /// Rust も割り当てないことを確かめる。
+  fn only_old_worker_fails(&mut self, new: u64, key: u64) -> Result<bool, String> {
+    let (worker, task) = (self.pre.worker(new)?, self.pre.task(key)?);
+    let repo = self.pre.repo(worker.repo)?;
+    let quint_ok = !self.pre.global_paused
+      && !repo.paused
+      && !self.pre.dry_run
+      && self.pre.host_within_limits()
+      && worker.status == worksteal_domain::WorkerSlotState::Idle
+      && task.repo == worker.repo
+      && task.last_epoch > 0;
+    if !quint_ok {
+      return Ok(false);
+    }
+    Ok(self.planned_task(new)? == Some(key))
+  }
+
+  /// 読み取り専用の計画（`PlanSchedule`）が起動するタスク。
+  fn planned_task(&mut self, worker: u64) -> Result<Option<u64>, String> {
+    let replies = self.plan(worker)?;
+    Ok(replies.iter().find_map(|reply| match reply {
+      | ControlReply::Planned(effects) => effects.iter().find_map(|effect| match effect {
+        | DomainEffect::SpawnWorker { task_key, .. } | DomainEffect::ResumeWorker { task_key, .. } => {
+          self.world.keys.quint_task(*task_key)
+        },
+        | _ => None,
+      }),
+      | _ => None,
+    }))
   }
 
   /// 前の担当の作業ツリーの検査結果を置く。未 push 差分を引き継ぐなら旧ワーカーの終了の標本も与える。
@@ -159,28 +181,22 @@ impl ActionDriver<'_> {
     Ok(!leased && self.world.last_epoch_of_worker(&prior.worker)? == Some(prior.epoch))
   }
 
-  /// `dryRunEvaluate`。計画の起動命令が `key`（または同じ tier のタスク）でなければ不一致。
+  /// `dryRunEvaluate`。計画の起動命令が `key` でなければ、割当と同じ分類で判定不能か不一致にする。
   pub fn dry_run_evaluate(&mut self, worker: u64, key: u64) -> Result<Applied, String> {
-    let replies = self.plan(worker)?;
-    let planned = replies.iter().find_map(|reply| match reply {
-      | ControlReply::Planned(effects) => effects.iter().find_map(|effect| match effect {
-        | DomainEffect::SpawnWorker { task_key, .. } | DomainEffect::ResumeWorker { task_key, .. } => {
-          self.world.keys.quint_task(*task_key)
-        },
-        | _ => None,
-      }),
-      | _ => None,
-    });
+    let planned = self.planned_task(worker)?;
     match planned {
-      | Some(chosen) if chosen == key => Ok(Applied::Sent(replies)),
-      | Some(chosen) if self.tier(chosen)? == self.tier(key)? => Ok(Applied::Skipped(Undecidable::SameTierTieBreak)),
-      | other => Ok(Applied::Mismatch(format!("dry-run planned {other:?}, Quint evaluated task {key}"))),
+      | Some(chosen) if chosen == key => Ok(Applied::Sent(Vec::new())),
+      | Some(chosen) => Ok(match classify_choice(self.pre, worker, key, chosen)? {
+        | Some(reason) => Applied::Skipped(reason),
+        | None => Applied::Mismatch(format!("dry-run planned task {chosen}, Quint evaluated task {key}")),
+      }),
+      | None => Ok(Applied::Mismatch(format!("dry-run planned nothing, Quint evaluated task {key}"))),
     }
   }
 
   /// `pushToLocalDeque`。
   pub fn push_local(&mut self, worker: u64, key: u64) -> Result<Applied, String> {
-    if self.post.is_some() && self.tier(key)? == PriorityTier::MergeQueueRecovery {
+    if self.post.is_some() && self.pre.task(key)?.effective_priority() == PriorityTier::MergeQueueRecovery {
       return Ok(Applied::Skipped(Undecidable::MqrLocalPush));
     }
     let (repo, task) = self.rust_task(key)?;
@@ -188,5 +204,89 @@ impl ActionDriver<'_> {
     self
       .send(RuntimeInput::Control(ControlInput::Task(TaskControl::PushLocal { repo, worker, task })))
       .map(Applied::Sent)
+  }
+}
+
+/// Quint の `isSelectedByPriority` の選択の区分（MQR、ワーカー自身の local deque、それ以外の全体の優先順）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionLayer {
+  MergeQueueRecovery,
+  OwnLocalDeque,
+  GlobalPriority,
+}
+
+fn layer(pre: &QuintState, worker: u64, key: u64) -> Result<SelectionLayer, String> {
+  Ok(if pre.task(key)?.effective_priority() == PriorityTier::MergeQueueRecovery {
+    SelectionLayer::MergeQueueRecovery
+  } else if pre.worker(worker)?.local_deque.contains(&key) {
+    SelectionLayer::OwnLocalDeque
+  } else {
+    SelectionLayer::GlobalPriority
+  })
+}
+
+/// Quint が `key` を `worker` に選んだのに Rust が `chosen` を選んだときの分類（`None` は不一致）。
+///
+/// - 同じ選択区分の同じ tier なら `SameTierTieBreak`（区分の中の順序は仕様にない）。区分が違えば Quint の選択の層を
+///   破っているので不一致（例：自分の local deque を無視して全体の同 tier を選んだ）。
+/// - D9：`key` が他ワーカーの deque にあり、`chosen` より上の tier（ランクが小さい）なら `D9OtherDequeHigherTier`。
+///   逆向き（Rust が全体の上位を差し置いて他の deque から盗んだ）は不一致。
+pub fn classify_choice(pre: &QuintState, worker: u64, key: u64, chosen: u64) -> Result<Option<Undecidable>, String> {
+  let (key_tier, chosen_tier) = (pre.task(key)?.effective_priority(), pre.task(chosen)?.effective_priority());
+  if key_tier == chosen_tier && layer(pre, worker, key)? == layer(pre, worker, chosen)? {
+    return Ok(Some(Undecidable::SameTierTieBreak));
+  }
+  let key_in_other_deque = pre.workers.values().any(|w| w.id != worker && w.local_deque.contains(&key));
+  if key_in_other_deque && key_tier.rank() < chosen_tier.rank() {
+    return Ok(Some(Undecidable::D9OtherDequeHigherTier));
+  }
+  Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+  use worksteal_domain::PriorityTier;
+
+  use super::classify_choice;
+  use crate::corpus::Corpus;
+  use crate::quint_state::QuintState;
+  use crate::undecidable::Undecidable;
+
+  /// `sc001` の投入直後の状態に、リポジトリ 1 のタスク 1〜4（tier は引数）を置き、`own` をワーカー 1、`other` を
+  /// ワーカー 2 の local deque に入れる。
+  fn state(tiers: [PriorityTier; 4], own: &[u64], other: &[u64]) -> QuintState {
+    let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+    let corpus = corpora.iter().find(|c| c.name == "sc001NormalFlowTest").expect("sc001");
+    let mut state = corpus.states[1].clone().expect("state after the first enqueue");
+    let template = state.tasks.values().next().expect("a task").clone();
+    state.tasks.clear();
+    for (key, tier) in (1..).zip(tiers) {
+      let mut task = template.clone();
+      (task.key, task.repo, task.base_priority, task.override_priority, task.recovery_tier) = (key, 1, tier, None, None);
+      state.tasks.insert(key, task);
+    }
+    state.workers.get_mut(&1).expect("worker 1").local_deque = own.to_vec();
+    state.workers.get_mut(&2).expect("worker 2").local_deque = other.to_vec();
+    state
+  }
+
+  const N: PriorityTier = PriorityTier::Normal;
+  const B: PriorityTier = PriorityTier::BugFirst;
+
+  #[test]
+  fn a_same_tier_choice_is_a_tie_only_within_one_selection_layer() {
+    let pre = state([N, N, N, N], &[1], &[]);
+    assert_eq!(classify_choice(&pre, 1, 2, 3), Ok(Some(Undecidable::SameTierTieBreak)), "both in the global queue");
+    assert_eq!(classify_choice(&pre, 1, 1, 2), Ok(None), "Rust ignored the own local deque for a global task");
+    assert_eq!(classify_choice(&pre, 1, 2, 1), Ok(None), "Rust took the local deque although Quint chose globally");
+  }
+
+  #[test]
+  fn d9_covers_only_a_higher_tier_task_in_another_deque() {
+    let pre = state([B, N, N, N], &[], &[1]);
+    assert_eq!(classify_choice(&pre, 1, 1, 2), Ok(Some(Undecidable::D9OtherDequeHigherTier)));
+    let pre = state([N, B, N, N], &[], &[1]);
+    assert_eq!(classify_choice(&pre, 1, 2, 1), Ok(None), "Rust stole a lower tier over a higher global task");
+    assert_eq!(classify_choice(&pre, 1, 1, 2), Ok(None), "the other-deque task is the lower tier");
   }
 }
