@@ -112,7 +112,7 @@ fn key(epoch: u64) -> IdempotencyKey {
 }
 
 fn marker(epoch: u64) -> String {
-  format!("ws-idem:spawn:o/r:{TASK}:{epoch}")
+  OrcaCliAdapter::idempotency_marker(&key(epoch))
 }
 
 fn launch(epoch: u64, worktree: WorktreeAssignment) -> WorkerLaunch {
@@ -131,7 +131,7 @@ fn launch(epoch: u64, worktree: WorktreeAssignment) -> WorkerLaunch {
 
 fn tasks(entries: &[(&str, &str)]) -> Value {
   let tasks: Vec<Value> =
-    entries.iter().map(|(id, title)| json!({"id": id, "task_title": title, "status": "dispatched"})).collect();
+    entries.iter().map(|(id, title)| json!({"id": id, "title": title, "status": "dispatched"})).collect();
   ok(&json!({"runId": RUN, "tasks": tasks, "count": tasks.len()}))
 }
 
@@ -175,10 +175,24 @@ fn a_stale_dispatch_on_the_same_worktree_is_never_returned_for_a_new_epoch() {
 }
 
 #[test]
+fn the_marker_is_a_fixed_length_hash_of_the_key() {
+  assert_eq!(marker(1), "ws-idem:203159f514521342aa3a69de");
+  assert_eq!(marker(2), "ws-idem:aafb3ec6b09d96453d5daa64");
+  for len in [1, 258, 512] {
+    let key = IdempotencyKey::parse(&"k".repeat(len)).expect("key");
+    assert_eq!(OrcaCliAdapter::idempotency_marker(&key).len(), 32, "{len}");
+  }
+}
+
+#[test]
 fn a_marker_that_only_shares_a_prefix_does_not_match() {
   let orca = FakeOrca::new();
-  orca.reply("task-list", &tasks(&[("task_31", &format!("{} worksteal", marker(31)))]));
-  orca.reply("worker-list", &workers(&[("ctx_31", "task_31")], None));
+  let raw = format!("ws-idem:spawn:o/r:{TASK}:3");
+  orca.reply(
+    "task-list",
+    &tasks(&[("task_31", &format!("{}0 worksteal", marker(3))), ("task_raw", &format!("{raw} worksteal"))]),
+  );
+  orca.reply("worker-list", &workers(&[("ctx_31", "task_31"), ("ctx_raw", "task_raw")], None));
   orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_3"})));
   let mut adapter = orca.adapter();
   let path = wt(&orca.root.join("ws/x"));
@@ -199,6 +213,93 @@ fn a_matching_marker_returns_the_existing_dispatch_across_pages_without_starting
   );
   assert!(orca.calls_of("worker-start").is_empty());
   assert!(orca.calls_of("worker-list").iter().any(|call| call.contains("--cursor=c2")));
+}
+
+/// Orca は `task_title` を 77 文字＋`...` に切り詰めて保存する（実測 166 件、REV31-001）。
+fn orca_truncated(title: &str) -> String {
+  if title.chars().count() <= 80 {
+    title.to_string()
+  } else {
+    format!("{}...", title.chars().take(77).collect::<String>())
+  }
+}
+
+fn task_title_of(call: &str) -> String {
+  let rest = call.split_once("--task-title=").expect("title flag").1;
+  rest.split_once(" --agent=").expect("agent flag").0.to_string()
+}
+
+#[test]
+fn long_keys_and_repo_names_survive_title_truncation_without_a_second_start() {
+  let long_repo = RepoId::parse(&format!("{}/{}", "o".repeat(39), "r".repeat(70))).expect("repo");
+  for key_len in [258, 512] {
+    let base = format!("spawn:{long_repo}:{TASK}:7:");
+    let key = IdempotencyKey::parse(&format!("{base}{}", "x".repeat(key_len - base.len()))).expect("key");
+    let orca = FakeOrca::new();
+    orca.reply("task-list.1", &tasks(&[]));
+    orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_long"})));
+    orca.reply("worker-list", &workers(&[("ctx_long", "task_long")], None));
+    let mut adapter = orca.adapter().with_repo(long_repo.clone(), orca.layout());
+    let target = WorkerLaunch {
+      repo: long_repo.clone(),
+      idempotency_key: key.clone(),
+      ..launch(7, WorktreeAssignment::Existing(wt(&orca.root.join("ws/long"))))
+    };
+    assert_eq!(adapter.start_worker(&target).expect("first"), dispatch("ctx_long"), "{key_len}");
+
+    let sent = task_title_of(orca.calls_of("worker-start").first().expect("start"));
+    let marker = OrcaCliAdapter::idempotency_marker(&key);
+    assert!(sent.starts_with(&format!("{marker} ")), "{sent}");
+    let stored = orca_truncated(&sent);
+    assert!(stored.len() < sent.len(), "the fixture must exercise truncation");
+    orca.reply("task-list.2", &tasks(&[("task_long", &stored)]));
+    assert_eq!(adapter.start_worker(&target).expect("retry"), dispatch("ctx_long"), "{key_len}");
+    assert_eq!(orca.calls_of("worker-start").len(), 1, "{key_len}");
+  }
+}
+
+#[test]
+fn task_list_is_read_without_the_full_records() {
+  let orca = FakeOrca::new();
+  orca.reply("task-list", &tasks(&[]));
+  orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_1"})));
+  orca.adapter().start_worker(&launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))))).expect("start");
+  let lists = orca.calls_of("task-list");
+  assert!(!lists.is_empty() && lists.iter().all(|call| !call.contains("--full")), "{lists:?}");
+}
+
+#[test]
+fn an_existing_worktree_outside_the_repository_child_root_is_rejected_before_any_call() {
+  let orca = FakeOrca::new();
+  let outside = [orca.root.join("ws-extra/x"), orca.root.join("clone"), PathBuf::from("/tmp/elsewhere")];
+  for path in outside {
+    let error = orca
+      .adapter()
+      .start_worker(&launch(1, WorktreeAssignment::Existing(wt(&path))))
+      .expect_err("outside the child root");
+    assert_eq!(error.kind(), PortErrorKind::Rejected, "{}", path.display());
+  }
+  let unregistered = WorkerLaunch {
+    repo: RepoId::parse("o/other").expect("repo"),
+    ..launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))))
+  };
+  assert_eq!(orca.adapter().start_worker(&unregistered).expect_err("no layout").kind(), PortErrorKind::Rejected);
+  assert!(orca.calls().is_empty(), "{:?}", orca.calls());
+}
+
+#[test]
+fn a_second_matching_dispatch_stops_the_scan() {
+  let orca = FakeOrca::new();
+  orca.reply("task-list", &tasks(&[("task_m", &marker(5))]));
+  orca.reply("worker-list", &workers(&[("ctx_1", "task_m"), ("ctx_2", "task_m")], Some("c2")));
+  orca.reply("worker-list-c2", &workers(&[], None));
+  let error = orca
+    .adapter()
+    .start_worker(&launch(5, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x")))))
+    .expect_err("two dispatches");
+  assert_eq!(error.kind(), PortErrorKind::Unavailable);
+  assert!(orca.calls_of("worker-list").iter().all(|call| !call.contains("--cursor=")));
+  assert!(orca.calls_of("worker-start").is_empty());
 }
 
 #[test]

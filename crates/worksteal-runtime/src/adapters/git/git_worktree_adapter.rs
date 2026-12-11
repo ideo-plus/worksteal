@@ -48,16 +48,23 @@ pub struct GitWorktreeAdapter {
 impl GitWorktreeAdapter {
   /// アダプタを作る。`env` は子プロセスへ渡す許可リストで、`GIT_OPTIONAL_LOCKS=0` を足す。
   /// 防護スクリプトは `<work_dir>/guards/` に置き、`worksteal_bin verify-epoch` を呼ぶ。
+  /// `work_dir` と `worksteal_bin` は `..` と NUL を含まない絶対パスでなければ `Rejected`。相対パスや `~` だと、
+  /// Git は `core.hooksPath` を作業ツリー基準で解き、防護が黙って効かなくなるため。
   pub fn new(
     git: AbsoluteProgram,
     lsof: AbsoluteProgram,
     mut env: Vec<(EnvVarName, String)>,
     work_dir: PathBuf,
     worksteal_bin: PathBuf,
-  ) -> Self {
+  ) -> Result<Self, PortError> {
+    for (name, path) in [("work_dir", &work_dir), ("worksteal_bin", &worksteal_bin)] {
+      if WorktreePath::parse(path).is_err() {
+        return Err(PortError::new(PortErrorKind::Rejected, &format!("git adapter: {name} must be an absolute path")));
+      }
+    }
     env.retain(|(name, _)| name.as_str() != "GIT_OPTIONAL_LOCKS");
     env.extend(EnvVarName::parse("GIT_OPTIONAL_LOCKS").map(|name| (name, "0".to_string())));
-    Self { git, lsof, env, work_dir, worksteal_bin, layouts: BTreeMap::new() }
+    Ok(Self { git, lsof, env, work_dir, worksteal_bin, layouts: BTreeMap::new() })
   }
 
   /// リポジトリの子作業ツリーの置き場を登録する。

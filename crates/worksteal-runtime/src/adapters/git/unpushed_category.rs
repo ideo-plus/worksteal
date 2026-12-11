@@ -71,7 +71,7 @@ mod tests {
   }
 
   #[test]
-  fn each_category_alone_means_unpushed() {
+  fn each_category_is_detected_and_means_unpushed() {
     type Case = (UnpushedCategory, fn(&mut WorktreeFacts));
     let cases: [Case; 6] = [
       (UnpushedCategory::UncommittedChanges, |f| f.status.tracked_changes = 1),

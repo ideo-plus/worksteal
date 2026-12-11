@@ -236,7 +236,7 @@ mod tests {
   }
 
   #[test]
-  fn orca_channel_without_caller_or_with_unsafe_bot_is_rejected() {
+  fn orca_channel_without_caller_is_rejected() {
     let mut notifier = LieutenantNotifier::new(None, Box::new(io::sink()));
     let error = notifier.deliver(&message(escalated())).expect_err("no caller");
     assert_eq!(error.kind(), PortErrorKind::Rejected);

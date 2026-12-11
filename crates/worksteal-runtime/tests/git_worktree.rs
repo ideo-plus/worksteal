@@ -8,8 +8,8 @@ use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 use worksteal_domain::{FencingEpoch, WorktreeState};
 use worksteal_runtime::{
-  AbsoluteProgram, ChildWorktreeLayout, ChildWorktreePlan, EnvVarName, GitWorktreeAdapter, GitWorktreePort, RepoId,
-  TaskUlid, WorktreeBase, WorktreeInspection, WorktreePath,
+  AbsoluteProgram, ChildWorktreeLayout, ChildWorktreePlan, EnvVarName, GitWorktreeAdapter, GitWorktreePort,
+  PortErrorKind, RepoId, TaskUlid, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -57,6 +57,7 @@ impl Sandbox {
     ];
     let layout = ChildWorktreeLayout::new(wt(&root.join("clone")), wt(&root.join("ws")), "ws-steal").expect("layout");
     let adapter = GitWorktreeAdapter::new(git, lsof, env, root.join("work"), fake_worksteal)
+      .expect("absolute paths")
       .with_repo(RepoId::parse("o/r").expect("repo"), layout);
     Self { _dir: dir, root, adapter }
   }
@@ -148,6 +149,28 @@ fn plan(epoch: u64, base: WorktreeBase) -> ChildWorktreePlan {
     base,
     task: task(),
     epoch: FencingEpoch::new(epoch).expect("epoch"),
+  }
+}
+
+/// 相対パスや `~` の `work_dir` では、`core.hooksPath` を Git が作業ツリー基準で解き、防護が黙って効かなくなる（REV31-002）。
+#[test]
+fn relative_or_tilde_work_dir_and_worksteal_bin_are_rejected() {
+  let git = AbsoluteProgram::resolve("git", &std::env::var_os("PATH").expect("PATH")).expect("git on PATH");
+  let new = |work_dir: &str, bin: &str| {
+    GitWorktreeAdapter::new(git.clone(), lsof_program(), Vec::new(), PathBuf::from(work_dir), PathBuf::from(bin))
+  };
+  assert!(new("/var/worksteal", "/usr/local/bin/worksteal").is_ok());
+  for (work_dir, bin) in [
+    ("work", "/usr/local/bin/worksteal"),
+    ("~/work", "/usr/local/bin/worksteal"),
+    ("./work", "/usr/local/bin/worksteal"),
+    ("/var/../work", "/usr/local/bin/worksteal"),
+    ("", "/usr/local/bin/worksteal"),
+    ("/var/worksteal", "worksteal"),
+    ("/var/worksteal", "~/bin/worksteal"),
+  ] {
+    let error = new(work_dir, bin).expect_err(work_dir);
+    assert_eq!(error.kind(), PortErrorKind::Rejected, "{work_dir} {bin}");
   }
 }
 

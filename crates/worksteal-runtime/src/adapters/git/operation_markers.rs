@@ -83,6 +83,23 @@ mod tests {
   }
 
   #[test]
+  fn git_paths_are_the_eight_c2_markers_in_order() {
+    assert_eq!(
+      OperationMarkers::GIT_PATHS,
+      [
+        "index.lock",
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+      ]
+    );
+  }
+
+  #[test]
   fn rejects_wrong_shapes() {
     assert!(OperationMarkers::from_git_paths("").is_err());
     let relative: String = OperationMarkers::GIT_PATHS.iter().map(|m| format!("{m}\n")).collect();

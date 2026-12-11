@@ -4,12 +4,13 @@ use crate::{GateDenial, ProcessOutcome, StartGateVerdict};
 
 /// 標準出力の 1 行目に含まれる文言と拒否理由の対応。上から順に照合する。
 /// `全体の最後の1本は … に取ってある` は `全体` と `取ってある` を両方含むので、`Reserved` を `GlobalLimit` より先に置く。
-const DENIALS: [(&str, GateDenial); 6] = [
+const DENIALS: [(&str, GateDenial); 7] = [
   ("レート制限", GateDenial::Cooldown),
   ("取ってある", GateDenial::Reserved),
   ("秒あける", GateDenial::MinGap),
   ("1プロジェクト", GateDenial::RepoLimit),
   ("合算上限", GateDenial::RepoLimit),
+  ("Claude 上限", GateDenial::RepoLimit),
   ("全体", GateDenial::GlobalLimit),
 ];
 
@@ -53,7 +54,7 @@ mod tests {
     use GateDenial::*;
     let cases = [
       ("NG: レート制限のあとの待ち（あと 12 分）。枠が戻るまで待つ", Cooldown),
-      ("NG: worksteal ではもう Claude のワーカーが 3 本動いている（Claude 上限 3 本まで、合算 4/6 本）", GateFailed),
+      ("NG: worksteal ではもう Claude のワーカーが 3 本動いている（Claude 上限 3 本まで、合算 4/6 本）", RepoLimit),
       ("NG: worksteal ではもうワーカーが 6 本動いている（合算上限 6 本まで、Claude 2/3 本）", RepoLimit),
       ("NG: takt ではもう Claude のワーカーが 2 本動いている（1プロジェクト 2 本まで）", RepoLimit),
       ("NG: worksteal を除く全体で Claude のワーカーが 8 本（上限 8）", GlobalLimit),

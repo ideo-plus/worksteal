@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::super::git::ChildWorktreeLayout;
 use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
@@ -13,6 +14,7 @@ use crate::{
 };
 
 const MARKER_PREFIX: &str = "ws-idem:";
+const MARKER_DIGEST_BYTES: usize = 12;
 const PAGE_LIMIT: &str = "--limit=100";
 const MAX_PAGES: usize = 50;
 const MAX_AGENT_LEN: usize = 32;
@@ -22,8 +24,9 @@ const START_RESPONSE_POINTERS: [&str; 4] =
 /// `OrcaPort` の実装。
 ///
 /// `start_worker` の冪等性（3c-0 の契約、REV36-001）：起動の前に毎回、Run の task 一覧から
-/// タスク名に印 `ws-idem:<idempotency_key>` を空白区切りの 1 語として含む task を探し、worker 一覧でその task の
-/// dispatch を探す。作業ツリーの名前やパスでは照合しない（`Existing` の引き継ぎで、同じ作業ツリーに残る旧担当の
+/// タスク名に印 `ws-idem:<SHA-256(idempotency_key) の先頭 24 桁>` を空白区切りの 1 語として含む task を探し、
+/// worker 一覧でその task の dispatch を探す。印は 32 文字の固定長で題名の先頭に置くので、Orca が題名を 80 文字に
+/// 切り詰めても欠けない。作業ツリーの名前やパスでは照合しない（`Existing` の引き継ぎで、同じ作業ツリーに残る旧担当の
 /// dispatch を取り違えないため）。一致が 1 件ならそれを返し、印の付いた task が 1 件もなければ起動する。
 /// 一覧を取れない・ページが尽きない・印の task はあるのに dispatch が無い・dispatch が 2 件以上、のいずれも
 /// 判別不能として起動せずに `Unavailable` を返す。
@@ -57,9 +60,11 @@ impl OrcaCliAdapter {
     self
   }
 
-  /// 冪等キーに一意に結び付いた印（タスク名の先頭の 1 語）。
+  /// 冪等キーに結び付いた 32 文字の印（タスク名の先頭の 1 語）。
   pub fn idempotency_marker(key: &IdempotencyKey) -> String {
-    format!("{MARKER_PREFIX}{}", key.as_str())
+    let digest = Sha256::digest(key.as_str().as_bytes());
+    let hex: String = digest.iter().take(MARKER_DIGEST_BYTES).map(|b| format!("{b:02x}")).collect();
+    format!("{MARKER_PREFIX}{hex}")
   }
 
   fn find_marked_dispatch(&self, marker: &str) -> Result<Option<DispatchId>, PortError> {
@@ -76,13 +81,13 @@ impl OrcaCliAdapter {
   }
 
   fn marked_task_ids(&self, marker: &str) -> Result<BTreeSet<String>, PortError> {
-    let result = self.caller.orchestration(OrcaVerb::TaskList, vec![OsString::from("--full")], None)?;
+    let result = self.caller.orchestration(OrcaVerb::TaskList, Vec::new(), None)?;
     let Some(tasks) = result.get("tasks").and_then(Value::as_array) else {
       return Err(malformed("task-list without tasks[]"));
     };
     let mut ids = BTreeSet::new();
     for task in tasks {
-      let title = task.get("task_title").or_else(|| task.get("title")).and_then(Value::as_str).unwrap_or_default();
+      let title = task.get("title").and_then(Value::as_str).unwrap_or_default();
       if title.split_whitespace().any(|word| word == marker) {
         let Some(id) = task.get("id").and_then(Value::as_str) else { return Err(malformed("marked task without id")) };
         ids.insert(id.to_string());
@@ -91,6 +96,7 @@ impl OrcaCliAdapter {
     Ok(ids)
   }
 
+  /// 一致が 2 件そろった時点で判別不能が決まるので、残りのページは読まない。
   fn dispatches_of(&self, tasks: &BTreeSet<String>) -> Result<Vec<DispatchId>, PortError> {
     let mut found = Vec::new();
     let mut cursor: Option<String> = None;
@@ -109,6 +115,9 @@ impl OrcaCliAdapter {
         };
         if tasks.contains(task) {
           found.push(DispatchId::parse(dispatch).map_err(|e| malformed(&e.to_string()))?);
+          if found.len() > 1 {
+            return Ok(found);
+          }
         }
       }
       let has_more = page.pointer("/page/hasMore").and_then(Value::as_bool).unwrap_or(false);
@@ -121,14 +130,19 @@ impl OrcaCliAdapter {
   }
 
   fn worktree_path(&self, launch: &WorkerLaunch) -> Result<WorktreePath, PortError> {
+    let repo = match &launch.worktree {
+      | WorktreeAssignment::Existing(_) => &launch.repo,
+      | WorktreeAssignment::NewChild(plan) => &plan.repo,
+    };
+    let Some(layout) = self.layouts.get(repo) else {
+      return Err(PortError::new(PortErrorKind::Rejected, "repository has no child worktree layout"));
+    };
     match &launch.worktree {
-      | WorktreeAssignment::Existing(path) => Ok(path.clone()),
-      | WorktreeAssignment::NewChild(plan) => {
-        let Some(layout) = self.layouts.get(&plan.repo) else {
-          return Err(PortError::new(PortErrorKind::Rejected, "repository has no child worktree layout"));
-        };
-        layout.child_path(&plan.task, plan.epoch)
+      | WorktreeAssignment::Existing(path) if path.within(layout.child_root().as_path()) => Ok(path.clone()),
+      | WorktreeAssignment::Existing(_) => {
+        Err(PortError::new(PortErrorKind::Rejected, "existing worktree is outside the repository child root"))
       },
+      | WorktreeAssignment::NewChild(plan) => layout.child_path(&plan.task, plan.epoch),
     }
   }
 
@@ -193,10 +207,10 @@ impl OrcaPort for OrcaCliAdapter {
 
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
     let marker = Self::idempotency_marker(&launch.idempotency_key);
+    let args = self.launch_args(launch, &marker)?;
     if let Some(existing) = self.find_marked_dispatch(&marker).map_err(undecidable)? {
       return Ok(existing);
     }
-    let args = self.launch_args(launch, &marker)?;
     let stdin = Some(Self::spec_text(launch).into_bytes());
     let result = self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin)?;
     match started_dispatch(&result) {
