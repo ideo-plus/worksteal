@@ -65,14 +65,18 @@ pub struct OrcaCaller {
 impl OrcaCaller {
   /// 呼び出し口を作る。ハンドルは 1〜128 バイトの空白を含まない表示可能 ASCII で、先頭が `-` でないこと。
   pub fn new(program: AbsoluteProgram, caller_handle: &str, env: Vec<(EnvVarName, String)>) -> Result<Self, PortError> {
-    let valid = !caller_handle.is_empty()
-      && caller_handle.len() <= MAX_HANDLE_LEN
-      && !caller_handle.starts_with('-')
-      && caller_handle.bytes().all(|b| b.is_ascii_graphic());
-    if !valid {
+    if !Self::is_valid_handle(caller_handle) {
       return Err(PortError::new(PortErrorKind::Rejected, "orca caller handle must be 1..=128 printable ASCII"));
     }
     Ok(Self { program, handle: caller_handle.to_string(), run_id: None, env, timeout: DEFAULT_TIMEOUT })
+  }
+
+  /// ハンドルの形の規則（設定 `orca.caller_handle` の検証と共有する）。
+  pub fn is_valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+      && handle.len() <= MAX_HANDLE_LEN
+      && !handle.starts_with('-')
+      && handle.bytes().all(|b| b.is_ascii_graphic())
   }
 
   /// 以後の呼び出しに使う Run ID を設定する（1〜64 文字の ASCII 英数・`_`・`-`、先頭は英数字）。

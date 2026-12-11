@@ -69,6 +69,7 @@ pub use polling_settings::PollingSettings;
 pub use priority_settings::PrioritySettings;
 pub use process_env::ProcessEnv;
 pub use reload_plan::ReloadPlan;
+pub(crate) use repository_set::normalize_path;
 pub use repository_settings::RepositorySettings;
 pub use storage_settings::StorageSettings;
 pub use validated_config::ValidatedConfig;

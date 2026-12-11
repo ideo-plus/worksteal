@@ -8,6 +8,7 @@
 
 mod adapters;
 mod config;
+mod control;
 mod core_gateway;
 mod fakes;
 mod http;
@@ -35,6 +36,7 @@ pub use config::{
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings, read_config_bounded,
 };
+pub use control::SocketPath;
 pub use core_gateway::{
   CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
   TaskCommand, TickCommand, WorkerCommand,

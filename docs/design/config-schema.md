@@ -26,7 +26,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `schema_version` | integer | 必須 | なし | `1` のみ許可 | 欠落、非整数、`1` 以外 | `REQ-WS-031` |
 | `daemon.mode` | string | 任意 | `"launchd"` | `"launchd"` \| `"foreground"` | 列挙外文字列 | `REQ-WS-001` |
-| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス | 空文字、NUL 文字混入 | `REQ-WS-001` |
+| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス。字句的に正規化（重複 `/`・`.`・末尾 `/` を畳む。`..` は畳まない）した値に `/worksteal.sock`（15 バイト）を足した制御ソケットのパスが 103 バイト以下（macOS の `AF_UNIX` 上限） | 空文字、NUL 文字混入、ソケットパスが 103 バイト超（`CFG_SOCKET_PATH_TOO_LONG`） | `REQ-WS-001` |
 | `daemon.log_level` | string | 任意 | `"info"` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` \| `"trace"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`（CLI `--dry-run` が優先上書き） | 非真偽値 | `REQ-WS-002` |
@@ -97,6 +97,17 @@
 - `worksteal_config_reload_failures_total`（Counter）
 - `worksteal_host_kern_num_files_permille`（Gauge）
 
+提案系列（段 3e で追加。ラベル値は固定の列挙と検証済み設定の `repositories[].repo` だけで、タスク ULID・Issue/PR 番号・ワーカー ID・パス・エラー文は使わない）：
+- `worksteal_webhook_requests_total{result}`（Counter。`result` は `accepted`・`duplicate`・`ignored`・`bad_signature`・`too_large`・`bad_request`・`busy`）
+- `worksteal_github_poll_failures_total{repo,kind}`（Counter。`kind` は `unavailable`・`rate_limited`・`malformed`・`rejected`・`incomplete`）
+- `worksteal_github_rate_limit_remaining`（Gauge。全系統の最小値。未観測の間は出さない）
+- `worksteal_start_gate_denials_total{repo,reason}`（Counter。`reason` は `GateDenial` の 6 値）
+- `worksteal_outbox_entries{status}`（Gauge。`status` は Outbox の 6 状態）
+- `worksteal_host_active_lean_builds`・`worksteal_host_active_apalache_runs`（Gauge）
+- `worksteal_host_sample_failures_total{source}`（Counter。`source` は `sysctl`・`heavy_queue`・`lsof`）
+
+`metrics.bind_addr` にループバック以外を指定した設定は検証を通るが、段 3e の `/metrics` 受信口は Webhook と同じループバック限定の受信口を使うため、デーモンは起動時に終了コード `3` で止まる（非ループバック公開は別途設計する）。
+
 ### 2.7 `repositories[]`（リポジトリ別プール定義）
 
 `repositories` は 1 件以上の要素を持つ配列とする（空配列は拒否）。`repo`（`owner/repo`）の重複を禁止する。
@@ -137,6 +148,7 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `orca.start_gate_command` | string | 任意 | なし（ゲートなし） | 非空のコマンドパス。設定時は、エポック発行前（`schedule_next` の前）にリポジトリ単位で起動可否を判定し、終了コード 0 以外はすべて「拒否」として扱う | 空文字、NUL 文字混入、非文字列 | `REQ-WS-001`, `REQ-WS-007` |
+| `orca.caller_handle` | string | 任意（本番モードのデーモン起動時は必須） | なし | `orca orchestration` の `--from` に渡す呼び出し元ハンドル。1〜128 バイトの空白を含まない表示可能 ASCII で、先頭が `-` でない。省略した設定は `validate-config` と `--dry-run` では有効だが、本番モードの `daemon` は起動時に `CFG_MISSING_FIELD`（終了コード `2`、DB・ソケット・ポートに触れる前）で止まる | 空文字、空白・制御文字混入、先頭 `-`、129 バイト以上、非文字列 | `REQ-WS-001` |
 
 ---
 
@@ -154,7 +166,7 @@
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
 - さらに再読込固有の不変条件検査として、以下を区分して評価する。
   - **ホット再読込可能フィールド**：`daemon.log_level`、`daemon.tick_interval_sec`、`global_limits.*`、`polling.*`、`repositories[]` の `heartbeat.*`、`retry.*`、`stale_pr_threshold_sec`、`issue_close_verify_grace_sec`、`worktree.*`、`priority.*`、`escalation.*`、`allowed_agents`、`allowed_models`、`forbidden_models`、`max_workers`（`new_max_workers >= current_busy_count` を満たす場合）、新規リポジトリ追加、および `Busy` ワーカーが存在しないリポジトリの削除。
-  - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.dry_run`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
+  - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.dry_run`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、`orca.caller_handle`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
   - **`Busy` 数との照合で拒否する変更**：`Busy` ワーカーが残存するリポジトリの削除（`CFG_REPO_REMOVAL_BUSY`）、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
   - リポジトリは `repo`（`owner/repo`）で新旧を対応付ける。記述順の入れ替えだけでは差分にならない。
 - 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替える。
@@ -192,6 +204,7 @@
 | `CFG_RESTART_REQUIRED` | 再読込 | §3.2 の再起動必須フィールドの変更 |
 | `CFG_REPO_REMOVAL_BUSY` | 再読込 | `Busy` ワーカーが残存するリポジトリの削除 |
 | `CFG_SHRINK_BELOW_BUSY` | 再読込 | `new_max_workers < current_busy_count` となる枠縮小 |
+| `CFG_SOCKET_PATH_TOO_LONG` | 型付き検証 | 正規化した `daemon.work_dir` に `/worksteal.sock` を足した制御ソケットのパスが 103 バイトを超える（macOS の `AF_UNIX` の `sun_path` 上限） |
 
 事前走査の違反のうち `CFG_DUPLICATE_KEY` 以外は、最初の 1 件を検出した時点で走査を止めて単独で報告する（展開や後続の検証を行わない）。1 行に 256 段を超えるフロー形式の入れ子は、深さを数える前に YAML スキャナが拒否するため `CFG_SYNTAX` となる。
 
