@@ -6,9 +6,15 @@ use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
 
+use worksteal_domain::TimestampSecs;
+
+use super::column_codec::to_sql_int;
 use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
-use super::{HydrationInput, PersistedStep, StoreBinding, StoreError, state_reader, step_writer};
-use crate::PreparedStep;
+use super::{
+  CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
+  shell_reader, state_reader, step_writer,
+};
+use crate::{IdempotencyKey, PreparedStep};
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
 #[derive(Debug)]
@@ -63,25 +69,52 @@ impl SqliteStore {
     Ok(input)
   }
 
-  /// 準備済みステップを 1 トランザクションで書き、永続化の証明 `PersistedStep` を返す。
+  /// 準備済みステップと Shell 側の行の束を 1 トランザクションで書き、永続化の証明 `PersistedStep` を返す。
   ///
   /// このストアから復元したゲートウェイが準備したステップでない場合（`ForeignStep`）や、`commit_seq` が基点と
   /// 一致しないなど書けなかった場合は、何も書かずにエラーと元のステップを返す（組が大きいので箱に入れる）。
-  pub fn commit(&mut self, step: PreparedStep) -> Result<PersistedStep, Box<(StoreError, PreparedStep)>> {
+  /// 束の Outbox 行は新しい `commit_seq` の `effect_index` 0 から順に置く。
+  pub fn commit(
+    &mut self,
+    step: PreparedStep,
+    batch: &CommitBatch,
+  ) -> Result<CommitReceipt, Box<(StoreError, PreparedStep)>> {
     if step.binding() != self.binding {
       return Err(Box::new((StoreError::ForeignStep, step)));
     }
-    match self.write(&step) {
-      | Ok(()) => Ok(PersistedStep::new(step)),
+    match self.write(&step, batch) {
+      | Ok(skipped) => Ok(CommitReceipt { step: PersistedStep::new(step), skipped }),
       | Err(error) => Err(Box::new((error, step))),
     }
   }
 
-  fn write(&mut self, step: &PreparedStep) -> Result<(), StoreError> {
+  /// ドメインの差分を伴わない行の束（拒否の監査、再読込失敗の通知、Outbox の状態遷移、Webhook の処理済み記録）を
+  /// 1 つの小さなトランザクションで書く。新しい Outbox 行は現在の `commit_seq` の空いている位置に置く。
+  /// `config_hash` はドメインのステップと一緒にしか書かない（ここでは無視する）。
+  pub fn record_side(&mut self, batch: &CommitBatch, at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    step_writer::write_step(&tx, step)?;
+    let (commit_seq, first_index) = batch_writer::side_position(&tx)?;
+    let side = CommitBatch { config_hash: None, ..batch.clone() };
+    let skipped = batch_writer::write_batch(&tx, &side, commit_seq, first_index, to_sql_int(at.get(), "created_at")?)?;
     tx.commit()?;
-    Ok(())
+    Ok(skipped)
+  }
+
+  /// 再起動時に `RuntimeCore` へ戻す Shell 側の行を 1 つの読み取りトランザクションで読む。
+  pub fn load_shell(&self) -> Result<ShellRecords, StoreError> {
+    let tx = self.connection.unchecked_transaction()?;
+    let records = shell_reader::read_shell(&tx)?;
+    tx.finish()?;
+    Ok(records)
+  }
+
+  fn write(&mut self, step: &PreparedStep, batch: &CommitBatch) -> Result<Vec<IdempotencyKey>, StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let commit_seq = step_writer::write_step(&tx, step)?;
+    let at = to_sql_int(step.prepared_at().get(), "created_at")?;
+    let skipped = batch_writer::write_batch(&tx, batch, commit_seq, 0, at)?;
+    tx.commit()?;
+    Ok(skipped)
   }
 }
 

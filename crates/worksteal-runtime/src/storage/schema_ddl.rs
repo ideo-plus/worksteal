@@ -138,9 +138,10 @@ CREATE TABLE worker_dispatches (
   worker_id   TEXT    NOT NULL,
   epoch       INTEGER NOT NULL,
   task_key    TEXT    NOT NULL CHECK (length(task_key) = 26),
-  dispatch_id TEXT    NOT NULL,
-  request_id  TEXT,
-  started_at  INTEGER NOT NULL,
+  dispatch_id   TEXT,
+  worktree_path TEXT,
+  request_id    TEXT,
+  started_at    INTEGER NOT NULL,
   PRIMARY KEY (repo_id, worker_id, epoch)
 ) STRICT;
 CREATE INDEX worker_dispatches_task ON worker_dispatches(repo_id, task_key, epoch);

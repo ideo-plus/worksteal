@@ -18,6 +18,18 @@ impl ConfigHash {
     Self(hasher.finalize().into())
   }
 
+  /// `to_hex` の表現から復元する。64 桁の 16 進でなければ `None`。
+  pub(crate) fn from_hex(text: &str) -> Option<Self> {
+    if text.len() != 64 {
+      return None;
+    }
+    let mut bytes = [0_u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+      *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(Self(bytes))
+  }
+
   /// 64 桁の小文字 16 進表現を返す。
   pub fn to_hex(&self) -> String {
     self.0.iter().map(|b| format!("{b:02x}")).collect()

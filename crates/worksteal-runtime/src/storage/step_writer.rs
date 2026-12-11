@@ -12,61 +12,32 @@ use super::audit_row::{AuditRow, domain_audit, gateway_audit};
 use super::column_codec::{
   observed_text, opt_time_to_sql, slot_state_text, task_key_text, task_state_text, to_sql_int,
 };
-use super::outbox_payload::outbox_row;
 use crate::{KeyInternTable, PreparedStep, RepoId};
 
-pub(crate) fn write_step(tx: &Transaction<'_>, step: &PreparedStep) -> Result<(), StoreError> {
+/// ステップを書き、新しい `commit_seq` を返す。Outbox 行は呼び出し側が `CommitBatch` で渡す。
+pub(crate) fn write_step(tx: &Transaction<'_>, step: &PreparedStep) -> Result<u64, StoreError> {
   let commit_seq = advance_meta(tx, step)?;
   for (_, repo) in step.removed() {
     delete_pool_rows(tx, repo.as_str())?;
+    tx.execute("DELETE FROM handover_plans WHERE repo_id = ?1", [repo.as_str()])?;
     tx.execute("DELETE FROM repo_state WHERE repo_id = ?1", [repo.as_str()])?;
   }
   for pool in step.pools() {
     write_pool(tx, pool, step.interns())?;
   }
   let at = to_sql_int(step.prepared_at().get(), "created_at")?;
-  if let Some(audit) = step.gateway_audit() {
+  for audit in step.gateway_audits() {
     let (repo, row) = gateway_audit(audit);
     write_audit(tx, &row, repo, commit_seq, at)?;
   }
   let Some(repo_key) = step.outcome_repo() else {
-    return Ok(());
+    return Ok(commit_seq);
   };
   let repo = repo_id(step.interns(), repo_key)?;
-  write_outbox(tx, step, repo, commit_seq, at)?;
   for event in step.events() {
     write_audit(tx, &domain_audit(event, step.interns()), Some(repo.as_str()), commit_seq, at)?;
   }
-  Ok(())
-}
-
-/// 効果を `pending`・`attempt = 0` の Outbox 行として積む。
-fn write_outbox(
-  tx: &Transaction<'_>,
-  step: &PreparedStep,
-  repo: &RepoId,
-  commit_seq: u64,
-  at: i64,
-) -> Result<(), StoreError> {
-  for (index, effect) in step.effects().iter().enumerate() {
-    let row = outbox_row(effect, repo, step.interns(), commit_seq, index)?;
-    tx.prepare_cached(
-      "INSERT INTO outbox_entries (idempotency_key, commit_seq, effect_index, repo_id, task_key, epoch, effect_type,
-         payload_json, status, attempt, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9)",
-    )?
-    .execute(params![
-      row.idempotency_key,
-      to_sql_int(commit_seq, "outbox_entries.commit_seq")?,
-      to_sql_int(index as u64, "outbox_entries.effect_index")?,
-      repo.as_str(),
-      row.task_key,
-      row.epoch.map(|e| to_sql_int(e.get(), "outbox_entries.epoch")).transpose()?,
-      row.effect_type,
-      row.payload_json,
-      at,
-    ])?;
-  }
-  Ok(())
+  Ok(commit_seq)
 }
 
 /// `commit_seq` が基点と一致するときだけ進め、新しい `commit_seq` を返す。

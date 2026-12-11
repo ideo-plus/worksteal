@@ -3,7 +3,7 @@
 use worksteal_domain::{EscalationReason, FencingEpoch, IssueNumber, PrNumber};
 
 use super::ReportedViolation;
-use crate::{ConfigHash, ConfigViolation, TaskUlid, WorkerId};
+use crate::{ConfigHash, ConfigViolation, IdempotencyKey, TaskUlid, WorkerId};
 
 /// 担当中将への連絡の本文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,15 @@ pub enum LieutenantNotice {
     active_hash: ConfigHash,
     /// 違反（最大 `MAX_REPORTED_VIOLATIONS` 件）。
     violations: Vec<ReportedViolation>,
+  },
+  /// Outbox の行の配送をあきらめた（`DeadLetter`）。`Notice` の行があきらめられても新しい通知は作らない。
+  DeliveryAbandoned {
+    /// あきらめた行の冪等キー。
+    abandoned_key: IdempotencyKey,
+    /// 関係するタスク。
+    task: Option<TaskUlid>,
+    /// 最後の失敗の内容。
+    detail: String,
   },
 }
 

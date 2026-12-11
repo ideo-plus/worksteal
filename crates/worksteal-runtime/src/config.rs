@@ -2,6 +2,7 @@
 
 mod active_config;
 mod config_error_code;
+mod config_file_reader;
 mod config_hash;
 mod config_report;
 mod config_violation;
@@ -44,6 +45,7 @@ mod yaml_prescan;
 
 pub use active_config::ActiveConfig;
 pub use config_error_code::ConfigErrorCode;
+pub use config_file_reader::read_config_bounded;
 pub use config_hash::ConfigHash;
 pub use config_report::ConfigReport;
 pub use config_violation::ConfigViolation;

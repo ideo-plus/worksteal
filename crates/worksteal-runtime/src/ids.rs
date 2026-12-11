@@ -2,6 +2,7 @@
 
 mod entropy_source;
 mod id_error;
+mod intern_staging;
 mod key_intern_table;
 mod model_name;
 mod monotonic_ulid_generator;
@@ -13,6 +14,7 @@ mod worker_id;
 
 pub use entropy_source::EntropySource;
 pub use id_error::IdError;
+pub use intern_staging::InternStaging;
 pub use key_intern_table::KeyInternTable;
 pub use model_name::ModelName;
 pub use monotonic_ulid_generator::MonotonicUlidGenerator;

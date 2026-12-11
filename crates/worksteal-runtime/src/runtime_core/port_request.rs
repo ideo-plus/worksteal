@@ -1,0 +1,38 @@
+//! ドライバに実行させるポート呼び出し。
+
+use crate::{IdempotencyKey, OutboxPayload, RepoId, TaskSnapshotRequest, TaskUlid, WorktreePath};
+
+/// 核が出す外部呼び出しの要求。結果は入力として核へ戻る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortRequest {
+  /// Outbox の 1 行を配送する（`InFlight` を永続化してから出す）。
+  Deliver {
+    /// 行の冪等キー。
+    key: IdempotencyKey,
+    /// 配送内容。
+    payload: OutboxPayload,
+  },
+  /// 起動前ゲートを問う（世代の発行の前）。
+  CheckStartGate {
+    /// 対象リポジトリ。
+    repo: RepoId,
+  },
+  /// D3：前の担当の作業ツリーを検査する。
+  InspectWorktree {
+    /// 対象リポジトリ。
+    repo: RepoId,
+    /// 対象タスク。
+    task: TaskUlid,
+    /// 前の担当の作業ツリー。
+    worktree: WorktreePath,
+  },
+  /// 1 タスク分を取り直す。
+  FetchTaskSnapshot {
+    /// 対象タスク（未知の Issue なら `None`）。
+    task: Option<TaskUlid>,
+    /// 取得の要求。
+    request: TaskSnapshotRequest,
+  },
+  /// 設定ファイルを有界読込する。
+  ReadConfig,
+}

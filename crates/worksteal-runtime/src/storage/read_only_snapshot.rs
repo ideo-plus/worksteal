@@ -1,0 +1,34 @@
+//! `--dry-run` 用の読み取り専用の入口。書き込み可能な接続をプロセス内に作らない。
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
+use super::{HydrationInput, StoreBinding, StoreError, state_reader};
+
+/// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
+///
+/// 本体のファイルと `-wal` には 1 バイトも書かない（WAL のチェックポイントも起きない）。チェックポイントされていない
+/// WAL が残っていれば、その内容も読む。共有メモリの索引（`-shm`）は SQLite が読み取りのために作るか更新することが
+/// あり、保証の範囲外である。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadOnlySnapshot;
+
+impl ReadOnlySnapshot {
+  /// 全表を 1 つの読み取りトランザクションで読み、行データを返す。`worksteal` の DB でなければ拒否する。
+  pub fn load(path: &Path) -> Result<HydrationInput, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let connection = Connection::open_with_flags(path, flags)?;
+    let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if (application_id, user_version) != (APPLICATION_ID, USER_VERSION) {
+      return Err(StoreError::ForeignDatabase { application_id, user_version });
+    }
+    let tx = connection.unchecked_transaction()?;
+    let input = state_reader::read_all(&tx, StoreBinding::fresh())?;
+    tx.finish()?;
+    connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
+    Ok(input)
+  }
+}

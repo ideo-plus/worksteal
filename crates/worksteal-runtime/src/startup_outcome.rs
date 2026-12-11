@@ -1,0 +1,78 @@
+//! 起動経路の結果（SC-023・REV28-007）。設定の検証に通るまで DB にもポートにも触れない。
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use worksteal_domain::GlobalHostBudget;
+
+use crate::{
+  ConfigReport, ConfigViolation, CoreGateway, EnvLookup, HydrateError, RuntimeCore, SqliteStore, StoreError,
+  ValidatedConfig, read_config_bounded,
+};
+
+/// 起動を止めたときの終了コード・標準エラーの文・DB を作ったか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupOutcome {
+  exit_code: u8,
+  stderr: String,
+  database_created: bool,
+}
+
+impl StartupOutcome {
+  /// 設定の違反で止めた（終了コード 2、違反ごとに `<コード> <パス>: <理由>` の 1 行）。DB は作らない。
+  pub fn config_rejected(violations: &[ConfigViolation]) -> Self {
+    let mut stderr = String::new();
+    for violation in violations {
+      let _ = writeln!(stderr, "{} {}: {}", violation.code(), violation.path(), violation.message());
+    }
+    Self { exit_code: exit_code(ConfigReport::EXIT_CODE), stderr, database_created: false }
+  }
+
+  /// 終了コード。
+  pub const fn exit_code(&self) -> u8 {
+    self.exit_code
+  }
+
+  /// 標準エラーへ出す文。
+  pub fn stderr(&self) -> &str {
+    &self.stderr
+  }
+
+  /// DB ファイルを作ったか。
+  pub const fn database_created(&self) -> bool {
+    self.database_created
+  }
+
+  /// 設定ファイルを有界読込して検証する（Fail-First。DB・ポートには触れない）。
+  pub fn validate_config(path: &Path, env: &dyn EnvLookup) -> Result<ValidatedConfig, Self> {
+    let bytes = read_config_bounded(path).map_err(|violation| Self::config_rejected(&[violation]))?;
+    ValidatedConfig::from_yaml(&bytes, env).map_err(|report| Self::config_rejected(report.violations()))
+  }
+
+  /// 検証に通った設定で DB を開き、状態を復元して核を組む。`host_budget` は割当を止める安全側の値を渡す。
+  pub fn boot(
+    path: &Path,
+    env: &dyn EnvLookup,
+    host_budget: GlobalHostBudget,
+  ) -> Result<RuntimeCore<SqliteStore>, Self> {
+    let config = Self::validate_config(path, env)?;
+    let db_path = PathBuf::from(&config.storage().sqlite_path);
+    let store = SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))?;
+    let input = store.load().map_err(|e| store_failed(&e))?;
+    let shell = store.load_shell().map_err(|e| store_failed(&e))?;
+    let gateway = CoreGateway::hydrate(input, host_budget).map_err(|e| hydrate_failed(&e))?;
+    Ok(RuntimeCore::new(gateway, store, config, shell))
+  }
+}
+
+fn store_failed(error: &StoreError) -> StartupOutcome {
+  StartupOutcome { exit_code: error.exit_code(), stderr: format!("{error}\n"), database_created: true }
+}
+
+fn hydrate_failed(error: &HydrateError) -> StartupOutcome {
+  StartupOutcome { exit_code: error.exit_code(), stderr: format!("{error}\n"), database_created: true }
+}
+
+fn exit_code(code: i32) -> u8 {
+  u8::try_from(code).unwrap_or(1)
+}
