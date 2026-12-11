@@ -19,8 +19,10 @@ mod secret;
 mod storage;
 
 pub use adapters::{
-  ChildWorktreeLayout, ExitedOutput, GitWorktreeAdapter, HostBudgetMonitor, LieutenantNotifier, OrcaCaller,
-  OrcaCliAdapter, RepoDisplayNames, StartGateClient,
+  ChildWorktreeLayout, ExitedOutput, GitHubGraphQlAdapter, GitWorktreeAdapter, HostBudgetMonitor, LabelPolicy,
+  LieutenantNotifier, LocalWebhookServer, OrcaCaller, OrcaCliAdapter, PaginationLedger, Q_ISSUES, Q_MORE, Q_PRS,
+  RateLimitWindow, RepoDisplayNames, StartGateClient, TASK_QUERY_MAX_ISSUES, classify_webhook, delivery_id_hash,
+  map_ejection_reason, parse_github_timestamp, task_query, verify_github_signature,
 };
 pub use config::{
   ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonMode, DaemonSettings, EnvLookup,
