@@ -168,3 +168,27 @@ fn a_stale_sequence_webhook_is_sent_and_ignored() {
   assert_eq!((records[7].inputs, &records[7].verdict), (1, &Verdict::Match));
   assert_eq!((records[9].inputs, &records[9].verdict), (1, &Verdict::Match), "the later fresh poll still applies");
 }
+
+/// ネガティブ対照（REV38-004）：Quint では昇格の閾値に届いていないのに Rust が昇格したら、タイマーの空振りの確認で
+/// 不一致にする。`sc004` のタスク 2 の Quint の `pr_opened_at` を 3601 に遅らせると、#11 の前の確認で Quint に昇格の
+/// 対象がなく、`StalePrSweep` で Rust だけが（PR の更新から 3601 秒たったので）昇格する。
+#[test]
+fn a_promotion_before_the_quint_threshold_is_reported_as_a_mismatch() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc004FourTierPriorityTest").expect("sc004");
+  let mut states = corpus.states.clone();
+  for task in states.iter_mut().flatten().filter_map(|s| s.tasks.get_mut(&2)) {
+    if task.pr_opened_at.is_some() {
+      task.pr_opened_at = Some(3601);
+    }
+  }
+  let records = TraceReplay::run(&corpus.name, &corpus.steps, &states).expect("replay");
+  for record in &records[..11] {
+    assert!(!matches!(record.verdict, Verdict::Mismatch(_)), "{}: {:?}", record.at, record.verdict);
+  }
+  assert!(
+    matches!(&records[11].verdict, Verdict::Mismatch(d) if d.contains("timer probe") && d.contains("StalePrRecovery")),
+    "got {:?}",
+    records[11].verdict
+  );
+}

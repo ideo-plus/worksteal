@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use worksteal_domain::DomainError;
-use worksteal_runtime::{ControlReply, GatewayError, RuntimeCounters};
+use worksteal_domain::{DomainError, TaskState};
+use worksteal_runtime::{ControlReply, GatewayError, RuntimeCounters, RuntimeInput, TimerInput};
 
 use crate::action_call::ActionCall;
 use crate::action_driver::ActionDriver;
@@ -16,6 +16,9 @@ use crate::quint_state::QuintState;
 use crate::step_record::StepRecord;
 use crate::undecidable::Undecidable;
 use crate::verdict::Verdict;
+
+/// Quint の `stale_pr_threshold_sec`。
+const STALE_PR_THRESHOLD: i128 = 3600;
 
 /// 再生する 1 ステップ（呼び出しと `.fail()` の有無）。
 pub type PlannedStep = (ActionCall, bool);
@@ -76,6 +79,10 @@ impl TraceReplay {
       return Ok((Verdict::Undecidable(Undecidable::AfterTruncation), 0, Vec::new()));
     }
     self.mirror.ever_recovered.extend(pre.tasks.values().filter(|t| t.recovery_tier.is_some()).map(|t| t.key));
+    if let Some(detail) = self.probe_timers(pre)? {
+      self.truncated = true;
+      return Ok((Verdict::Mismatch(detail), 0, Vec::new()));
+    }
     let before = Before { counters: self.world.core()?.view().counters(), notices: self.world.escalation_notices() };
     let mut driver = ActionDriver { world: &mut self.world, mirror: &mut self.mirror, pre, post, inputs: 0 };
     let applied = driver.apply(call)?;
@@ -90,12 +97,50 @@ impl TraceReplay {
         Ok((Verdict::Mismatch(detail), inputs, Vec::new()))
       },
       | Applied::Sent(replies) => {
-        let verdict = self.compare(pre, post, &before, &replies)?;
+        let mut verdict = self.compare(pre, post, &before, &replies)?;
+        if let (ActionCall::AdvanceTime(_), Some(post), Verdict::Match) = (call, post, &verdict)
+          && let Some(detail) = self.probe_timers(post)?
+        {
+          verdict = Verdict::Mismatch(detail);
+        }
         // 不一致の後の比較は連鎖した差分しか示さないので、最初の不一致でトレースを打ち切る。
         self.truncated = matches!(verdict, Verdict::Mismatch(_));
         Ok((verdict, inputs, replies))
       },
     }
+  }
+
+  /// REV38-004：タイマーの一括 action の負の側。`state` で昇格の対象（`promoteStalePr` を起こせるタスク）がなければ
+  /// `StalePrSweep` を、期限の来た `Cooldown` も D4 保留もなければ `CooldownSweep` を `state` の時刻で送り、Rust の状態と
+  /// 計数が `state` のまま変わらないことを確かめる（早すぎる昇格・冷却の解除を捉える）。送った入力は action の入力に
+  /// 数えない。食い違えばその説明。
+  fn probe_timers(&mut self, state: &QuintState) -> Result<Option<String>, String> {
+    let now = i128::from(state.now);
+    let promotable = state.tasks.values().any(|t| {
+      t.state == TaskState::Queued
+        && t.pr_number.is_some()
+        && t.recovery_tier.is_none()
+        && t.pr_opened_at.is_some_and(|at| now - at > STALE_PR_THRESHOLD)
+    });
+    let cooling_due = state.tasks.values().any(|t| t.state == TaskState::Cooldown && now >= t.cooldown_until);
+    let mut timers = Vec::new();
+    if !promotable {
+      timers.push(TimerInput::StalePrSweep);
+    }
+    if !cooling_due && self.mirror.held.is_empty() {
+      timers.push(TimerInput::CooldownSweep);
+    }
+    if timers.is_empty() {
+      return Ok(None);
+    }
+    let before = Before { counters: self.world.core()?.view().counters(), notices: self.world.escalation_notices() };
+    for timer in &timers {
+      self.world.drive(RuntimeInput::Timer(*timer), state.now)?;
+    }
+    Ok(match self.compare(state, None, &before, &[])? {
+      | Verdict::Mismatch(detail) => Some(format!("timer probe {timers:?} at {}: {detail}", state.now)),
+      | _ => None,
+    })
   }
 
   fn compare(
