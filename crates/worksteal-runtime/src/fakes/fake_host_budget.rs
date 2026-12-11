@@ -66,4 +66,12 @@ impl HostBudgetPort for FakeHostBudget {
     }
     Ok(self.activities.get(worktree).copied().unwrap_or_default())
   }
+
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
+    self.calls.push(HostCall::Activities(worktrees.to_vec()));
+    if let Some(error) = self.activity_failures.pop_front() {
+      return Err(error);
+    }
+    Ok(worktrees.iter().map(|worktree| self.activities.get(worktree).copied().unwrap_or_default()).collect())
+  }
 }

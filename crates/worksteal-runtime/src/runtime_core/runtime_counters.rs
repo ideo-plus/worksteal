@@ -13,4 +13,6 @@ pub struct RuntimeCounters {
   pub outbox_dead_letters: u64,
   /// `Unknown` だった Orca の状態の標本。
   pub unknown_status_samples: u64,
+  /// 今のリースと世代が違うため捨てたワーカーの標本（RR37-003）。
+  pub stale_samples: u64,
 }

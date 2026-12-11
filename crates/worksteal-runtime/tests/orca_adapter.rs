@@ -117,6 +117,8 @@ fn marker(epoch: u64) -> String {
 
 fn launch(epoch: u64, worktree: WorktreeAssignment) -> WorkerLaunch {
   WorkerLaunch {
+    issues: Vec::new(),
+    pr: None,
     repo: repo(),
     orca_repo_id: "f5a3563f".to_string(),
     worker: WorkerId::parse("w-1").expect("worker"),
@@ -242,6 +244,8 @@ fn long_keys_and_repo_names_survive_title_truncation_without_a_second_start() {
     let mut adapter = orca.adapter().with_repo(long_repo.clone(), orca.layout());
     let target = WorkerLaunch {
       repo: long_repo.clone(),
+      issues: Vec::new(),
+      pr: None,
       idempotency_key: key.clone(),
       ..launch(7, WorktreeAssignment::Existing(wt(&orca.root.join("ws/long"))))
     };
@@ -281,6 +285,8 @@ fn an_existing_worktree_outside_the_repository_child_root_is_rejected_before_any
   }
   let unregistered = WorkerLaunch {
     repo: RepoId::parse("o/other").expect("repo"),
+    issues: Vec::new(),
+    pr: None,
     ..launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))))
   };
   assert_eq!(orca.adapter().start_worker(&unregistered).expect_err("no layout").kind(), PortErrorKind::Rejected);
@@ -518,4 +524,25 @@ fn a_malformed_start_response_recovers_the_marked_dispatch() {
     dispatch("ctx_m")
   );
   assert_eq!(orca.calls_of("worker-start").len(), 1);
+}
+
+/// PR #42 CR #14：起動指示文に担当の Issue・PR と、`--socket` 付きの報告コマンドを書く（本文・秘密は書かない）。
+#[test]
+fn the_spec_names_the_assigned_issues_pr_and_report_commands() {
+  let orca = FakeOrca::new();
+  let socket = worksteal_runtime::SocketPath::for_work_dir("/var/lib/worksteal").expect("socket");
+  let adapter = orca.adapter().with_control_socket(socket);
+  let mut assigned = launch(3, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))));
+  assigned.issues = vec![
+    worksteal_domain::IssueNumber::new(12).expect("issue"),
+    worksteal_domain::IssueNumber::new(15).expect("issue"),
+  ];
+  assigned.pr = Some(worksteal_domain::PrNumber::new(40).expect("pr"));
+  let spec = adapter.spec_text(&assigned);
+  assert!(spec.contains("issues: #12, #15") && spec.contains("pr: #40"), "{spec}");
+  let target = format!("--socket /var/lib/worksteal/worksteal.sock --repo o/r --task {TASK} --epoch 3");
+  assert!(spec.contains(&format!("worksteal report-status {target} --pr <番号>")), "{spec}");
+  assert!(spec.contains(&format!("worksteal report-complete {target}")), "{spec}");
+  let bare = orca.adapter().spec_text(&launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x")))));
+  assert!(bare.contains("issues: なし") && bare.contains("pr: なし") && !bare.contains("--socket"), "{bare}");
 }

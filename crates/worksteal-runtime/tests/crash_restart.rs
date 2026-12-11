@@ -471,6 +471,7 @@ impl Harness {
     let input = RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
       repo: repo(),
       worker: worker.clone(),
+      epoch: lease.epoch,
       status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
       activity: WorktreeActivity::default(),
     });

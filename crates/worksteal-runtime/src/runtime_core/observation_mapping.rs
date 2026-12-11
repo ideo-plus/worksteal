@@ -249,6 +249,7 @@ mod tests {
       closing_issues: vec![n(4), n(3), n(4)],
       state: ObservedGitHubState::Merged,
       updated_at: TimestampSecs::new(99),
+      head_ref_name: None,
     };
     let unlinked =
       PullRequestSnapshot { closing_issues: Vec::new(), number: PrNumber::new(31).expect("pr"), ..pr.clone() };
@@ -293,6 +294,7 @@ mod tests {
       closing_issues: closing.iter().map(|i| n(*i)).collect(),
       state,
       updated_at: TimestampSecs::new(99),
+      head_ref_name: None,
     }
   }
 

@@ -14,8 +14,8 @@ use super::{CommitSink, ObservationInput, PortRequest, RuntimeCore, RuntimeOutpu
 use crate::outbox::snapshot_unavailable_key;
 use crate::{
   AuditRecord, CommitBatch, GatewayCommand, GatewayError, LieutenantNotice, ObservationCommand, OutboxPayload,
-  OutboxRecord, PortError, PortErrorKind, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest, TaskUlid,
-  WebhookDelivery, WebhookEvent,
+  OutboxRecord, PortError, PortErrorKind, PullRequestSnapshot, RepoId, TaskCommand, TaskSnapshot, TaskSnapshotRequest,
+  TaskUlid, WebhookDelivery, WebhookEvent,
 };
 
 /// Merge Queue の Webhook の中身。
@@ -32,6 +32,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_observation(&mut self, input: ObservationInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | ObservationInput::RepoSnapshotFetched(snapshot) => {
+        self.remember_pr_heads(&snapshot.repo, &snapshot.pull_requests);
         let fetch = Fetch { source: ObservationSource::GraphQlPoll, started_at: snapshot.fetch_started_at };
         let observations =
           snapshot_observations(self.pool(&snapshot.repo), &snapshot.issues, &snapshot.pull_requests, fetch);
@@ -42,6 +43,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         if let Some(task) = &task {
           self.malformed_fetches.remove(&(repo.clone(), task.clone()));
         }
+        self.remember_pr_heads(&repo, snapshot.pull_request.as_slice());
         self.on_task_snapshot(&repo, task, &snapshot, now, out)
       },
       | ObservationInput::WebhookReceived(delivery) => self.on_webhook(delivery, now, out),
@@ -133,6 +135,21 @@ impl<S: CommitSink> RuntimeCore<S> {
     let observations = snapshot_observations(self.pool(repo), &snapshot.issues, &pull_requests, fetch);
     self.apply_observations(repo, observations, now, out);
     self.sync_label_exclusions(repo, &snapshot.issues, now, out);
+  }
+
+  /// REV31-004：観測した PR の head ブランチ名を覚える（DB には書かない。再起動後は次の観測まで不明として扱う）。
+  fn remember_pr_heads(&mut self, repo: &RepoId, pull_requests: &[PullRequestSnapshot]) {
+    for pr in pull_requests {
+      let slot = (repo.clone(), pr.number);
+      match &pr.head_ref_name {
+        | Some(head) => {
+          self.pr_heads.insert(slot, head.clone());
+        },
+        | None => {
+          self.pr_heads.remove(&slot);
+        },
+      }
+    }
   }
 
   /// 除外ラベルの付け外しを既存タスクへ反映する。

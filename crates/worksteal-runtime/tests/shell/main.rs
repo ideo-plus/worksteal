@@ -7,4 +7,5 @@ mod dry_run_scenarios;
 mod observation_scenarios;
 mod outbox_scenarios;
 mod review_r2_scenarios;
+mod stage3e_scenarios;
 mod support;

@@ -72,6 +72,7 @@ fn sc_043_manual_completion_after_close_leak() {
       .collect(),
     pull_requests: vec![PullRequestSnapshot {
       number: pr(360),
+      head_ref_name: None,
       closing_issues: vec![issue(261), issue(262)],
       state: ObservedGitHubState::Merged,
       updated_at: TimestampSecs::new(world.now),
@@ -184,9 +185,11 @@ fn worktree_inspection_precedes_reassignment() {
   let task = world.enqueue(ALPHA, &[5]);
   world.timer(TimerInput::ScheduleRound);
   let worker = world.task_worker(ALPHA, &task);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo(ALPHA),
     worker: worker.clone(),
+    epoch,
     status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
     activity: WorktreeActivity::default(),
   }));
@@ -288,6 +291,7 @@ fn prior_exit_requires_a_sample_of_the_prior_epoch() {
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo(ALPHA),
     worker: worker.clone(),
+    epoch: world.lease_epoch(ALPHA, &second).expect("second lease"),
     status: OrcaStatusSample::Known(OrcaWorkerStatus::Completed),
     activity: WorktreeActivity::default(),
   }));
@@ -409,10 +413,12 @@ fn unknown_sample_after_the_prior_exit_blocks_the_handover() {
   let task = world.enqueue(ALPHA, &[5]);
   world.timer(TimerInput::ScheduleRound);
   let worker = world.task_worker(ALPHA, &task);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
   let sample = |status| {
     RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
       repo: repo(ALPHA),
       worker: worker.clone(),
+      epoch,
       status,
       activity: WorktreeActivity::default(),
     })

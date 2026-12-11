@@ -212,9 +212,11 @@ fn reload_grow_and_add_remove_pool_atomic() {
   assert_eq!(world.core().view().scheduler().pools.len(), 2);
 
   let worker = world.task_worker("acme/beta", &beta_task);
+  let epoch = world.lease_epoch("acme/beta", &beta_task).expect("leased");
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo("acme/beta"),
     worker,
+    epoch,
     status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
     activity: WorktreeActivity::default(),
   }));

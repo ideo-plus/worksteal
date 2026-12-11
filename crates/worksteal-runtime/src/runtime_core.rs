@@ -68,7 +68,7 @@ pub use runtime_view::RuntimeView;
 use step_entropy::StepEntropy;
 pub use task_control::TaskControl;
 pub use timer_input::TimerInput;
-use worksteal_domain::{FencingEpoch, TaskKey, TimestampSecs};
+use worksteal_domain::{FencingEpoch, PrNumber, TaskKey, TimestampSecs};
 
 use crate::{
   ActiveConfig, CoreGateway, DispatchRecord, MonotonicUlidGenerator, OrcaStatusSample, OutboxLedger, RepoId,
@@ -88,6 +88,7 @@ pub struct RuntimeCore<S: CommitSink> {
   samples: BTreeMap<(RepoId, WorkerId), (FencingEpoch, OrcaStatusSample)>,
   malformed_fetches: BTreeMap<(RepoId, TaskUlid), u32>,
   webhooks: BTreeSet<u64>,
+  pr_heads: BTreeMap<(RepoId, PrNumber), String>,
   reload_failures: u64,
   applied_hash: String,
   ulids: MonotonicUlidGenerator<StepEntropy>,
@@ -114,6 +115,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       samples: BTreeMap::new(),
       malformed_fetches: BTreeMap::new(),
       webhooks: shell.webhook_deliveries.into_iter().collect(),
+      pr_heads: BTreeMap::new(),
       reload_failures: shell.reload_failures,
       applied_hash: shell.config_hash,
       ulids,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::exited_output::plain_spec;
-use super::{HeavyQueueTicket, parse_kern_num_files, parse_status_text, probe_worktree_processes};
+use super::{HeavyQueueTicket, parse_kern_num_files, parse_status_text, probe_worktree_processes_many};
 use crate::{
   AbsoluteProgram, BoundedProcessRunner, EnvVarName, ExitedOutput, HostBudgetPort, HostBudgetSample, PortError,
   WorktreeActivity, WorktreePath,
@@ -108,12 +108,31 @@ impl HostBudgetPort for HostBudgetMonitor {
   }
 
   fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError> {
-    let canonical = std::fs::canonicalize(worktree.as_path()).ok();
-    let has_worktree_process = canonical
-      .as_deref()
-      .is_some_and(|root| probe_worktree_processes(&self.lsof, &self.env, root, LSOF_TIMEOUT).unwrap_or(false));
-    let has_heavy_queue_job = self.has_heavy_queue_job(worktree.as_path(), canonical.as_deref());
-    Ok(WorktreeActivity { has_worktree_process, has_heavy_queue_job })
+    let mut activities = self.probe_activities(std::slice::from_ref(worktree))?;
+    Ok(activities.pop().unwrap_or_default())
+  }
+
+  /// `lsof` を 1 回だけ実行して全作業ツリーへ分ける。判別できない作業ツリーは「プロセスなし」に倒す。
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> Result<Vec<WorktreeActivity>, PortError> {
+    let canonical: Vec<Option<PathBuf>> =
+      worktrees.iter().map(|worktree| std::fs::canonicalize(worktree.as_path()).ok()).collect();
+    let roots: Vec<&Path> = canonical.iter().flatten().map(PathBuf::as_path).collect();
+    let scanned = if roots.is_empty() {
+      Vec::new()
+    } else {
+      probe_worktree_processes_many(&self.lsof, &self.env, &roots, LSOF_TIMEOUT).unwrap_or_default()
+    };
+    let mut hits = scanned.into_iter().map(|hit| hit.unwrap_or(false));
+    Ok(
+      worktrees
+        .iter()
+        .zip(&canonical)
+        .map(|(worktree, canonical)| WorktreeActivity {
+          has_worktree_process: canonical.is_some() && hits.next().unwrap_or(false),
+          has_heavy_queue_job: self.has_heavy_queue_job(worktree.as_path(), canonical.as_deref()),
+        })
+        .collect(),
+    )
   }
 }
 

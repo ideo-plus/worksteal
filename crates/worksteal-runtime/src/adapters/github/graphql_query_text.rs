@@ -20,7 +20,7 @@ macro_rules! issue_fields {
 
 macro_rules! pull_request_fields {
   () => {
-    "fragment WsPullRequest on PullRequest { number state merged updatedAt \
+    "fragment WsPullRequest on PullRequest { number state merged updatedAt headRefName isCrossRepository \
      mergeQueueEntry { state } \
      closingIssuesReferences(first: 100) { totalCount pageInfo { hasNextPage endCursor } \
      nodes { number repository { id } } } \

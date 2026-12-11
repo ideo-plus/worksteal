@@ -56,6 +56,7 @@ fn open_issue(n: u64, updated_at: u64) -> IssueSnapshot {
 
 fn pull_request(n: u64, closing: &[u64], state: ObservedGitHubState, updated_at: u64) -> PullRequestSnapshot {
   PullRequestSnapshot {
+    head_ref_name: None,
     number: pr(n),
     closing_issues: closing.iter().map(|i| issue(*i)).collect(),
     state,

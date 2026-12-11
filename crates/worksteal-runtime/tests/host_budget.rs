@@ -142,3 +142,28 @@ fn a_failing_lsof_means_no_worktree_process() {
   sleeper.wait().expect("reap");
   assert!(!activity.expect("probe").has_worktree_process);
 }
+
+/// REV31-006：作業ツリーがいくつあっても `lsof` は 1 回だけ実行し、その出力を全作業ツリーへ分ける。
+#[test]
+fn probe_activities_runs_lsof_once_for_every_worktree() {
+  let host = Host::new();
+  let trees: Vec<PathBuf> = ["wt", "wt2", "wt3"].iter().map(|name| host.root.join(name)).collect();
+  for tree in trees.iter().skip(1) {
+    fs::create_dir(tree).expect("worktree");
+  }
+  let count = host.root.join("lsof-count");
+  let body = format!(
+    "echo run >> '{}'\nprintf 'p1\\nfcwd\\nn{}/src\\np2\\nfcwd\\nn{}\\n'",
+    count.display(),
+    trees[0].display(),
+    trees[2].display()
+  );
+  let lsof = host.script("lsof", &body);
+  let env = vec![(EnvVarName::parse("PATH").expect("name"), "/usr/bin:/bin".to_string())];
+  let mut monitor = HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), lsof, env);
+  let worktrees: Vec<WorktreePath> = trees.iter().map(|tree| WorktreePath::parse(tree).expect("absolute")).collect();
+  let activities = monitor.probe_activities(&worktrees).expect("probe");
+  let busy: Vec<bool> = activities.iter().map(|a| a.has_worktree_process).collect();
+  assert_eq!(busy, vec![true, false, true]);
+  assert_eq!(fs::read_to_string(&count).expect("count").lines().count(), 1, "one lsof run per tick");
+}

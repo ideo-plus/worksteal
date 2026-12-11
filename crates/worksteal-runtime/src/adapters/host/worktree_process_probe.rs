@@ -11,23 +11,28 @@ use crate::{AbsoluteProgram, EnvVarName, ExitedOutput, PortError, PortErrorKind}
 const LABEL: &str = "lsof";
 const STDOUT_LIMIT: usize = 16 << 20;
 
-/// `lsof -F` の出力を解析し、`root`（成分単位の前方一致、`root` 自身を含む）の配下を cwd に持つプロセスがあるかを返す。
+/// `lsof -F` の出力を解析し、各 `root`（成分単位の前方一致、`root` 自身を含む）の配下を cwd に持つプロセスがあるかを返す。
 /// 行は `p<pid>`・`f<fd>`・`n<path>` だけを受け付け、`p` より前の `f`・`n`、数字でない pid、未知の先頭文字は `Malformed`。
 /// `root` は呼び出し側で正規化しておく（macOS の `lsof` は `/private/var/…` のような解決済みのパスを出す）。
 /// `n` の値は `lsof` の表記（`\xHH`・`\b`・`\f`・`\n`・`\r`・`\t`・`^X`）を戻してから比べ、戻せない `\` は `Malformed`。
 /// `^` と `\` は名前そのものにも現れうるので、戻す前の字面でも比べる（どちらかが当たれば「ある」）。
-pub fn parse_lsof_cwd(stdout: &[u8], root: &Path) -> Result<bool, PortError> {
-  if !root.is_absolute() {
+/// 複数の `root` を 1 回の走査で調べる（REV31-006：1 ティック 1 回の `lsof` を共有する）。結果は `roots` と同じ順。
+pub(crate) fn parse_lsof_cwd_many(stdout: &[u8], roots: &[&Path]) -> Result<Vec<bool>, PortError> {
+  if roots.iter().any(|root| !root.is_absolute()) {
     return Err(malformed("root must be absolute"));
   }
   let mut seen_pid = false;
-  let mut found = false;
+  let mut found = vec![false; roots.len()];
   for line in stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
     let (tag, value) = line.split_at(1);
     match tag {
       | b"p" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => seen_pid = true,
       | b"f" if seen_pid => {},
-      | b"n" if seen_pid => found |= names_path_under(value, root)?,
+      | b"n" if seen_pid => {
+        for (hit, root) in found.iter_mut().zip(roots) {
+          *hit |= names_path_under(value, root)?;
+        }
+      },
       | _ => return Err(malformed("unexpected line")),
     }
   }
@@ -43,6 +48,22 @@ pub(crate) fn probe_worktree_processes(
   root: &Path,
   timeout: Duration,
 ) -> Result<bool, PortError> {
+  let found = probe_worktree_processes_many(lsof, env, &[root], timeout)?;
+  match found.first() {
+    | Some(Ok(hit)) => Ok(*hit),
+    | Some(Err(error)) => Err(error.clone()),
+    | None => Err(malformed("no result")),
+  }
+}
+
+/// `lsof` を 1 回だけ実行し、`roots` のそれぞれについて配下を cwd に持つプロセスがあるかを返す（同じ順）。
+/// 実行・解析の失敗は全体の `Err`。終了コード 1 では、見つかった `root` だけ `Ok(true)`、ほかは `Unavailable`。
+pub(crate) fn probe_worktree_processes_many(
+  lsof: &AbsoluteProgram,
+  env: &[(EnvVarName, String)],
+  roots: &[&Path],
+  timeout: Duration,
+) -> Result<Vec<Result<bool, PortError>>, PortError> {
   let args: Vec<OsString> = ["-nP", "-d", "cwd", "-F", "pn"].into_iter().map(OsString::from).collect();
   let mut spec = plain_spec(lsof, args, env, timeout, None);
   spec.stdout_limit = STDOUT_LIMIT;
@@ -51,12 +72,14 @@ pub(crate) fn probe_worktree_processes(
   if output.truncated {
     return Err(malformed("output exceeded the limit"));
   }
-  let found = parse_lsof_cwd(&output.stdout, root)?;
-  match output.code {
-    | 0 => Ok(found),
-    | 1 if found => Ok(true),
+  let found = parse_lsof_cwd_many(&output.stdout, roots)?;
+  let code = output.code;
+  let per_root = |hit: bool| match code {
+    | 0 => Ok(hit),
+    | 1 if hit => Ok(true),
     | code => Err(PortError::new(PortErrorKind::Unavailable, &format!("{LABEL}: incomplete scan (exit code {code})"))),
-  }
+  };
+  Ok(found.into_iter().map(per_root).collect())
 }
 
 fn names_path_under(value: &[u8], root: &Path) -> Result<bool, PortError> {
@@ -118,7 +141,18 @@ mod tests {
 
   use proptest::prelude::*;
 
-  use super::parse_lsof_cwd;
+  use super::parse_lsof_cwd_many;
+
+  fn parse_lsof_cwd(stdout: &[u8], root: &Path) -> Result<bool, crate::PortError> {
+    Ok(parse_lsof_cwd_many(stdout, &[root])?.first().copied().unwrap_or(false))
+  }
+
+  #[test]
+  fn one_scan_answers_every_root_in_order() {
+    let out = b"p10\nfcwd\nn/a/b/c\np11\nfcwd\nn/x/y\n";
+    let roots = [Path::new("/x/y"), Path::new("/a/b"), Path::new("/q")];
+    assert_eq!(parse_lsof_cwd_many(out, &roots).expect("parse"), vec![true, true, false]);
+  }
 
   #[test]
   fn matches_whole_components_only() {

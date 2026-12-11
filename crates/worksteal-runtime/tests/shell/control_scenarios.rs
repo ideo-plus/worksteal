@@ -168,6 +168,7 @@ fn domain_and_handover_interrupts_collapse_into_one_row() {
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo(ALPHA),
     worker: worker.clone(),
+    epoch: first,
     status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
     activity: WorktreeActivity::default(),
   }));

@@ -3,7 +3,7 @@
 
 use serde_json::json;
 use worksteal_domain::{
-  DomainEffect, ExternalEscalationCause, FencingEpoch, OrcaWorkerStatus, TaskKey, TimestampSecs,
+  DomainEffect, ExternalEscalationCause, FencingEpoch, OrcaWorkerStatus, PrNumber, TaskKey, TimestampSecs,
   WorktreeHandoverDecision, decide_worktree_handover,
 };
 
@@ -134,7 +134,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     };
     let safe = inspection.unpushed_safe && self.prior_exited(&prior);
     let decision = decide_worktree_handover(inspection.state, policy, safe);
-    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch) else {
+    let pr_base = |pr| self.pr_base(&repo, pr);
+    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch, pr_base) else {
       return self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out);
     };
     self.commit_assignment(step, Some((prior, assignment)), out)
@@ -233,12 +234,13 @@ fn handover_worktree(
   prior: &DispatchRecord,
   granted: &Granted,
   pushed_branch: Option<String>,
+  pr_base: impl Fn(PrNumber) -> WorktreeBase,
 ) -> Option<WorktreeAssignment> {
   let plan =
     |base| ChildWorktreePlan { repo: prior.repo.clone(), base, task: prior.task.clone(), epoch: granted.epoch };
   match decision {
     | WorktreeHandoverDecision::NewChildWorktreeFromPr { pr_number } => {
-      Some(WorktreeAssignment::NewChild(plan(WorktreeBase::Pr(pr_number))))
+      Some(WorktreeAssignment::NewChild(plan(pr_base(pr_number))))
     },
     | WorktreeHandoverDecision::NewChildWorktreeFromPushedBranch => {
       pushed_branch.map(|branch| WorktreeAssignment::NewChild(plan(WorktreeBase::PushedBranch(branch))))

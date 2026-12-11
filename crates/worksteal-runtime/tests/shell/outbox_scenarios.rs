@@ -75,6 +75,7 @@ fn unknown_orca_status_does_not_extend_or_fail() {
     RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
       repo: repo(ALPHA),
       worker: worker.clone(),
+      epoch: lease.epoch,
       status,
       activity: WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false },
     })

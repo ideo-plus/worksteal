@@ -24,6 +24,10 @@ enum Stored {
     model: String,
     worktree: StoredWorktree,
     record_start: bool,
+    #[serde(default)]
+    issues: Vec<u64>,
+    #[serde(default)]
+    pr_number: Option<u64>,
   },
   Interrupt {
     worker_id: String,
@@ -72,7 +76,18 @@ pub(crate) fn encode_payload(payload: &OutboxPayload) -> Result<String, StoreErr
 pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) -> Result<OutboxPayload, StoreError> {
   let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
   match stored {
-    | Stored::Launch { orca_repo_id, worker_id, task_ulid, epoch, resume, model, worktree, record_start } => {
+    | Stored::Launch {
+      orca_repo_id,
+      worker_id,
+      task_ulid,
+      epoch,
+      resume,
+      model,
+      worktree,
+      record_start,
+      issues,
+      pr_number,
+    } => {
       let task = ulid(&task_ulid)?;
       let epoch = fencing(epoch)?;
       let worktree = decode_worktree(worktree, repo, &task, epoch)?;
@@ -82,6 +97,8 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
         worker: worker(&worker_id)?,
         task,
         epoch,
+        issues: issues.into_iter().map(issue).collect::<Result<_, _>>()?,
+        pr: pr_number.map(pr).transpose()?,
         resume,
         model: ModelName::parse(&model).map_err(|_| corrupt(&model))?,
         worktree,
@@ -122,6 +139,8 @@ fn stored(payload: &OutboxPayload) -> Stored {
       model: launch.model.as_str().to_string(),
       worktree: stored_worktree(&launch.worktree),
       record_start: *record_start,
+      issues: launch.issues.iter().map(|issue| issue.get()).collect(),
+      pr_number: launch.pr.map(PrNumber::get),
     },
     | OutboxPayload::Interrupt(order) => Stored::Interrupt {
       worker_id: order.worker.as_str().to_string(),
@@ -366,6 +385,8 @@ mod tests {
         worker: worker.clone(),
         task: task.clone(),
         epoch,
+        issues: vec![IssueNumber::new(3).expect("issue"), IssueNumber::new(5).expect("issue")],
+        pr: (resume % 3 == 0).then(|| PrNumber::new(9).expect("pr")),
         resume: resume % 2 == 0,
         model: ModelName::parse("gemini-4-neon-medium").expect("model"),
         worktree,
