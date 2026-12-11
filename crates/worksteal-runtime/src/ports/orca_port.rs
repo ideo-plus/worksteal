@@ -1,0 +1,33 @@
+//! Orca（ワーカーの起動・状態・停止と起動前ゲート）の操作口。
+
+use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, WorkerLaunch};
+use crate::RepoId;
+
+/// Orca のワーカー操作。
+pub trait OrcaPort {
+  /// `claude-start-gate` の起動前判定。失敗・タイムアウトを含め、許可以外はすべて `Denied` にする（`Err` を返さない）。
+  /// 核はエポック発行の前に呼び、`Allowed` のときだけそのプールで割当を 1 回行う。
+  fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict;
+
+  /// 起動直後に記録する（`claude-start-gate record-start`）。
+  fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError>;
+
+  /// ワーカーを起動し、その dispatch ID を返す。
+  ///
+  /// 冪等性の契約：同じ `launch.idempotency_key` の再要求は、前回起動した dispatch の ID を返し、2 本目を起動しない。
+  /// `worker-start` の応答を失った（タイムアウト・プロセス異常終了）後の再試行でも成り立たなければならない。
+  /// 実アダプタは、起動の前に毎回 `worker-list` を照合し、既に起動済みならその dispatch ID を返す。
+  /// 照合に使う印は `launch.idempotency_key`（または `task`＋`epoch`）に一意に結び付いたものに限り、
+  /// 作業ツリーの名前やパスだけでは照合しない。`WorktreeAssignment::Existing` の引き継ぎでは、
+  /// 旧担当（古いエポック）の dispatch が同じ作業ツリーに残っており、それを起動済みと取り違えるためである。
+  /// 一致する dispatch が無いと確定したときだけ新規に起動し、一覧の取得失敗などで判別できないときは
+  /// 起動せずに `PortErrorKind::Unavailable` を返す。
+  /// 応答を失ったときだけ探す設計（3de §3.2）より強く、起動後・記録前のクラッシュも同じ照合で覆う。
+  fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError>;
+
+  /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError>;
+
+  /// 停止する。停止済みなら `Ok`。
+  fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError>;
+}

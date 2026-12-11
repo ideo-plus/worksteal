@@ -99,3 +99,51 @@ fn idempotency_key(
     | (None, _) => format!("{prefix}:{repo}:{ulid}:{commit_seq}:{index}"),
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use worksteal_domain::{DomainEffect, EscalationReason, FencingEpoch, RestrictedAction, TaskKey};
+
+  use super::outbox_row;
+  use crate::{IdempotencyKey, KeyInternTable, RepoId, WorkerId};
+
+  /// GitHub の上限いっぱいの名前（owner 39・repo 100）。
+  fn longest_repo() -> RepoId {
+    RepoId::parse(&format!("{}/{}", "o".repeat(39), "r".repeat(100))).expect("repo")
+  }
+
+  #[test]
+  fn every_outbox_key_shape_parses_as_an_idempotency_key() {
+    let repo = longest_repo();
+    let mut interns = KeyInternTable::new();
+    let worker_key = interns.intern_worker(&WorkerId::parse("worker-1").expect("worker")).expect("intern");
+    let task_key = TaskKey::new(u64::MAX, u64::MAX);
+    let epoch = FencingEpoch::new(u64::MAX).expect("epoch");
+    let actions = [
+      RestrictedAction::ForcePush,
+      RestrictedAction::BranchProtectionChange,
+      RestrictedAction::DesignApproval,
+      RestrictedAction::CiWorkflowChangeApproval,
+      RestrictedAction::ExternalRepoOperation,
+    ];
+    let mut effects: Vec<DomainEffect> = actions
+      .into_iter()
+      .map(|action| DomainEffect::NotifyLieutenant {
+        task_key,
+        pr_number: None,
+        reason: EscalationReason::RestrictedAction(action),
+        unclosed_issues: Vec::new(),
+      })
+      .collect();
+    effects.push(DomainEffect::SpawnWorker { worker_key, task_key, epoch });
+    effects.push(DomainEffect::InterruptWorker { worker_key, task_key, stale_epoch: epoch });
+    let mut longest = 0;
+    for effect in &effects {
+      let row = outbox_row(effect, &repo, &interns, u64::MAX, usize::MAX).expect("row");
+      let key = IdempotencyKey::parse(&row.idempotency_key).expect("outbox key must parse");
+      assert_eq!(key.as_str(), row.idempotency_key);
+      longest = longest.max(row.idempotency_key.len());
+    }
+    assert_eq!(longest, 258);
+  }
+}
