@@ -9,14 +9,16 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use worksteal_domain::{DurationSecs, EjectionReason, IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
 use worksteal_runtime::{
-  AbsoluteProgram, FakeClock, GitHubGraphQlAdapter, GitHubPort, LabelPolicy, PortErrorKind, RepoId, SecretValue,
-  TaskSnapshotRequest,
+  AbsoluteProgram, ClockPort, FakeClock, GitHubGraphQlAdapter, GitHubPort, LabelPolicy, PortErrorKind, RepoId,
+  SecretValue, TaskSnapshotRequest,
 };
 
 const NOW: TimestampSecs = TimestampSecs::new(1_797_000_000);
 const RESET: &str = "2026-12-11T23:51:53Z";
 const TOKEN: &str = "test-only-token-value";
 const RATE_LIMITED_PAUSE: DurationSecs = DurationSecs::new(60);
+/// 照会したリポジトリの GraphQL `id`。
+const HOME: &str = "R_kgDOWNkIuc";
 
 /// 呼び出しごとに `resp.<n>`・`code.<n>`・`stderr.<n>` を返し、引数（NUL 区切り）と環境を `args.<n>`・`env.<n>` に残す。
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -121,12 +123,12 @@ fn pr_node(number: u64, state: &str, merged: bool, reason: Option<&str>) -> Valu
     |r| json!([{"__typename": "RemovedFromMergeQueueEvent", "createdAt": "2026-12-03T00:00:00Z", "reason": r}]),
   );
   json!({"number": number, "state": state, "merged": merged, "updatedAt": "2026-12-01T00:00:00Z",
-         "mergeQueueEntry": null, "closingIssuesReferences": connection(1, vec![json!({"number": 1})], None),
+         "mergeQueueEntry": null, "closingIssuesReferences": connection(1, vec![json!({"number": 1, "repository": {"id": HOME}})], None),
          "timelineItems": {"nodes": events}})
 }
 
 fn outer(remaining: u64, key: &str, conn: Value) -> Value {
-  json!({"data": {"rateLimit": rate(remaining), "repository": {key: conn}}})
+  json!({"data": {"rateLimit": rate(remaining), "repository": {"id": HOME, key: conn}}})
 }
 
 fn has_pair(args: &[String], switch: &str, assignment: &str) -> bool {
@@ -136,12 +138,13 @@ fn has_pair(args: &[String], switch: &str, assignment: &str) -> bool {
 #[test]
 fn repo_snapshot_pages_manually_and_completes_nested_connections() {
   let mut script = Script::new();
-  let blocked_first = connection(2, vec![json!({"number": 9, "state": "OPEN"})], Some("b1"));
+  let blocked_first =
+    connection(2, vec![json!({"number": 9, "state": "OPEN", "repository": {"id": HOME}})], Some("b1"));
   script
     .respond(&outer(4000, "issues", connection(2, vec![issue_node(1, &["BUG"], blocked_first)], Some("c1"))))
     .respond(&outer(4000, "issues", connection(2, vec![issue_node(2, &["Worksteal:Exclude"], no_blockers())], None)))
     .respond(&outer(4000, "pullRequests", connection(1, vec![pr_node(34, "OPEN", false, Some("failed_checks"))], None)))
-    .respond(&json!({"data": {"rateLimit": rate(3990), "repository": {"issue": {"blockedBy":
+    .respond(&json!({"data": {"rateLimit": rate(3990), "repository": {"id": HOME, "issue": {"blockedBy":
       connection(2, vec![json!({"number": 10, "state": "CLOSED"})], None)}}}}));
   let policy = LabelPolicy::new(vec!["bug".into()], vec!["worksteal:exclude".into()]);
   let mut adapter = script.adapter(None).with_label_policy(repo(), policy);
@@ -247,6 +250,43 @@ fn a_rate_limited_gh_failure_pauses_the_following_calls() {
   assert_eq!(adapter.rate_limit_window().paused_until(NOW), Some(paused_until), "a paused call does not extend it");
 }
 
+/// 偽の `gh` が 1 回でも動いたら `ELAPSED` 秒進んで見える時計（`gh` の実行に時間がかかった状況）。
+struct SlowGhClock {
+  count: PathBuf,
+}
+
+const ELAPSED: u64 = 61;
+
+impl ClockPort for SlowGhClock {
+  fn now_secs(&self) -> TimestampSecs {
+    if self.count.exists() { NOW.saturating_add(DurationSecs::new(ELAPSED)) } else { NOW }
+  }
+
+  fn now_millis(&self) -> u64 {
+    self.now_secs().get().saturating_mul(1000)
+  }
+}
+
+#[test]
+fn the_cool_down_starts_when_gh_reports_the_rate_limit() {
+  let mut script = Script::new();
+  script.fail(1, "", "API rate limit exceeded for user\n");
+  script.respond(&outer(4000, "issues", connection(0, vec![], None)));
+  let gh = AbsoluteProgram::new(&script.dir.path().join("gh")).expect("absolute");
+  let clock = SlowGhClock { count: script.dir.path().join("count") };
+  let mut adapter = GitHubGraphQlAdapter::new(gh, None, None, Duration::from_secs(10), RATE_LIMITED_PAUSE, clock)
+    .with_label_policy(repo(), LabelPolicy::default());
+  assert_eq!(adapter.fetch_repo_snapshot(&repo()).expect_err("limited").kind(), PortErrorKind::RateLimited);
+  let detected_at = NOW.saturating_add(DurationSecs::new(ELAPSED));
+  assert_eq!(
+    adapter.rate_limit_window().paused_until(detected_at),
+    Some(detected_at.saturating_add(RATE_LIMITED_PAUSE))
+  );
+  let error = adapter.fetch_repo_snapshot(&repo()).expect_err("still cooling down");
+  assert_eq!(error.detail(), "rate_limit_paused");
+  assert_eq!(script.calls(), 1, "the pause is measured from the failure, not from the spawn");
+}
+
 #[test]
 fn a_repository_without_a_label_policy_fails_closed_before_calling_gh() {
   let mut script = Script::new();
@@ -275,8 +315,10 @@ fn a_nearly_exhausted_rate_limit_pauses_further_calls() {
 #[test]
 fn task_snapshot_uses_integer_variables_and_leaves_out_closed_unmerged_prs() {
   let mut script = Script::new();
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "CLOSED", false, None)}}}));
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {
+  script.respond(
+    &json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "pr": pr_node(40, "CLOSED", false, None)}}}),
+  );
+  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, 
     "i0": issue_node(30, &[], no_blockers()), "i1": issue_node(31, &[], no_blockers())}}}));
   let mut adapter = script.adapter(None);
   let request =
@@ -297,12 +339,17 @@ fn task_snapshot_uses_integer_variables_and_leaves_out_closed_unmerged_prs() {
 fn task_snapshot_splits_more_than_fifty_issues() {
   let mut script = Script::new();
   let mut first = serde_json::Map::new();
+  first.insert("id".to_string(), json!(HOME));
   for index in 0..50u64 {
     first.insert(format!("i{index}"), issue_node(index + 1, &[], no_blockers()));
   }
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(70, "MERGED", true, None)}}}));
+  script.respond(
+    &json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "pr": pr_node(70, "MERGED", true, None)}}}),
+  );
   script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": first}}));
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"i0": issue_node(51, &[], no_blockers())}}}));
+  script.respond(
+    &json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "i0": issue_node(51, &[], no_blockers())}}}),
+  );
   let request = TaskSnapshotRequest {
     repo: repo(),
     issues: (1..=51).map(issue).collect(),
@@ -325,8 +372,10 @@ fn task_args_carry(script: &Script, n: usize) -> (bool, bool) {
 #[test]
 fn the_pull_request_is_fetched_apart_from_the_issues() {
   let mut script = Script::new();
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "MERGED", true, None)}}}));
-  let body = json!({"data": {"rateLimit": rate(4000), "repository": {"i0": null}},
+  script.respond(
+    &json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "pr": pr_node(40, "MERGED", true, None)}}}),
+  );
+  let body = json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "i0": null}},
     "errors": [{"type": "NOT_FOUND", "path": ["repository", "i0"], "message": "Could not resolve to an Issue"}]});
   script.fail(1, &body.to_string(), "gh: Could not resolve to an Issue with the number of 999999.\n");
   let pr = PrNumber::new(40).expect("pr");
@@ -341,7 +390,9 @@ fn the_pull_request_is_fetched_apart_from_the_issues() {
 #[test]
 fn a_pull_request_alone_is_observed_in_one_query() {
   let mut script = Script::new();
-  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "MERGED", true, None)}}}));
+  script.respond(
+    &json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "pr": pr_node(40, "MERGED", true, None)}}}),
+  );
   let request = TaskSnapshotRequest { repo: repo(), issues: vec![], pr: Some(PrNumber::new(40).expect("pr")) };
   let snapshot = script.adapter(None).fetch_task_snapshot(&request).expect("pr only");
   assert!(snapshot.issues.is_empty());
@@ -354,7 +405,7 @@ fn a_pull_request_alone_is_observed_in_one_query() {
 
 #[test]
 fn a_missing_issue_is_reported_as_not_found_whether_gh_fails_or_not() {
-  let body = json!({"data": {"rateLimit": rate(4000), "repository": {"i0": issue_node(30, &[], no_blockers()), "i1": null}},
+  let body = json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "i0": issue_node(30, &[], no_blockers()), "i1": null}},
     "errors": [{"type": "NOT_FOUND", "path": ["repository", "i1"], "message": "Could not resolve to an Issue"}]});
   let request = TaskSnapshotRequest { repo: repo(), issues: vec![issue(30), issue(999_999)], pr: None };
   let mut failing = Script::new();
@@ -413,7 +464,7 @@ fn the_outer_connection_stops_at_fifty_pages() {
 #[test]
 fn a_nested_connection_stops_at_twenty_pages() {
   let mut script = Script::new();
-  let blocker = |n: u64| json!({"number": n, "state": "OPEN"});
+  let blocker = |n: u64| json!({"number": n, "state": "OPEN", "repository": {"id": HOME}});
   script
     .respond(&outer(
       4000,
@@ -423,7 +474,7 @@ fn a_nested_connection_stops_at_twenty_pages() {
     .respond(&outer(4000, "pullRequests", connection(0, vec![], None)));
   for page in 1..=20u64 {
     let cursor = format!("b{page}");
-    script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"issue": {"blockedBy":
+    script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"id": HOME, "issue": {"blockedBy":
       connection(500, vec![blocker(page + 2)], Some(&cursor))}}}}));
   }
   let error = script.adapter(None).fetch_repo_snapshot(&repo()).expect_err("cap");

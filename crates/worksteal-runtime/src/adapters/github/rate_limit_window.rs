@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::{DurationSecs, TimestampSecs};
 
-/// `resetAt` ごとに最後に観測した `remaining` を覚え、まだ切り替わっていない全系統の最小値で判断する。
+/// `resetAt` ごとに最後に観測した `remaining` を覚え、まだ切り替わっていない全系統で判断する。
 ///
 /// 応答の `rateLimit` は `resetAt` の違う複数の系統が交互に返ることがある。どれか 1 つが尽きれば
-/// 次の呼び出しが失敗しうるので、最小値を使う。
-/// - 最小値が [`Self::EXTEND_BELOW`] 未満：次の定期ポーリングを、その系統の `resetAt` まで延ばす。
-/// - 最小値が [`Self::PAUSE_BELOW`] 未満：その系統の `resetAt` まで、GraphQL の呼び出しをすべて止める。
+/// 次の呼び出しが失敗しうるので、閾値を下回る系統がすべて切り替わるまで待つ。
+/// - [`Self::EXTEND_BELOW`] 未満の系統がある：次の定期ポーリングを、それらの `resetAt` の最も遅い時刻まで延ばす。
+/// - [`Self::PAUSE_BELOW`] 未満の系統がある：それらの `resetAt` の最も遅い時刻まで、GraphQL の呼び出しをすべて止める。
 ///
 /// `gh` 自体がレート制限で失敗したときは [`Self::cool_down`] で冷却期限を記録し、その間も呼び出しを止める。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,20 +34,20 @@ impl RateLimitWindow {
     self.remaining_by_reset.insert(reset_at, remaining);
   }
 
-  /// `now` で切り替わっていない系統のうち、`remaining` が最小のもの（同値なら `resetAt` が遅いもの）。
-  fn tightest(&self, now: TimestampSecs) -> Option<(TimestampSecs, u64)> {
+  /// `now` で切り替わっていない系統のうち、`remaining` が `below` 未満のものの最も遅い `resetAt`。
+  fn last_reset_below(&self, now: TimestampSecs, below: u64) -> Option<TimestampSecs> {
     self
       .remaining_by_reset
       .range(now..)
-      .filter(|(reset_at, _)| **reset_at > now)
-      .map(|(reset_at, remaining)| (*reset_at, *remaining))
-      .min_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+      .filter(|(reset_at, remaining)| **reset_at > now && **remaining < below)
+      .map(|(reset_at, _)| *reset_at)
+      .next_back()
   }
 
   /// `now` に `gh` がレート制限で失敗したことを記録する。`now + fallback` まで止め、残りが
-  /// [`Self::EXTEND_BELOW`] 未満の系統を知っていれば、その `resetAt` まで延ばす。既存の冷却期限は縮めない。
+  /// [`Self::EXTEND_BELOW`] 未満の系統を知っていれば、それらの最も遅い `resetAt` まで延ばす。既存の冷却期限は縮めない。
   pub fn cool_down(&mut self, now: TimestampSecs, fallback: DurationSecs) {
-    let known_reset = self.tightest(now).filter(|(_, remaining)| *remaining < Self::EXTEND_BELOW).map(|(at, _)| at);
+    let known_reset = self.last_reset_below(now, Self::EXTEND_BELOW);
     let until =
       known_reset.into_iter().chain(self.cooldown_until).fold(now.saturating_add(fallback), TimestampSecs::max);
     self.cooldown_until = Some(until);
@@ -65,18 +65,13 @@ impl RateLimitWindow {
 
   /// `now` で呼び出しを止めているなら、再開してよい時刻を返す。
   pub fn paused_until(&self, now: TimestampSecs) -> Option<TimestampSecs> {
-    let exhausted =
-      self.tightest(now).filter(|(_, remaining)| *remaining < Self::PAUSE_BELOW).map(|(reset_at, _)| reset_at);
-    exhausted.max(self.active_cooldown(now))
+    self.last_reset_below(now, Self::PAUSE_BELOW).max(self.active_cooldown(now))
   }
 
   /// 直前のポーリングを `now` に終えたとき、次の定期ポーリングの時刻。
   pub fn next_poll_at(&self, now: TimestampSecs, interval: DurationSecs) -> TimestampSecs {
     let regular = now.saturating_add(interval);
-    let extended = match self.tightest(now) {
-      | Some((reset_at, remaining)) if remaining < Self::EXTEND_BELOW => regular.max(reset_at),
-      | _ => regular,
-    };
+    let extended = self.last_reset_below(now, Self::EXTEND_BELOW).map_or(regular, |reset_at| regular.max(reset_at));
     self.active_cooldown(now).map_or(extended, |until| extended.max(until))
   }
 }
@@ -152,6 +147,25 @@ mod tests {
     healthy.record(4_000, at(4_000));
     healthy.cool_down(NOW, INTERVAL);
     assert_eq!(healthy.paused_until(NOW), Some(at(1_060)), "a healthy series does not stretch the cool-down");
+  }
+
+  #[test]
+  fn every_exhausted_series_holds_the_pause_until_its_reset() {
+    let mut window = RateLimitWindow::new();
+    window.record(10, at(1_100));
+    window.record(20, at(2_000));
+    assert_eq!(window.paused_until(NOW), Some(at(2_000)));
+    assert_eq!(window.paused_until(at(1_100)), Some(at(2_000)));
+  }
+
+  #[test]
+  fn every_low_series_stretches_the_poll_and_the_cool_down() {
+    let mut window = RateLimitWindow::new();
+    window.record(300, at(1_100));
+    window.record(400, at(2_000));
+    assert_eq!(window.next_poll_at(NOW, INTERVAL), at(2_000));
+    window.cool_down(NOW, INTERVAL);
+    assert_eq!(window.paused_until(NOW), Some(at(2_000)));
   }
 
   #[test]

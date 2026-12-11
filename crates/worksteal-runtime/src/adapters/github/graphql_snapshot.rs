@@ -3,6 +3,10 @@
 //! どの関数も任意の JSON でパニックせず、想定外の形はすべて `Malformed` にする。
 //! 応答に `errors` が 1 件でもあれば、`data` に値があっても使わない。`errors` が要求した Issue の別名の
 //! `NOT_FOUND` だけなら `graphql_not_found:issue`、ほかは `graphql_errors` にする。
+//!
+//! 親・未解決の `blockedBy`・`closingIssuesReferences` が照会したリポジトリ（応答の `repository.id`）と別の
+//! リポジトリの Issue なら、DTO は番号しか持てないので `Malformed`（`graphql_cross_repository:<接続名>`）にする。
+//! 同じ番号のローカル Issue へ読み替えない。
 
 use serde_json::Value;
 use worksteal_domain::{IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
@@ -42,14 +46,8 @@ pub(crate) struct RawIssue {
   pub(crate) updated_at: TimestampSecs,
   pub(crate) parent: Option<IssueNumber>,
   pub(crate) labels: Connection<String>,
-  pub(crate) blocked_by: Connection<Blocker>,
-}
-
-/// `blockedBy` の要素。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Blocker {
-  pub(crate) number: IssueNumber,
-  pub(crate) open: bool,
+  /// `OPEN` の依存は番号、`CLOSED` の依存は `None`（どのリポジトリでも依存として残らないが、件数の照合には数える）。
+  pub(crate) blocked_by: Connection<Option<IssueNumber>>,
 }
 
 /// PR の状態欄。
@@ -122,8 +120,15 @@ impl MoreTarget {
   }
 }
 
+/// 接続の要素を読む関数。2 つめの引数は照会したリポジトリの `id`。
+pub(crate) type ItemParser<T> = fn(&Value, &str) -> Result<T, PortError>;
+
 fn malformed(what: &str) -> PortError {
   PortError::new(PortErrorKind::Malformed, &format!("graphql_malformed:{what}"))
+}
+
+fn cross_repository(what: &str) -> PortError {
+  PortError::new(PortErrorKind::Malformed, &format!("graphql_cross_repository:{what}"))
 }
 
 fn field<'a>(value: &'a Value, key: &'static str) -> Result<&'a Value, PortError> {
@@ -148,6 +153,15 @@ fn timestamp(value: &Value, key: &'static str) -> Result<TimestampSecs, PortErro
 
 fn issue_number(value: &Value) -> Result<IssueNumber, PortError> {
   IssueNumber::new(uint(value, "number")?).map_err(|_| malformed("number"))
+}
+
+/// 照会したリポジトリ `home` の Issue の番号。別リポジトリの Issue なら `graphql_cross_repository:<what>`。
+fn local_issue_number(value: &Value, home: &str, what: &str) -> Result<IssueNumber, PortError> {
+  let number = issue_number(value)?;
+  if text(field(value, "repository")?, "id")? != home {
+    return Err(cross_repository(what));
+  }
+  Ok(number)
 }
 
 fn open_or_closed(value: &Value) -> Result<bool, PortError> {
@@ -201,7 +215,8 @@ pub(crate) fn response_errors(bytes: &[u8]) -> Option<PortError> {
 fn connection<T>(
   value: &Value,
   name: &'static str,
-  item: fn(&Value) -> Result<T, PortError>,
+  home: &str,
+  item: ItemParser<T>,
 ) -> Result<Connection<T>, PortError> {
   if !value.is_object() {
     return Err(malformed(name));
@@ -210,7 +225,8 @@ fn connection<T>(
   let page_info = field(value, "pageInfo")?;
   let has_next = flag(page_info, "hasNextPage")?;
   let Some(nodes) = field(value, "nodes")?.as_array() else { return Err(malformed(name)) };
-  let items = nodes.iter().filter(|node| !node.is_null()).map(item).collect::<Result<Vec<_>, _>>()?;
+  let items =
+    nodes.iter().filter(|node| !node.is_null()).map(|node| item(node, home)).collect::<Result<Vec<_>, _>>()?;
   let next_cursor = if has_next {
     Some(page_info.get("endCursor").and_then(Value::as_str).ok_or_else(|| malformed("endCursor"))?.to_string())
   } else {
@@ -220,32 +236,36 @@ fn connection<T>(
 }
 
 /// `labels` の要素。
-pub(crate) fn label_item(node: &Value) -> Result<String, PortError> {
+pub(crate) fn label_item(node: &Value, _home: &str) -> Result<String, PortError> {
   text(node, "name").map(str::to_string)
 }
 
-/// `blockedBy` の要素。
-pub(crate) fn blocker_item(node: &Value) -> Result<Blocker, PortError> {
-  Ok(Blocker { number: issue_number(node)?, open: open_or_closed(node)? })
+/// `blockedBy` の要素。`OPEN` なら照会したリポジトリの番号、`CLOSED` なら `None`。
+pub(crate) fn blocker_item(node: &Value, home: &str) -> Result<Option<IssueNumber>, PortError> {
+  issue_number(node)?;
+  if !open_or_closed(node)? {
+    return Ok(None);
+  }
+  local_issue_number(node, home, "blockedBy").map(Some)
 }
 
 /// `closingIssuesReferences` の要素。
-pub(crate) fn closing_item(node: &Value) -> Result<IssueNumber, PortError> {
-  issue_number(node)
+pub(crate) fn closing_item(node: &Value, home: &str) -> Result<IssueNumber, PortError> {
+  local_issue_number(node, home, "closingIssuesReferences")
 }
 
-fn raw_issue(node: &Value) -> Result<RawIssue, PortError> {
+fn raw_issue(node: &Value, home: &str) -> Result<RawIssue, PortError> {
   let parent = match field(node, "parent")? {
     | Value::Null => None,
-    | parent => Some(issue_number(parent)?),
+    | parent => Some(local_issue_number(parent, home, "parent")?),
   };
   Ok(RawIssue {
     number: issue_number(node)?,
     closed: !open_or_closed(node)?,
     updated_at: timestamp(node, "updatedAt")?,
     parent,
-    labels: connection(field(node, "labels")?, "labels", label_item)?,
-    blocked_by: connection(field(node, "blockedBy")?, "blockedBy", blocker_item)?,
+    labels: connection(field(node, "labels")?, "labels", home, label_item)?,
+    blocked_by: connection(field(node, "blockedBy")?, "blockedBy", home, blocker_item)?,
   })
 }
 
@@ -295,7 +315,7 @@ fn in_merge_queue(node: &Value) -> Result<bool, PortError> {
   }
 }
 
-fn raw_pull_request(node: &Value) -> Result<RawPullRequest, PortError> {
+fn raw_pull_request(node: &Value, home: &str) -> Result<RawPullRequest, PortError> {
   let (state, merged) = pr_state(node)?;
   Ok(RawPullRequest {
     number: PrNumber::new(uint(node, "number")?).map_err(|_| malformed("number"))?,
@@ -303,58 +323,62 @@ fn raw_pull_request(node: &Value) -> Result<RawPullRequest, PortError> {
     merged,
     in_merge_queue: in_merge_queue(node)?,
     updated_at: timestamp(node, "updatedAt")?,
-    closing: connection(field(node, "closingIssuesReferences")?, "closingIssuesReferences", closing_item)?,
+    closing: connection(field(node, "closingIssuesReferences")?, "closingIssuesReferences", home, closing_item)?,
     last_queue_event: last_queue_event(node)?,
   })
 }
 
-fn repository(data: &Value) -> Result<&Value, PortError> {
-  field(data, "repository").and_then(|repo| if repo.is_object() { Ok(repo) } else { Err(malformed("repository")) })
+/// 応答の `repository` と、その `id`（別リポジトリの Issue を見分ける基準）。
+fn repository(data: &Value) -> Result<(&Value, &str), PortError> {
+  let repo = field(data, "repository")?;
+  if !repo.is_object() {
+    return Err(malformed("repository"));
+  }
+  Ok((repo, text(repo, "id")?))
 }
 
 /// `Q_ISSUES` の 1 ページ。
 pub(crate) fn parse_issues_page(bytes: &[u8]) -> Result<Page<RawIssue>, PortError> {
   let (data, rate) = envelope(bytes)?;
-  let connection = connection(field(repository(&data)?, "issues")?, "issues", raw_issue)?;
+  let (repo, home) = repository(&data)?;
+  let connection = connection(field(repo, "issues")?, "issues", home, raw_issue)?;
   Ok(Page { rate, connection })
 }
 
 /// `Q_PRS` の 1 ページ。
 pub(crate) fn parse_prs_page(bytes: &[u8]) -> Result<Page<RawPullRequest>, PortError> {
   let (data, rate) = envelope(bytes)?;
-  let connection = connection(field(repository(&data)?, "pullRequests")?, "pullRequests", raw_pull_request)?;
+  let (repo, home) = repository(&data)?;
+  let connection = connection(field(repo, "pullRequests")?, "pullRequests", home, raw_pull_request)?;
   Ok(Page { rate, connection })
 }
 
 /// `Q_MORE` の 1 ページ。
-pub(crate) fn parse_more_page<T>(
-  bytes: &[u8],
-  target: MoreTarget,
-  item: fn(&Value) -> Result<T, PortError>,
-) -> Result<Page<T>, PortError> {
+pub(crate) fn parse_more_page<T>(bytes: &[u8], target: MoreTarget, item: ItemParser<T>) -> Result<Page<T>, PortError> {
   let (data, rate) = envelope(bytes)?;
   let [owner_key, connection_key] = target.path();
-  let connection = connection(field(field(repository(&data)?, owner_key)?, connection_key)?, target.name(), item)?;
+  let (repo, home) = repository(&data)?;
+  let connection = connection(field(field(repo, owner_key)?, connection_key)?, target.name(), home, item)?;
   Ok(Page { rate, connection })
 }
 
 /// `task_query(issue_count, has_pr)` の応答。
 pub(crate) fn parse_task_page(bytes: &[u8], issue_count: usize, has_pr: bool) -> Result<TaskPage, PortError> {
   let (data, rate) = envelope(bytes)?;
-  let repo = repository(&data)?;
+  let (repo, home) = repository(&data)?;
   let mut issues = Vec::with_capacity(issue_count);
   for index in 0..issue_count {
     match repo.get(format!("i{index}").as_str()) {
       | None => return Err(malformed("issue_alias")),
       | Some(Value::Null) => return Err(malformed("issue_alias_null")),
-      | Some(node) => issues.push(raw_issue(node)?),
+      | Some(node) => issues.push(raw_issue(node, home)?),
     }
   }
   let pull_request = match (has_pr, repo.get("pr")) {
     | (false, _) => None,
     | (true, None) => return Err(malformed("pr")),
     | (true, Some(Value::Null)) => return Err(malformed("pr_alias_null")),
-    | (true, Some(node)) => Some(raw_pull_request(node)?),
+    | (true, Some(node)) => Some(raw_pull_request(node, home)?),
   };
   Ok(TaskPage { rate, issues, pull_request })
 }
@@ -363,7 +387,7 @@ pub(crate) fn parse_task_page(bytes: &[u8], issue_count: usize, has_pr: bool) ->
 pub(crate) fn finish_issue(
   raw: &RawIssue,
   labels: &[String],
-  blockers: &[Blocker],
+  blockers: &[Option<IssueNumber>],
   policy: &LabelPolicy,
 ) -> IssueSnapshot {
   IssueSnapshot {
@@ -372,7 +396,7 @@ pub(crate) fn finish_issue(
     is_bug: policy.is_bug(labels),
     excluded_by_label: policy.is_excluded(labels),
     parent: raw.parent,
-    blocked_by: blockers.iter().filter(|b| b.open).map(|b| b.number).collect(),
+    blocked_by: blockers.iter().flatten().copied().collect(),
     updated_at: raw.updated_at,
   }
 }
@@ -417,15 +441,22 @@ mod tests {
   use crate::PortErrorKind;
 
   const RATE: &str = r#"{"cost":1,"remaining":4000,"resetAt":"2026-12-11T23:51:53Z"}"#;
+  const HOME: &str = "R_home";
+  const OTHER: &str = "R_other";
+
+  fn in_repo(id: &str) -> Value {
+    json!({"id": id})
+  }
 
   fn issue_node(number: u64) -> Value {
     json!({
       "number": number, "state": "OPEN", "updatedAt": "2026-12-01T00:00:00Z",
       "labels": {"totalCount": 2, "pageInfo": {"hasNextPage": false, "endCursor": null},
                  "nodes": [{"name": "BUG"}, {"name": "docs"}]},
-      "parent": {"number": 5},
+      "parent": {"number": 5, "repository": in_repo(HOME)},
       "blockedBy": {"totalCount": 2, "pageInfo": {"hasNextPage": false, "endCursor": null},
-                    "nodes": [{"number": 7, "state": "OPEN"}, {"number": 8, "state": "CLOSED"}]}
+                    "nodes": [{"number": 7, "state": "OPEN", "repository": in_repo(HOME)},
+                              {"number": 8, "state": "CLOSED", "repository": in_repo(HOME)}]}
     })
   }
 
@@ -434,7 +465,7 @@ mod tests {
       "number": 34, "state": state, "merged": merged, "updatedAt": "2026-12-01T00:00:00Z",
       "mergeQueueEntry": if entry { json!({"state": "QUEUED"}) } else { Value::Null },
       "closingIssuesReferences": {"totalCount": 1, "pageInfo": {"hasNextPage": false, "endCursor": null},
-                                  "nodes": [{"number": 30}]},
+                                  "nodes": [{"number": 30, "repository": in_repo(HOME)}]},
       "timelineItems": {"nodes": if last_event.is_null() { json!([]) } else { json!([last_event]) }}
     })
   }
@@ -445,7 +476,7 @@ mod tests {
 
   fn page(connection_key: &str, nodes: Vec<Value>, total: usize) -> Vec<u8> {
     let rate: Value = serde_json::from_str(RATE).expect("rate");
-    let body = json!({"data": {"rateLimit": rate, "repository": {connection_key: {
+    let body = json!({"data": {"rateLimit": rate, "repository": {"id": HOME, connection_key: {
       "totalCount": total, "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": nodes}}}});
     serde_json::to_vec(&body).expect("json")
   }
@@ -589,9 +620,9 @@ mod tests {
   fn blocked_by_cycles_are_kept_as_is() {
     let mut a = issue_node(1);
     let mut b = issue_node(7);
-    a["blockedBy"]["nodes"] = json!([{"number": 7, "state": "OPEN"}]);
+    a["blockedBy"]["nodes"] = json!([{"number": 7, "state": "OPEN", "repository": in_repo(HOME)}]);
     a["blockedBy"]["totalCount"] = json!(1);
-    b["blockedBy"]["nodes"] = json!([{"number": 1, "state": "OPEN"}]);
+    b["blockedBy"]["nodes"] = json!([{"number": 1, "state": "OPEN", "repository": in_repo(HOME)}]);
     b["blockedBy"]["totalCount"] = json!(1);
     let parsed = parse_issues_page(&page("issues", vec![a, b], 2)).expect("page");
     let policy = LabelPolicy::default();
@@ -605,8 +636,9 @@ mod tests {
     assert_eq!(snapshots[1].blocked_by, vec![issue(1)]);
   }
 
-  fn task_body(repository: Value) -> Vec<u8> {
+  fn task_body(mut repository: Value) -> Vec<u8> {
     let rate: Value = serde_json::from_str(RATE).expect("rate");
+    repository["id"] = json!(HOME);
     serde_json::to_vec(&json!({"data": {"rateLimit": rate, "repository": repository}})).expect("json")
   }
 
@@ -634,12 +666,56 @@ mod tests {
   #[test]
   fn more_page_reads_the_selected_connection() {
     let rate: Value = serde_json::from_str(RATE).expect("rate");
-    let body = json!({"data": {"rateLimit": rate, "repository": {"issue": {"labels": {
+    let body = json!({"data": {"rateLimit": rate, "repository": {"id": HOME, "issue": {"labels": {
       "totalCount": 101, "pageInfo": {"hasNextPage": false, "endCursor": "x"}, "nodes": [{"name": "late"}]}}}}});
     let parsed =
       parse_more_page(&serde_json::to_vec(&body).expect("json"), MoreTarget::Labels, label_item).expect("more");
     assert_eq!(parsed.connection.items, vec!["late".to_string()]);
     assert_eq!(parsed.connection.total_count, 101);
+  }
+
+  #[test]
+  fn a_parent_in_another_repository_is_rejected_not_renumbered() {
+    let mut node = issue_node(1);
+    node["parent"]["repository"] = in_repo(OTHER);
+    let error = parse_issues_page(&page("issues", vec![node.clone()], 1)).expect_err("cross-repository parent");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_cross_repository:parent"));
+    let error =
+      parse_task_page(&task_body(json!({"i0": node})), 1, false).expect_err("cross-repository parent in a task");
+    assert_eq!(error.detail(), "graphql_cross_repository:parent");
+  }
+
+  #[test]
+  fn an_open_blocker_in_another_repository_is_rejected_and_a_closed_one_is_ignored() {
+    let mut node = issue_node(1);
+    node["blockedBy"]["nodes"][0]["repository"] = in_repo(OTHER);
+    let error = parse_issues_page(&page("issues", vec![node], 1)).expect_err("cross-repository open blocker");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_cross_repository:blockedBy"));
+    let mut node = issue_node(1);
+    node["blockedBy"]["nodes"][1]["repository"] = in_repo(OTHER);
+    let parsed = parse_issues_page(&page("issues", vec![node], 1)).expect("a closed blocker never blocks");
+    let raw = &parsed.connection.items[0];
+    let snapshot = finish_issue(raw, &raw.labels.items, &raw.blocked_by.items, &LabelPolicy::default());
+    assert_eq!(snapshot.blocked_by, vec![issue(7)]);
+    assert_eq!(raw.blocked_by.items.len(), 2, "every node still counts toward totalCount");
+  }
+
+  #[test]
+  fn a_closing_reference_to_another_repository_is_rejected() {
+    let mut node = pr_node("OPEN", false, false, Value::Null);
+    node["closingIssuesReferences"]["nodes"][0]["repository"] = in_repo(OTHER);
+    let error = parse_prs_page(&page("pullRequests", vec![node], 1)).expect_err("cross-repository closing issue");
+    assert_eq!(
+      (error.kind(), error.detail()),
+      (PortErrorKind::Malformed, "graphql_cross_repository:closingIssuesReferences")
+    );
+    let rate: Value = serde_json::from_str(RATE).expect("rate");
+    let more = json!({"data": {"rateLimit": rate, "repository": {"id": HOME, "pullRequest": {"closingIssuesReferences": {
+      "totalCount": 1, "pageInfo": {"hasNextPage": false, "endCursor": null},
+      "nodes": [{"number": 7, "repository": in_repo(OTHER)}]}}}}});
+    let error = parse_more_page(&serde_json::to_vec(&more).expect("json"), MoreTarget::Closing, super::closing_item)
+      .expect_err("cross-repository closing issue on a later page");
+    assert_eq!(error.detail(), "graphql_cross_repository:closingIssuesReferences");
   }
 
   fn arbitrary_json() -> impl Strategy<Value = Value> {

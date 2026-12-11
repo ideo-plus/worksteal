@@ -143,6 +143,11 @@ fn wrong_path_is_404_and_wrong_method_is_405_with_allow() {
   assert!(response.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{response:?}");
   assert!(response.contains("\r\nAllow: POST\r\n"), "{response:?}");
   assert!(finish(running).is_empty());
+
+  let running = start();
+  let response = exchange(running.addr, b"HEAD /webhook HTTP/1.1\r\n\r\n");
+  assert!(response.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "the shared parser answers first: {response:?}");
+  assert!(finish(running).is_empty());
 }
 
 #[test]

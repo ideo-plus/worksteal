@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::time::Duration;
 
-use serde_json::Value;
 use worksteal_domain::{DurationSecs, IssueNumber, PrNumber};
 
 use super::graphql_query_text::{Q_ISSUES, Q_MORE, Q_PRS, TASK_QUERY_MAX_ISSUES, task_query};
 use super::graphql_snapshot::{
-  Connection, MoreTarget, Page, PullRequestOutcome, RawIssue, RawPullRequest, blocker_item, closing_item, finish_issue,
-  finish_pull_request, label_item, parse_issues_page, parse_more_page, parse_prs_page, parse_task_page,
+  Connection, ItemParser, MoreTarget, Page, PullRequestOutcome, RawIssue, RawPullRequest, blocker_item, closing_item,
+  finish_issue, finish_pull_request, label_item, parse_issues_page, parse_more_page, parse_prs_page, parse_task_page,
   response_errors,
 };
 use super::{LabelPolicy, PaginationLedger, RateLimitWindow};
@@ -63,6 +62,8 @@ impl<'a> RepoCoords<'a> {
 /// - 窓の期限を判断するため、アダプタは自分の [`ClockPort`] で時刻を読む（核へ渡す時刻はドライバが読む。
 ///   ここで読んだ時刻は窓と `fetch_started_at` にだけ使う）。
 /// - ラベル方針を設定していないリポジトリは、`gh` を呼ばずに `Unavailable`（`label_policy_missing`）にする。
+/// - 親・未解決の `blockedBy`・`closingIssuesReferences` に別リポジトリの Issue があれば、番号だけに読み替えず
+///   観測全体を `Malformed`（`graphql_cross_repository:<接続名>`）にする。
 /// - `fetch_task_snapshot` は PR を Issue と別のクエリで取る。削除・転送された Issue の `NOT_FOUND` は
 ///   `Malformed`（`graphql_not_found:issue`）になり、`issues` を空にした PR だけの要求はその影響を受けない。
 /// - 閉じた未マージの PR は観測に入れず、[`Self::drain_closed_unmerged`] で取り出せるように残す。
@@ -160,7 +161,8 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     env
   }
 
-  /// 1 ページを取得する。止めている間は呼び出さない。`gh` がレート制限で失敗したら冷却期限を記録する。
+  /// 1 ページを取得する。止めている間は呼び出さない。`gh` がレート制限で失敗したら、その終了を見た時刻から
+  /// 冷却期限を記録する。
   fn run_query(&mut self, query: &str, variables: &[GhVariable]) -> Result<Vec<u8>, PortError> {
     let now = self.clock.now_secs();
     self.rate.prune(now);
@@ -169,7 +171,7 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     }
     let outcome = classify_outcome(BoundedProcessRunner::run(&self.spec(query, variables)));
     if outcome.as_ref().is_err_and(|error| error.kind() == PortErrorKind::RateLimited) {
-      self.rate.cool_down(now, self.rate_limited_pause);
+      self.rate.cool_down(self.clock.now_secs(), self.rate_limited_pause);
     }
     outcome
   }
@@ -220,7 +222,7 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     number: u64,
     target: MoreTarget,
     first: Connection<T>,
-    item: fn(&Value) -> Result<T, PortError>,
+    item: ItemParser<T>,
   ) -> Result<Vec<T>, PortError> {
     let mut ledger = PaginationLedger::new(target.name());
     ledger.record_page(first.total_count, first.items.len())?;
