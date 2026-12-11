@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use worksteal_runtime::{DaemonSettings, read_config_bounded};
 
 use super::CliExit;
-use super::render_launchd_plist::{DEFAULT_PATH, render_launchd_plist};
+use super::render_launchd_plist::render_launchd_plist;
 
-/// 設定を読めない・`work_dir` がない・絶対パスでないときは 2。パスが UTF-8 でなければ 64。
+/// 設定を読めない・`work_dir` がない・絶対パスでない・制御文字を含む（REV47-003）ときは 2。パスが UTF-8 でなければ 64。
 pub(crate) fn run_launchd_plist(
   config: &Path,
   binary: &Path,
-  path: Option<String>,
+  path: &str,
   out: &mut dyn Write,
   err: &mut dyn Write,
 ) -> CliExit {
@@ -23,12 +23,11 @@ pub(crate) fn run_launchd_plist(
   let work_dir = read_config_bounded(config)
     .ok()
     .and_then(|bytes| DaemonSettings::work_dir_from_yaml(&bytes))
-    .filter(|dir| PathBuf::from(dir).is_absolute());
+    .filter(|dir| PathBuf::from(dir).is_absolute() && !dir.chars().any(char::is_control));
   let Some(work_dir) = work_dir else {
-    let _ = writeln!(err, "worksteal: daemon.work_dir must be an absolute path in --config");
+    let _ = writeln!(err, "worksteal: daemon.work_dir must be an absolute path without control characters in --config");
     return CliExit::ConfigError;
   };
-  let path = path.unwrap_or_else(|| DEFAULT_PATH.to_string());
-  let _ = out.write_all(render_launchd_plist(binary_text, config_text, &work_dir, &path).as_bytes());
+  let _ = out.write_all(render_launchd_plist(binary_text, config_text, &work_dir, path).as_bytes());
   CliExit::Success
 }

@@ -1,5 +1,7 @@
-//! 停止の手順の期限（配送中の効果と受信口の停止を待つのは最大 25 秒）。実行中の外部コマンド 1 回（最大 60 秒）は
-//! 止めないので、launchd の `ExitTimeOut` は 25＋60＋余裕 5 の 90 秒にする（RR46-003、`worksteal launchd-plist`）。
+//! 停止の手順の期限（配送中の効果と受信口の停止を待つのは最大 25 秒）。実行中の外部コマンド 1 回は止めないので、
+//! launchd の `ExitTimeOut` は副作用のある `orca`・`git` の最悪値 60 秒＋25＋余裕 5 の 90 秒にする（RR46-003、
+//! `worksteal launchd-plist`）。読み取りだけの `gh`（`polling.timeout_sec`、上限 300 秒）は 90 秒を超えると
+//! `SIGKILL` されうるが、孤立ワーカーは作らない（REV47-008）。
 
 use std::time::{Duration, Instant};
 

@@ -5,6 +5,6 @@
 pub struct StoredMeta {
   /// `scheduler_meta.orca_run_id`（未記録は `None`）。
   pub orca_run_id: Option<String>,
-  /// 未完了（`pending`・`in_flight`・`failed_retry`）の起動命令（`SpawnWorker`・`ResumeWorker`）の行数。
+  /// 配送を始めた未完了（`in_flight`・`failed_retry`）の起動命令（`SpawnWorker`・`ResumeWorker`）の行数。
   pub open_launches: u64,
 }

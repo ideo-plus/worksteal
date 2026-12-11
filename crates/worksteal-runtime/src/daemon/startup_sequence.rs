@@ -113,8 +113,9 @@ impl StartupSequence {
     StartupOutcome::hydrate(config, store, budget)
   }
 
-  /// 3b：記録済みの Orca の Run と `orca run-current` の Run を照合する。Run が違い、未完了の起動命令が残って
-  /// いれば、二重起動を避けて終了コード 3 で止める（REV46-006）。未完了の起動命令がなければ今の Run を記録する。
+  /// 3b：記録済みの Orca の Run と `orca run-current` の Run を照合する。Run が違い、配送を始めた未完了の起動命令
+  /// （`in_flight`・`failed_retry`）が残っていれば、二重起動を避けて終了コード 3 で止める（REV46-006）。なければ
+  /// 今の Run を記録する。止めた後の回復は `worksteal acknowledge-orca-run`（REV47-001）。
   pub fn bind_orca_run(store: &mut SqliteStore, current_run: &str) -> Result<OrcaRunBinding, StartupOutcome> {
     let binding = store.bind_orca_run(current_run).map_err(|_| {
       StartupOutcome::runtime_failure("orca_run_unrecorded", "the orca run cannot be recorded in the database", true)
@@ -123,8 +124,9 @@ impl StartupSequence {
       Ok(binding)
     } else {
       Err(StartupOutcome::runtime_failure(
-        "orca_run_changed",
-        "the orca run changed while worker launches are still open; recover them before restarting",
+        crate::startup_outcome::ORCA_RUN_CHANGED,
+        "the orca run changed while started worker launches are still open; stop the service (launchctl bootout), \
+         run `worksteal acknowledge-orca-run --config <path>`, then start it again (launchctl bootstrap)",
         true,
       ))
     }

@@ -5,6 +5,7 @@ use std::io::Write;
 
 use worksteal_runtime::DaemonProcess;
 
+use super::run_acknowledge_orca_run::run_acknowledge_orca_run;
 use super::run_control::run_control;
 use super::run_doctor::run_doctor;
 use super::run_launchd_plist::run_launchd_plist;
@@ -45,6 +46,7 @@ fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, e
       run_validate_config(&config, (json, production), context, (out, err))
     },
     | CliCommand::Doctor { config, json } => run_doctor(&config, json, context, out),
-    | CliCommand::LaunchdPlist { config, binary, path } => run_launchd_plist(&config, &binary, path, out, err),
+    | CliCommand::LaunchdPlist { config, binary, path } => run_launchd_plist(&config, &binary, &path, out, err),
+    | CliCommand::AcknowledgeOrcaRun { config, json } => run_acknowledge_orca_run(&config, json, context, (out, err)),
   }
 }

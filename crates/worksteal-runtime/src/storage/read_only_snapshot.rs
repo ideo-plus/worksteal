@@ -10,17 +10,20 @@ use super::{HydrationInput, ShellRecords, StoreBinding, StoreError, StoredMeta, 
 
 /// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
 ///
-/// 本体のファイルと `-wal` には 1 バイトも書かない（WAL のチェックポイントも起きない）。チェックポイントされていない
-/// WAL が残っていれば、その内容も読む。共有メモリの索引（`-shm`）は SQLite が読み取りのために作るか更新することが
-/// あり、保証の範囲外である。
+/// DB 本体のファイル（表の行）には 1 バイトも書かない（WAL のチェックポイントも起きない）。チェックポイントされて
+/// いない WAL が残っていれば、その内容も読む。ただし WAL モードの DB を、デーモンを止めた後（`-wal`・`-shm` が
+/// 消えた状態）にこの経路で開くと、SQLite は読み取りのために空の `-wal` と共有メモリの索引（`-shm`）を作り、
+/// 閉じた後も残しうる（REV47-002）。稼働中のデーモンと競合しうる `immutable=1` は使わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadOnlySnapshot;
 
 impl ReadOnlySnapshot {
   /// 全表を 1 つの読み取りトランザクションで読み、ドメインの行データと Shell 側の行（未完了の Outbox・担当の履歴・
-  /// Webhook の処理済み記録）を返す。`worksteal` の DB でなければ拒否する。
+  /// Webhook の処理済み記録）を返す。`worksteal` の DB でない・スキーマ指紋が違う（`doctor` と同じ判定。REV47-013）
+  /// ときは拒否する。
   pub fn load(path: &Path) -> Result<(HydrationInput, ShellRecords), StoreError> {
     let connection = open_read_only(path)?;
+    verify_schema(&connection)?;
     let tx = connection.unchecked_transaction()?;
     let input = state_reader::read_all(&tx, StoreBinding::fresh())?;
     let shell = shell_reader::read_shell(&tx)?;

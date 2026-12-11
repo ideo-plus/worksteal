@@ -12,7 +12,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::support::{
-  BIN, ConfigSpec, Daemon, REPO, Scratch, bytes, code, fake_commands, stderr, wait_for, worksteal, write_config,
+  BIN, ConfigSpec, Daemon, REPO, SYSTEM_PATH, Scratch, bytes, code, fake_commands, stderr, wait_for, worksteal,
+  write_config,
 };
 
 const SECRET_ENV: &str = "WS_E2E_WEBHOOK_SECRET";
@@ -143,12 +144,8 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   let enqueue = cli(&["enqueue", "--socket", &socket, "--repo", REPO, "--issues", "41"]);
   assert_eq!(code(&enqueue), 0);
   captured.add("enqueue stdout", enqueue.stdout);
-  // `git` は割当（作業ツリーの用意）で呼ばれる。割当にはホスト資源の標本（macOS の `sysctl kern.num_files`）が
-  // 要るので、`git` の呼び出しを必須にするのは macOS だけ（ほかの OS では呼ばれていれば同じ検査をする）。
-  let needs_git = cfg!(target_os = "macos");
-  let called =
-    wait_for(Duration::from_secs(20), || log.join("gh.env").exists() && (!needs_git || log.join("git.env").exists()));
-  assert!(called, "the daemon ran gh (GitHub polling) and, on macOS, git (worktree preparation)");
+  let called = wait_for(Duration::from_secs(20), || log.join("gh.env").exists());
+  assert!(called, "the daemon ran gh (GitHub polling)");
 
   let metrics = http(metrics_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", b"");
   assert!(metrics.starts_with("HTTP/1.1 200") && metrics.contains("worksteal_"), "{metrics}");
@@ -189,7 +186,7 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   captured.add("status --offline", offline.stdout);
   let doctor = cli(&["doctor", "--config", &config_arg]);
   captured.add("doctor", doctor.stdout);
-  let plist = cli(&["launchd-plist", "--config", &config_arg, "--binary", BIN]);
+  let plist = cli(&["launchd-plist", "--config", &config_arg, "--binary", BIN, "--path", SYSTEM_PATH]);
   assert_eq!(code(&plist), 0);
   captured.add("launchd-plist", plist.stdout);
 
@@ -216,11 +213,38 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   let gh_env = fs::read_to_string(log.join("gh.env")).expect("gh env");
   assert!(gh_env.lines().any(|line| line == format!("GH_TOKEN={token}")), "gh receives GH_TOKEN");
   assert!(!gh_env.contains(&secret) && !gh_env.contains(&unrelated), "gh receives nothing else");
-  for name in ["orca.env", "git.env"] {
-    if name == "git.env" && !needs_git && !log.join(name).exists() {
-      continue;
-    }
-    let env = fs::read_to_string(log.join(name)).expect("env");
-    assert!(!env.contains("GH_TOKEN="), "{name} has no GH_TOKEN");
-  }
+  let orca_env = fs::read_to_string(log.join("orca.env")).expect("orca env");
+  assert!(!orca_env.contains("GH_TOKEN="), "orca has no GH_TOKEN");
+}
+
+/// `git` は割当（作業ツリーの用意）で呼ばれる。割当にはホスト資源の標本（macOS の `sysctl kern.num_files`）が要る
+/// ので、`git` が受け取る引数と環境の検査は macOS でだけ走らせ、ほかの OS では ignored と表示する（REV47-005）。
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "requires macOS host budget probe")]
+fn sc_034_git_receives_no_secret_on_a_macos_host() {
+  let (secret, token, unrelated) = (sentinel(), sentinel(), sentinel());
+  let dir = Scratch::new();
+  let extra = format!(
+    "webhook:\n  enabled: false\n  secret_env: {SECRET_ENV}\npolling:\n  auth_source: token_env\n  \
+     token_env: {TOKEN_ENV}\nmetrics:\n  enabled: false\n"
+  );
+  write_config(&dir, &ConfigSpec { production: true, extra: &extra, repo_extra: "" });
+  let (bin, log) = fake_commands(&dir);
+  let env = [(SECRET_ENV, secret.as_str()), (TOKEN_ENV, token.as_str()), (UNRELATED_ENV, unrelated.as_str())];
+  let daemon = Daemon::start(&dir, worksteal(&dir, Some(&bin), &env), false);
+  let socket = daemon.socket_arg();
+  let enqueue = worksteal(&dir, Some(&bin), &env)
+    .args(["enqueue", "--socket", &socket, "--repo", REPO, "--issues", "42"])
+    .output()
+    .expect("enqueue");
+  assert_eq!(code(&enqueue), 0, "{}", stderr(&enqueue));
+  let called = wait_for(Duration::from_secs(20), || log.join("git.env").exists());
+  assert!(called, "the daemon ran git (worktree preparation)");
+  assert_eq!(daemon.stop(), 0);
+  let mut captured = Captured(Vec::new());
+  captured.add("arguments of git", bytes(&log.join("git.args")));
+  captured.add("environment of git", bytes(&log.join("git.env")));
+  captured.assert_free_of(&[&secret, &token, &unrelated]);
+  let git_env = fs::read_to_string(log.join("git.env")).expect("git env");
+  assert!(!git_env.contains("GH_TOKEN="), "git has no GH_TOKEN");
 }

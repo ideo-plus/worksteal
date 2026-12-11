@@ -12,11 +12,11 @@ use std::time::Duration;
 use worksteal_domain::FencingEpoch;
 use worksteal_runtime::{
   AbsoluteProgram, ChildWorktreeLayout, EnvVarName, GitWorktreeAdapter, GitWorktreePort, HostBudgetMonitor, RepoId,
-  SocketPath, WorktreePath,
+  SocketPath, TaskUlid, WorktreePath,
 };
 
 use crate::support::{
-  BIN, ConfigSpec, Daemon, REPO, Scratch, code, run, seed_leased_tasks, stderr, worksteal, write_config,
+  BIN, ConfigSpec, Daemon, REPO, Scratch, code, fake_commands, run, seed_leased_tasks, stderr, worksteal, write_config,
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -163,19 +163,20 @@ fn git_ok(dir: &Path, args: &[&str]) {
   assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// 防護の世代を確かめる側。`--dry-run` のデーモンへソケットを差し替えるか、本番のデーモンの既定の経路
+/// （`<work_dir>/worksteal.sock`）を使うか。
+enum GuardTarget<'a> {
+  Explicit(&'a Daemon),
+  DefaultOf(&'a Path),
+}
+
 /// 実バイナリの `verify-epoch` を pre-push 防護から呼ぶ。防護は `install_push_guard` が書いた `--socket` だけで
-/// デーモンを見つける（試験は `WORKSTEAL_SOCKET` を渡さない）。
-#[test]
-fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
-  let dir = Scratch::new();
+/// デーモンを見つける（試験は `WORKSTEAL_SOCKET` を渡さない）。現行の世代は通り、旧い世代は止まる。
+fn assert_push_guard(dir: &Scratch, seeded: &[(TaskUlid, FencingEpoch)], target: &GuardTarget<'_>) {
   let root = std::fs::canonicalize(dir.path()).expect("canonical");
-  let config = write_config(&dir, &ConfigSpec { production: false, extra: "", repo_extra: "" });
-  let seeded = seed_leased_tasks(&config, &[11, 12]);
   let (task, current) = seeded.last().cloned().expect("two leased tasks");
   assert!(current.get() >= 2, "the second lease has a newer epoch than the first");
   let stale = FencingEpoch::new(current.get() - 1).expect("older epoch");
-  let daemon = Daemon::start(&dir, worksteal(&dir, None, &[]), true);
-
   git_ok(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
   git_ok(&root, &["init", "-q", "-b", "main", "seed"]);
   std::fs::write(root.join("seed/README.md"), "seed\n").expect("write");
@@ -200,7 +201,6 @@ fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
     (EnvVarName::parse("HOME").expect("name"), HOME_DIR.to_string()),
   ];
   let program = |name: &str| AbsoluteProgram::resolve(name, &search).expect("on PATH");
-  let socket = SocketPath::explicit(&daemon.socket).expect("socket");
   let layout = ChildWorktreeLayout::new(
     WorktreePath::parse(&root.join("clone")).expect("clone"),
     WorktreePath::parse(&trees).expect("root"),
@@ -211,11 +211,19 @@ fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
   let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH))
     .or_else(|_| AbsoluteProgram::resolve("lsof", &search))
     .unwrap_or_else(|_| program("true"));
-  std::fs::create_dir_all(root.join("work")).expect("work dir");
-  let mut adapter = GitWorktreeAdapter::new(program("git"), lsof, env, root.join("work"), BIN.into())
-    .expect("adapter")
-    .with_control_socket(&socket)
-    .with_repo(RepoId::parse(REPO).expect("repo"), layout);
+  let work_dir = match target {
+    | GuardTarget::Explicit(_) => root.join("work"),
+    | GuardTarget::DefaultOf(work_dir) => work_dir.to_path_buf(),
+  };
+  std::fs::create_dir_all(&work_dir).expect("work dir");
+  let adapter = GitWorktreeAdapter::new(program("git"), lsof, env, work_dir, BIN.into()).expect("adapter");
+  let adapter = match target {
+    | GuardTarget::Explicit(daemon) => {
+      adapter.with_control_socket(&SocketPath::explicit(&daemon.socket).expect("socket"))
+    },
+    | GuardTarget::DefaultOf(_) => adapter,
+  };
+  let mut adapter = adapter.with_repo(RepoId::parse(REPO).expect("repo"), layout);
   let tree = |n: u8| WorktreePath::parse(&trees.join(format!("child-{n}"))).expect("tree");
   adapter.install_push_guard(&tree(1), &task, current).expect("guard with the current epoch");
   adapter.install_push_guard(&tree(2), &task, stale).expect("guard with an older epoch");
@@ -228,5 +236,29 @@ fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
   let refs = git(&root.join("remote.git"), &["branch", "--list"]);
   let refs = String::from_utf8_lossy(&refs.stdout);
   assert!(refs.contains("current") && !refs.contains("stale"), "{refs}");
+}
+
+/// PR #42 CR #7：`--dry-run` のデーモンへソケットを差し替えた防護。
+#[test]
+fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: false, extra: "", repo_extra: "" });
+  let seeded = seed_leased_tasks(&config, &[11, 12]);
+  let daemon = Daemon::start(&dir, worksteal(&dir, None, &[]), true);
+  assert_push_guard(&dir, &seeded, &GuardTarget::Explicit(&daemon));
+  assert_eq!(daemon.stop(), 0);
+}
+
+/// REV47-011：偽の `orca` を使う本番のデーモンに、ソケットを差し替えない既定の経路（`<work_dir>/worksteal.sock`）の
+/// 防護が届く。
+#[test]
+fn the_real_push_guard_reaches_a_production_daemon_through_the_default_socket() {
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  let seeded = seed_leased_tasks(&config, &[13, 14]);
+  let (bin, _log) = fake_commands(&dir);
+  let daemon = Daemon::start(&dir, worksteal(&dir, Some(&bin), &[]), false);
+  assert!(daemon.socket.ends_with("w/worksteal.sock"), "the production socket");
+  assert_push_guard(&dir, &seeded, &GuardTarget::DefaultOf(&dir.join("w")));
   assert_eq!(daemon.stop(), 0);
 }

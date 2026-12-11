@@ -1,5 +1,6 @@
 //! `launchd-plist` の出力：macOS では `plutil -lint` が通り、どの環境でも XML の整形式・エスケープ・`Umask 63`・
-//! `ExitTimeOut`（RR46-003）を満たし、秘密も利用者の環境（`HOME`）も書かない。
+//! `ExitTimeOut`（RR46-003）を満たし、秘密も利用者の環境（`HOME`）も書かない。`--path` は必須で、制御文字を含む
+//! 値は拒否する（REV47-003・REV47-012）。
 
 use std::process::Command;
 
@@ -7,12 +8,15 @@ use crate::support::{BIN, Scratch, code, run, stdout};
 
 /// 利用者の場所に依らない、引数として渡すだけのバイナリのパス。
 const BINARY: &str = "/opt/worksteal/bin/worksteal";
+/// plist の `PATH`。
+const PLIST_PATH: &str = "/opt/homebrew/bin:/usr/bin:/bin";
 
 fn plist_for(dir: &Scratch, work_dir: &str) -> String {
   let config = dir.join("c&<x>.yaml");
   std::fs::write(&config, format!("daemon:\n  work_dir: {work_dir}\nwebhook:\n  secret_env: WS_SECRET\n"))
     .expect("config");
-  let output = run(dir, &["launchd-plist", "--config", &config.display().to_string(), "--binary", BINARY]);
+  let output =
+    run(dir, &["launchd-plist", "--config", &config.display().to_string(), "--binary", BINARY, "--path", PLIST_PATH]);
   assert_eq!(code(&output), 0);
   stdout(&output)
 }
@@ -51,20 +55,47 @@ fn the_plist_is_well_formed_escaped_and_free_of_secrets() {
   assert!(plist.contains("<key>Umask</key><integer>63</integer>"));
   assert!(plist.contains("<key>ExitTimeOut</key><integer>90</integer>"));
   assert!(plist.contains("<key>Label</key><string>jp.ideo-plus.worksteal</string>"));
+  assert!(plist.contains(&format!("<key>PATH</key><string>{PLIST_PATH}</string>")));
   assert!(!plist.contains("WS_SECRET") && !plist.contains("HOME") && !plist.contains("/Users/"));
-  let relative = run(&dir, &["launchd-plist", "--config", "c.yaml", "--binary", BIN]);
+  let relative = run(&dir, &["launchd-plist", "--config", "c.yaml", "--binary", BIN, "--path", PLIST_PATH]);
   assert_eq!(code(&relative), 64);
   let config = dir.join("rel.yaml");
   std::fs::write(&config, "daemon:\n  work_dir: rel\n").expect("config");
-  let bad = run(&dir, &["launchd-plist", "--config", &config.display().to_string(), "--binary", BIN]);
+  let bad = run(&dir, &["launchd-plist", "--config", &config.display().to_string(), "--binary", BIN, "--path", "/bin"]);
   assert_eq!(code(&bad), 2, "a relative work_dir is a configuration error");
 }
 
 #[test]
-fn plutil_accepts_the_plist_on_macos() {
-  if !cfg!(target_os = "macos") {
-    return;
+fn a_missing_path_or_control_characters_are_refused() {
+  let dir = Scratch::new();
+  let config = dir.join("ok.yaml");
+  std::fs::write(&config, "daemon:\n  work_dir: /var/ws\n").expect("config");
+  let config = config.display().to_string();
+  let plist = |args: &[&str]| run(&dir, &[&["launchd-plist"][..], args].concat());
+  let positive = plist(&["--config", &config, "--binary", BINARY, "--path", PLIST_PATH]);
+  assert_eq!(code(&positive), 0, "the positive control passes");
+  assert_eq!(code(&plist(&["--config", &config, "--binary", BINARY])), 64, "--path is required");
+  assert_eq!(code(&plist(&["--config", &config, "--binary", BINARY, "--path", ""])), 64, "an empty --path");
+  for bad in ["/usr/bin\n<key>X</key>", "/usr/bin\u{1}", "/usr/bin\r", "/usr/bin\t"] {
+    let output = plist(&["--config", &config, "--binary", BINARY, "--path", bad]);
+    assert_eq!(code(&output), 64, "--path {bad:?}");
+    assert!(stdout(&output).is_empty(), "no plist is written for {bad:?}");
   }
+  assert_eq!(code(&plist(&["--config", &config, "--binary", "/opt/w\nx", "--path", PLIST_PATH])), 64);
+  let newline_dir = dir.join("nl.yaml");
+  std::fs::write(&newline_dir, "daemon:\n  work_dir: \"/var/ws\\n<key>X</key>\"\n").expect("config");
+  let newline_dir = newline_dir.display().to_string();
+  let output = plist(&["--config", &newline_dir, "--binary", BINARY, "--path", PLIST_PATH]);
+  assert_eq!(code(&output), 2, "a work_dir with a newline is a configuration error");
+  let control_dir = dir.join("cc.yaml");
+  std::fs::write(&control_dir, "daemon:\n  work_dir: \"/var/ws\\x01\"\n").expect("config");
+  let control_dir = control_dir.display().to_string();
+  assert_eq!(code(&plist(&["--config", &control_dir, "--binary", BINARY, "--path", PLIST_PATH])), 2);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "plutil requires macOS")]
+fn plutil_accepts_the_plist_on_macos() {
   let dir = Scratch::new();
   let path = dir.join("jp.ideo-plus.worksteal.plist");
   std::fs::write(&path, plist_for(&dir, "/var/ws&co")).expect("plist");

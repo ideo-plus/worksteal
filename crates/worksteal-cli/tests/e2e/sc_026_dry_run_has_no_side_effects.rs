@@ -1,5 +1,7 @@
-//! SC-026：実バイナリの `daemon --dry-run` は、状態を変える `cmd` を `DryRun`（終了コード 3）で拒否し、DB を
-//! 1 バイトも変えず、外部コマンドを 1 度も呼ばない。読み取り（`status`・`verify-epoch`）には答える。
+//! SC-026：実バイナリの `daemon --dry-run` は、状態を変える `cmd` を `DryRun`（終了コード 3）で拒否し、DB の本体の
+//! バイト列を 1 バイトも変えず、外部コマンドを 1 度も呼ばない。読み取り（`status`・`verify-epoch`）には答える。
+//! 読み取り専用で開いた SQLite は、デーモンを止めた後の WAL の DB に空の `-wal` と `-shm` を作りうる（REV47-002）
+//! ので、`-wal` は「フレームが無い（空か不在）」を、`-shm` は検査の対象外とする。
 
 use std::fs;
 
@@ -23,11 +25,13 @@ fn sc_026_dry_run_daemon_refuses_changes_and_touches_neither_the_database_nor_th
   let socket = daemon.socket_arg();
   let target = ["--socket", socket.as_str(), "--repo", REPO];
 
-  let changes: [Vec<&str>; 8] = [
+  let changes: [Vec<&str>; 10] = [
     vec!["pause"],
     vec!["resume"],
     vec!["enqueue", "--issues", "22"],
     vec!["exclude", "--task", &task],
+    vec!["unexclude", "--task", &task],
+    vec!["recover-task", "--task", &task],
     vec!["reprioritize", "--task", &task, "--priority", "bug-first"],
     vec!["complete-task", "--task", &task],
     vec!["report-complete", "--task", &task, "--epoch", &epoch],
@@ -49,7 +53,8 @@ fn sc_026_dry_run_daemon_refuses_changes_and_touches_neither_the_database_nor_th
   assert_eq!(code(&verified), 0, "{}", stderr(&verified));
   assert_eq!(daemon.stop(), 0);
 
-  assert_eq!((bytes(&db), bytes(&dir.join("s/ws.db-wal"))), before, "the database is unchanged");
+  assert_eq!(bytes(&db), before.0, "the database body bytes are unchanged");
+  assert_eq!(bytes(&dir.join("s/ws.db-wal")), before.1, "no WAL frame was written");
   let calls: Vec<_> = fs::read_dir(&log).expect("log").filter_map(Result::ok).map(|e| e.file_name()).collect();
   assert!(calls.is_empty(), "no external command ran: {calls:?}");
   assert!(!dir.join("w/worksteal.sock").exists(), "the production socket is never bound");

@@ -68,7 +68,7 @@ fn violation(scope: &str, violation: &ConfigViolation) -> DoctorCheck {
 }
 
 /// 子プロセスへ渡す環境（`PATH` と `HOME` だけ。本番のポートと同じ許可リスト）。
-fn child_env(context: &CliContext<'_>) -> Vec<(EnvVarName, String)> {
+pub(crate) fn child_env(context: &CliContext<'_>) -> Vec<(EnvVarName, String)> {
   let path = context.search_path.to_str().map(str::to_string);
   [("PATH", path), ("HOME", context.home.clone())]
     .into_iter()

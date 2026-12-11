@@ -4,9 +4,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::StartupSequence;
 use super::control_route::status;
-use crate::{ControlErrorCode, EnvLookup, EnvVarName, RepoId, StartupOutcome};
+use super::{SecretsNotRead, StartupSequence};
+use crate::{ControlErrorCode, RepoId, StartupOutcome};
 
 /// 読み取り専用の状態の要約。
 #[derive(Debug, Clone, Copy)]
@@ -20,14 +20,5 @@ impl OfflineStatus {
     let config = StartupOutcome::validate_config(config_path, &SecretsNotRead)?;
     let core = StartupSequence::open_dry_run(config)?;
     Ok(status(&core.view(), repo))
-  }
-}
-
-/// 秘密の環境変数を読まない経路の検証で、どの環境変数も設定済みとして扱う。
-struct SecretsNotRead;
-
-impl EnvLookup for SecretsNotRead {
-  fn is_set(&self, _name: &EnvVarName) -> bool {
-    true
   }
 }

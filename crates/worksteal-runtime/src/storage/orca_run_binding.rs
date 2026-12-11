@@ -8,8 +8,9 @@ pub enum OrcaRunBinding {
   Unchanged,
   /// 未完了の起動命令がないので、今の Run を記録した（初回起動・Run の切り替え）。
   Recorded,
-  /// Run が違い（または未記録で）、未完了の起動命令（`pending`・`in_flight`・`failed_retry`）が残っている。
-  /// 起動を止める（終了コード 3）。
+  /// Run が違い（または未記録で）、配送を始めた未完了の起動命令（`in_flight`・`failed_retry`）が残っている。
+  /// 起動を止める（終了コード 3）。一度も配送していない `pending` は前の Run に冪等印が無いので数えない（REV47-001）。
+  /// 回復はデーモンを止めて `worksteal acknowledge-orca-run` で行う。
   Refused,
 }
 

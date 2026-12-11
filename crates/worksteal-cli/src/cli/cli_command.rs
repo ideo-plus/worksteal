@@ -6,7 +6,7 @@ use worksteal_runtime::{ControlCommand, RepoId};
 
 use super::ControlTarget;
 
-/// 17 サブコマンド（ソケット経由の 12 は `Control`・`Status` にまとまる）と使い方の表示。
+/// 18 サブコマンド（ソケット経由の 13 は `Control`・`Status` にまとまる）と使い方の表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
   /// `--help`：使い方を標準出力へ書いて 0。
@@ -52,13 +52,20 @@ pub enum CliCommand {
     /// JSON 1 行で出す。
     json: bool,
   },
-  /// `launchd-plist --config <path> --binary <abs path> [--path <PATH>]`。
+  /// `launchd-plist --config <path> --binary <abs path> --path <PATH>`。
   LaunchdPlist {
     /// 設定ファイル（絶対パス）。
     config: PathBuf,
     /// `worksteal` の実行ファイル（絶対パス）。
     binary: PathBuf,
-    /// plist の `PATH`（省略は既定の系統のパス）。
-    path: Option<String>,
+    /// plist の `PATH`（必須。`orca`・`gh` を解決できる検索パス。REV47-012）。
+    path: String,
+  },
+  /// `acknowledge-orca-run --config <path> [--json]`（デーモン停止中のオフラインの回復。REV47-001）。
+  AcknowledgeOrcaRun {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// JSON 1 行で出す。
+    json: bool,
   },
 }

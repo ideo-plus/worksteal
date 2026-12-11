@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 use lexopt::{Arg, Parser};
 
+use super::parse_acknowledge_orca_run::parse_acknowledge_orca_run;
 use super::parse_complete_task::parse_complete_task;
 use super::parse_daemon::parse_daemon;
 use super::parse_doctor::parse_doctor;
@@ -25,7 +26,7 @@ use super::{CliCommand, UsageError};
 
 type SubcommandParser = fn(&mut Parser) -> Result<CliCommand, UsageError>;
 
-const SUBCOMMANDS: [(&str, SubcommandParser); 17] = [
+const SUBCOMMANDS: [(&str, SubcommandParser); 18] = [
   ("daemon", parse_daemon),
   ("enqueue", parse_enqueue),
   ("exclude", parse_exclude),
@@ -43,6 +44,7 @@ const SUBCOMMANDS: [(&str, SubcommandParser); 17] = [
   ("validate-config", parse_validate_config),
   ("doctor", parse_doctor),
   ("launchd-plist", parse_launchd_plist),
+  ("acknowledge-orca-run", parse_acknowledge_orca_run),
 ];
 
 /// 引数（プログラム名を除く）を解析する。
@@ -174,6 +176,16 @@ mod tests {
     assert!(parse(&["exclude", "--repo", "o/r", "--task", "short"]).is_err());
     assert!(parse(&["daemon", "--config", ""]).is_err());
     assert!(parse(&["status", "--offline"]).is_err());
+    let plist =
+      |extra: &[&str]| parse(&[&["launchd-plist", "--config", "/c.yaml", "--binary", "/b"][..], extra].concat());
+    assert!(plist(&[]).is_err(), "--path is required");
+    assert!(plist(&["--path", ""]).is_err());
+    assert!(plist(&["--path", "/usr/bin\n/evil"]).is_err());
+    assert!(plist(&["--path", "/usr/bin\u{1}"]).is_err());
+    assert!(parse(&["launchd-plist", "--config", "/c\n.yaml", "--binary", "/b", "--path", "/p"]).is_err());
+    assert!(parse(&["launchd-plist", "--config", "/c.yaml", "--binary", "/b\u{7f}", "--path", "/p"]).is_err());
+    assert!(parse(&["acknowledge-orca-run"]).is_err(), "--config is required");
+    assert!(parse(&["acknowledge-orca-run", "--config", "/a", "--config", "/b"]).is_err());
   }
 
   #[test]
@@ -200,8 +212,12 @@ mod tests {
       Ok(CliCommand::LaunchdPlist {
         config: PathBuf::from("/c.yaml"),
         binary: PathBuf::from("/b"),
-        path: Some("/usr/bin".to_string())
+        path: "/usr/bin".to_string()
       })
+    );
+    assert_eq!(
+      parse(&["acknowledge-orca-run", "--config", "/c.yaml", "--json"]),
+      Ok(CliCommand::AcknowledgeOrcaRun { config: PathBuf::from("/c.yaml"), json: true })
     );
   }
 

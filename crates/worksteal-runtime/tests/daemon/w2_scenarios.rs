@@ -91,9 +91,10 @@ fn sc_031_duplicate_delivery_is_applied_once_end_to_end() {
   assert_eq!(tasks_in(&status, "InMergeQueue"), 1, "the duplicate did not move the task again");
 }
 
-/// SC-032：先に届いた新しい出来事より古い時刻の出来事（順序逆転）は無視され、より新しい出来事だけが効く。
+/// SC-031（順序逆転）：先に届いた新しい出来事より古い時刻の出来事は無視され、より新しい出来事だけが効く
+/// （SC-032 のポーリングでの回復は Quint の `sc031And032…` が覆う）。
 #[test]
-fn sc_032_out_of_order_webhook_is_ignored_end_to_end() {
+fn sc_031_out_of_order_webhook_is_ignored_end_to_end() {
   let daemon = Daemon::new();
   let outcome = run_daemon(&daemon, |endpoints| {
     queued_task_with_pr(&endpoints);

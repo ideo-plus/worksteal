@@ -1,19 +1,17 @@
 //! launchd の plist（設計書 §4.6、`plutil -lint` で実測した雛形）。値はすべて XML エスケープする。
 //!
 //! `ExitTimeOut` は 90 秒にする。`SIGTERM` を受けたデーモンは停止の計画（25 秒）で次の段・配送・起動命令を
-//! 始めないが、OS 上で実行中の外部コマンド 1 回（`orca` は最大 60 秒）は孤立ワーカーを作らないよう止めずに
-//! 終わりを待つ（RR46-003、単一同期サブプロセス境界）。停止の最悪値は 25 秒＋60 秒なので、launchd が
-//! `SIGKILL` を送る `ExitTimeOut` をそれより長い 90 秒にして、実行中の 1 呼び出しを途中で殺さない。
+//! 始めないが、OS 上で実行中の外部コマンド 1 回は孤立ワーカーを作らないよう止めずに終わりを待つ（RR46-003、
+//! 単一同期サブプロセス境界）。90 秒は、副作用のある `orca`・`git` の 1 呼び出しの最悪値（60 秒）＋停止の計画
+//! 25 秒＋余裕 5 秒で決めた（REV47-008）。読み取りだけの `gh`（`polling.timeout_sec`、上限 300 秒）の 1 呼び出し
+//! 中に止めると 90 秒を超えて launchd が `SIGKILL` を送りうるが、`gh` は孤立ワーカーを作らない。
 //! 秘密（`webhook.secret_env`・`polling.token_env` の値）は書かない。`HOME` などの利用者の環境も写さない
-//! （launchd が利用者のドメインのジョブに与える）。
+//! （launchd が利用者のドメインのジョブに与える）。`PATH` は `--path` で必ず受ける（REV47-012）。
 
 /// launchd のラベル。
 pub(crate) const LABEL: &str = "jp.ideo-plus.worksteal";
 
-/// `--path` を省略したときの `PATH`。
-pub(crate) const DEFAULT_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
-
-/// 停止の上限（秒）：停止の計画 25 秒＋実行中の外部コマンド 1 回の上限 60 秒＋余裕 5 秒。
+/// 停止の上限（秒）：停止の計画 25 秒＋副作用のある外部コマンド（`orca`・`git`）1 回の上限 60 秒＋余裕 5 秒。
 pub(crate) const EXIT_TIMEOUT_SECS: u32 = 90;
 
 /// plist の本文。`binary`・`config`・`work_dir`・`path` は呼び手が検証した値。

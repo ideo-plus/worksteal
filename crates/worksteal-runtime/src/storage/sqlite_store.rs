@@ -5,17 +5,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
+use serde_json::json;
 
 use worksteal_domain::TimestampSecs;
 
-use super::column_codec::to_sql_int;
+use super::column_codec::{corrupt, from_sql_int, to_sql_int};
 use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
+use super::{AcknowledgedLaunch, AuditRecord, OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT, StoredMeta};
 use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
   shell_reader, state_reader, step_writer,
 };
-use super::{OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT, StoredMeta};
-use crate::{IdempotencyKey, PreparedStep};
+use crate::{IdempotencyKey, OutboxStatus, OutboxTransition, PreparedStep, RepoId, TaskUlid};
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
 #[derive(Debug)]
@@ -147,6 +148,42 @@ impl SqliteStore {
     Ok(binding)
   }
 
+  /// オフラインの回復（`worksteal acknowledge-orca-run`、REV47-001）。デーモンを止めた状態で、今の Run を受け入れる。
+  /// 1 つの書き込みトランザクションで照合し、`Refused`（Run が違い、配送を始めた起動命令が残る）なら、その起動命令を
+  /// `dead_letter` に移して 1 行ずつ監査行を書き、今の Run を記録する。`Recorded` は今の Run を記録するだけ、
+  /// `Unchanged` は何も書かない（同じ Run の再試行は殺さない。何度走らせても同じ状態に収まる）。
+  /// 照合の結果と、移した起動命令を返す。
+  pub fn acknowledge_orca_run(
+    &mut self,
+    current: &str,
+    at: TimestampSecs,
+  ) -> Result<(OrcaRunBinding, Vec<AcknowledgedLaunch>), StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let meta = read_meta(&tx)?;
+    let binding = OrcaRunBinding::decide(meta.orca_run_id.as_deref(), current, meta.open_launches);
+    let mut acknowledged = Vec::new();
+    if binding == OrcaRunBinding::Refused {
+      let mut batch = CommitBatch::default();
+      for (key, launch) in open_launches(&tx)? {
+        batch.audits.push(acknowledgement_audit(&launch, meta.orca_run_id.as_deref(), current)?);
+        batch.transitions.push(OutboxTransition {
+          key,
+          status: OutboxStatus::DeadLetter,
+          attempts: launch.attempts,
+          last_error: Some(ORCA_RUN_ACKNOWLEDGED.to_string()),
+        });
+        acknowledged.push(launch);
+      }
+      let (commit_seq, first_index) = batch_writer::side_position(&tx)?;
+      batch_writer::write_batch(&tx, &batch, commit_seq, first_index, to_sql_int(at.get(), "occurred_at")?)?;
+    }
+    if binding != OrcaRunBinding::Unchanged {
+      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+    }
+    tx.commit()?;
+    Ok((binding, acknowledged))
+  }
+
   /// 再起動時に `RuntimeCore` へ戻す Shell 側の行を 1 つの読み取りトランザクションで読む。
   pub fn load_shell(&self) -> Result<ShellRecords, StoreError> {
     let tx = self.connection.unchecked_transaction()?;
@@ -204,17 +241,70 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
   Ok(())
 }
 
-/// 記録済みの Run と、未完了の起動命令（`SpawnWorker`・`ResumeWorker` の `pending`・`in_flight`・`failed_retry`）の数。
+/// 前の Run で配送を始めた起動命令の条件。`pending` は一度も配送していない（前の Run に冪等印 `ws-idem:` が無い）ので、
+/// 新しい Run で配送しても二重起動にならず、数えない（REV47-001）。
+const STARTED_LAUNCHES: &str =
+  "effect_type IN ('SpawnWorker', 'ResumeWorker') AND status IN ('in_flight', 'failed_retry')";
+
+/// `acknowledge-orca-run` が `dead_letter` に移した行の `last_error_code` と監査行の `event_type`。
+const ORCA_RUN_ACKNOWLEDGED: &str = "OrcaRunAcknowledged";
+
+/// 記録済みの Run と、配送を始めた未完了の起動命令（`SpawnWorker`・`ResumeWorker` の `in_flight`・`failed_retry`）の数。
 pub(super) fn read_meta(connection: &Connection) -> Result<StoredMeta, StoreError> {
   let orca_run_id =
     connection.query_row("SELECT orca_run_id FROM scheduler_meta WHERE id = 1", [], |row| row.get(0))?;
-  let open: i64 = connection.query_row(
-    "SELECT count(*) FROM outbox_entries WHERE effect_type IN ('SpawnWorker', 'ResumeWorker')
-       AND status IN ('pending', 'in_flight', 'failed_retry')",
-    [],
-    |row| row.get(0),
-  )?;
+  let open: i64 =
+    connection
+      .query_row(&format!("SELECT count(*) FROM outbox_entries WHERE {STARTED_LAUNCHES}"), [], |row| row.get(0))?;
   Ok(StoredMeta { orca_run_id, open_launches: u64::try_from(open).unwrap_or(0) })
+}
+
+type LaunchColumns = (String, Option<String>, Option<String>, Option<i64>, String, String, i64);
+
+/// 配送を始めた未完了の起動命令を、確定の順に読む。
+fn open_launches(connection: &Connection) -> Result<Vec<(IdempotencyKey, AcknowledgedLaunch)>, StoreError> {
+  let mut statement = connection.prepare(&format!(
+    "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt FROM outbox_entries
+       WHERE {STARTED_LAUNCHES} ORDER BY commit_seq, effect_index"
+  ))?;
+  let rows = statement.query_map([], |row| {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+  })?;
+  rows.collect::<Result<Vec<LaunchColumns>, _>>()?.into_iter().map(acknowledged_launch).collect()
+}
+
+fn acknowledged_launch(
+  (key, repo, task, epoch, effect_type, status, attempt): LaunchColumns,
+) -> Result<(IdempotencyKey, AcknowledgedLaunch), StoreError> {
+  let key = IdempotencyKey::parse(&key).map_err(|_| corrupt("outbox_entries.idempotency_key", &key))?;
+  let epoch = epoch.map(|epoch| from_sql_int(epoch, "outbox_entries.epoch")).transpose()?;
+  let attempts = u32::try_from(attempt).map_err(|_| corrupt("outbox_entries.attempt", attempt))?;
+  let launch = AcknowledgedLaunch { repo, task, epoch, effect_type, previous_status: status, attempts };
+  Ok((key, launch))
+}
+
+/// 移した起動命令 1 行の監査行（Run の識別子と状態だけ。ペイロード・パスは書かない）。
+fn acknowledgement_audit(
+  launch: &AcknowledgedLaunch,
+  previous_run: Option<&str>,
+  current_run: &str,
+) -> Result<AuditRecord, StoreError> {
+  let repo = launch.repo.as_deref().map(|r| RepoId::parse(r).map_err(|_| corrupt("outbox_entries.repo_id", r)));
+  let task = launch.task.as_deref().map(|t| TaskUlid::parse(t).map_err(|_| corrupt("outbox_entries.task_key", t)));
+  Ok(AuditRecord {
+    event_type: ORCA_RUN_ACKNOWLEDGED,
+    repo: repo.transpose()?,
+    task: task.transpose()?,
+    epoch: launch.epoch,
+    summary: json!({
+      "effect_type": launch.effect_type,
+      "from": launch.previous_status,
+      "to": OutboxStatus::DeadLetter.column(),
+      "attempts": launch.attempts,
+      "previous_orca_run_id": previous_run,
+      "orca_run_id": current_run,
+    }),
+  })
 }
 
 /// `sqlite_schema` の定義を、`SCHEMA_DDL` から作った空の DB の定義と比べる。
