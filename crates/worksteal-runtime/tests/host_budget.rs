@@ -180,3 +180,33 @@ fn probe_activities_runs_lsof_once_for_every_worktree() {
   assert_eq!(busy, vec![true, false, true]);
   assert_eq!(fs::read_to_string(&count).expect("count").lines().count(), 1, "one lsof run per tick");
 }
+
+/// PRRT_kwDOWNkIuc7DBb0Z：`lsof` が終わっても走査が不完全（終了コード 1 で見つからなかった作業ツリー・
+/// 空の出力で終了コード 2）なら、その失敗を `process_scan_failure` に返す。見つかったプロセスと札は捨てない。
+#[test]
+fn an_incomplete_lsof_scan_is_reported_and_keeps_what_it_found() {
+  let host = Host::new();
+  let trees = [host.root.join("wt"), host.root.join("wt2")];
+  fs::create_dir(&trees[1]).expect("worktree");
+  let worktrees: Vec<WorktreePath> = trees.iter().map(|tree| WorktreePath::parse(tree).expect("absolute")).collect();
+  host.ticket("06-6.ticket", &trees[1].join("sub"), true);
+  let queue = host.root.join("queue");
+  let partial = host.script("lsof", &format!("printf 'p1\\nfcwd\\nn{}\\n'\nexit 1", trees[0].display()));
+  let env = vec![(EnvVarName::parse("PATH").expect("name"), "/usr/bin:/bin".to_string())];
+  let mut monitor =
+    host.with_queue(HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), partial, env.clone()), "exit 1", &queue);
+  let probe = monitor.probe_activities(&worktrees);
+  assert_eq!(probe.process_scan_failure.map(|e| e.kind()), Some(worksteal_runtime::PortErrorKind::Unavailable));
+  let found = WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false };
+  let unknown = WorktreeActivity { has_worktree_process: false, has_heavy_queue_job: true };
+  assert_eq!(probe.activities, vec![found, unknown]);
+
+  let empty = host.script("lsof-empty", "exit 2");
+  let mut monitor =
+    host.with_queue(HostBudgetMonitor::new(host.script("sysctl", SYSCTL_OK), empty, env), "exit 1", &queue);
+  let probe = monitor.probe_activities(std::slice::from_ref(&worktrees[1]));
+  assert_eq!(probe.process_scan_failure.map(|e| e.kind()), Some(worksteal_runtime::PortErrorKind::Unavailable));
+  assert_eq!(probe.activities, vec![unknown], "the queue ticket survives the incomplete scan");
+  let single = monitor.probe_activity(&worktrees[1]).map_err(|e| e.kind());
+  assert_eq!(single, Err(worksteal_runtime::PortErrorKind::Unavailable));
+}

@@ -134,3 +134,66 @@ fn rr46_006_a_restart_required_reload_keeps_the_ports() {
   assert_eq!(refused.mark, 1, "the rebuilt owner is discarded");
   assert!(refused.hash_kept);
 }
+
+/// PRRT_kwDOWNkIuc7DBb0e：`SIGHUP` が途切れず着弾し続けても、期限を迎えたティックと受け口に積まれた入力は
+/// 飢えない（再読込の合間に受け口へ 1 手番を譲り、期限を迎えたティックは再読込より先に回す）。
+#[test]
+fn a_sighup_storm_starves_neither_due_ticks_nor_queued_messages() {
+  use worksteal_runtime::ShutdownSignal;
+
+  use crate::harness::{Mark, TickedHost, Traced};
+
+  let daemon = Daemon::new();
+  let env = EnvSnapshot::from_names([SECRET_ENV]);
+  let config = StartupOutcome::validate_config(&daemon.config_path(), &env).expect("valid config");
+  let core = StartupOutcome::open(config, healthy()).expect("open store");
+  let (sender, inbox) = mpsc::sync_channel(8);
+  let (reply, rendered) = mpsc::sync_channel(1);
+  sender.try_send(LoopMessage::Metrics { reply }).expect("queued");
+  let signal = ShutdownSignal::new();
+  signal.request_reload();
+  let (marks, observed) = mpsc::channel();
+  let client = {
+    let signal = signal.clone();
+    std::thread::spawn(move || {
+      let deadline = std::time::Instant::now() + Duration::from_secs(10);
+      let left = || deadline.saturating_duration_since(std::time::Instant::now());
+      let served = rendered.recv_timeout(left()).is_ok();
+      let mut reloaded = false;
+      let mut ticked_amid_reloads = false;
+      while let Ok(mark) = observed.recv_timeout(left()) {
+        reloaded |= mark == Mark::Reload;
+        if reloaded && mark == Mark::Tick {
+          ticked_amid_reloads = true;
+          break;
+        }
+      }
+      signal.raise(ShutdownPlan::start());
+      drop(sender);
+      (served, reloaded, ticked_amid_reloads)
+    })
+  };
+  let driver = SyncDriver::new(daemon.config_path(), env);
+  let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
+  let mut runner = DaemonRunner::new(core, driver, inbox, log, false).with_shutdown_signal(signal.clone());
+  let mut owner = Marked::new(1, false, WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root"));
+  let sample = HostBudgetSample {
+    kern_num_files_ratio: Permille::new(100).expect("p"),
+    active_lean_builds: 0,
+    active_apalache_runs: 0,
+  };
+  let mut host = TickedHost { inner: FakeHostBudget::new(sample), marks: marks.clone() };
+  let bundle = PortBundle {
+    github: &mut owner.github,
+    orca: &mut owner.orca,
+    git: &mut owner.git,
+    host: &mut host,
+    notifier: &mut owner.notifier,
+  };
+  let mut traced = Traced { bundle, marks, rearm: Some(signal) };
+  assert_eq!(runner.run(Some(&mut traced), &FakeClock::new(NOW)), DaemonExit::Stopped);
+  let (served, reloaded, ticked) = client.join().expect("client");
+  assert!(served, "the queued /metrics request was answered between reloads");
+  assert!(reloaded, "the storm kept reloading");
+  assert!(ticked, "a due tick ran while SIGHUP kept arriving");
+}

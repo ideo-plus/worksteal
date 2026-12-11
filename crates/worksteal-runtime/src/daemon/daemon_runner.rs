@@ -125,6 +125,8 @@ pub struct DaemonRunner<S: CommitSink> {
   tally: ShellTally,
   next_poll: TimestampSecs,
   next_maintenance: TimestampSecs,
+  /// 前の回りで `SIGHUP` の再読込をしたか（次の回りは受け口へ譲る）。
+  reloaded_last_turn: bool,
 }
 
 impl<S: CommitSink> DaemonRunner<S> {
@@ -151,6 +153,7 @@ impl<S: CommitSink> DaemonRunner<S> {
       tally: ShellTally::default(),
       next_poll: TimestampSecs::new(0),
       next_maintenance: TimestampSecs::new(0),
+      reloaded_last_turn: false,
     }
   }
 
@@ -193,9 +196,10 @@ impl<S: CommitSink> DaemonRunner<S> {
     }
   }
 
-  /// 1 回り。停止の要求があれば止める。ティックの期限が過ぎていれば、受け口に入力が続いていても必ず 1 回
-  /// ティックを回す（N4）。次の期限はティックを終えた時刻から数える（外部コマンドが遅くティックが周期より
-  /// 長引いても、ティックの間に受け口の入力を処理する時間を必ず空ける）。
+  /// 1 回り。停止の要求があれば止める。ティックの期限が過ぎていれば、受け口に入力や保留中の再読込が続いていても
+  /// 必ず先に 1 回ティックを回す（N4）。次の期限はティックを終えた時刻から数える（外部コマンドが遅くティックが
+  /// 周期より長引いても、ティックの間に受け口の入力を処理する時間を必ず空ける）。`SIGHUP` が途切れず届いても、
+  /// 再読込の次の回りは受け口へ譲る（待たずに 1 件だけ読む）ので、積まれた入力は飢えない。
   fn turn<P: DaemonPorts>(
     &mut self,
     ports: &mut Option<&mut P>,
@@ -206,10 +210,6 @@ impl<S: CommitSink> DaemonRunner<S> {
       self.emit(clock, LogEvent::ShutdownRequested);
       return Flow::Stop(DaemonExit::Stopped);
     }
-    if self.inbox.signal.take_reload() {
-      let handled = self.reload(ports, clock);
-      return self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
-    }
     let now = Instant::now();
     if now >= *next_tick {
       let flow = self.tick(ports, clock);
@@ -217,7 +217,14 @@ impl<S: CommitSink> DaemonRunner<S> {
       *next_tick = ended.checked_add(self.tick_interval()).unwrap_or(ended);
       return flow;
     }
-    match self.inbox.next(next_tick.saturating_duration_since(now)) {
+    let yielding = std::mem::take(&mut self.reloaded_last_turn);
+    if !yielding && self.inbox.signal.take_reload() {
+      self.reloaded_last_turn = true;
+      let handled = self.reload(ports, clock);
+      return self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
+    }
+    let wait = if yielding { Duration::ZERO } else { next_tick.saturating_duration_since(now) };
+    match self.inbox.next(wait) {
       | Ok(message) => self.on_message(message, ports, clock),
       | Err(RecvTimeoutError::Timeout) => Flow::Continue,
       | Err(RecvTimeoutError::Disconnected) => Flow::Stop(DaemonExit::Stopped),

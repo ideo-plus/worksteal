@@ -116,7 +116,8 @@ impl HostBudgetPort for HostBudgetMonitor {
   }
 
   /// `lsof` を 1 回だけ実行して全作業ツリーへ分ける。`lsof` 自体が失敗したら（実行できない・期限切れ・出力が
-  /// 壊れている）その失敗を別に返す（REV46-016。呼び出し側が数える）。作業ツリーごとに判別できない分は「プロセスなし」。
+  /// 壊れている）、または走査が不完全で判別できない作業ツリーがあれば、最初の失敗を別に返す（REV46-016。呼び出し側
+  /// が数える）。判別できない作業ツリーは「プロセスなし」とし、見つかったプロセスと heavy-queue の札は保つ。
   fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> ActivityProbe {
     let canonical: Vec<Option<PathBuf>> =
       worktrees.iter().map(|worktree| std::fs::canonicalize(worktree.as_path()).ok()).collect();
@@ -127,7 +128,10 @@ impl HostBudgetPort for HostBudgetMonitor {
       probe_worktree_processes_many(&self.lsof, &self.env, &roots, LSOF_TIMEOUT)
     };
     let (scanned, process_scan_failure) = match scanned {
-      | Ok(scanned) => (scanned, None),
+      | Ok(scanned) => {
+        let failure = scanned.iter().find_map(|hit| hit.as_ref().err().cloned());
+        (scanned, failure)
+      },
       | Err(error) => (Vec::new(), Some(error)),
     };
     let mut hits = scanned.into_iter().map(|hit| hit.unwrap_or(false));

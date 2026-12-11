@@ -384,3 +384,55 @@ pub fn metrics_text(addr: SocketAddr) -> String {
 pub fn shutdown(endpoints: &Endpoints) {
   endpoints.inbox.send(LoopMessage::Shutdown(ShutdownPlan::start())).expect("loop is alive");
 }
+
+/// ループのスレッドが試験へ知らせる印。同じ受け口へ順に届くので、再読込とティックの前後が分かる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+  Reload,
+  Tick,
+}
+
+/// 標本を採るたび（＝ティックの最初の段）に `Mark::Tick` を送るホスト資源。
+pub struct TickedHost {
+  pub inner: FakeHostBudget,
+  pub marks: Sender<Mark>,
+}
+
+impl HostBudgetPort for TickedHost {
+  fn sample_budget(&mut self) -> Result<HostBudgetSample, PortError> {
+    let _ = self.marks.send(Mark::Tick);
+    self.inner.sample_budget()
+  }
+
+  fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError> {
+    self.inner.probe_activity(worktree)
+  }
+
+  fn probe_activities(&mut self, worktrees: &[WorktreePath]) -> ActivityProbe {
+    self.inner.probe_activities(worktrees)
+  }
+}
+
+/// 借りたポートの束に、再読込のたびの `Mark::Reload` と、`SIGHUP` の再着弾（`rearm`。再読込のたびに次を保留する）を足す。
+pub struct Traced<'a> {
+  pub bundle: PortBundle<'a>,
+  pub marks: Sender<Mark>,
+  pub rearm: Option<ShutdownSignal>,
+}
+
+impl worksteal_runtime::DaemonPorts for Traced<'_> {
+  fn bundle(&mut self) -> PortBundle<'_> {
+    self.bundle.bundle()
+  }
+
+  fn rebuild(
+    &self,
+    _config: &worksteal_runtime::ValidatedConfig,
+  ) -> Result<Option<Self>, worksteal_runtime::ConfigViolation> {
+    let _ = self.marks.send(Mark::Reload);
+    if let Some(signal) = &self.rearm {
+      signal.request_reload();
+    }
+    Ok(None)
+  }
+}
