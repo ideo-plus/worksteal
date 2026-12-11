@@ -41,7 +41,8 @@ enum CrashPoint {
   AfterCommitBeforeSwap,
   /// `InFlight` を書いた配送要求をフェイクへ渡さずに核を捨てる。
   AfterInFlightBeforeDelivery,
-  /// フェイクで配送を実行し、結果を核へ返さずに核を捨てる。`fail_redelivery` なら再起動直後の再配送を失敗させる。
+  /// フェイクで配送を実行し、結果を核へ返さずに核を捨てる。`fail_redelivery` なら、Orca が起動したのに応答を失った
+  /// 起動命令に限り、再起動直後の再配送を失敗させる（通知など別の行が落ちたときは失敗を積まない）。
   AfterDeliveryBeforeRecord { fail_redelivery: bool },
   /// Shell だけの小さなトランザクション（`InFlight` の先書き・監査行）が失敗し `fatal` になる。
   PersistSide,
@@ -338,9 +339,9 @@ impl Harness {
         let _ = deliver(&mut ports, payload);
         if matches!(**payload, OutboxPayload::Launch(_)) && self.orca.dispatch_for(key).is_some() {
           self.lost_deliveries.insert(key.as_str().to_string());
-        }
-        if fail_redelivery {
-          self.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca restarts too"));
+          if fail_redelivery {
+            self.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca restarts too"));
+          }
         }
         None
       },
@@ -747,4 +748,43 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
   }
   assert!(handovers > 0, "a reassignment with Q13 rows happened between crashes");
   assert!(excluded > 0, "a lost delivery was superseded, so the exclusion set is exercised");
+}
+
+/// Issue #44 の最小反例：2 度目のクラッシュが通知の配送で起きても、再配送の失敗は応答を失った起動命令にだけ積む。
+/// 以前は別の起動命令の初回の起動に失敗が当たり、後で `Superseded` になって R6 の判定で落ちていた。
+#[test]
+fn twice_lost_launch_never_reaches_orca_after_supersede() {
+  run_ops(&[
+    Op::Crash(CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery: true }),
+    Op::Fail(0),
+    Op::Advance(30),
+    Op::Crash(CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery: true }),
+    Op::Complete(0),
+  ]);
+}
+
+/// 有効なリースの下で出した起動が一時的に失敗し（Orca は起動しない）、再配送の前にタスクが完了したら、その起動命令は
+/// `Superseded` で終わり、`LaunchSupersededAfterAttempt` の監査行を 1 行残す。Orca の起動は 0 件のまま。
+#[test]
+fn launch_failed_under_live_lease_is_superseded_with_audit_after_completion() {
+  let mut harness = Harness::new();
+  harness.apply(&Op::Enqueue);
+  harness.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is briefly down"));
+  harness.apply(&Op::Schedule);
+  let launch = outbox(&harness.db()).into_iter().find(|r| r.effect_type == "SpawnWorker").expect("launch row");
+  assert_eq!((launch.status.as_str(), launch.attempt), ("failed_retry", 1), "the live-lease start failed once");
+  harness.apply(&Op::Complete(0));
+  for _ in 0..12 {
+    harness.now += 300;
+    harness.run(RuntimeInput::Timer(TimerInput::OutboxDue), None);
+  }
+  let row = outbox(&harness.db()).into_iter().find(|r| r.key == launch.key).expect("launch row");
+  assert_eq!(row.status, "superseded", "the completed task's launch is superseded, not redelivered");
+  let key = IdempotencyKey::parse(&launch.key).expect("key");
+  let starts =
+    harness.orca.calls().iter().filter(|call| matches!(call, OrcaCall::Start(l) if l.idempotency_key == key)).count();
+  assert_eq!(starts, 1, "only the failed start under the live lease reached Orca");
+  assert!(harness.orca.dispatch_for(&key).is_none(), "Orca started no worker");
+  assert_eq!(harness.orca.distinct_starts(), 0);
+  assert_eq!(superseded_after_attempt_audits(&harness.db()).get(&launch.key), Some(&1), "one audit row");
 }
