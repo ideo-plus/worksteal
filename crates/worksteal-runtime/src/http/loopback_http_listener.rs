@@ -8,7 +8,7 @@ use super::{HeadParse, HttpLimits, HttpResponse, RequestHead, parse_head};
 
 const READ_CHUNK: usize = 4 * 1024;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-/// 拒否の応答の後に、未読の要求を読み捨てる時間と量の上限（閉じたときの RST で応答が消えるのを避ける）。
+/// 応答の後に、未読の要求を読み捨てる時間と量の上限（閉じたときの RST で応答が消えるのを避ける）。
 const DRAIN_WINDOW: Duration = Duration::from_millis(200);
 const DRAIN_LIMIT: usize = 64 * 1024;
 
@@ -18,7 +18,9 @@ const DRAIN_LIMIT: usize = 64 * 1024;
 /// 読み書きのたびに残り時間をタイムアウトに入れ直す。期限切れ・本文が `Content-Length` に届く前の切断では
 /// 応答せずに閉じる。先頭の検査で拒否したらステータスだけの応答を返して閉じる（本文は読まない）。
 /// 先頭の検査を通った要求は、本文を読む前に `admit`（経路とメソッドの判定）に渡し、拒否の応答（404・405 など）を
-/// 返されたらそれを送って閉じる。拒否の応答の後は書き込み側を閉じ、短い期限と上限の範囲で未読の要求を読み捨ててから閉じる。
+/// 返されたらそれを送って閉じる。本文を読み終えた時点で期限を過ぎていたら `respond` を呼ばずに閉じる。
+/// どの応答の後も書き込み側を閉じ、短い期限と上限の範囲で未読の要求（パイプライン化された次の要求や
+/// `Content-Length` を超えた余剰を含む）を読み捨ててから閉じる。
 /// `Expect: 100-continue` には、`admit` を通った後で `100 Continue` を返してから本文を読む。
 #[derive(Debug)]
 pub struct LoopbackHttpListener {
@@ -70,11 +72,11 @@ where
   let deadline = start.checked_add(limits.connection_deadline).unwrap_or(start);
   let (head, body_offset, buffer) = match read_head(&mut stream, limits, deadline) {
     | HeadRead::Complete { head, body_offset, buffer } => (head, body_offset, buffer),
-    | HeadRead::Rejected(response) => return refuse(&mut stream, &response, deadline),
+    | HeadRead::Rejected(response) => return reply_and_close(&mut stream, &response, deadline),
     | HeadRead::Abandoned => return,
   };
   if let Some(response) = admit(&head) {
-    return refuse(&mut stream, &response, deadline);
+    return reply_and_close(&mut stream, &response, deadline);
   }
   let Ok(body_len) = usize::try_from(head.content_length().unwrap_or(0)) else { return };
   let body_end = body_offset.saturating_add(body_len);
@@ -82,8 +84,11 @@ where
     return;
   }
   let Some(body) = read_body(&mut stream, buffer, body_offset, body_end, deadline) else { return };
+  if remaining_until(deadline).is_none() {
+    return;
+  }
   let response = respond(&head, &body);
-  send(&mut stream, &response.to_bytes(), deadline);
+  reply_and_close(&mut stream, &response, deadline);
 }
 
 fn read_head(stream: &mut TcpStream, limits: &HttpLimits, deadline: Instant) -> HeadRead {
@@ -116,8 +121,8 @@ fn read_body(
   Some(buffer.split_off(body_offset.min(body_end)))
 }
 
-/// 本文を読まずに拒否の応答を返し、書き込み側を閉じてから、未読の要求を期限と上限の範囲で読み捨てる。
-fn refuse(stream: &mut TcpStream, response: &HttpResponse, deadline: Instant) {
+/// 応答を返し、書き込み側を閉じてから、未読の要求を期限と上限の範囲で読み捨てる。
+fn reply_and_close(stream: &mut TcpStream, response: &HttpResponse, deadline: Instant) {
   if !send(stream, &response.to_bytes(), deadline) {
     return;
   }

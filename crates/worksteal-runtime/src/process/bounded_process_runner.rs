@@ -22,8 +22,12 @@ const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
 ///   グループへは `/bin/kill`・`/usr/bin/kill` のうち存在するものをこの順に使い、`-s KILL -- -<pgid>` を送る。
 ///   どちらも使えない（存在しないか送信に失敗した）ときだけ、子だけを止める。
 ///   `setsid` で別のグループへ抜けた子孫は止められない。
+/// - グループへのシグナルは子を回収する前にだけ送る。標準出力・標準エラーの終端と標準入力の書き込み完了を
+///   期限まで待ってから子を回収するので、子が先に終わってもゾンビとして PID（＝プロセスグループ ID）を押さえたままになり、
+///   期限切れの停止が再利用された無関係のグループに届かない。
 /// - 標準出力・標準エラーは切り離したスレッドが上限まで保持し、超えた分は読み捨てる（パイプを詰まらせない）。
-///   親は読み取りスレッドを待たずに期限で戻る。
+/// - 標準入力は切り離したスレッドが書き込み、その完了も期限まで追跡する。スレッドを起動できなければ子を止めて
+///   `SpawnFailed` を返す（入力を渡せないまま空の入力で走らせない）。
 /// - 引数・出力の本文はどこにも記録しない。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BoundedProcessRunner;
@@ -47,31 +51,51 @@ enum WaitResult {
   Failed(io::ErrorKind),
 }
 
+/// 標準入力の書き込みスレッドを起動し、書き終えた（または書けなくなった）ことを知らせる受け口を返す。
+type WriterSpawn = fn(ChildStdin, Vec<u8>) -> io::Result<Receiver<()>>;
+
 impl BoundedProcessRunner {
   /// `spec` を実行し、期限内に結果を返す。
   pub fn run(spec: &ProcessSpec) -> ProcessOutcome {
-    let start = Instant::now();
-    let deadline = start.checked_add(spec.timeout.min(MAX_TIMEOUT)).unwrap_or(start);
-    let mut child = match build_command(spec).spawn() {
-      | Ok(child) => child,
-      | Err(error) => return ProcessOutcome::SpawnFailed(error.kind()),
-    };
-    if let (Some(sink), Some(data)) = (child.stdin.take(), spec.stdin.as_ref()) {
-      spawn_writer(sink, data.clone());
-    }
-    let stdout = child.stdout.take().map(|source| spawn_reader(source, spec.stdout_limit));
-    let stderr = child.stderr.take().map(|source| spawn_reader(source, spec.stderr_limit));
-    match wait_until(&mut child, deadline) {
-      | WaitResult::Exited(status) => finish(&mut child, status, stdout, stderr, deadline),
-      | WaitResult::Deadline => {
-        terminate(&mut child);
-        ProcessOutcome::TimedOut
-      },
-      | WaitResult::Failed(kind) => {
-        terminate(&mut child);
-        ProcessOutcome::SpawnFailed(kind)
-      },
-    }
+    run_with(spec, spawn_writer)
+  }
+}
+
+fn run_with(spec: &ProcessSpec, writer_spawn: WriterSpawn) -> ProcessOutcome {
+  let start = Instant::now();
+  let deadline = start.checked_add(spec.timeout.min(MAX_TIMEOUT)).unwrap_or(start);
+  let mut child = match build_command(spec).spawn() {
+    | Ok(child) => child,
+    | Err(error) => return ProcessOutcome::SpawnFailed(error.kind()),
+  };
+  let writer = match start_writer(&mut child, spec, writer_spawn) {
+    | Ok(writer) => writer,
+    | Err(error) => {
+      terminate(&mut child);
+      return ProcessOutcome::SpawnFailed(error.kind());
+    },
+  };
+  let stdout = child.stdout.take().map(|source| spawn_reader(source, spec.stdout_limit));
+  let stderr = child.stderr.take().map(|source| spawn_reader(source, spec.stderr_limit));
+  // 子はまだ回収していない。ここで期限を過ぎても、グループ ID は子が押さえているので止めてよい。
+  let (Some(out), Some(err)) = (collect(stdout, deadline), collect(stderr, deadline)) else {
+    terminate(&mut child);
+    return ProcessOutcome::TimedOut;
+  };
+  if !writer_finished(writer, deadline) {
+    terminate(&mut child);
+    return ProcessOutcome::TimedOut;
+  }
+  match wait_until(&mut child, deadline) {
+    | WaitResult::Exited(status) => outcome(status, out, err),
+    | WaitResult::Deadline => {
+      terminate(&mut child);
+      ProcessOutcome::TimedOut
+    },
+    | WaitResult::Failed(kind) => {
+      terminate(&mut child);
+      ProcessOutcome::SpawnFailed(kind)
+    },
   }
 }
 
@@ -89,11 +113,29 @@ fn build_command(spec: &ProcessSpec) -> Command {
   command
 }
 
-fn spawn_writer(mut sink: ChildStdin, data: Vec<u8>) {
-  // 子が入力を読まなくても親を止めないよう、書き込みは切り離したスレッドで行う。起動に失敗したら入力は空になる。
-  let _ = thread::Builder::new().name("process-stdin".to_string()).spawn(move || {
+fn start_writer(child: &mut Child, spec: &ProcessSpec, writer_spawn: WriterSpawn) -> io::Result<Option<Receiver<()>>> {
+  match (child.stdin.take(), spec.stdin.as_ref()) {
+    | (Some(sink), Some(data)) => writer_spawn(sink, data.clone()).map(Some),
+    | _ => Ok(None),
+  }
+}
+
+fn spawn_writer(mut sink: ChildStdin, data: Vec<u8>) -> io::Result<Receiver<()>> {
+  let (sender, receiver) = mpsc::sync_channel(1);
+  // 子が入力を読まなくても親を止めないよう、書き込みは切り離したスレッドで行う。
+  // 子が入力を閉じれば書き込みは失敗して終わる。どちらでも入力を閉じてから完了を知らせる。
+  thread::Builder::new().name("process-stdin".to_string()).spawn(move || {
     let _ = sink.write_all(&data);
-  });
+    drop(sink);
+    let _ = sender.send(());
+  })?;
+  Ok(receiver)
+}
+
+/// 書き込みスレッドが期限までに終わったか。入力を渡さないとき、スレッドが消えたときも終わったとみなす。
+fn writer_finished(writer: Option<Receiver<()>>, deadline: Instant) -> bool {
+  let Some(writer) = writer else { return true };
+  !matches!(writer.recv_timeout(deadline.saturating_duration_since(Instant::now())), Err(RecvTimeoutError::Timeout))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(source: R, limit: usize) -> Receiver<Captured> {
@@ -146,18 +188,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> WaitResult {
   }
 }
 
-fn finish(
-  child: &mut Child,
-  status: ExitStatus,
-  stdout: Option<Receiver<Captured>>,
-  stderr: Option<Receiver<Captured>>,
-  deadline: Instant,
-) -> ProcessOutcome {
-  let (Some(out), Some(err)) = (collect(stdout, deadline), collect(stderr, deadline)) else {
-    // 子は終わったが、出力を開いたままの子孫がいて期限までに読み切れなかった。
-    terminate(child);
-    return ProcessOutcome::TimedOut;
-  };
+fn outcome(status: ExitStatus, out: Captured, err: Captured) -> ProcessOutcome {
   match status.code() {
     | Some(code) => {
       ProcessOutcome::Exited { code, stdout: out.bytes, stderr: err.bytes, truncated: out.truncated || err.truncated }
@@ -175,6 +206,7 @@ fn collect(receiver: Option<Receiver<Captured>>, deadline: Instant) -> Option<Ca
   }
 }
 
+/// 回収前の子のプロセスグループを止めて回収する。回収済みの子には呼ばない（グループ ID が再利用され得る）。
 fn terminate(child: &mut Child) {
   if !kill_group(child.id()) {
     let _ = child.kill();
@@ -204,9 +236,28 @@ fn send_group_kill(program: &Path, pgid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use std::io;
   use std::path::Path;
+  use std::process::ChildStdin;
+  use std::sync::mpsc::Receiver;
+  use std::time::{Duration, Instant};
 
-  use super::existing_programs;
+  use super::{existing_programs, run_with};
+  use crate::{AbsoluteProgram, ProcessOutcome, ProcessSpec};
+
+  fn writer_cannot_start(_: ChildStdin, _: Vec<u8>) -> io::Result<Receiver<()>> {
+    Err(io::ErrorKind::WouldBlock.into())
+  }
+
+  #[test]
+  fn a_writer_that_cannot_start_fails_the_run_instead_of_feeding_an_empty_input() {
+    let mut spec = ProcessSpec::new(AbsoluteProgram::new(Path::new("/bin/cat")).expect("absolute"));
+    spec.stdin = Some(b"spec body".to_vec());
+    spec.timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    assert_eq!(run_with(&spec, writer_cannot_start), ProcessOutcome::SpawnFailed(io::ErrorKind::WouldBlock));
+    assert!(started.elapsed() < Duration::from_secs(10), "the child must be stopped, not awaited");
+  }
 
   #[test]
   fn kill_candidates_skip_missing_paths_and_keep_their_order() {

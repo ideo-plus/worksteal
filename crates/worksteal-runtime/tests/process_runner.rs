@@ -25,6 +25,23 @@ fn env(name: &str, value: EnvValue) -> (EnvVarName, EnvValue) {
   (EnvVarName::parse(name).expect("env name"), value)
 }
 
+/// `pid` が終わったか。いないときに加え、止められたが親（養子先）にまだ回収されていないゾンビも終わったとみなす。
+/// `SIGKILL` の配送と後片付けは非同期なので、`GENEROUS` まで見直す。
+fn terminated(pid: &str) -> bool {
+  let until = Instant::now() + GENEROUS;
+  loop {
+    let output = Command::new("ps").args(["-o", "stat=", "-p", pid]).stderr(Stdio::null()).output().expect("ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    if stat.trim().is_empty() || stat.trim_start().starts_with('Z') {
+      return true;
+    }
+    if Instant::now() >= until {
+      return false;
+    }
+    std::thread::sleep(Duration::from_millis(50));
+  }
+}
+
 #[test]
 fn collects_exit_code_and_both_streams() {
   let outcome = BoundedProcessRunner::run(&shell("printf out; printf err >&2; exit 3"));
@@ -61,18 +78,36 @@ fn kills_the_whole_process_group_on_timeout() {
   spec.timeout = Duration::from_millis(500);
   assert_eq!(BoundedProcessRunner::run(&spec), ProcessOutcome::TimedOut);
   let pid = std::fs::read_to_string(&pid_file).expect("grandchild pid");
-  let alive =
-    Command::new("/bin/kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().expect("kill -0").success();
-  assert!(!alive, "grandchild {pid} survived the group kill");
+  assert!(terminated(pid.trim()), "grandchild {pid} survived the group kill");
 }
 
 #[test]
 fn returns_by_the_deadline_when_a_descendant_keeps_the_pipe_open() {
-  let mut spec = shell("sleep 30 & exit 0");
+  let dir = tempfile::tempdir().expect("tempdir");
+  let pid_file = dir.path().join("pid");
+  let mut spec = shell(&format!("sleep 30 & echo $! > '{}'; exit 0", pid_file.display()));
   spec.timeout = Duration::from_millis(500);
   let started = Instant::now();
   assert_eq!(BoundedProcessRunner::run(&spec), ProcessOutcome::TimedOut);
   assert!(started.elapsed() < GENEROUS);
+  // 子が先に終わっても回収前にグループを止めるので、パイプを握った同じグループの子孫も止まる。
+  let pid = std::fs::read_to_string(&pid_file).expect("descendant pid");
+  assert!(terminated(pid.trim()), "descendant {pid} survived after the leader exited");
+}
+
+#[test]
+fn times_out_when_a_descendant_keeps_stdin_open_and_blocks_the_writer() {
+  let dir = tempfile::tempdir().expect("tempdir");
+  let pid_file = dir.path().join("pid");
+  let mut spec =
+    shell(&format!("exec 3<&0; sleep 30 <&3 >/dev/null 2>&1 & echo $! > '{}'; exit 0", pid_file.display()));
+  spec.stdin = Some(vec![b'x'; 8 * 1024 * 1024]);
+  spec.timeout = Duration::from_millis(500);
+  let started = Instant::now();
+  assert_eq!(BoundedProcessRunner::run(&spec), ProcessOutcome::TimedOut);
+  assert!(started.elapsed() < GENEROUS);
+  let pid = std::fs::read_to_string(&pid_file).expect("descendant pid");
+  assert!(terminated(pid.trim()), "descendant {pid} holding stdin survived");
 }
 
 #[test]

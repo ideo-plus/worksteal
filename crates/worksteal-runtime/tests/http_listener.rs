@@ -187,6 +187,46 @@ fn a_rejection_is_delivered_even_when_unread_body_bytes_are_pending() {
 }
 
 #[test]
+fn a_success_is_delivered_even_when_unread_request_bytes_are_pending() {
+  let (addr, seen, server) = serve_once(HttpLimits::default());
+  let mut request = b"POST /webhook HTTP/1.1\r\nContent-Length: 2\r\n\r\nok".to_vec();
+  request.extend_from_slice(&[b'x'; 32 * 1024]);
+  let mut stream = TcpStream::connect(addr).expect("connect");
+  stream.set_read_timeout(Some(GENEROUS)).expect("timeout");
+  stream.write_all(&request).expect("send");
+  let mut response = Vec::new();
+  let read = stream.read_to_end(&mut response);
+  server.join().expect("server");
+  assert!(read.is_ok(), "connection must close without a reset: {read:?}");
+  assert!(response.starts_with(b"HTTP/1.1 202 Accepted\r\n"), "{:?}", String::from_utf8_lossy(&response));
+  assert_eq!(seen.try_recv().expect("body"), b"ok");
+}
+
+#[test]
+fn the_responder_is_not_called_once_the_connection_deadline_has_passed() {
+  let limits = HttpLimits { connection_deadline: Duration::from_millis(200), ..HttpLimits::default() };
+  let listener = LoopbackHttpListener::bind("127.0.0.1:0".parse().expect("addr"), limits).expect("bind");
+  let addr = listener.local_addr().expect("local addr");
+  let (seen_tx, seen_rx) = mpsc::channel();
+  let server = thread::spawn(move || {
+    let slow_admit = |_: &RequestHead| {
+      thread::sleep(Duration::from_millis(400));
+      None
+    };
+    listener
+      .serve_one(slow_admit, |_, body| {
+        seen_tx.send(body.to_vec()).expect("record body");
+        HttpResponse::new(202, "Accepted")
+      })
+      .expect("serve");
+  });
+  let response = exchange(addr, b"POST /webhook HTTP/1.1\r\nContent-Length: 2\r\n\r\nok");
+  server.join().expect("server");
+  assert!(response.is_empty(), "{response:?}");
+  assert!(seen_rx.try_recv().is_err(), "responder must not run after the deadline");
+}
+
+#[test]
 fn binds_only_to_the_loopback_literals() {
   for addr in ["0.0.0.0:0", "127.0.0.2:0", "[::]:0"] {
     let error = LoopbackHttpListener::bind(addr.parse().expect("addr"), HttpLimits::default()).expect_err(addr);
