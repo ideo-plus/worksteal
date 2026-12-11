@@ -51,8 +51,12 @@ fn is_mut_ref_to(ty: &Type, targets: &[&str]) -> bool {
 fn public_transition_functions(reexports: &BTreeMap<String, String>) -> BTreeSet<String> {
   let modules: BTreeSet<&String> = reexports.values().collect();
   let mut out = BTreeSet::new();
+  let mut files = Vec::new();
+  domain_files(&domain_src(), &mut files);
   for module in modules {
-    for item in parse(&domain_src().join(format!("{module}.rs"))).items {
+    let file = files.iter().find(|f| f.file_stem().is_some_and(|stem| stem == module.as_str()));
+    let file = file.unwrap_or_else(|| panic!("module `{module}` has no source file under worksteal-domain/src"));
+    for item in parse(file).items {
       if let Item::Fn(f) = item
         && matches!(f.vis, Visibility::Public(_))
         && let Some(FnArg::Typed(first)) = f.sig.inputs.first()
@@ -66,11 +70,24 @@ fn public_transition_functions(reexports: &BTreeMap<String, String>) -> BTreeSet
   out
 }
 
+/// `src/` 配下の `.rs` を再帰的に集める（サブモジュールのディレクトリができても範囲を外さない）。
+fn domain_files(dir: &Path, out: &mut Vec<PathBuf>) {
+  for entry in fs::read_dir(dir).expect("read domain src") {
+    let path = entry.expect("dir entry").path();
+    if path.is_dir() {
+      domain_files(&path, out);
+    } else if path.extension().is_some_and(|e| e == "rs") {
+      out.push(path);
+    }
+  }
+}
+
 /// `impl RepoPool` / `impl SchedulerState` の `pub fn` のうち、受け手が `&mut self` のもの。
 fn mut_self_methods() -> BTreeSet<String> {
   let mut out = BTreeSet::new();
-  for entry in fs::read_dir(domain_src()).expect("read domain src") {
-    let path = entry.expect("dir entry").path();
+  let mut files = Vec::new();
+  domain_files(&domain_src(), &mut files);
+  for path in files {
     for item in parse(&path).items {
       let Item::Impl(block) = item else { continue };
       let Type::Path(self_ty) = &*block.self_ty else { continue };

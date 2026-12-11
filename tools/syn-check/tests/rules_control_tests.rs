@@ -488,3 +488,71 @@ fn ws_lint_010_skips_test_code_and_domain() {
   assert_eq!(ws010_count("crates/worksteal-domain/src/x.rs", &body), 0);
   assert!(ws010_count("crates/worksteal-runtime/src/foo.rs", &body) >= 13);
 }
+
+/// REV27-002：許可パスの中から、`&mut` 集約や集約を含む別名が別の形で漏れる経路。
+#[test]
+fn ws_lint_010_a_prime_rejects_signature_field_and_nested_alias_leaks() {
+  let leak = "crates/worksteal-runtime/src/core_gateway/leak.rs";
+  assert_eq!(ws010_count(leak, "//! M.\npub type M<'a> = &'a mut worksteal_domain::RepoPool;\n"), 1);
+  assert_eq!(ws010_count(leak, "//! M.\npub type V = Vec<worksteal_domain::RepoPool>;\n"), 1);
+  let returns_mut =
+    "//! M.\nimpl CoreGateway {\n  pub fn scheduler_mut(&mut self) -> &mut SchedulerState { &mut self.scheduler }\n}\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", returns_mut), 1);
+  let wrapper = "//! M.\npub(crate) fn enq(p: &mut RepoPool) { worksteal_domain::enqueue_task(p) }\n";
+  assert_eq!(ws010_count(leak, wrapper), 1);
+  let field = "//! M.\npub struct Handle<'a> {\n  pub pool: Option<&'a mut RepoPool>,\n}\n";
+  assert_eq!(ws010_count(leak, field), 1);
+  let trait_impl =
+    "//! M.\nimpl Source for CoreGateway {\n  fn pools(&mut self) -> &mut [RepoPool] { &mut self.pools }\n}\n";
+  assert_eq!(ws010_count(leak, trait_impl), 1);
+
+  // ゲートウェイ内に閉じた可視性（子ファイルの `pub(super)`・非公開）は漏出ではない。
+  let internal = "//! M.\npub(super) fn apply(p: &mut RepoPool) {}\nfn helper(s: &mut SchedulerState) {}\npub struct Step {\n  pub(super) pools: Vec<RepoPool>,\n}\n";
+  assert_eq!(ws010_count(leak, internal), 0);
+  // ただし `core_gateway.rs` 自身の `pub(super)` はクレートの根へ届くので漏出である。
+  assert_eq!(
+    ws010_count("crates/worksteal-runtime/src/core_gateway.rs", "//! M.\npub(super) fn apply(p: &mut RepoPool) {}\n"),
+    1
+  );
+}
+
+/// REV27-003：改名・別名・ジェネリクス・qself による (b)(c)(d) の迂回。
+#[test]
+fn ws_lint_010_rejects_aggregate_renames_aliases_nested_mut_and_qself() {
+  let path = "crates/worksteal-runtime/src/foo.rs";
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::{RepoPool as P};\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nuse worksteal_domain::Task as T;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\ntype Q = worksteal_domain::Task;\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\npub type Pools = Vec<RepoPool>;\n"), 1);
+  let nested = "//! M.\nfn f(\n  a: &mut Vec<RepoPool>,\n  b: &mut [Task],\n  c: &mut Option<Task>,\n  d: &mut (RepoPool),\n) {}\n";
+  assert_eq!(ws010_count(path, nested), 4);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { <worksteal_domain::SchedulerState>::add_pool(&s, p); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let p = <RepoPool>::new(k, m); }\n"), 1);
+  // 集約を読むだけの別名・所有・不変参照は対象外。
+  assert_eq!(
+    ws010_count(path, "//! M.\nuse worksteal_domain::RepoPool;\nfn f(p: &RepoPool, v: Vec<RepoPool>) {}\n"),
+    0
+  );
+}
+
+/// REV27-010：許可パスは区切り付きの前方一致で判定し、`#[path]` での持ち込みも拒否する。
+#[test]
+fn ws_lint_010_allowed_path_is_prefix_matched_and_path_attribute_is_rejected() {
+  let body = format!("//! M.\n{WS010_BODY}");
+  assert!(ws010_count("crates/worksteal-cli/src/x/worksteal-runtime/src/core_gateway/a.rs", &body) >= 13);
+  assert!(ws010_count("crates/worksteal-runtime/src/core_gateway_extra.rs", &body) >= 13);
+  assert_eq!(ws010_count("./crates/worksteal-runtime/src/core_gateway/hydrate.rs", &body), 0);
+  let smuggle = "//! Lib.\n#[path = \"core_gateway/evil.rs\"]\nmod evil;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/lib.rs", smuggle), 1);
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/core_gateway.rs", smuggle), 0);
+}
+
+/// REV27-011：式マクロの本体も検査する。
+#[test]
+fn ws_lint_010_inspects_expression_macro_bodies() {
+  let path = "crates/worksteal-runtime/src/foo.rs";
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { println!(\"{:?}\", worksteal_domain::enqueue_task(p, 1)); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let v = vec![worksteal_domain::steal_task(p)]; }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { assert_eq!(state.add_pool(pool), Ok(())); }\n"), 1);
+  assert_eq!(ws010_count(path, "//! M.\nfn f() { let s = format!(\"{}\", Task::new(k).key); }\n"), 1);
+}
