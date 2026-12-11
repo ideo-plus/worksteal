@@ -10,14 +10,21 @@ use crate::{HostBudgetPort, HostBudgetSample, PortError, WorktreeActivity, Workt
 pub struct FakeHostBudget {
   sample: HostBudgetSample,
   activities: BTreeMap<WorktreePath, WorktreeActivity>,
-  failures: VecDeque<PortError>,
+  budget_failures: VecDeque<PortError>,
+  activity_failures: VecDeque<PortError>,
   calls: Vec<HostCall>,
 }
 
 impl FakeHostBudget {
   /// 常に `sample` を返すホストを作る。
   pub fn new(sample: HostBudgetSample) -> Self {
-    Self { sample, activities: BTreeMap::new(), failures: VecDeque::new(), calls: Vec::new() }
+    Self {
+      sample,
+      activities: BTreeMap::new(),
+      budget_failures: VecDeque::new(),
+      activity_failures: VecDeque::new(),
+      calls: Vec::new(),
+    }
   }
 
   /// 観測値を差し替える。
@@ -30,9 +37,14 @@ impl FakeHostBudget {
     self.activities.insert(worktree, activity);
   }
 
-  /// 次の呼び出し 1 回を `error` で失敗させる（積んだ順に消費する）。
-  pub fn fail_next(&mut self, error: PortError) {
-    self.failures.push_back(error);
+  /// 次の `sample_budget` 1 回を `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_budget(&mut self, error: PortError) {
+    self.budget_failures.push_back(error);
+  }
+
+  /// 次の `probe_activity` 1 回を `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_activity(&mut self, error: PortError) {
+    self.activity_failures.push_back(error);
   }
 
   /// 呼び出し記録。
@@ -44,12 +56,12 @@ impl FakeHostBudget {
 impl HostBudgetPort for FakeHostBudget {
   fn sample_budget(&mut self) -> Result<HostBudgetSample, PortError> {
     self.calls.push(HostCall::Budget);
-    self.failures.pop_front().map_or(Ok(self.sample), Err)
+    self.budget_failures.pop_front().map_or(Ok(self.sample), Err)
   }
 
   fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError> {
     self.calls.push(HostCall::Activity(worktree.clone()));
-    if let Some(error) = self.failures.pop_front() {
+    if let Some(error) = self.activity_failures.pop_front() {
       return Err(error);
     }
     Ok(self.activities.get(worktree).copied().unwrap_or_default())

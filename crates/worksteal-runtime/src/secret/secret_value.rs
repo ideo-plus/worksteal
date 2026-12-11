@@ -6,7 +6,9 @@ use std::hint::black_box;
 ///
 /// `Debug`・`Display`・`Serialize` を実装しないため、ログ・メトリクス・`#[derive(Debug)]` の構造体へ
 /// 誤って書き出せない。`Clone` も実装しないので、複製は `as_bytes` を経た明示的な操作になる。
-/// 破棄時に内部バッファを 0 で上書きする（子プロセスの環境へ渡したときに標準ライブラリが作る複製は対象外）。
+/// 破棄時に内部バッファを容量の全体まで 0 で上書きする（子プロセスの環境へ渡したときに標準ライブラリが作る複製は対象外）。
+/// `#![forbid(unsafe_code)]` の下では `write_volatile` を使えないため、上書きが最適化で消えないことは
+/// `black_box` による best-effort の保証にとどまる。
 pub struct SecretValue(Vec<u8>);
 
 impl SecretValue {
@@ -29,9 +31,9 @@ impl SecretValue {
   }
 
   fn wipe(&mut self) {
-    for byte in self.0.iter_mut() {
-      *byte = 0;
-    }
+    let capacity = self.0.capacity();
+    self.0.clear();
+    self.0.resize(capacity, 0);
     black_box(&mut self.0);
   }
 }
@@ -59,9 +61,14 @@ mod tests {
   }
 
   #[test]
-  fn wipe_overwrites_every_byte_with_zero() {
-    let mut secret = SecretValue::from_bytes(vec![0xAB; 64]).expect("non-empty");
+  fn wipe_overwrites_the_whole_capacity_with_zero() {
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&[0xAB; 16]);
+    let capacity = bytes.capacity();
+    let mut secret = SecretValue::from_bytes(bytes).expect("non-empty");
     secret.wipe();
-    assert_eq!(secret.as_bytes(), &[0u8; 64][..]);
+    assert_eq!(secret.as_bytes().len(), capacity);
+    assert!(secret.as_bytes().iter().all(|b| *b == 0));
+    assert_eq!(secret.0.capacity(), capacity, "wipe must not reallocate");
   }
 }

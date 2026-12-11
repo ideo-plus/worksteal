@@ -16,8 +16,13 @@ pub trait OrcaPort {
   ///
   /// 冪等性の契約：同じ `launch.idempotency_key` の再要求は、前回起動した dispatch の ID を返し、2 本目を起動しない。
   /// `worker-start` の応答を失った（タイムアウト・プロセス異常終了）後の再試行でも成り立たなければならない。
-  /// 実アダプタは、冪等キーから決定的に導いた作業ツリー名でワーカーを起動し、起動の前に `worker-list` を
-  /// その名前で照合して、既に起動済みならその dispatch ID を返すことでこれを実現する。
+  /// 実アダプタは、起動の前に毎回 `worker-list` を照合し、既に起動済みならその dispatch ID を返す。
+  /// 照合に使う印は `launch.idempotency_key`（または `task`＋`epoch`）に一意に結び付いたものに限り、
+  /// 作業ツリーの名前やパスだけでは照合しない。`WorktreeAssignment::Existing` の引き継ぎでは、
+  /// 旧担当（古いエポック）の dispatch が同じ作業ツリーに残っており、それを起動済みと取り違えるためである。
+  /// 一致する dispatch が無いと確定したときだけ新規に起動し、一覧の取得失敗などで判別できないときは
+  /// 起動せずに `PortErrorKind::Unavailable` を返す。
+  /// 応答を失ったときだけ探す設計（3de §3.2）より強く、起動後・記録前のクラッシュも同じ照合で覆う。
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError>;
 
   /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。

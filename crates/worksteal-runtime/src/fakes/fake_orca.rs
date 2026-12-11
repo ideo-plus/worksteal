@@ -28,6 +28,8 @@ pub struct FakeOrca {
   gates: BTreeMap<RepoId, StartGateVerdict>,
   record_failures: VecDeque<PortError>,
   start_script: VecDeque<StartScript>,
+  status_failures: VecDeque<PortError>,
+  stop_failures: VecDeque<PortError>,
   statuses: BTreeMap<DispatchId, OrcaStatusSample>,
   issued: BTreeMap<IdempotencyKey, DispatchId>,
   stopped: BTreeSet<DispatchId>,
@@ -59,6 +61,16 @@ impl FakeOrca {
   /// 次の `start_worker` 1 回で、起動したうえで応答を失わせる（再試行の冪等性を試す）。
   pub fn lose_next_start_response(&mut self) {
     self.start_script.push_back(StartScript::AcceptThenLose);
+  }
+
+  /// 次の `worker_status` 1 回を `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_status(&mut self, error: PortError) {
+    self.status_failures.push_back(error);
+  }
+
+  /// 次の `stop_worker` 1 回を、停止せずに `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_stop(&mut self, error: PortError) {
+    self.stop_failures.push_back(error);
   }
 
   /// dispatch の状態を固定する（発行済みの既定は `Known(Working)`。未発行かつ未設定の dispatch は `Rejected`）。
@@ -132,11 +144,17 @@ impl OrcaPort for FakeOrca {
 
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.calls.push(OrcaCall::Status(dispatch.clone()));
+    if let Some(error) = self.status_failures.pop_front() {
+      return Err(error);
+    }
     self.statuses.get(dispatch).copied().ok_or_else(|| unknown_dispatch(dispatch))
   }
 
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.calls.push(OrcaCall::Stop(dispatch.clone()));
+    if let Some(error) = self.stop_failures.pop_front() {
+      return Err(error);
+    }
     if !self.is_issued(dispatch) {
       return Err(unknown_dispatch(dispatch));
     }

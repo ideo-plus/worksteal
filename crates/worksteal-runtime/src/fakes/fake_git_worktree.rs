@@ -15,7 +15,9 @@ use crate::{ChildWorktreePlan, GitWorktreePort, PortError, PortErrorKind, TaskUl
 pub struct FakeGitWorktree {
   root: WorktreePath,
   inspections: BTreeMap<WorktreePath, WorktreeInspection>,
-  failures: VecDeque<PortError>,
+  inspect_failures: VecDeque<PortError>,
+  prepare_failures: VecDeque<PortError>,
+  guard_failures: VecDeque<PortError>,
   prepared: Vec<(ChildWorktreePlan, WorktreePath)>,
   guards: Vec<(WorktreePath, TaskUlid, FencingEpoch)>,
   calls: Vec<GitCall>,
@@ -27,7 +29,9 @@ impl FakeGitWorktree {
     Self {
       root,
       inspections: BTreeMap::new(),
-      failures: VecDeque::new(),
+      inspect_failures: VecDeque::new(),
+      prepare_failures: VecDeque::new(),
+      guard_failures: VecDeque::new(),
       prepared: Vec::new(),
       guards: Vec::new(),
       calls: Vec::new(),
@@ -39,9 +43,19 @@ impl FakeGitWorktree {
     self.inspections.insert(path, inspection);
   }
 
-  /// 次の呼び出し 1 回を `error` で失敗させる（積んだ順に消費する）。
-  pub fn fail_next(&mut self, error: PortError) {
-    self.failures.push_back(error);
+  /// 次の `inspect_worktree` 1 回を `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_inspect(&mut self, error: PortError) {
+    self.inspect_failures.push_back(error);
+  }
+
+  /// 次の `prepare_child_worktree` 1 回を、作らずに `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_prepare(&mut self, error: PortError) {
+    self.prepare_failures.push_back(error);
+  }
+
+  /// 次の `install_push_guard` 1 回を、設置せずに `error` で失敗させる（積んだ順に消費する）。
+  pub fn fail_next_guard(&mut self, error: PortError) {
+    self.guard_failures.push_back(error);
   }
 
   /// 作った子作業ツリーの数（同じ計画の再実行は数えない）。
@@ -63,7 +77,7 @@ impl FakeGitWorktree {
 impl GitWorktreePort for FakeGitWorktree {
   fn inspect_worktree(&mut self, target: &WorktreePath) -> Result<WorktreeInspection, PortError> {
     self.calls.push(GitCall::Inspect(target.clone()));
-    if let Some(error) = self.failures.pop_front() {
+    if let Some(error) = self.inspect_failures.pop_front() {
       return Err(error);
     }
     self.inspections.get(target).copied().ok_or_else(|| PortError::new(PortErrorKind::Rejected, "unscripted worktree"))
@@ -71,7 +85,7 @@ impl GitWorktreePort for FakeGitWorktree {
 
   fn prepare_child_worktree(&mut self, plan: &ChildWorktreePlan) -> Result<WorktreePath, PortError> {
     self.calls.push(GitCall::PrepareChild(plan.clone()));
-    if let Some(error) = self.failures.pop_front() {
+    if let Some(error) = self.prepare_failures.pop_front() {
       return Err(error);
     }
     if let Some((_, path)) = self.prepared.iter().find(|(known, _)| known == plan) {
@@ -90,7 +104,7 @@ impl GitWorktreePort for FakeGitWorktree {
     epoch: FencingEpoch,
   ) -> Result<(), PortError> {
     self.calls.push(GitCall::InstallGuard { worktree: worktree.clone(), task: task.clone(), epoch });
-    if let Some(error) = self.failures.pop_front() {
+    if let Some(error) = self.guard_failures.pop_front() {
       return Err(error);
     }
     self.guards.push((worktree.clone(), task.clone(), epoch));

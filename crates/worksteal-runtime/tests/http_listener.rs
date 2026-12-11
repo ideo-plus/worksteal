@@ -6,18 +6,34 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use worksteal_runtime::{HttpLimits, HttpResponse, LoopbackHttpListener};
+use worksteal_runtime::{HttpLimits, HttpResponse, LoopbackHttpListener, RequestHead};
 
 const GENEROUS: Duration = Duration::from_secs(10);
 
+type Served = (SocketAddr, mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>);
+
 /// 1 接続だけ処理するサーバを立て、アドレスと「応答関数に渡った本文」の受け口を返す。
-fn serve_once(limits: HttpLimits) -> (SocketAddr, mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>) {
+fn serve_once(limits: HttpLimits) -> Served {
+  serve_routed(limits, |_| None)
+}
+
+/// `/webhook` は POST、`/metrics` は GET だけを受け付ける経路表。
+fn routes(head: &RequestHead) -> Option<HttpResponse> {
+  let allowed = match head.target() {
+    | "/webhook" => "POST",
+    | "/metrics" => "GET",
+    | _ => return Some(HttpResponse::new(404, "Not Found")),
+  };
+  (head.method() != allowed).then(|| HttpResponse::new(405, "Method Not Allowed").with_header("Allow", allowed))
+}
+
+fn serve_routed(limits: HttpLimits, admit: fn(&RequestHead) -> Option<HttpResponse>) -> Served {
   let listener = LoopbackHttpListener::bind("127.0.0.1:0".parse().expect("addr"), limits).expect("bind");
   let addr = listener.local_addr().expect("local addr");
   let (seen_tx, seen_rx) = mpsc::channel();
   let server = thread::spawn(move || {
     listener
-      .serve_one(|head, body| {
+      .serve_one(admit, |head, body| {
         seen_tx.send(body.to_vec()).expect("record body");
         HttpResponse::new(202, "Accepted").with_body("text/plain", head.target().as_bytes().to_vec())
       })
@@ -112,6 +128,61 @@ fn a_slow_client_is_dropped_at_the_connection_deadline() {
   server.join().expect("server");
   assert!(response.is_empty());
   assert!(started.elapsed() < GENEROUS);
+  assert!(seen.try_recv().is_err());
+}
+
+#[test]
+fn admit_answers_404_and_405_before_continue_and_without_reading_the_body() {
+  let cases: [(&[u8], &str); 3] = [
+    (
+      b"POST /metrics HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1048576\r\n\r\n",
+      "HTTP/1.1 405 Method Not Allowed\r\n",
+    ),
+    (b"POST /unknown HTTP/1.1\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 404 Not Found\r\n"),
+    (b"GET /webhook HTTP/1.1\r\n\r\n", "HTTP/1.1 405 Method Not Allowed\r\n"),
+  ];
+  for (head, status_line) in cases {
+    let (addr, seen, server) = serve_routed(HttpLimits::default(), routes);
+    let started = Instant::now();
+    let response = exchange(addr, head);
+    server.join().expect("server");
+    assert!(response.starts_with(status_line), "{response:?}");
+    assert!(!response.contains("100 Continue"), "{response:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "the body must not be awaited");
+    assert!(seen.try_recv().is_err(), "responder must not run for {status_line}");
+  }
+}
+
+#[test]
+fn method_mismatch_names_the_allowed_method() {
+  let (addr, _seen, server) = serve_routed(HttpLimits::default(), routes);
+  let response = exchange(addr, b"GET /webhook HTTP/1.1\r\n\r\n");
+  server.join().expect("server");
+  assert!(response.contains("\r\nAllow: POST\r\n"), "{response:?}");
+}
+
+#[test]
+fn admitted_requests_still_reach_the_responder() {
+  let (addr, seen, server) = serve_routed(HttpLimits::default(), routes);
+  let response = exchange(addr, b"POST /webhook HTTP/1.1\r\nContent-Length: 2\r\n\r\nok");
+  server.join().expect("server");
+  assert!(response.starts_with("HTTP/1.1 202 Accepted\r\n"), "{response:?}");
+  assert_eq!(seen.try_recv().expect("body"), b"ok");
+}
+
+#[test]
+fn a_rejection_is_delivered_even_when_unread_body_bytes_are_pending() {
+  let (addr, seen, server) = serve_once(HttpLimits::default());
+  let mut request = b"POST /webhook HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n".to_vec();
+  request.extend_from_slice(&[b'x'; 32 * 1024]);
+  let mut stream = TcpStream::connect(addr).expect("connect");
+  stream.set_read_timeout(Some(GENEROUS)).expect("timeout");
+  stream.write_all(&request).expect("send");
+  let mut response = Vec::new();
+  let read = stream.read_to_end(&mut response);
+  server.join().expect("server");
+  assert!(read.is_ok(), "connection must close without a reset: {read:?}");
+  assert!(response.starts_with(b"HTTP/1.1 413 Content Too Large\r\n"), "{:?}", String::from_utf8_lossy(&response));
   assert!(seen.try_recv().is_err());
 }
 

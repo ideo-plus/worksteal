@@ -104,6 +104,17 @@ proptest! {
     let _ = parse_head(&bytes, &limits());
   }
 
+  /// H1（ヘッダまで届く行の形）：正しい要求行の後に行の形をしたバイトを続けても、パニックしない。
+  #[test]
+  fn h1_never_panics_on_line_shaped_headers(
+    method in prop::sample::select(vec!["GET", "POST"]),
+    bytes in prop::collection::vec(prop::sample::select(b"Content-Length:Transfer-Encoding Expect 0129\r\n\t%?\x80".to_vec()), 0..4096),
+  ) {
+    let mut input = format!("{method} / HTTP/1.1\r\n").into_bytes();
+    input.extend_from_slice(&bytes);
+    let _ = parse_head(&input, &limits());
+  }
+
   /// H2：1 バイトずつ与えても、最初に確定した結果は全体を与えた結果と同じ（上限の境界と構文違反が交わる小さな上限で試す）。
   #[test]
   fn h2_split_invariance(
@@ -153,11 +164,18 @@ proptest! {
     prop_assert_eq!(rejected(&rendered), Some(HttpReject::BadRequest));
   }
 
-  /// H5：正しい要求は受理され、メソッド・パス・ヘッダ・CL・本文の位置が元と一致する。
+  /// H5：正しい要求は受理され、メソッド・パス・ヘッダ・CL・本文の位置が元と一致する（値の前後の OWS は除かれる）。
   #[test]
-  fn h5_valid_requests_round_trip(req in request(), body in prop::collection::vec(any::<u8>(), 0..32)) {
+  fn h5_valid_requests_round_trip(
+    req in request(),
+    pads in prop::collection::vec(("[ \t]{0,2}", "[ \t]{0,2}"), 12),
+    body in prop::collection::vec(any::<u8>(), 0..32),
+  ) {
     let lines = req.lines();
-    let head_text = req.render(&lines);
+    let mut wire: Vec<String> =
+      req.headers.iter().zip(&pads).map(|((n, v), (lead, trail))| format!("{n}:{lead}{v}{trail}")).collect();
+    wire.extend(lines.get(req.headers.len()..).unwrap_or_default().iter().cloned());
+    let head_text = req.render(&wire);
     let mut bytes = head_text.clone().into_bytes();
     bytes.extend_from_slice(&body);
     let HeadParse::Complete { head, body_offset } = parse_head(&bytes, &limits()) else {

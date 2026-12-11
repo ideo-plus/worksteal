@@ -1,20 +1,25 @@
 //! ループバック限定・逐次 1 接続の HTTP/1.1 受信口。
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use super::{HeadParse, HttpLimits, HttpResponse, RequestHead, parse_head};
 
 const READ_CHUNK: usize = 4 * 1024;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+/// 拒否の応答の後に、未読の要求を読み捨てる時間と量の上限（閉じたときの RST で応答が消えるのを避ける）。
+const DRAIN_WINDOW: Duration = Duration::from_millis(200);
+const DRAIN_LIMIT: usize = 64 * 1024;
 
 /// `127.0.0.1` か `::1` にだけ結び付く HTTP/1.1 の受信口。
 ///
 /// 1 接続ずつ逐次に処理し、共有状態を持たない。各接続には総期限（`HttpLimits::connection_deadline`）があり、
 /// 読み書きのたびに残り時間をタイムアウトに入れ直す。期限切れ・本文が `Content-Length` に届く前の切断では
 /// 応答せずに閉じる。先頭の検査で拒否したらステータスだけの応答を返して閉じる（本文は読まない）。
-/// `Expect: 100-continue` には、先頭の検査を通った後で `100 Continue` を返してから本文を読む。
+/// 先頭の検査を通った要求は、本文を読む前に `admit`（経路とメソッドの判定）に渡し、拒否の応答（404・405 など）を
+/// 返されたらそれを送って閉じる。拒否の応答の後は書き込み側を閉じ、短い期限と上限の範囲で未読の要求を読み捨ててから閉じる。
+/// `Expect: 100-continue` には、`admit` を通った後で `100 Continue` を返してから本文を読む。
 #[derive(Debug)]
 pub struct LoopbackHttpListener {
   socket: TcpListener,
@@ -42,32 +47,35 @@ impl LoopbackHttpListener {
     self.socket.local_addr()
   }
 
-  /// 接続を 1 つ受け付けて処理する。検査を通った要求だけを `respond` に渡し、その応答を返して閉じる。
+  /// 接続を 1 つ受け付けて処理する。先頭の検査を通った要求を本文の受信前に `admit` に渡し、`None`（受理）なら
+  /// 本文を読んで `respond` に渡し、その応答を返して閉じる。`Some` なら本文を読まずにその応答を返して閉じる。
   /// 受け付け自体の失敗だけを `Err` で返し、接続ごとの失敗（期限切れ・切断・拒否）は `Ok` で返す。
-  pub fn serve_one<F>(&self, respond: F) -> io::Result<()>
+  pub fn serve_one<A, F>(&self, admit: A, respond: F) -> io::Result<()>
   where
+    A: FnOnce(&RequestHead) -> Option<HttpResponse>,
     F: FnOnce(&RequestHead, &[u8]) -> HttpResponse,
   {
     let (stream, _) = self.socket.accept()?;
-    serve_connection(stream, &self.limits, respond);
+    serve_connection(stream, &self.limits, admit, respond);
     Ok(())
   }
 }
 
-fn serve_connection<F>(mut stream: TcpStream, limits: &HttpLimits, respond: F)
+fn serve_connection<A, F>(mut stream: TcpStream, limits: &HttpLimits, admit: A, respond: F)
 where
+  A: FnOnce(&RequestHead) -> Option<HttpResponse>,
   F: FnOnce(&RequestHead, &[u8]) -> HttpResponse,
 {
   let start = Instant::now();
   let deadline = start.checked_add(limits.connection_deadline).unwrap_or(start);
   let (head, body_offset, buffer) = match read_head(&mut stream, limits, deadline) {
     | HeadRead::Complete { head, body_offset, buffer } => (head, body_offset, buffer),
-    | HeadRead::Rejected(response) => {
-      send(&mut stream, &response.to_bytes(), deadline);
-      return;
-    },
+    | HeadRead::Rejected(response) => return refuse(&mut stream, &response, deadline),
     | HeadRead::Abandoned => return,
   };
+  if let Some(response) = admit(&head) {
+    return refuse(&mut stream, &response, deadline);
+  }
   let Ok(body_len) = usize::try_from(head.content_length().unwrap_or(0)) else { return };
   let body_end = body_offset.saturating_add(body_len);
   if head.expect_continue() && buffer.len() < body_end && !send(&mut stream, CONTINUE, deadline) {
@@ -108,20 +116,53 @@ fn read_body(
   Some(buffer.split_off(body_offset.min(body_end)))
 }
 
-/// 残り時間をタイムアウトにして 1 回読む。期限切れ・切断・失敗は `None`。
-fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Option<usize> {
-  let remaining = remaining_until(deadline)?;
-  stream.set_read_timeout(Some(remaining)).ok()?;
-  match stream.read(chunk) {
-    | Ok(0) | Err(_) => None,
-    | Ok(read) => Some(read),
+/// 本文を読まずに拒否の応答を返し、書き込み側を閉じてから、未読の要求を期限と上限の範囲で読み捨てる。
+fn refuse(stream: &mut TcpStream, response: &HttpResponse, deadline: Instant) {
+  if !send(stream, &response.to_bytes(), deadline) {
+    return;
+  }
+  if stream.shutdown(Shutdown::Write).is_err() {
+    return;
+  }
+  let drain_deadline = Instant::now().checked_add(DRAIN_WINDOW).map_or(deadline, |window| window.min(deadline));
+  let mut chunk = [0u8; READ_CHUNK];
+  let mut drained = 0usize;
+  while drained < DRAIN_LIMIT {
+    let Some(read) = read_some(stream, &mut chunk, drain_deadline) else { return };
+    drained = drained.saturating_add(read);
   }
 }
 
-/// 残り時間をタイムアウトにして全部書く。書けたら `true`。
+/// 残り時間をタイムアウトにして 1 回読む（割り込みは読み直す）。期限切れ・切断・失敗は `None`。
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Option<usize> {
+  loop {
+    let remaining = remaining_until(deadline)?;
+    stream.set_read_timeout(Some(remaining)).ok()?;
+    match stream.read(chunk) {
+      | Ok(0) => return None,
+      | Ok(read) => return Some(read),
+      | Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+      | Err(_) => return None,
+    }
+  }
+}
+
+/// 書き込みのたびに残り時間をタイムアウトに入れ直して全部書く（割り込みは書き直す）。書けたら `true`。
 fn send(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> bool {
-  let Some(remaining) = remaining_until(deadline) else { return false };
-  stream.set_write_timeout(Some(remaining)).is_ok() && stream.write_all(bytes).and_then(|()| stream.flush()).is_ok()
+  let mut rest = bytes;
+  while !rest.is_empty() {
+    let Some(remaining) = remaining_until(deadline) else { return false };
+    if stream.set_write_timeout(Some(remaining)).is_err() {
+      return false;
+    }
+    match stream.write(rest) {
+      | Ok(0) => return false,
+      | Ok(written) => rest = rest.get(written..).unwrap_or_default(),
+      | Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+      | Err(_) => return false,
+    }
+  }
+  stream.flush().is_ok()
 }
 
 fn remaining_until(deadline: Instant) -> Option<Duration> {

@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -12,13 +13,14 @@ use super::{ProcessOutcome, ProcessSpec};
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READ_CHUNK: usize = 8 * 1024;
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-const KILL_PROGRAM: &str = "/bin/kill";
+const KILL_PROGRAMS: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
 
 /// 有界サブプロセス実行器（状態なし）。
 ///
 /// - 親の環境を引き継がず（`env_clear`）、指定の許可リストだけを渡す。
 /// - 子を新しいプロセスグループに置き、期限を過ぎたらグループごと `SIGKILL` で止めて回収する。
-///   グループへの送信（`/bin/kill -s KILL -- -<pgid>`）に失敗したときは子だけを止める。
+///   グループへは `/bin/kill`・`/usr/bin/kill` のうち存在するものをこの順に使い、`-s KILL -- -<pgid>` を送る。
+///   どちらも使えない（存在しないか送信に失敗した）ときだけ、子だけを止める。
 ///   `setsid` で別のグループへ抜けた子孫は止められない。
 /// - 標準出力・標準エラーは切り離したスレッドが上限まで保持し、超えた分は読み捨てる（パイプを詰まらせない）。
 ///   親は読み取りスレッドを待たずに期限で戻る。
@@ -181,7 +183,15 @@ fn terminate(child: &mut Child) {
 }
 
 fn kill_group(pgid: u32) -> bool {
-  Command::new(KILL_PROGRAM)
+  existing_programs(&KILL_PROGRAMS).any(|program| send_group_kill(program, pgid))
+}
+
+fn existing_programs(candidates: &'static [&'static str]) -> impl Iterator<Item = &'static Path> {
+  candidates.iter().map(Path::new).filter(|program| program.is_file())
+}
+
+fn send_group_kill(program: &Path, pgid: u32) -> bool {
+  Command::new(program)
     .args(["-s", "KILL", "--"])
     .arg(format!("-{pgid}"))
     .env_clear()
@@ -190,4 +200,18 @@ fn kill_group(pgid: u32) -> bool {
     .stderr(Stdio::null())
     .status()
     .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::existing_programs;
+
+  #[test]
+  fn kill_candidates_skip_missing_paths_and_keep_their_order() {
+    let found: Vec<&Path> = existing_programs(&["/nonexistent/kill", "/bin/sh", "/bin", "/bin/cat"]).collect();
+    assert_eq!(found, [Path::new("/bin/sh"), Path::new("/bin/cat")]);
+    assert_eq!(existing_programs(&["/nonexistent/kill"]).count(), 0);
+  }
 }

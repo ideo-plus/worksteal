@@ -138,6 +138,78 @@ fn orca_gate_status_and_stop_follow_the_script() {
 }
 
 #[test]
+fn orca_takeover_of_an_existing_worktree_is_keyed_by_idempotency_key_not_path() {
+  let mut orca = FakeOrca::new();
+  let takeover = |key_text: &str, raw_epoch: u64| WorkerLaunch {
+    epoch: epoch(raw_epoch),
+    worktree: WorktreeAssignment::Existing(path("/work/repo/child-1")),
+    ..launch(key_text)
+  };
+  let stale = orca.start_worker(&takeover("spawn:a:1", 1)).expect("stale owner");
+  let fresh = orca.start_worker(&takeover("spawn:a:2", 2)).expect("new owner");
+  assert_ne!(stale, fresh, "a new epoch on the same worktree must not reuse the stale dispatch");
+  assert_eq!(orca.distinct_starts(), 2);
+  assert_eq!(orca.start_worker(&takeover("spawn:a:2", 2)), Ok(fresh));
+}
+
+#[test]
+fn orca_status_and_stop_failures_are_scripted_per_method() {
+  let mut orca = FakeOrca::new();
+  let dispatch = orca.start_worker(&launch("spawn:a")).expect("start");
+  orca.fail_next_stop(unavailable());
+  assert_eq!(orca.worker_status(&dispatch), Ok(OrcaStatusSample::Known(OrcaWorkerStatus::Working)));
+  orca.fail_next_status(PortError::new(PortErrorKind::RateLimited, "scripted"));
+  assert_eq!(orca.worker_status(&dispatch).map_err(|e| e.kind()), Err(PortErrorKind::RateLimited));
+  assert_eq!(orca.worker_status(&dispatch), Ok(OrcaStatusSample::Known(OrcaWorkerStatus::Working)));
+  assert_eq!(orca.stop_worker(&dispatch).map_err(|e| e.kind()), Err(PortErrorKind::Unavailable));
+  assert!(!orca.is_stopped(&dispatch));
+  assert!(orca.stop_worker(&dispatch).is_ok());
+  assert!(orca.is_stopped(&dispatch));
+}
+
+#[test]
+fn git_failures_are_scripted_per_method() {
+  let mut git = FakeGitWorktree::new(path("/work"));
+  let target = path("/work/old");
+  let inspection =
+    WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at: TimestampSecs::new(9) };
+  git.set_inspection(target.clone(), inspection);
+  let task = TaskUlid::parse(ULID).expect("ulid");
+
+  git.fail_next_prepare(unavailable());
+  assert_eq!(git.inspect_worktree(&target), Ok(inspection));
+  assert!(git.install_push_guard(&target, &task, epoch(1)).is_ok());
+  assert!(git.prepare_child_worktree(&plan(1)).is_err());
+  assert_eq!(git.prepared_count(), 0);
+  assert!(git.prepare_child_worktree(&plan(1)).is_ok());
+
+  git.fail_next_guard(unavailable());
+  assert!(git.prepare_child_worktree(&plan(2)).is_ok());
+  assert!(git.install_push_guard(&target, &task, epoch(2)).is_err());
+  assert_eq!(git.guards().len(), 1);
+  assert!(git.install_push_guard(&target, &task, epoch(2)).is_ok());
+
+  git.fail_next_inspect(unavailable());
+  assert!(git.install_push_guard(&target, &task, epoch(3)).is_ok());
+  assert!(git.inspect_worktree(&target).is_err());
+  assert_eq!(git.inspect_worktree(&target), Ok(inspection));
+}
+
+#[test]
+fn host_failures_are_scripted_per_method() {
+  let mut host = FakeHostBudget::new(sample());
+  let worktree = path("/work/a");
+  host.fail_next_activity(unavailable());
+  assert_eq!(host.sample_budget(), Ok(sample()));
+  assert!(host.probe_activity(&worktree).is_err());
+  assert_eq!(host.probe_activity(&worktree), Ok(WorktreeActivity::default()));
+  host.fail_next_budget(unavailable());
+  assert_eq!(host.probe_activity(&worktree), Ok(WorktreeActivity::default()));
+  assert!(host.sample_budget().is_err());
+  assert_eq!(host.sample_budget(), Ok(sample()));
+}
+
+#[test]
 fn git_prepare_returns_the_same_path_for_the_same_plan() {
   let mut git = FakeGitWorktree::new(path("/work/children"));
   let first = git.prepare_child_worktree(&plan(1)).expect("prepare");
@@ -157,7 +229,7 @@ fn git_inspection_is_scripted_and_unscripted_paths_fail_safe() {
   let inspection =
     WorktreeInspection { state: WorktreeState::NoPrClean, unpushed_safe: true, inspected_at: TimestampSecs::new(9) };
   git.set_inspection(target.clone(), inspection);
-  git.fail_next(unavailable());
+  git.fail_next_inspect(unavailable());
   assert!(git.inspect_worktree(&target).is_err());
   assert_eq!(git.inspect_worktree(&target), Ok(inspection));
   let task = TaskUlid::parse(ULID).expect("ulid");
@@ -234,7 +306,7 @@ fn host_budget_and_clock_follow_the_script() {
   let busy = WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false };
   host.set_activity(worktree.clone(), busy);
   assert_eq!(host.probe_activity(&worktree), Ok(busy));
-  host.fail_next(unavailable());
+  host.fail_next_budget(unavailable());
   assert!(host.sample_budget().is_err());
   assert_eq!(host.sample_budget(), Ok(sample()));
   assert_eq!(host.calls().first(), Some(&HostCall::Activity(worktree)));
