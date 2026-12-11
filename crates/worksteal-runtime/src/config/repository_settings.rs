@@ -9,6 +9,7 @@ use super::repository_set::normalize_path;
 use super::validation_context::ValidationContext;
 use super::yaml_node::YamlNode;
 use super::{ConfigErrorCode, EscalationSettings, FieldPath, ModelGlob, PrioritySettings, WorktreeSettings};
+use crate::RepoId;
 
 const KEYS: &[&str] = &[
   "repo",
@@ -162,6 +163,5 @@ fn check_format(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'_>, key: 
 }
 
 fn is_owner_repo(name: &str) -> bool {
-  let part_ok = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-  name.split_once('/').is_some_and(|(owner, repo)| part_ok(owner) && part_ok(repo))
+  RepoId::parse(name).is_ok()
 }

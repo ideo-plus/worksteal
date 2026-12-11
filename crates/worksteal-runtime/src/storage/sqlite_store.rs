@@ -1,0 +1,143 @@
+//! SQLite WAL ストアの接続・スキーマ初期化・保存・読込。
+
+use std::fs::DirBuilder;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
+use super::{HydrationInput, PersistedStep, StoreBinding, StoreError, state_reader, step_writer};
+use crate::PreparedStep;
+
+/// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
+#[derive(Debug)]
+pub struct SqliteStore {
+  connection: Connection,
+  binding: StoreBinding,
+}
+
+impl SqliteStore {
+  /// DB を開く。まず `application_id`・`user_version`・`sqlite_schema` で識別し、`worksteal` の DB（または空のファイル）と
+  /// 分かってから接続ごとの PRAGMA を設定する。空ならスキーマを作り、既存ならスキーマの一致を検査する。
+  ///
+  /// 他のアプリケーションの DB は、何も書き換えずに `ForeignDatabase` で拒否する。`journal_mode` が `wal` に
+  /// ならない、PRAGMA の読み戻しが違う、スキーマが違う場合も Fail-First で拒否する（マイグレーションはしない）。
+  /// `config_hash` は初期化時に空文字で入れ、更新は設定を適用する入口が行う。
+  pub fn open(path: &Path, busy_timeout_ms: u32) -> Result<Self, StoreError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+      create_private_dir(parent).map_err(StoreError::Io)?;
+    }
+    let mut connection = Connection::open(path)?;
+    let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let objects: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+    let fresh = match (application_id, user_version) {
+      | (0, 0) if objects == 0 => true,
+      | (APPLICATION_ID, USER_VERSION) => false,
+      | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
+    };
+    configure(&connection, busy_timeout_ms)?;
+    if fresh {
+      initialize(&mut connection)?;
+    } else {
+      verify_schema(&connection)?;
+    }
+    Ok(Self { connection, binding: StoreBinding::fresh() })
+  }
+
+  /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
+  pub fn connection_pragmas(&self) -> Result<[(&'static str, i64); 3], StoreError> {
+    let mut out = [("synchronous", 0), ("foreign_keys", 0), ("trusted_schema", 0)];
+    for (pragma, value) in &mut out {
+      *value = self.connection.pragma_query_value(None, pragma, |row| row.get(0))?;
+    }
+    Ok(out)
+  }
+
+  /// 全表を 1 つの読み取りトランザクション（`BEGIN DEFERRED`）で読み、行データを返す（ドメインの集約は組まない）。
+  pub fn load(&self) -> Result<HydrationInput, StoreError> {
+    let tx = self.connection.unchecked_transaction()?;
+    let input = state_reader::read_all(&tx, self.binding)?;
+    tx.finish()?;
+    Ok(input)
+  }
+
+  /// 準備済みステップを 1 トランザクションで書き、永続化の証明 `PersistedStep` を返す。
+  ///
+  /// このストアから復元したゲートウェイが準備したステップでない場合（`ForeignStep`）や、`commit_seq` が基点と
+  /// 一致しないなど書けなかった場合は、何も書かずにエラーと元のステップを返す（組が大きいので箱に入れる）。
+  pub fn commit(&mut self, step: PreparedStep) -> Result<PersistedStep, Box<(StoreError, PreparedStep)>> {
+    if step.binding() != self.binding {
+      return Err(Box::new((StoreError::ForeignStep, step)));
+    }
+    match self.write(&step) {
+      | Ok(()) => Ok(PersistedStep::new(step)),
+      | Err(error) => Err(Box::new((error, step))),
+    }
+  }
+
+  fn write(&mut self, step: &PreparedStep) -> Result<(), StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    step_writer::write_step(&tx, step)?;
+    tx.commit()?;
+    Ok(())
+  }
+}
+
+/// 親ディレクトリを所有者だけが読み書きできる権限（unix では 0700）で作る。
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+  let mut builder = DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+  builder.create(dir)
+}
+
+fn configure(connection: &Connection, busy_timeout_ms: u32) -> Result<(), StoreError> {
+  let mode: String = connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+  if !mode.eq_ignore_ascii_case("wal") {
+    return Err(StoreError::WalUnavailable { mode });
+  }
+  for (pragma, value, expected) in [("synchronous", "FULL", 2), ("foreign_keys", "ON", 1), ("trusted_schema", "OFF", 0)]
+  {
+    connection.pragma_update(None, pragma, value)?;
+    let actual: i64 = connection.pragma_query_value(None, pragma, |row| row.get(0))?;
+    if actual != expected {
+      return Err(StoreError::PragmaMismatch { pragma, expected, actual });
+    }
+  }
+  connection.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
+  Ok(())
+}
+
+fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
+  let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  tx.execute_batch(SCHEMA_DDL)?;
+  tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+  tx.pragma_update(None, "user_version", USER_VERSION)?;
+  tx.execute(
+    "INSERT INTO scheduler_meta (id, next_epoch, global_paused, config_hash, commit_seq) VALUES (1, 1, 0, '', 0)",
+    [],
+  )?;
+  tx.commit()?;
+  Ok(())
+}
+
+/// `sqlite_schema` の定義を、`SCHEMA_DDL` から作った空の DB の定義と比べる。
+fn verify_schema(connection: &Connection) -> Result<(), StoreError> {
+  let expected = Connection::open_in_memory()?;
+  expected.execute_batch(SCHEMA_DDL)?;
+  if schema_fingerprint(connection)? == schema_fingerprint(&expected)? {
+    Ok(())
+  } else {
+    Err(StoreError::SchemaMismatch)
+  }
+}
+
+fn schema_fingerprint(connection: &Connection) -> Result<Vec<(String, String, String)>, StoreError> {
+  let mut statement =
+    connection.prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name")?;
+  let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+  Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}

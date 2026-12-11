@@ -1,6 +1,7 @@
 //! Rule dispatcher combining `fraktor-rs` 11 structural rules and `worksteal` `WS-LINT-*` rules.
 
 mod boundary;
+pub mod core_confinement;
 mod layout;
 mod style;
 mod worksteal;
@@ -16,6 +17,7 @@ pub fn run_all_rules(file_path: &str, syntax: &syn::File) -> Vec<Violation> {
   style::check_style_rules(file_path, syntax, &mut violations);
   boundary::check_boundary_rules(file_path, syntax, &mut violations);
   worksteal::check_worksteal_rules(file_path, syntax, &mut violations);
+  core_confinement::check_core_confinement(file_path, syntax, &mut violations);
   violations.sort_by(|a, b| {
     a.file
       .cmp(&b.file)

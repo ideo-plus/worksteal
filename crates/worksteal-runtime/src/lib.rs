@@ -7,7 +7,10 @@
 #![cfg_attr(not(test), deny(clippy::redundant_clone, clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
+mod core_gateway;
+mod ids;
 mod runtime_bootstrap;
+mod storage;
 
 pub use config::{
   ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonMode, DaemonSettings, EnvLookup,
@@ -16,4 +19,16 @@ pub use config::{
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings,
 };
+pub use core_gateway::{
+  CoreGateway, FencedReport, GatewayCommand, GatewayError, HydrateError, ObservationCommand, PoolCommand, PreparedStep,
+  TaskCommand, TickCommand, WorkerCommand,
+};
+pub use ids::{
+  EntropySource, IdError, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId, TaskUlid, UlidError,
+  WorkerId,
+};
 pub use runtime_bootstrap::RuntimeBootstrap;
+pub(crate) use storage::StoreBinding;
+pub use storage::{
+  HydrationInput, LeaseRecord, PersistedStep, PoolRecord, SlotRecord, SqliteStore, StoreError, TaskRecord,
+};
