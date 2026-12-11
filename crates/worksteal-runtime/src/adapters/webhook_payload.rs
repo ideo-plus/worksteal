@@ -4,7 +4,7 @@ use serde_json::Value;
 use worksteal_domain::{EjectionReason, IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
 
 use super::github::parse_github_timestamp;
-use super::{delivery_id_hash, map_ejection_reason};
+use super::{delivery_id_hash, map_webhook_ejection_reason};
 use crate::{RepoId, RequestHead, WebhookDelivery, WebhookEvent};
 
 const DELIVERY_HEADER: &str = "X-GitHub-Delivery";
@@ -17,8 +17,8 @@ const ISSUE_KEYS: [&str; 5] = ["issue", "parent_issue", "sub_issue", "blocked_is
 ///
 /// - `X-GitHub-Delivery` はちょうど 1 個、1〜64 文字の `[0-9A-Za-z-]`。
 /// - `X-GitHub-Event` はちょうど 1 個、1〜64 文字の `[a-z_]`。本文は JSON のオブジェクト。
-/// - `pull_request` の `enqueued`・`dequeued`（脱落理由が `merged` 系でないもの）・`closed`（マージ済み）は
-///   `MergeQueue`。時刻はペイロードの `pull_request.updated_at`（受信時刻ではない）。
+/// - `pull_request` の `enqueued`・`dequeued`（脱落と確認済みの `reason` のもの）・`closed`（マージ済み）は
+///   `MergeQueue`。`dequeued` の `reason` が欠落・`null`・`merged` 系・未知の値なら `Reconcile` にする。時刻はペイロードの `pull_request.updated_at`（受信時刻ではない）。
 /// - そのほかの `pull_request`、`issues`・`sub_issues`・`issue_dependencies`・`merge_group` は `Reconcile`。
 /// - `ping` などそれ以外のイベントは `Ignored`（重複排除の記録だけに使う）。
 pub fn classify_webhook(head: &RequestHead, body: &[u8], received_at: TimestampSecs) -> Option<WebhookDelivery> {
@@ -83,11 +83,11 @@ fn queue_transition(payload: &Value, pull_request: &Value) -> Option<Option<Obse
   })
 }
 
-/// `dequeued` の `reason`。外側の `None` は形式違反、内側の `None` は脱落ではない（`merged` 系）。
+/// `dequeued` の `reason`。外側の `None` は形式違反、内側の `None` は脱落と断定できない（`Reconcile` にする）。
 fn dequeue_reason(payload: &Value) -> Option<Option<EjectionReason>> {
   match payload.get("reason") {
-    | None | Some(Value::Null) => Some(map_ejection_reason(None)),
-    | Some(Value::String(reason)) => Some(map_ejection_reason(Some(reason))),
+    | None | Some(Value::Null) => Some(None),
+    | Some(Value::String(reason)) => Some(map_webhook_ejection_reason(Some(reason))),
     | Some(_) => None,
   }
 }
@@ -161,8 +161,23 @@ mod tests {
     assert_eq!(classify("pull_request", &pr_payload("closed", true, None)), Some(queue(ObservedGitHubState::Merged)));
     let failed = pr_payload("dequeued", false, Some(json!("FAILED_CHECKS")));
     assert_eq!(classify("pull_request", &failed), Some(queue(ObservedGitHubState::Ejected(EjectionReason::CiFailed))));
-    let unknown = pr_payload("dequeued", false, None);
-    assert_eq!(classify("pull_request", &unknown), Some(queue(ObservedGitHubState::Ejected(EjectionReason::Unknown))));
+    let invalid = pr_payload("dequeued", false, Some(json!("invalid_merge_commit")));
+    assert_eq!(classify("pull_request", &invalid), Some(queue(ObservedGitHubState::Ejected(EjectionReason::Unknown))));
+  }
+
+  #[test]
+  fn unconfirmed_dequeue_reasons_reconcile_instead_of_ejecting() {
+    for reason in [
+      None,
+      Some(Value::Null),
+      Some(json!("MERGE")),
+      Some(json!("MERGED_BY_QUEUE")),
+      Some(json!("")),
+      Some(json!("other")),
+    ] {
+      let payload = pr_payload("dequeued", false, reason.clone());
+      assert_eq!(classify("pull_request", &payload), Some(reconcile_pr()), "{reason:?}");
+    }
   }
 
   #[test]
@@ -223,6 +238,7 @@ mod tests {
       vec![("X-GitHub-Delivery", long.as_str()), ("X-GitHub-Event", "ping")],
       vec![("X-GitHub-Delivery", "abc")],
       vec![("X-GitHub-Delivery", "abc"), ("X-GitHub-Event", "Ping")],
+      vec![("X-GitHub-Delivery", "abc"), ("X-GitHub-Event", "ping"), ("X-GitHub-Event", "ping")],
     ] {
       assert!(classify_webhook(&head(&headers), body, RECEIVED).is_none(), "{headers:?}");
     }
@@ -261,6 +277,24 @@ mod tests {
       let payload = json!({"action": action, "reason": reason, "repository": {"full_name": "a/b"},
         "pull_request": {"number": number, "merged": merged, "updated_at": updated}});
       let _ = classify("pull_request", &payload);
+    }
+
+    #[test]
+    fn dequeued_ejects_only_for_confirmed_reasons(reason in prop_oneof![
+      "[ -~]{0,16}",
+      prop::sample::select(vec!["failed_checks", "MERGE_CONFLICT", "manual", "ci-failure", "CI TIMEOUT", "timeout",
+        "invalid_merge_commit", "merged", "already_merged"]).prop_map(String::from),
+    ]) {
+      let normalized: String =
+        reason.chars().map(|c| if c == '-' || c.is_whitespace() { '_' } else { c.to_ascii_lowercase() }).collect();
+      let confirmed = ["failed_checks", "merge_conflict", "manual", "ci_failure", "ci_timeout", "timeout", "invalid_merge_commit"]
+        .contains(&normalized.as_str());
+      let event = classify("pull_request", &pr_payload("dequeued", false, Some(json!(reason))));
+      let ejected = matches!(event, Some(WebhookEvent::MergeQueue { state: ObservedGitHubState::Ejected(_), .. }));
+      prop_assert_eq!(ejected, confirmed);
+      if !confirmed {
+        prop_assert_eq!(event, Some(reconcile_pr()));
+      }
     }
   }
 }

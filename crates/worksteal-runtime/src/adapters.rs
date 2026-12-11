@@ -12,7 +12,7 @@ mod webhook_payload;
 mod webhook_signature;
 
 pub use delivery_id_hash::delivery_id_hash;
-pub use ejection_reason_map::map_ejection_reason;
+pub use ejection_reason_map::{map_ejection_reason, map_webhook_ejection_reason};
 pub use github::{
   GitHubGraphQlAdapter, LabelPolicy, PaginationLedger, Q_ISSUES, Q_MORE, Q_PRS, RateLimitWindow, TASK_QUERY_MAX_ISSUES,
   parse_github_timestamp, task_query,

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use worksteal_domain::{EjectionReason, IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
+use worksteal_domain::{DurationSecs, EjectionReason, IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
 use worksteal_runtime::{
   AbsoluteProgram, FakeClock, GitHubGraphQlAdapter, GitHubPort, LabelPolicy, PortErrorKind, RepoId, SecretValue,
   TaskSnapshotRequest,
@@ -16,6 +16,7 @@ use worksteal_runtime::{
 const NOW: TimestampSecs = TimestampSecs::new(1_797_000_000);
 const RESET: &str = "2026-12-11T23:51:53Z";
 const TOKEN: &str = "test-only-token-value";
+const RATE_LIMITED_PAUSE: DurationSecs = DurationSecs::new(60);
 
 /// 呼び出しごとに `resp.<n>`・`code.<n>`・`stderr.<n>` を返し、引数（NUL 区切り）と環境を `args.<n>`・`env.<n>` に残す。
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -75,11 +76,16 @@ impl Script {
     fs::read_to_string(self.file("env", n)).expect("env").lines().map(str::to_string).collect()
   }
 
+  /// `repo()` にラベル方針を設定したアダプタ。
   fn adapter(&self, token: Option<&str>) -> GitHubGraphQlAdapter<FakeClock> {
+    self.unconfigured_adapter(token).with_label_policy(repo(), LabelPolicy::default())
+  }
+
+  fn unconfigured_adapter(&self, token: Option<&str>) -> GitHubGraphQlAdapter<FakeClock> {
     let gh = AbsoluteProgram::new(&self.dir.path().join("gh")).expect("absolute");
     let token = token.map(|t| SecretValue::from_string(t.to_string()).expect("token"));
     let home = Some(self.dir.path().display().to_string());
-    GitHubGraphQlAdapter::new(gh, token, home, Duration::from_secs(10), FakeClock::new(NOW))
+    GitHubGraphQlAdapter::new(gh, token, home, Duration::from_secs(10), RATE_LIMITED_PAUSE, FakeClock::new(NOW))
   }
 }
 
@@ -227,6 +233,34 @@ fn gh_failures_are_classified_without_echoing_stderr() {
 }
 
 #[test]
+fn a_rate_limited_gh_failure_pauses_the_following_calls() {
+  let mut script = Script::new();
+  script.fail(1, "", "API rate limit exceeded for user\n");
+  script.respond(&outer(4000, "issues", connection(0, vec![], None)));
+  let mut adapter = script.adapter(None);
+  assert_eq!(adapter.fetch_repo_snapshot(&repo()).expect_err("limited").kind(), PortErrorKind::RateLimited);
+  let paused_until = adapter.rate_limit_window().paused_until(NOW).expect("cooling down after a rate-limited gh");
+  assert_eq!(paused_until, NOW.saturating_add(RATE_LIMITED_PAUSE));
+  let error = adapter.fetch_repo_snapshot(&repo()).expect_err("still paused");
+  assert_eq!((error.kind(), error.detail()), (PortErrorKind::RateLimited, "rate_limit_paused"));
+  assert_eq!(script.calls(), 1, "no subprocess while cooling down");
+  assert_eq!(adapter.rate_limit_window().paused_until(NOW), Some(paused_until), "a paused call does not extend it");
+}
+
+#[test]
+fn a_repository_without_a_label_policy_fails_closed_before_calling_gh() {
+  let mut script = Script::new();
+  script.respond(&outer(4000, "issues", connection(0, vec![], None)));
+  let mut adapter = script.unconfigured_adapter(None);
+  let error = adapter.fetch_repo_snapshot(&repo()).expect_err("no policy");
+  assert_eq!((error.kind(), error.detail()), (PortErrorKind::Unavailable, "label_policy_missing"));
+  let request = TaskSnapshotRequest { repo: repo(), issues: vec![issue(30)], pr: None };
+  let error = adapter.fetch_task_snapshot(&request).expect_err("no policy");
+  assert_eq!(error.detail(), "label_policy_missing");
+  assert_eq!(script.calls(), 0);
+}
+
+#[test]
 fn a_nearly_exhausted_rate_limit_pauses_further_calls() {
   let mut script = Script::new();
   script.respond(&outer(99, "issues", connection(0, vec![], None)));
@@ -241,9 +275,9 @@ fn a_nearly_exhausted_rate_limit_pauses_further_calls() {
 #[test]
 fn task_snapshot_uses_integer_variables_and_leaves_out_closed_unmerged_prs() {
   let mut script = Script::new();
+  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "CLOSED", false, None)}}}));
   script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {
-    "i0": issue_node(30, &[], no_blockers()), "i1": issue_node(31, &[], no_blockers()),
-    "pr": pr_node(40, "CLOSED", false, None)}}}));
+    "i0": issue_node(30, &[], no_blockers()), "i1": issue_node(31, &[], no_blockers())}}}));
   let mut adapter = script.adapter(None);
   let request =
     TaskSnapshotRequest { repo: repo(), issues: vec![issue(30), issue(31)], pr: Some(PrNumber::new(40).expect("pr")) };
@@ -252,8 +286,9 @@ fn task_snapshot_uses_integer_variables_and_leaves_out_closed_unmerged_prs() {
   assert!(snapshot.pull_request.is_none());
   assert_eq!(adapter.drain_closed_unmerged(), vec![(repo(), PrNumber::new(40).expect("pr"))]);
   assert!(adapter.drain_closed_unmerged().is_empty());
-  let args = script.args(1);
-  assert!(has_pair(&args, "-F", "i0=30") && has_pair(&args, "-F", "i1=31") && has_pair(&args, "-F", "pr=40"));
+  assert!(has_pair(&script.args(1), "-F", "pr=40"));
+  let args = script.args(2);
+  assert!(has_pair(&args, "-F", "i0=30") && has_pair(&args, "-F", "i1=31"));
   let query = args.iter().find(|a| a.starts_with("query=")).expect("query");
   assert!(!query.contains("30") && !query.contains("ideo-plus"), "external values stay out of the query text");
 }
@@ -265,7 +300,7 @@ fn task_snapshot_splits_more_than_fifty_issues() {
   for index in 0..50u64 {
     first.insert(format!("i{index}"), issue_node(index + 1, &[], no_blockers()));
   }
-  first.insert("pr".into(), pr_node(70, "MERGED", true, None));
+  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(70, "MERGED", true, None)}}}));
   script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": first}}));
   script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"i0": issue_node(51, &[], no_blockers())}}}));
   let request = TaskSnapshotRequest {
@@ -276,20 +311,78 @@ fn task_snapshot_splits_more_than_fifty_issues() {
   let snapshot = script.adapter(None).fetch_task_snapshot(&request).expect("task");
   assert_eq!(snapshot.issues.len(), 51);
   assert_eq!(snapshot.pull_request.expect("pr").state, ObservedGitHubState::Merged);
-  assert_eq!(script.calls(), 2);
-  let second = script.args(2);
-  assert!(has_pair(&second, "-F", "i0=51") && !second.iter().any(|a| a.starts_with("pr=") || a.starts_with("i1=")));
+  assert_eq!(script.calls(), 3);
+  assert!(has_pair(&script.args(2), "-F", "i49=50") && !script.args(2).iter().any(|a| a.starts_with("pr=")));
+  let third = script.args(3);
+  assert!(has_pair(&third, "-F", "i0=51") && !third.iter().any(|a| a.starts_with("pr=") || a.starts_with("i1=")));
+}
+
+fn task_args_carry(script: &Script, n: usize) -> (bool, bool) {
+  let args = script.args(n);
+  (args.iter().any(|a| a.starts_with("pr=")), args.iter().any(|a| a.starts_with("i0=")))
 }
 
 #[test]
-fn a_missing_issue_arrives_with_not_found_errors_and_discards_the_task_snapshot() {
+fn the_pull_request_is_fetched_apart_from_the_issues() {
   let mut script = Script::new();
+  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "MERGED", true, None)}}}));
+  let body = json!({"data": {"rateLimit": rate(4000), "repository": {"i0": null}},
+    "errors": [{"type": "NOT_FOUND", "path": ["repository", "i0"], "message": "Could not resolve to an Issue"}]});
+  script.fail(1, &body.to_string(), "gh: Could not resolve to an Issue with the number of 999999.\n");
+  let pr = PrNumber::new(40).expect("pr");
+  let request = TaskSnapshotRequest { repo: repo(), issues: vec![issue(999_999)], pr: Some(pr) };
+  let error = script.adapter(None).fetch_task_snapshot(&request).expect_err("missing issue");
+  assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_not_found:issue"));
+  assert_eq!(script.calls(), 2);
+  assert_eq!(task_args_carry(&script, 1), (true, false), "the PR query carries no issue");
+  assert_eq!(task_args_carry(&script, 2), (false, true), "the issue query carries no PR");
+}
+
+#[test]
+fn a_pull_request_alone_is_observed_in_one_query() {
+  let mut script = Script::new();
+  script.respond(&json!({"data": {"rateLimit": rate(4000), "repository": {"pr": pr_node(40, "MERGED", true, None)}}}));
+  let request = TaskSnapshotRequest { repo: repo(), issues: vec![], pr: Some(PrNumber::new(40).expect("pr")) };
+  let snapshot = script.adapter(None).fetch_task_snapshot(&request).expect("pr only");
+  assert!(snapshot.issues.is_empty());
+  assert_eq!(snapshot.pull_request.expect("pr").state, ObservedGitHubState::Merged);
+  assert_eq!(script.calls(), 1);
+  assert_eq!(task_args_carry(&script, 1), (true, false));
+  let query = script.args(1).into_iter().find(|a| a.starts_with("query=")).expect("query");
+  assert!(!query.contains("issue("), "{query}");
+}
+
+#[test]
+fn a_missing_issue_is_reported_as_not_found_whether_gh_fails_or_not() {
   let body = json!({"data": {"rateLimit": rate(4000), "repository": {"i0": issue_node(30, &[], no_blockers()), "i1": null}},
     "errors": [{"type": "NOT_FOUND", "path": ["repository", "i1"], "message": "Could not resolve to an Issue"}]});
-  script.fail(1, &body.to_string(), "gh: Could not resolve to an Issue with the number of 999999.\n");
   let request = TaskSnapshotRequest { repo: repo(), issues: vec![issue(30), issue(999_999)], pr: None };
-  let error = script.adapter(None).fetch_task_snapshot(&request).expect_err("not found");
-  assert_eq!(error.kind(), PortErrorKind::Malformed);
+  let mut failing = Script::new();
+  failing.fail(1, &body.to_string(), "gh: Could not resolve to an Issue with the number of 999999.\n");
+  let mut succeeding = Script::new();
+  succeeding.respond(&body);
+  for script in [failing, succeeding] {
+    let error = script.adapter(None).fetch_task_snapshot(&request).expect_err("not found");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_not_found:issue"));
+  }
+}
+
+#[test]
+fn other_graphql_errors_stay_generic() {
+  let request = TaskSnapshotRequest { repo: repo(), issues: vec![issue(30)], pr: None };
+  for errors in [
+    json!([{"type": "NOT_FOUND", "path": ["repository", "i0"]}, {"type": "FORBIDDEN", "path": ["repository", "i0"]}]),
+    json!([{"type": "NOT_FOUND", "path": ["repository", "pr"]}]),
+    json!([{"type": "NOT_FOUND", "path": ["repository", "ix"]}]),
+    json!([{"type": "NOT_FOUND", "path": ["repository", "i0", "labels"]}]),
+    json!([{"type": "NOT_FOUND"}]),
+    json!("NOT_FOUND"),
+  ] {
+    let mut script = Script::new();
+    script.fail(1, &json!({"data": null, "errors": errors}).to_string(), "gh: error\n");
+    let error = script.adapter(None).fetch_task_snapshot(&request).expect_err("errors");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_errors"), "{errors}");
+  }
 }
 
 #[test]

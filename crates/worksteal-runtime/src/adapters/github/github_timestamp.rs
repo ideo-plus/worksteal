@@ -69,7 +69,7 @@ const fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
 mod tests {
   use proptest::prelude::*;
 
-  use super::parse_github_timestamp;
+  use super::{days_in_month, parse_github_timestamp};
 
   fn secs(text: &str) -> Option<u64> {
     parse_github_timestamp(text).map(|t| t.get())
@@ -91,6 +91,9 @@ mod tests {
     assert!(secs("2100-02-29T00:00:00Z").is_none());
     assert!(secs("2023-02-29T00:00:00Z").is_none());
     assert!(secs("2024-04-31T00:00:00Z").is_none());
+    assert!(secs("2024-04-30T00:00:00Z").is_some());
+    assert!(secs("2024-06-30T00:00:00Z").is_some());
+    assert!(secs("2024-06-31T00:00:00Z").is_none());
     assert!(secs("2024-12-31T00:00:00Z").is_some());
     assert!(secs("2024-13-01T00:00:00Z").is_none());
     assert!(secs("2024-00-10T00:00:00Z").is_none());
@@ -125,13 +128,15 @@ mod tests {
 
     #[test]
     fn valid_components_round_trip_in_order(
-      year in 1970u64..=9999, month in 1u64..=12, day in 1u64..=28, hour in 0u64..24, minute in 0u64..60, second in 0u64..60,
+      (year, month, day) in (1970u64..=9999, 1u64..=12)
+        .prop_flat_map(|(year, month)| (Just(year), Just(month), 1u64..=days_in_month(year, month))),
+      hour in 0u64..24, minute in 0u64..60, second in 0u64..60,
     ) {
       let text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
       let parsed = secs(&text).expect("valid");
       let start_of_day = secs(&format!("{year:04}-{month:02}-{day:02}T00:00:00Z")).expect("valid day");
       prop_assert_eq!(parsed - start_of_day, hour * 3600 + minute * 60 + second);
-      if day < 28 {
+      if day < days_in_month(year, month) {
         let next = secs(&format!("{year:04}-{month:02}-{:02}T00:00:00Z", day + 1)).expect("next day");
         prop_assert_eq!(next - start_of_day, 86_400);
       }

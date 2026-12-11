@@ -10,9 +10,12 @@ use worksteal_domain::{DurationSecs, TimestampSecs};
 /// 次の呼び出しが失敗しうるので、最小値を使う。
 /// - 最小値が [`Self::EXTEND_BELOW`] 未満：次の定期ポーリングを、その系統の `resetAt` まで延ばす。
 /// - 最小値が [`Self::PAUSE_BELOW`] 未満：その系統の `resetAt` まで、GraphQL の呼び出しをすべて止める。
+///
+/// `gh` 自体がレート制限で失敗したときは [`Self::cool_down`] で冷却期限を記録し、その間も呼び出しを止める。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RateLimitWindow {
   remaining_by_reset: BTreeMap<TimestampSecs, u64>,
+  cooldown_until: Option<TimestampSecs>,
 }
 
 impl RateLimitWindow {
@@ -41,23 +44,40 @@ impl RateLimitWindow {
       .min_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
   }
 
-  /// `now` で切り替わった系統を捨てる。
+  /// `now` に `gh` がレート制限で失敗したことを記録する。`now + fallback` まで止め、残りが
+  /// [`Self::EXTEND_BELOW`] 未満の系統を知っていれば、その `resetAt` まで延ばす。既存の冷却期限は縮めない。
+  pub fn cool_down(&mut self, now: TimestampSecs, fallback: DurationSecs) {
+    let known_reset = self.tightest(now).filter(|(_, remaining)| *remaining < Self::EXTEND_BELOW).map(|(at, _)| at);
+    let until =
+      known_reset.into_iter().chain(self.cooldown_until).fold(now.saturating_add(fallback), TimestampSecs::max);
+    self.cooldown_until = Some(until);
+  }
+
+  fn active_cooldown(&self, now: TimestampSecs) -> Option<TimestampSecs> {
+    self.cooldown_until.filter(|until| *until > now)
+  }
+
+  /// `now` で切り替わった系統と、過ぎた冷却期限を捨てる。
   pub fn prune(&mut self, now: TimestampSecs) {
     self.remaining_by_reset.retain(|reset_at, _| *reset_at > now);
+    self.cooldown_until = self.active_cooldown(now);
   }
 
   /// `now` で呼び出しを止めているなら、再開してよい時刻を返す。
   pub fn paused_until(&self, now: TimestampSecs) -> Option<TimestampSecs> {
-    self.tightest(now).filter(|(_, remaining)| *remaining < Self::PAUSE_BELOW).map(|(reset_at, _)| reset_at)
+    let exhausted =
+      self.tightest(now).filter(|(_, remaining)| *remaining < Self::PAUSE_BELOW).map(|(reset_at, _)| reset_at);
+    exhausted.max(self.active_cooldown(now))
   }
 
   /// 直前のポーリングを `now` に終えたとき、次の定期ポーリングの時刻。
   pub fn next_poll_at(&self, now: TimestampSecs, interval: DurationSecs) -> TimestampSecs {
     let regular = now.saturating_add(interval);
-    match self.tightest(now) {
+    let extended = match self.tightest(now) {
       | Some((reset_at, remaining)) if remaining < Self::EXTEND_BELOW => regular.max(reset_at),
       | _ => regular,
-    }
+    };
+    self.active_cooldown(now).map_or(extended, |until| extended.max(until))
   }
 }
 
@@ -106,6 +126,32 @@ mod tests {
     assert_eq!(window.paused_until(at(1_500)), None);
     window.prune(at(1_500));
     assert_eq!(window, RateLimitWindow::new());
+  }
+
+  #[test]
+  fn a_cool_down_pauses_until_the_fallback_then_expires() {
+    let mut window = RateLimitWindow::new();
+    window.cool_down(NOW, INTERVAL);
+    assert_eq!(window.paused_until(NOW), Some(at(1_060)));
+    assert_eq!(window.paused_until(at(1_059)), Some(at(1_060)));
+    assert_eq!(window.paused_until(at(1_060)), None);
+    assert_eq!(window.next_poll_at(NOW, DurationSecs::new(10)), at(1_060));
+    window.cool_down(at(1_010), DurationSecs::new(5));
+    assert_eq!(window.paused_until(at(1_010)), Some(at(1_060)), "a later, shorter cool-down never shortens it");
+    window.prune(at(1_060));
+    assert_eq!(window, RateLimitWindow::new());
+  }
+
+  #[test]
+  fn a_cool_down_waits_for_a_known_low_reset() {
+    let mut window = RateLimitWindow::new();
+    window.record(300, at(4_000));
+    window.cool_down(NOW, INTERVAL);
+    assert_eq!(window.paused_until(NOW), Some(at(4_000)));
+    let mut healthy = RateLimitWindow::new();
+    healthy.record(4_000, at(4_000));
+    healthy.cool_down(NOW, INTERVAL);
+    assert_eq!(healthy.paused_until(NOW), Some(at(1_060)), "a healthy series does not stretch the cool-down");
   }
 
   #[test]

@@ -6,13 +6,13 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use serde_json::Value;
-use worksteal_domain::{IssueNumber, PrNumber};
+use worksteal_domain::{DurationSecs, IssueNumber, PrNumber};
 
 use super::graphql_query_text::{Q_ISSUES, Q_MORE, Q_PRS, TASK_QUERY_MAX_ISSUES, task_query};
 use super::graphql_snapshot::{
   Connection, MoreTarget, Page, PullRequestOutcome, RawIssue, RawPullRequest, blocker_item, closing_item, finish_issue,
   finish_pull_request, label_item, parse_issues_page, parse_more_page, parse_prs_page, parse_task_page,
-  response_has_errors,
+  response_errors,
 };
 use super::{LabelPolicy, PaginationLedger, RateLimitWindow};
 use crate::{
@@ -59,12 +59,19 @@ impl<'a> RepoCoords<'a> {
 /// - 子プロセスの環境は `PATH`・`HOME`・`LANG`・`GH_PROMPT_DISABLED=1`・`NO_COLOR=1` と、トークンを
 ///   与えたときの `GH_TOKEN` だけにする。
 /// - 応答の `rateLimit` を [`RateLimitWindow`] に記録し、残りが少ないときは呼び出さずに `RateLimited` を返す。
+///   `gh` 自体がレート制限で失敗したときも、冷却期限を窓に記録して以後の呼び出しを止める。
+/// - 窓の期限を判断するため、アダプタは自分の [`ClockPort`] で時刻を読む（核へ渡す時刻はドライバが読む。
+///   ここで読んだ時刻は窓と `fetch_started_at` にだけ使う）。
+/// - ラベル方針を設定していないリポジトリは、`gh` を呼ばずに `Unavailable`（`label_policy_missing`）にする。
+/// - `fetch_task_snapshot` は PR を Issue と別のクエリで取る。削除・転送された Issue の `NOT_FOUND` は
+///   `Malformed`（`graphql_not_found:issue`）になり、`issues` を空にした PR だけの要求はその影響を受けない。
 /// - 閉じた未マージの PR は観測に入れず、[`Self::drain_closed_unmerged`] で取り出せるように残す。
 pub struct GitHubGraphQlAdapter<C> {
   gh: AbsoluteProgram,
   token: Option<SecretValue>,
   home: Option<String>,
   timeout: Duration,
+  rate_limited_pause: DurationSecs,
   clock: C,
   policies: BTreeMap<RepoId, LabelPolicy>,
   rate: RateLimitWindow,
@@ -73,12 +80,13 @@ pub struct GitHubGraphQlAdapter<C> {
 
 impl<C: ClockPort> GitHubGraphQlAdapter<C> {
   /// `gh` の絶対パス、`token_env` から読んだトークン（`gh_cli` なら `None`）、`gh` の設定を探す `HOME`、
-  /// 1 回の呼び出しの期限、時計から作る。
+  /// 1 回の呼び出しの期限、`gh` がレート制限で失敗したときに止める最短の秒数、時計から作る。
   pub fn new(
     gh: AbsoluteProgram,
     token: Option<SecretValue>,
     home: Option<String>,
     timeout: Duration,
+    rate_limited_pause: DurationSecs,
     clock: C,
   ) -> Self {
     Self {
@@ -86,6 +94,7 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
       token,
       home,
       timeout,
+      rate_limited_pause,
       clock,
       policies: BTreeMap::new(),
       rate: RateLimitWindow::new(),
@@ -93,7 +102,7 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     }
   }
 
-  /// リポジトリのラベルの解釈を設定する（未設定のリポジトリはどのラベルにも一致しない）。
+  /// リポジトリのラベルの解釈を設定する（未設定のリポジトリの観測は `label_policy_missing` で失敗する）。
   #[must_use]
   pub fn with_label_policy(mut self, repo: RepoId, policy: LabelPolicy) -> Self {
     self.policies.insert(repo, policy);
@@ -110,8 +119,8 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     core::mem::take(&mut self.closed_unmerged)
   }
 
-  fn policy(&self, repo: &RepoId) -> LabelPolicy {
-    self.policies.get(repo).cloned().unwrap_or_default()
+  fn policy(&self, repo: &RepoId) -> Result<LabelPolicy, PortError> {
+    self.policies.get(repo).cloned().ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "label_policy_missing"))
   }
 
   fn spec(&self, query: &str, variables: &[GhVariable]) -> ProcessSpec {
@@ -151,14 +160,18 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     env
   }
 
-  /// 1 ページを取得する。止めている間は呼び出さない。
+  /// 1 ページを取得する。止めている間は呼び出さない。`gh` がレート制限で失敗したら冷却期限を記録する。
   fn run_query(&mut self, query: &str, variables: &[GhVariable]) -> Result<Vec<u8>, PortError> {
     let now = self.clock.now_secs();
     self.rate.prune(now);
     if self.rate.paused_until(now).is_some() {
       return Err(PortError::new(PortErrorKind::RateLimited, "rate_limit_paused"));
     }
-    classify_outcome(BoundedProcessRunner::run(&self.spec(query, variables)))
+    let outcome = classify_outcome(BoundedProcessRunner::run(&self.spec(query, variables)));
+    if outcome.as_ref().is_err_and(|error| error.kind() == PortErrorKind::RateLimited) {
+      self.rate.cool_down(now, self.rate_limited_pause);
+    }
+    outcome
   }
 
   fn fetch_page<T>(
@@ -289,8 +302,8 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
 }
 
 /// `gh` の結果を分類する。非 0 終了は、stderr の先頭 1 KiB に `rate limit` を含めば `RateLimited`
-/// （GraphQL の `errors` を伴っていても）、そうでなく応答に `errors` があれば `Malformed`、ほかは `Unavailable`。
-/// stderr の本文は詳細に入れない。
+/// （GraphQL の `errors` を伴っていても）、そうでなく応答に `errors` があれば `Malformed`（Issue の
+/// `NOT_FOUND` だけなら `graphql_not_found:issue`）、ほかは `Unavailable`。stderr の本文は詳細に入れない。
 fn classify_outcome(outcome: ProcessOutcome) -> Result<Vec<u8>, PortError> {
   match outcome {
     | ProcessOutcome::Exited { truncated: true, .. } => {
@@ -299,14 +312,13 @@ fn classify_outcome(outcome: ProcessOutcome) -> Result<Vec<u8>, PortError> {
     | ProcessOutcome::Exited { code: 0, stdout, .. } => Ok(stdout),
     | ProcessOutcome::Exited { code, stdout, stderr, .. } => {
       let head = String::from_utf8_lossy(stderr.get(..STDERR_INSPECT).unwrap_or(&stderr)).to_ascii_lowercase();
-      let (kind, detail) = if head.contains("rate limit") {
-        (PortErrorKind::RateLimited, format!("gh_exit:{code}"))
-      } else if response_has_errors(&stdout) {
-        (PortErrorKind::Malformed, "graphql_errors".to_string())
-      } else {
-        (PortErrorKind::Unavailable, format!("gh_exit:{code}"))
-      };
-      Err(PortError::new(kind, &detail))
+      if head.contains("rate limit") {
+        return Err(PortError::new(PortErrorKind::RateLimited, &format!("gh_exit:{code}")));
+      }
+      Err(
+        response_errors(&stdout)
+          .unwrap_or_else(|| PortError::new(PortErrorKind::Unavailable, &format!("gh_exit:{code}"))),
+      )
     },
     | ProcessOutcome::TimedOut => Err(PortError::new(PortErrorKind::Unavailable, "gh_timed_out")),
     | ProcessOutcome::Signaled => Err(PortError::new(PortErrorKind::Unavailable, "gh_signaled")),
@@ -320,7 +332,7 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
   fn fetch_repo_snapshot(&mut self, repo: &RepoId) -> Result<RepoSnapshot, PortError> {
     let fetch_started_at = self.clock.now_secs();
     let coords = RepoCoords::of(repo);
-    let policy = self.policy(repo);
+    let policy = self.policy(repo)?;
     let raw_issues = self.collect_outer(&coords, Q_ISSUES, "issues", parse_issues_page)?;
     let raw_prs = self.collect_outer(&coords, Q_PRS, "pullRequests", parse_prs_page)?;
     let mut issues = Vec::with_capacity(raw_issues.len());
@@ -337,25 +349,21 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
   fn fetch_task_snapshot(&mut self, request: &TaskSnapshotRequest) -> Result<TaskSnapshot, PortError> {
     let fetch_started_at = self.clock.now_secs();
     let coords = RepoCoords::of(&request.repo);
-    let policy = self.policy(&request.repo);
-    let mut raw_issues = Vec::new();
-    let mut raw_pr = None;
-    let mut pending_pr = request.pr;
-    let mut chunks = request.issues.chunks(TASK_QUERY_MAX_ISSUES).peekable();
-    while chunks.peek().is_some() || pending_pr.is_some() {
-      let chunk = chunks.next().unwrap_or_default();
-      let (issues, pr) = self.fetch_task_chunk(&coords, chunk, pending_pr.take())?;
-      raw_issues.extend(issues);
-      raw_pr = raw_pr.or(pr);
-    }
-    let mut issues = Vec::with_capacity(raw_issues.len());
-    for raw in raw_issues {
-      issues.push(self.complete_issue(&coords, raw, &policy)?);
-    }
+    let policy = self.policy(&request.repo)?;
+    let raw_pr = match request.pr {
+      | Some(pr) => self.fetch_task_chunk(&coords, &[], Some(pr))?.1,
+      | None => None,
+    };
     let pull_request = match raw_pr {
       | Some(raw) => self.complete_pull_request(&request.repo, &coords, raw)?,
       | None => None,
     };
+    let mut issues = Vec::with_capacity(request.issues.len());
+    for chunk in request.issues.chunks(TASK_QUERY_MAX_ISSUES) {
+      for raw in self.fetch_task_chunk(&coords, chunk, None)?.0 {
+        issues.push(self.complete_issue(&coords, raw, &policy)?);
+      }
+    }
     Ok(TaskSnapshot { fetch_started_at, issues, pull_request })
   }
 }
@@ -367,6 +375,7 @@ impl<C> fmt::Debug for GitHubGraphQlAdapter<C> {
       .field("token", &self.token.as_ref().map(|_| "<redacted>"))
       .field("home", &self.home)
       .field("timeout", &self.timeout)
+      .field("rate_limited_pause", &self.rate_limited_pause)
       .field("policies", &self.policies)
       .field("rate", &self.rate)
       .field("closed_unmerged", &self.closed_unmerged)

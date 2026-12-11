@@ -1,7 +1,8 @@
 //! `gh api graphql` の応答 JSON をポートの DTO へ写す純関数。
 //!
 //! どの関数も任意の JSON でパニックせず、想定外の形はすべて `Malformed` にする。
-//! 応答に `errors` が 1 件でもあれば、`data` に値があっても使わない。
+//! 応答に `errors` が 1 件でもあれば、`data` に値があっても使わない。`errors` が要求した Issue の別名の
+//! `NOT_FOUND` だけなら `graphql_not_found:issue`、ほかは `graphql_errors` にする。
 
 use serde_json::Value;
 use worksteal_domain::{IssueNumber, ObservedGitHubState, PrNumber, TimestampSecs};
@@ -86,8 +87,7 @@ pub(crate) enum PullRequestOutcome {
   ClosedUnmerged(PrNumber),
 }
 
-/// 1 タスク分の応答。`null` の別名は入れない（ただし GitHub は存在しない番号に `NOT_FOUND` の `errors` を
-/// 添えるので、その応答は `errors` の規則で全体が `Malformed` になる）。
+/// 1 タスク分の応答。要求した別名が `null` なら `errors` がなくても `Malformed` にする（部分観測を返さない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskPage {
   pub(crate) rate: RateSample,
@@ -161,8 +161,8 @@ fn open_or_closed(value: &Value) -> Result<bool, PortError> {
 /// 応答の外枠を検査し、`data` と `rateLimit` を返す。
 fn envelope(bytes: &[u8]) -> Result<(Value, RateSample), PortError> {
   let root: Value = serde_json::from_slice(bytes).map_err(|_| malformed("json"))?;
-  if has_errors(&root) {
-    return Err(PortError::new(PortErrorKind::Malformed, "graphql_errors"));
+  if let Some(error) = classify_errors(&root) {
+    return Err(error);
   }
   let data = field(&root, "data")?;
   let rate_value = field(data, "rateLimit")?;
@@ -170,18 +170,32 @@ fn envelope(bytes: &[u8]) -> Result<(Value, RateSample), PortError> {
   Ok((data.clone(), rate))
 }
 
-/// `errors` が空でない配列か、配列でない値か。どちらも使えない応答とみなす。
-fn has_errors(root: &Value) -> bool {
-  match root.get("errors") {
-    | None | Some(Value::Null) => false,
-    | Some(Value::Array(items)) => !items.is_empty(),
-    | Some(_) => true,
-  }
+/// `errors` が空でない配列か配列でない値なら、使えない応答として `Malformed` を返す。
+///
+/// 全件が `type == "NOT_FOUND"` かつ `path == ["repository", "i<数字>"]`（削除・転送された Issue）なら
+/// `graphql_not_found:issue`、ほかは `graphql_errors`。
+fn classify_errors(root: &Value) -> Option<PortError> {
+  let detail = match root.get("errors") {
+    | None | Some(Value::Null) => return None,
+    | Some(Value::Array(items)) if items.is_empty() => return None,
+    | Some(Value::Array(items)) if items.iter().all(is_issue_not_found) => "graphql_not_found:issue",
+    | Some(_) => "graphql_errors",
+  };
+  Some(PortError::new(PortErrorKind::Malformed, detail))
 }
 
-/// 応答の本文に GraphQL の `errors` が載っているか（`gh` が非 0 で終わったときの分類に使う）。
-pub(crate) fn response_has_errors(bytes: &[u8]) -> bool {
-  serde_json::from_slice::<Value>(bytes).is_ok_and(|root| has_errors(&root))
+fn is_issue_not_found(error: &Value) -> bool {
+  let issue_alias = |alias: &str| {
+    alias.strip_prefix('i').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+  };
+  let path = error.get("path").and_then(Value::as_array).map(Vec::as_slice);
+  error.get("type").and_then(Value::as_str) == Some("NOT_FOUND")
+    && matches!(path, Some([Value::String(root), Value::String(alias)]) if root == "repository" && issue_alias(alias))
+}
+
+/// 応答の本文に GraphQL の `errors` が載っていれば、その分類（`gh` が非 0 で終わったときに使う）。
+pub(crate) fn response_errors(bytes: &[u8]) -> Option<PortError> {
+  serde_json::from_slice::<Value>(bytes).ok().as_ref().and_then(classify_errors)
 }
 
 fn connection<T>(
@@ -328,17 +342,19 @@ pub(crate) fn parse_more_page<T>(
 pub(crate) fn parse_task_page(bytes: &[u8], issue_count: usize, has_pr: bool) -> Result<TaskPage, PortError> {
   let (data, rate) = envelope(bytes)?;
   let repo = repository(&data)?;
-  let mut issues = Vec::new();
+  let mut issues = Vec::with_capacity(issue_count);
   for index in 0..issue_count {
-    let Some(node) = repo.get(format!("i{index}").as_str()) else { return Err(malformed("issue_alias")) };
-    if !node.is_null() {
-      issues.push(raw_issue(node)?);
+    match repo.get(format!("i{index}").as_str()) {
+      | None => return Err(malformed("issue_alias")),
+      | Some(Value::Null) => return Err(malformed("issue_alias_null")),
+      | Some(node) => issues.push(raw_issue(node)?),
     }
   }
   let pull_request = match (has_pr, repo.get("pr")) {
-    | (false, _) | (true, Some(Value::Null)) => None,
-    | (true, Some(node)) => Some(raw_pull_request(node)?),
+    | (false, _) => None,
     | (true, None) => return Err(malformed("pr")),
+    | (true, Some(Value::Null)) => return Err(malformed("pr_alias_null")),
+    | (true, Some(node)) => Some(raw_pull_request(node)?),
   };
   Ok(TaskPage { rate, issues, pull_request })
 }
@@ -476,6 +492,32 @@ mod tests {
   }
 
   #[test]
+  fn only_issue_alias_not_found_errors_get_their_own_detail() {
+    let detail = |errors: Value| {
+      let mut body: Value = serde_json::from_slice(&page("issues", vec![], 0)).expect("json");
+      body["errors"] = errors;
+      parse_issues_page(&serde_json::to_vec(&body).expect("json")).expect_err("errors").detail().to_string()
+    };
+    let not_found = |path: Value| json!({"type": "NOT_FOUND", "path": path});
+    assert_eq!(
+      detail(json!([not_found(json!(["repository", "i0"])), not_found(json!(["repository", "i12"]))])),
+      "graphql_not_found:issue"
+    );
+    for errors in [
+      json!([not_found(json!(["repository", "pr"]))]),
+      json!([not_found(json!(["repository", "i"]))]),
+      json!([not_found(json!(["repository", "i1x"]))]),
+      json!([not_found(json!(["data", "i0"]))]),
+      json!([not_found(json!(["repository", "i0", "labels"]))]),
+      json!([not_found(json!(["repository", "i0"])), {"type": "FORBIDDEN", "path": ["repository", "i1"]}]),
+      json!([{"type": "NOT_FOUND"}]),
+      json!({"type": "NOT_FOUND", "path": ["repository", "i0"]}),
+    ] {
+      assert_eq!(detail(errors.clone()), "graphql_errors", "{errors}");
+    }
+  }
+
+  #[test]
   fn null_nodes_are_dropped_so_the_count_falls_short() {
     let parsed = parse_issues_page(&page("issues", vec![issue_node(1), Value::Null], 2)).expect("page");
     assert_eq!(parsed.connection.total_count, 2);
@@ -563,15 +605,30 @@ mod tests {
     assert_eq!(snapshots[1].blocked_by, vec![issue(1)]);
   }
 
-  #[test]
-  fn task_page_skips_missing_issues_and_reads_the_pr() {
+  fn task_body(repository: Value) -> Vec<u8> {
     let rate: Value = serde_json::from_str(RATE).expect("rate");
-    let body = json!({"data": {"rateLimit": rate, "repository": {
-      "i0": issue_node(1), "i1": Value::Null, "pr": pr_node("OPEN", false, true, Value::Null)}}});
-    let parsed = parse_task_page(&serde_json::to_vec(&body).expect("json"), 2, true).expect("task");
-    assert_eq!(parsed.issues.len(), 1);
+    serde_json::to_vec(&json!({"data": {"rateLimit": rate, "repository": repository}})).expect("json")
+  }
+
+  #[test]
+  fn task_page_reads_every_requested_alias() {
+    let body =
+      task_body(json!({"i0": issue_node(1), "i1": issue_node(2), "pr": pr_node("OPEN", false, true, Value::Null)}));
+    let parsed = parse_task_page(&body, 2, true).expect("task");
+    assert_eq!(parsed.issues.len(), 2);
     assert!(parsed.pull_request.is_some());
-    assert!(parse_task_page(&serde_json::to_vec(&body).expect("json"), 3, true).is_err(), "alias missing");
+    assert!(parse_task_page(&body, 3, true).is_err(), "alias missing");
+  }
+
+  #[test]
+  fn a_null_alias_fails_closed_instead_of_being_skipped() {
+    let null_issue =
+      task_body(json!({"i0": issue_node(1), "i1": Value::Null, "pr": pr_node("OPEN", false, true, Value::Null)}));
+    let error = parse_task_page(&null_issue, 2, true).expect_err("null issue alias");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_malformed:issue_alias_null"));
+    let null_pr = task_body(json!({"i0": issue_node(1), "pr": Value::Null}));
+    let error = parse_task_page(&null_pr, 1, true).expect_err("null pr alias");
+    assert_eq!((error.kind(), error.detail()), (PortErrorKind::Malformed, "graphql_malformed:pr_alias_null"));
   }
 
   #[test]
