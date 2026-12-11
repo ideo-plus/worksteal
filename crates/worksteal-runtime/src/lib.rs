@@ -13,6 +13,7 @@ mod core_gateway;
 mod fakes;
 mod http;
 mod ids;
+mod logging;
 mod metrics;
 mod outbox;
 mod ports;
@@ -54,7 +55,8 @@ pub use ids::{
   EntropySource, IdError, InternStaging, KeyInternTable, ModelName, MonotonicUlidGenerator, OsEntropy, RepoId,
   TaskUlid, UlidError, WorkerId,
 };
-pub use metrics::MetricsSnapshot;
+pub use logging::{LogEvent, LogRecord, LogSink};
+pub use metrics::{MetricFamily, MetricsHttpServer, MetricsSnapshot, PROMETHEUS_CONTENT_TYPE, render_prometheus};
 pub use outbox::{
   DeliveryOutcome, InterruptOrder, LaunchOrder, OutboxLedger, OutboxPayload, OutboxRecord, OutboxStatus,
   OutboxTransition, RetrySchedule,
