@@ -24,7 +24,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,16 +55,24 @@ def fail(message: str) -> None:
 
 def resolve_quint(explicit: str | None, root: Path) -> str:
     """Quint の実行ファイルを決め、版が 0.35.0 であることを確かめる。"""
-    candidates = [explicit, os.environ.get("QUINT_BIN"), str(root / "node_modules" / ".bin" / "quint")]
+    candidates = [
+        explicit,
+        os.environ.get("QUINT_BIN"),
+        str(root / "node_modules" / ".bin" / "quint"),
+    ]
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             version = subprocess.run(
                 [candidate, "--version"], check=True, capture_output=True, text=True
             ).stdout.strip()
             if version != QUINT_VERSION:
-                fail(f"Quint {QUINT_VERSION} が必要ですが {candidate} は {version} です")
+                fail(
+                    f"Quint {QUINT_VERSION} が必要ですが {candidate} は {version} です"
+                )
             return candidate
-    fail("Quint が見つかりません（--quint、QUINT_BIN、または npm ci で node_modules/.bin/quint を用意）")
+    fail(
+        "Quint が見つかりません（--quint、QUINT_BIN、または npm ci で node_modules/.bin/quint を用意）"
+    )
     return ""
 
 
@@ -74,7 +81,9 @@ def run_quint(quint: str, args: list[str], root: Path) -> None:
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
         sys.stderr.write(completed.stderr)
-        fail(f"quint {' '.join(args[:2])} が終了コード {completed.returncode} で失敗しました")
+        fail(
+            f"quint {' '.join(args[:2])} が終了コード {completed.returncode} で失敗しました"
+        )
 
 
 def split_top_level(text: str) -> list[str]:
@@ -181,14 +190,19 @@ def normalize_trace(path: Path) -> dict:
 
 
 def write_json(path: Path, value: object) -> None:
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    )
     path.write_bytes(text.encode("utf-8"))
 
 
 def check_main_trace(name: str, steps: list[dict], trace: dict) -> None:
     states = trace["states"]
     if len(states) != len(steps) + 1:
-        fail(f"{name}: ITF の状態数 {len(states)} がステップ数 {len(steps)} + 1 と一致しません")
+        fail(
+            f"{name}: ITF の状態数 {len(states)} がステップ数 {len(steps)} + 1 と一致しません"
+        )
     for index, step in enumerate(steps):
         disabled = is_disabled_state(states[index + 1])
         if disabled != step["expect_fail"]:
@@ -199,7 +213,11 @@ def check_main_trace(name: str, steps: list[dict], trace: dict) -> None:
 
 def generate_main(quint: str, root: Path, out: Path) -> dict[str, int]:
     main_dir = out / "main"
-    run_quint(quint, ["test", f"--out-itf={main_dir / '{test}.itf.json'}", str(TESTS_REL)], root)
+    run_quint(
+        quint,
+        ["test", f"--out-itf={main_dir / '{test}.itf.json'}", str(TESTS_REL)],
+        root,
+    )
     tests = extract_steps((root / TESTS_REL).read_text(encoding="utf-8"))
     tests.update(IMPORTED_INIT_TESTS)
     traces = sorted(main_dir.glob("*.itf.json"))
@@ -213,7 +231,9 @@ def generate_main(quint: str, root: Path, out: Path) -> dict[str, int]:
         trace = normalize_trace(trace_path)
         check_main_trace(name, tests[name], trace)
         write_json(trace_path, trace)
-        write_json(main_dir / f"{name}.steps.json", {"test": name, "steps": tests[name]})
+        write_json(
+            main_dir / f"{name}.steps.json", {"test": name, "steps": tests[name]}
+        )
         step_counts[name] = len(tests[name])
     missing = sorted(set(tests) - set(step_counts))
     if missing:
@@ -288,7 +308,11 @@ def generate(quint: str, root: Path, out: Path) -> None:
 
 
 def tree_bytes(base: Path) -> dict[str, bytes]:
-    return {p.relative_to(base).as_posix(): p.read_bytes() for p in sorted(base.rglob("*")) if p.is_file()}
+    return {
+        p.relative_to(base).as_posix(): p.read_bytes()
+        for p in sorted(base.rglob("*"))
+        if p.is_file()
+    }
 
 
 def check(quint: str, root: Path) -> int:
@@ -297,17 +321,30 @@ def check(quint: str, root: Path) -> int:
         out = Path(tmp) / "traces"
         generate(quint, root, out)
         fresh, existing = tree_bytes(out), tree_bytes(committed)
-    differing = sorted(p for p in set(fresh) | set(existing) if fresh.get(p) != existing.get(p))
+    differing = sorted(
+        p for p in set(fresh) | set(existing) if fresh.get(p) != existing.get(p)
+    )
     for path in differing:
         print(f"差分: {TRACES_REL.as_posix()}/{path}", file=sys.stderr)
     return 1 if differing else 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Quint ITF の MBT コーパスを生成・検査する。")
-    parser.add_argument("--quint", help="Quint 0.35.0 の実行ファイル（既定：QUINT_BIN、node_modules/.bin/quint）")
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--check", action="store_true", help="再生成して既存のコーパスとの差分を検査する")
+    parser = argparse.ArgumentParser(
+        description="Quint ITF の MBT コーパスを生成・検査する。"
+    )
+    parser.add_argument(
+        "--quint",
+        help="Quint 0.35.0 の実行ファイル（既定：QUINT_BIN、node_modules/.bin/quint）",
+    )
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parent.parent
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="再生成して既存のコーパスとの差分を検査する",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
@@ -315,7 +352,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.check:
             return check(quint, root)
         generate(quint, root, root / TRACES_REL)
-    except (CorpusError, subprocess.CalledProcessError, OSError, KeyError, ValueError) as error:
+    except (
+        CorpusError,
+        subprocess.CalledProcessError,
+        OSError,
+        KeyError,
+        ValueError,
+    ) as error:
         print(f"gen_mbt_corpus: {error}", file=sys.stderr)
         return 1
     return 0

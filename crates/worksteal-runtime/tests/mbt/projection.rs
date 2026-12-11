@@ -1,7 +1,7 @@
 //! 比べる状態の射影（Quint 側と Rust 側を同じ形にする）。
 //!
 //! 意図的に比べないもの：`ghost`、`now`、`last_obs_seq`・`last_webhook_observed_at`・`processed_webhook_ids`
-//! （Rust は `delivery_id_hash` と `last_github_updated_at` で同じ役割を持つ）、`effective_activity_at`、
+//! （Rust は `delivery_id_hash` と `last_github_updated_at` で同じ役割を持つ）、
 //! `base_priority`・`override_priority` の個別値（実効優先度で比べる）、`last_worker`・`last_epoch`・
 //! `last_worktree_action`・`worktree_state`・`unpushed_safe_4conds`（Shell の dispatch と作業ツリーの事実）、
 //! `pr_opened_at`・`merged_at`・`issue_close_warned`（計数と通知で比べる）、`host_res`（割当の可否だけ比べる）、`dry_run`。
@@ -26,7 +26,8 @@ struct ProjectedTask {
   excluded_locally: bool,
   excluded_by_label: bool,
   attempts: u64,
-  lease: Option<(u64, u64)>,
+  /// リースの（ワーカー, 世代, 実効活動時刻［Quint の時刻］）。
+  lease: Option<(u64, u64, i128)>,
   idle_observed: bool,
   pr: Option<u64>,
   linked: Vec<u64>,
@@ -180,7 +181,7 @@ fn quint_task(task: &QuintTask, rust_recovery_kept: bool) -> ProjectedTask {
     excluded_locally: task.excluded_locally,
     excluded_by_label: task.excluded_by_label,
     attempts: task.attempts,
-    lease: task.active_lease.map(|l| (l.worker, l.epoch)),
+    lease: task.active_lease.map(|l| (l.worker, l.epoch, l.effective_activity_at)),
     idle_observed: task.active_lease.is_some_and(|l| l.idle_observed_at.is_some()),
     pr: task.pr_number,
     linked: task.linked_issues.clone(),
@@ -210,7 +211,8 @@ fn rust_task(
   let lease = match task.active_lease {
     | Some(lease) => {
       let id = world.core()?.view().interns().worker_id(lease.worker_key).ok_or("lease worker")?.clone();
-      Some((world.keys.quint_worker(&id).ok_or("unmapped lease worker")?, lease.epoch.get()))
+      let activity = i128::from(lease.effective_activity_at.get()) - i128::from(BASE_SECS);
+      Some((world.keys.quint_worker(&id).ok_or("unmapped lease worker")?, lease.epoch.get(), activity))
     },
     | None => None,
   };
