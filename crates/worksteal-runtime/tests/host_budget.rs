@@ -1,0 +1,144 @@
+//! `HostBudgetMonitor` を偽の `sysctl`・`heavy-queue` と実 `lsof` で確かめる。
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use tempfile::TempDir;
+use worksteal_runtime::{AbsoluteProgram, EnvVarName, HostBudgetMonitor, HostBudgetPort, WorktreePath};
+
+const LEAN_TICKET: &str = r#"{"pid":1,"worktree":"@WT@","enqueued":1.0,"exclusive":false,"requested":null,"repo":"o/r","priority":null,"ages":true,"decider":true,"confirms":true,"kind":"lean"}"#;
+
+struct Host {
+  _dir: TempDir,
+  root: PathBuf,
+}
+
+impl Host {
+  fn new() -> Self {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).expect("canonical");
+    fs::create_dir(root.join("queue")).expect("queue");
+    fs::create_dir(root.join("wt")).expect("worktree");
+    Self { _dir: dir, root }
+  }
+
+  fn script(&self, name: &str, body: &str) -> AbsoluteProgram {
+    let path = self.root.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    AbsoluteProgram::new(&path).expect("absolute")
+  }
+
+  fn monitor(&self, sysctl_body: &str, lsof: &str) -> HostBudgetMonitor {
+    let env = vec![(EnvVarName::parse("PATH").expect("name"), "/usr/bin:/bin".to_string())];
+    let lsof =
+      if lsof == REAL_LSOF { lsof_program() } else { AbsoluteProgram::new(Path::new(lsof)).expect("absolute") };
+    HostBudgetMonitor::new(self.script("sysctl", sysctl_body), lsof, env)
+  }
+
+  fn with_queue(&self, monitor: HostBudgetMonitor, status_body: &str, queue: &Path) -> HostBudgetMonitor {
+    monitor.with_heavy_queue(self.script("heavy-queue", status_body), queue.to_path_buf(), Duration::from_secs(5))
+  }
+
+  fn ticket(&self, name: &str, worktree: &Path, started: bool) {
+    let body = LEAN_TICKET.replace("@WT@", &worktree.display().to_string());
+    fs::write(self.root.join("queue").join(name), body).expect("ticket");
+    if started {
+      fs::write(self.root.join("queue").join(format!("{name}.started")), "").expect("started");
+    }
+  }
+}
+
+const REAL_LSOF: &str = "lsof";
+
+/// macOS は `/usr/sbin`、CI の Linux は `/usr/bin` に置かれるので、検索パスから引く。
+fn lsof_program() -> AbsoluteProgram {
+  let mut search = std::env::var_os("PATH").unwrap_or_default();
+  search.push(":/usr/sbin:/usr/bin:/sbin");
+  AbsoluteProgram::resolve("lsof", &search).expect("lsof is required for the probe checks")
+}
+
+const SYSCTL_OK: &str = "printf '87602\\n491520\\n'";
+const STATUS_OK: &str =
+  "printf 'heavy-queue の同時実行の上限: 4\\n実行中: pid 1 /w [種類 apalache]（1 に並び、2 から実行）\\n'";
+
+#[test]
+fn samples_kern_num_files_and_running_tickets() {
+  let host = Host::new();
+  host.ticket("01-1.ticket", Path::new("/w/a"), true);
+  host.ticket("02-2.ticket", Path::new("/w/b"), false);
+  let mut monitor = host.with_queue(host.monitor(SYSCTL_OK, REAL_LSOF), "exit 1", &host.root.join("queue"));
+  let sample = monitor.sample_budget().expect("sample");
+  assert_eq!(sample.kern_num_files_ratio.get(), 179);
+  assert_eq!((sample.active_lean_builds, sample.active_apalache_runs), (1, 0));
+}
+
+#[test]
+fn falls_back_to_status_text_and_fails_when_both_sources_fail() {
+  let host = Host::new();
+  let missing = host.root.join("no-such-queue");
+  let mut fallback = host.with_queue(host.monitor(SYSCTL_OK, REAL_LSOF), STATUS_OK, &missing);
+  let sample = fallback.sample_budget().expect("fallback");
+  assert_eq!((sample.active_lean_builds, sample.active_apalache_runs), (0, 1));
+
+  let mut neither = host.with_queue(host.monitor(SYSCTL_OK, REAL_LSOF), "echo broken; exit 1", &missing);
+  assert!(neither.sample_budget().is_err());
+}
+
+#[test]
+fn disabled_heavy_queue_reads_nothing_and_reports_zero() {
+  let host = Host::new();
+  let mut monitor = host.monitor(SYSCTL_OK, REAL_LSOF);
+  let sample = monitor.sample_budget().expect("sample");
+  assert_eq!((sample.active_lean_builds, sample.active_apalache_runs), (0, 0));
+}
+
+#[test]
+fn any_sysctl_failure_fails_the_sample() {
+  let host = Host::new();
+  for body in [
+    "printf '87602\\n491520\\n'; echo 'sysctl: unknown oid' >&2; exit 1",
+    "printf '87602\\n'",
+    "printf '600000\\n491520\\n'",
+    "sleep 30",
+  ] {
+    let mut monitor = host.monitor(body, REAL_LSOF);
+    assert!(monitor.sample_budget().is_err(), "{body}");
+  }
+}
+
+#[test]
+fn probe_activity_sees_worktree_processes_and_tickets() {
+  let host = Host::new();
+  let worktree = WorktreePath::parse(&host.root.join("wt")).expect("absolute");
+  let queue = host.root.join("queue");
+  let mut monitor = host.with_queue(host.monitor(SYSCTL_OK, REAL_LSOF), "exit 1", &queue);
+  let idle = monitor.probe_activity(&worktree).expect("probe");
+  assert!(!idle.has_worktree_process && !idle.has_heavy_queue_job);
+
+  let mut sleeper = Command::new("/bin/sleep").arg("60").current_dir(worktree.as_path()).spawn().expect("sleep");
+  let busy = monitor.probe_activity(&worktree);
+  sleeper.kill().expect("kill");
+  sleeper.wait().expect("reap");
+  assert!(busy.expect("probe").has_worktree_process);
+
+  host.ticket("04-4.ticket", &host.root.join("wt-extra"), true);
+  assert!(!monitor.probe_activity(&worktree).expect("probe").has_heavy_queue_job, "a sibling prefix is not inside");
+  host.ticket("03-3.ticket", &worktree.as_path().join("sub"), false);
+  assert!(monitor.probe_activity(&worktree).expect("probe").has_heavy_queue_job);
+}
+
+#[test]
+fn a_failing_lsof_means_no_worktree_process() {
+  let host = Host::new();
+  let worktree = WorktreePath::parse(&host.root.join("wt")).expect("absolute");
+  let mut sleeper = Command::new("/bin/sleep").arg("60").current_dir(worktree.as_path()).spawn().expect("sleep");
+  let mut monitor = host.monitor(SYSCTL_OK, "/nonexistent/lsof");
+  let activity = monitor.probe_activity(&worktree);
+  sleeper.kill().expect("kill");
+  sleeper.wait().expect("reap");
+  assert!(!activity.expect("probe").has_worktree_process);
+}
