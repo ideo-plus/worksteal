@@ -143,10 +143,14 @@ impl CoreGateway {
       },
       | PoolCommand::Pause { repo } => self.prepare_on_pool(&repo, now, |pool, _| Ok(pause_repo(pool))),
       | PoolCommand::Resume { repo } => self.prepare_on_pool(&repo, now, |pool, _| Ok(resume_repo(pool))),
-      | PoolCommand::ReloadMaxWorkers { repo, max_workers } => self.prepare_on_pool(&repo, now, |pool, _| {
-        apply_max_workers_reload(pool, max_workers)?;
-        Ok(TransitionOutcome::empty())
-      }),
+      | PoolCommand::ReloadMaxWorkers { repo, max_workers } => {
+        let audit = GatewayAudit::MaxWorkersReloaded { repo: repo.clone(), max_workers };
+        let step = self.prepare_on_pool(&repo, now, |pool, _| {
+          apply_max_workers_reload(pool, max_workers)?;
+          Ok(TransitionOutcome::empty())
+        })?;
+        Ok(step.with_audit(audit))
+      },
     }
   }
 

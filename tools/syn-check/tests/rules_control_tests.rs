@@ -556,3 +556,39 @@ fn ws_lint_010_inspects_expression_macro_bodies() {
   assert_eq!(ws010_count(path, "//! M.\nfn f() { assert_eq!(state.add_pool(pool), Ok(())); }\n"), 1);
   assert_eq!(ws010_count(path, "//! M.\nfn f() { let s = format!(\"{}\", Task::new(k).key); }\n"), 1);
 }
+
+/// RR27-001：クロージャ・トレイトオブジェクトの境界、ジェネリクス、`pub(in …)`、所有フィールド、`Deref` による漏出。
+#[test]
+fn ws_lint_010_a_prime_rejects_closure_bounds_restricted_paths_owned_fields_and_deref() {
+  let leak = "crates/worksteal-runtime/src/core_gateway/leak.rs";
+  let cases = [
+    "pub fn with_pool(f: impl FnOnce(&mut RepoPool)) {}",
+    "pub fn with_pool<F: FnOnce(&mut RepoPool)>(f: F) {}",
+    "pub fn with_pool<F>(f: F) where F: FnOnce(&mut RepoPool) {}",
+    "pub fn with_pool(f: &mut dyn FnMut(&mut RepoPool)) {}",
+    "pub fn hook() -> Box<dyn FnMut(&mut RepoPool)> { todo() }",
+    "pub fn pool() -> impl DerefMut<Target = &'static mut RepoPool> { todo() }",
+    "pub fn pool() -> impl DerefMut<Target = RepoPool> { todo() }",
+    "pub fn tasks() -> Box<dyn AsMut<Vec<Task>>> { todo() }",
+    "pub(in super::super) fn apply(p: &mut RepoPool) {}",
+    "pub struct Gateway {\n  pub(crate) scheduler: SchedulerState,\n}",
+    "pub enum Leak {\n  Pool(RepoPool),\n}",
+    "impl Deref for CoreGateway {\n  type Target = SchedulerState;\n  fn deref(&self) -> &SchedulerState { &self.scheduler }\n}",
+    "impl DerefMut for Handle {\n  type Target = Vec<RepoPool>;\n}",
+  ];
+  for case in cases {
+    assert!(ws010_count(leak, &format!("//! M.\n{case}\n")) >= 1, "not detected: {case}");
+  }
+  // 内部に閉じたもの（非公開フィールド・非公開列挙・子ファイルの `pub(super)`）は対象外。
+  let internal = "//! M.\npub struct Gateway {\n  scheduler: SchedulerState,\n}\nenum Inner {\n  Pool(RepoPool),\n}\npub(super) fn run(f: impl FnOnce(&mut RepoPool)) {}\npub fn view() -> impl Deref<Target = RepoPool> { todo() }\n";
+  assert_eq!(ws010_count(leak, internal), 0);
+}
+
+/// RR27-002：`cfg_attr` の中の `path = …` でも許可パスのファイルを持ち込めない。
+#[test]
+fn ws_lint_010_rejects_path_attribute_nested_in_cfg_attr() {
+  let smuggle = "//! Lib.\n#[cfg_attr(unix, path = \"core_gateway/evil.rs\")]\nmod evil;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/lib.rs", smuggle), 1);
+  let nested = "//! Lib.\n#[cfg_attr(unix, cfg_attr(test, path = \"core_gateway/evil.rs\"))]\nmod evil;\n";
+  assert_eq!(ws010_count("crates/worksteal-runtime/src/lib.rs", nested), 1);
+}

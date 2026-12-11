@@ -45,6 +45,15 @@ impl SqliteStore {
     Ok(Self { connection })
   }
 
+  /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
+  pub fn connection_pragmas(&self) -> Result<[(&'static str, i64); 3], StoreError> {
+    let mut out = [("synchronous", 0), ("foreign_keys", 0), ("trusted_schema", 0)];
+    for (pragma, value) in &mut out {
+      *value = self.connection.pragma_query_value(None, pragma, |row| row.get(0))?;
+    }
+    Ok(out)
+  }
+
   /// 全表を 1 つの読み取りトランザクション（`BEGIN DEFERRED`）で読み、行データを返す（ドメインの集約は組まない）。
   pub fn load(&self) -> Result<HydrationInput, StoreError> {
     let tx = self.connection.unchecked_transaction()?;

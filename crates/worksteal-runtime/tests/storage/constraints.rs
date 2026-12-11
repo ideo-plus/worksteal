@@ -172,7 +172,12 @@ fn store_creates_private_parent_directory_and_enforces_pragmas() {
     let mode = std::fs::metadata(&parent).expect("metadata").permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
   }
+  // 接続ごとの PRAGMA は、ストア自身の接続で実値を読む（FULL = 2、ON = 1、OFF = 0）。
+  let pragmas = fixture.store.connection_pragmas().expect("pragmas");
+  assert_eq!(pragmas, [("synchronous", 2), ("foreign_keys", 1), ("trusted_schema", 0)]);
   let db = fixture.raw();
+  let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0)).expect("journal mode");
+  assert_eq!(journal, "wal");
   let config_hash: String =
     db.query_row("SELECT config_hash FROM scheduler_meta", [], |row| row.get(0)).expect("config hash");
   assert_eq!(config_hash, "");

@@ -10,8 +10,9 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-  Expr, ExprMethodCall, ExprPath, ExprStruct, Fields, GenericArgument, ImplItem, Item, ItemImpl, ItemMod, ItemType,
-  ItemUse, Lit, Macro, Meta, PathArguments, ReturnType, Signature, Token, Type, TypeReference, UseTree, Visibility,
+  Expr, ExprMethodCall, ExprPath, ExprStruct, Fields, GenericArgument, GenericParam, Generics, ImplItem, Item,
+  ItemImpl, ItemMod, ItemType, ItemUse, Lit, Macro, Meta, PathArguments, ReturnType, Signature, Token, Type,
+  TypeParamBound, TypeReference, UseTree, Visibility, WherePredicate,
 };
 use syn_check_judge::layer_boundary::CrateLayer;
 
@@ -124,6 +125,7 @@ impl ConfinementVisitor<'_> {
     match vis {
       | Visibility::Inherited => false,
       | Visibility::Public(_) => true,
+      | Visibility::Restricted(r) if r.in_token.is_some() => true,
       | Visibility::Restricted(r) => {
         let first = r.path.segments.first().map(|s| s.ident.to_string()).unwrap_or_default();
         match first.as_str() {
@@ -207,36 +209,57 @@ impl ConfinementVisitor<'_> {
       | ReturnType::Type(_, ty) => Some(&**ty),
       | ReturnType::Default => None,
     };
-    for ty in inputs.chain(output) {
-      if let Some(aggregate) = mut_aggregate_in_type(ty) {
-        self.report(
-          sig.ident.span().start().line,
-          format!(
-            "`core_gateway` の公開関数 `{}` は集約 `{aggregate}` への `&mut` を受け渡せません（`WS-LINT-010 (a')`）",
-            sig.ident
-          ),
-        );
-      }
+    let found =
+      inputs.chain(output).find_map(mut_aggregate_in_type).or_else(|| mut_aggregate_in_generics(&sig.generics));
+    if let Some(aggregate) = found {
+      self.report(
+        sig.ident.span().start().line,
+        format!(
+          "`core_gateway` の公開関数 `{}` は集約 `{aggregate}` への `&mut` を受け渡せません（`WS-LINT-010 (a')`）",
+          sig.ident
+        ),
+      );
     }
   }
 
-  fn check_fields(&mut self, fields: &Fields) {
+  /// 外へ見えるフィールドは、所有でも参照でも集約を含めない（外で書き換えた値を戻す経路になる）。
+  /// `enum_leaks` は列挙型そのものの可視性（列挙子のフィールドは列挙型と同じだけ見える）。
+  fn check_fields(&mut self, fields: &Fields, enum_leaks: Option<bool>) {
     if !self.in_gateway() {
       return;
     }
     for field in fields {
-      if self.leaks(&field.vis)
-        && let Some(aggregate) = mut_aggregate_in_type(&field.ty)
-      {
+      let leaks = enum_leaks.unwrap_or_else(|| self.leaks(&field.vis));
+      if leaks && let Some(aggregate) = aggregate_in_type(&field.ty).or_else(|| mut_aggregate_in_type(&field.ty)) {
         self.report(
           field.ty.span().start().line,
-          format!("`core_gateway` の公開フィールドに集約 `{aggregate}` への `&mut` を置けません（`WS-LINT-010 (a')`）"),
+          format!("`core_gateway` の公開フィールドに集約 `{aggregate}` を置けません（`WS-LINT-010 (a')`）"),
         );
       }
     }
   }
 
   fn check_impl(&mut self, block: &ItemImpl) {
+    let deref = block
+      .trait_
+      .as_ref()
+      .and_then(|(_, path, _)| path.segments.last())
+      .is_some_and(|segment| segment.ident == "Deref" || segment.ident == "DerefMut");
+    if self.in_gateway() && deref {
+      for item in &block.items {
+        if let ImplItem::Type(target) = item
+          && target.ident == "Target"
+          && let Some(aggregate) = aggregate_in_type(&target.ty)
+        {
+          self.report(
+            target.ident.span().start().line,
+            format!(
+              "`core_gateway` で `Target = {aggregate}` の `Deref`/`DerefMut` を実装できません（`WS-LINT-010 (a')`）"
+            ),
+          );
+        }
+      }
+    }
     for item in &block.items {
       if let ImplItem::Fn(f) = item {
         let leaks = block.trait_.is_some() || self.leaks(&f.vis);
@@ -251,16 +274,13 @@ impl ConfinementVisitor<'_> {
       return;
     }
     for attr in &item.attrs {
-      if let Meta::NameValue(nv) = &attr.meta
-        && nv.path.is_ident("path")
-        && let Expr::Lit(lit) = &nv.value
-        && let Lit::Str(value) = &lit.lit
-        && value.value().contains("core_gateway")
-      {
-        self.report(
-          attr.span().start().line,
-          format!("`core_gateway` の外から `#[path = \"{}\"]` で許可パスのファイルを読み込めません", value.value()),
-        );
+      for value in path_attr_values(&attr.meta) {
+        if value.contains("core_gateway") {
+          self.report(
+            attr.span().start().line,
+            format!("`core_gateway` の外から `#[path = \"{value}\"]` で許可パスのファイルを読み込めません"),
+          );
+        }
       }
     }
   }
@@ -274,8 +294,11 @@ impl ConfinementVisitor<'_> {
         self.check_signature(leaks, &f.sig);
       },
       | Item::Impl(i) => self.check_impl(i),
-      | Item::Struct(s) => self.check_fields(&s.fields),
-      | Item::Enum(e) => e.variants.iter().for_each(|v| self.check_fields(&v.fields)),
+      | Item::Struct(s) => self.check_fields(&s.fields, None),
+      | Item::Enum(e) => {
+        let leaks = self.leaks(&e.vis);
+        e.variants.iter().for_each(|v| self.check_fields(&v.fields, Some(leaks)));
+      },
       | Item::Mod(m) => self.check_mod_path(m),
       | Item::ExternCrate(e) if !self.in_gateway() && e.ident == DOMAIN_CRATE && e.rename.is_some() => {
         self.report(
@@ -414,24 +437,88 @@ fn aggregate_in_type(ty: &Type) -> Option<String> {
   }
 }
 
-/// Returns an aggregate reached through a `&mut` anywhere inside `ty`.
+/// Returns an aggregate reached through a `&mut` anywhere inside `ty`, including closure and trait-object bounds
+/// (`impl FnOnce(&mut RepoPool)`, `Box<dyn FnMut(&mut RepoPool)>`) and associated-type bindings (`Target = …`).
 fn mut_aggregate_in_type(ty: &Type) -> Option<String> {
   match ty {
-    | Type::Reference(r) if r.mutability.is_some() => aggregate_in_type(&r.elem),
+    | Type::Reference(r) if r.mutability.is_some() => {
+      aggregate_in_type(&r.elem).or_else(|| mut_aggregate_in_type(&r.elem))
+    },
     | Type::Reference(r) => mut_aggregate_in_type(&r.elem),
-    | Type::Path(p) => p.path.segments.iter().find_map(|segment| {
-      let PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
-      args.args.iter().find_map(|arg| match arg {
-        | GenericArgument::Type(inner) => mut_aggregate_in_type(inner),
-        | _ => None,
-      })
-    }),
+    | Type::Path(p) => mut_aggregate_in_path(&p.path),
+    | Type::ImplTrait(t) => mut_aggregate_in_bounds(&t.bounds),
+    | Type::TraitObject(t) => mut_aggregate_in_bounds(&t.bounds),
     | Type::Paren(p) => mut_aggregate_in_type(&p.elem),
     | Type::Group(g) => mut_aggregate_in_type(&g.elem),
     | Type::Slice(s) => mut_aggregate_in_type(&s.elem),
     | Type::Array(a) => mut_aggregate_in_type(&a.elem),
+    | Type::Ptr(p) => mut_aggregate_in_type(&p.elem),
     | Type::Tuple(t) => t.elems.iter().find_map(mut_aggregate_in_type),
     | _ => None,
+  }
+}
+
+/// Traits whose type argument or `Target` is handed out mutably (`DerefMut<Target = RepoPool>`, `AsMut<Task>`).
+const MUT_ACCESS_TRAITS: &[&str] = &["DerefMut", "AsMut", "BorrowMut"];
+
+fn mut_aggregate_in_path(path: &syn::Path) -> Option<String> {
+  path.segments.iter().find_map(|segment| match &segment.arguments {
+    | PathArguments::AngleBracketed(args) => {
+      let mut_access = MUT_ACCESS_TRAITS.contains(&segment.ident.to_string().as_str());
+      let inner = |ty: &Type| if mut_access { aggregate_in_type(ty) } else { mut_aggregate_in_type(ty) };
+      args.args.iter().find_map(|arg| match arg {
+        | GenericArgument::Type(ty) => inner(ty).or_else(|| mut_aggregate_in_type(ty)),
+        | GenericArgument::AssocType(assoc) => inner(&assoc.ty).or_else(|| mut_aggregate_in_type(&assoc.ty)),
+        | GenericArgument::Constraint(constraint) => mut_aggregate_in_bounds(&constraint.bounds),
+        | _ => None,
+      })
+    },
+    | PathArguments::Parenthesized(args) => {
+      args.inputs.iter().find_map(mut_aggregate_in_type).or_else(|| match &args.output {
+        | ReturnType::Type(_, ty) => mut_aggregate_in_type(ty),
+        | ReturnType::Default => None,
+      })
+    },
+    | PathArguments::None => None,
+  })
+}
+
+fn mut_aggregate_in_bounds(bounds: &Punctuated<TypeParamBound, Token![+]>) -> Option<String> {
+  bounds.iter().find_map(|bound| match bound {
+    | TypeParamBound::Trait(trait_bound) => mut_aggregate_in_path(&trait_bound.path),
+    | _ => None,
+  })
+}
+
+/// Aggregates reached through `&mut` in the type-parameter bounds and `where` clause of a signature.
+fn mut_aggregate_in_generics(generics: &Generics) -> Option<String> {
+  let in_params = generics.params.iter().find_map(|param| match param {
+    | GenericParam::Type(t) => mut_aggregate_in_bounds(&t.bounds),
+    | _ => None,
+  });
+  in_params.or_else(|| {
+    generics.where_clause.iter().flat_map(|w| &w.predicates).find_map(|predicate| match predicate {
+      | WherePredicate::Type(t) => mut_aggregate_in_bounds(&t.bounds).or_else(|| mut_aggregate_in_type(&t.bounded_ty)),
+      | _ => None,
+    })
+  })
+}
+
+/// `path = "…"` values of an attribute, including those nested in `cfg_attr(…, path = "…")`.
+fn path_attr_values(meta: &Meta) -> Vec<String> {
+  match meta {
+    | Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+      | Expr::Lit(lit) => match &lit.lit {
+        | Lit::Str(value) => vec![value.value()],
+        | _ => Vec::new(),
+      },
+      | _ => Vec::new(),
+    },
+    | Meta::List(list) if list.path.is_ident("cfg_attr") => list
+      .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+      .map(|nested| nested.iter().skip(1).flat_map(path_attr_values).collect())
+      .unwrap_or_default(),
+    | _ => Vec::new(),
   }
 }
 

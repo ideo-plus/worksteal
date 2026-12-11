@@ -51,12 +51,9 @@ fn is_mut_ref_to(ty: &Type, targets: &[&str]) -> bool {
 fn public_transition_functions(reexports: &BTreeMap<String, String>) -> BTreeSet<String> {
   let modules: BTreeSet<&String> = reexports.values().collect();
   let mut out = BTreeSet::new();
-  let mut files = Vec::new();
-  domain_files(&domain_src(), &mut files);
   for module in modules {
-    let file = files.iter().find(|f| f.file_stem().is_some_and(|stem| stem == module.as_str()));
-    let file = file.unwrap_or_else(|| panic!("module `{module}` has no source file under worksteal-domain/src"));
-    for item in parse(file).items {
+    let file = module_file(module);
+    for item in parse(&file).items {
       if let Item::Fn(f) = item
         && matches!(f.vis, Visibility::Public(_))
         && let Some(FnArg::Typed(first)) = f.sig.inputs.first()
@@ -68,6 +65,17 @@ fn public_transition_functions(reexports: &BTreeMap<String, String>) -> BTreeSet
     }
   }
   out
+}
+
+/// `lib.rs` 直下のモジュールのファイル。`src/{module}.rs` を優先し、なければ `src/{module}/mod.rs` を使う。
+fn module_file(module: &str) -> PathBuf {
+  let flat = domain_src().join(format!("{module}.rs"));
+  if flat.is_file() {
+    return flat;
+  }
+  let nested = domain_src().join(module).join("mod.rs");
+  assert!(nested.is_file(), "module `{module}` has neither src/{module}.rs nor src/{module}/mod.rs");
+  nested
 }
 
 /// `src/` 配下の `.rs` を再帰的に集める（サブモジュールのディレクトリができても範囲を外さない）。

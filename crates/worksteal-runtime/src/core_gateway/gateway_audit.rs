@@ -9,6 +9,7 @@ use crate::{RepoId, WorkerId};
 pub(crate) enum GatewayAudit {
   PoolAdded { repo: RepoId, max_workers: MaxWorkers },
   PoolRemoved { repo: RepoId },
+  MaxWorkersReloaded { repo: RepoId, max_workers: MaxWorkers },
   WorkerRegistered { repo: RepoId, worker: WorkerId },
   GlobalPauseChanged { paused: bool },
   HostBudgetChanged { allows_dispatch: bool },

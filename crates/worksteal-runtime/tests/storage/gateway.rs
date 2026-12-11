@@ -268,3 +268,21 @@ fn outbox_and_dispatch_tables_follow_the_stage_3c_contract() {
   );
   assert!(missing_task.is_err(), "task_key is required");
 }
+
+#[test]
+fn reload_of_max_workers_is_audited() {
+  let mut fixture = seeded();
+  let reload = PoolCommand::ReloadMaxWorkers {
+    repo: repo("acme/alpha"),
+    max_workers: worksteal_domain::MaxWorkers::new(3).expect("mw"),
+  };
+  assert!(fixture.apply(GatewayCommand::Pool(reload), 110));
+  let (repo_id, summary): (Option<String>, String) = fixture
+    .raw()
+    .query_row("SELECT repo_id, summary FROM audit_events WHERE event_type = 'GatewayMaxWorkersReloaded'", [], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })
+    .expect("reload audit row");
+  assert_eq!(repo_id.as_deref(), Some("acme/alpha"));
+  assert!(summary.contains("\"max_workers\":3"), "{summary}");
+}

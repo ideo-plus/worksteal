@@ -82,6 +82,9 @@ pub(crate) fn gateway_audit(audit: &GatewayAudit) -> (Option<&str>, AuditRow) {
       (Some(repo.as_str()), row("GatewayPoolAdded", json!({ "max_workers": max_workers.get() })))
     },
     | GatewayAudit::PoolRemoved { repo } => (Some(repo.as_str()), row("GatewayPoolRemoved", json!({}))),
+    | GatewayAudit::MaxWorkersReloaded { repo, max_workers } => {
+      (Some(repo.as_str()), row("GatewayMaxWorkersReloaded", json!({ "max_workers": max_workers.get() })))
+    },
     | GatewayAudit::WorkerRegistered { repo, worker } => {
       (Some(repo.as_str()), row("GatewayWorkerRegistered", json!({ "worker_id": worker.as_str() })))
     },
