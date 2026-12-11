@@ -129,14 +129,14 @@ impl CoreGateway {
       .scheduler
       .pools
       .iter()
-      .filter(|pool| scratch.scheduler.find_pool_index(pool.repo_key).is_none())
+      .filter(|pool| identical(&scratch, &self.interns, pool).is_none())
       .map(|pool| Ok((pool.repo_key, repo_id_of(&self.interns, pool.repo_key)?)))
       .collect::<Result<_, GatewayError>>()?;
     step.pools = scratch
       .scheduler
       .pools
       .iter()
-      .filter(|pool| self.scheduler.find_pool_index(pool.repo_key).is_none_or(|i| self.scheduler.pools[i] != **pool))
+      .filter(|pool| identical(self, &scratch.interns, pool).is_none_or(|current| current != *pool))
       .cloned()
       .collect();
     step.next_epoch = scratch.scheduler.next_epoch;
@@ -319,6 +319,14 @@ fn register_worker_to(
 
 fn repo_key_of(interns: &KeyInternTable, repo: &RepoId) -> Result<RepoKey, GatewayError> {
   interns.repo_key(repo).ok_or_else(|| GatewayError::UnknownRepo(repo.clone()))
+}
+
+/// `pool`（`interns` で名前を引く）と同じリポジトリ名・同じキーのプールを `gateway` から探す。削除で空いたキーは
+/// 同じバッチの追加で使い回されうるので、キーだけでは同じプールか判定できない。
+fn identical<'a>(gateway: &'a CoreGateway, interns: &KeyInternTable, pool: &RepoPool) -> Option<&'a RepoPool> {
+  let id = interns.repo_id(pool.repo_key)?;
+  let key = gateway.interns.repo_key(id).filter(|key| *key == pool.repo_key)?;
+  gateway.scheduler.pools.iter().find(|candidate| candidate.repo_key == key)
 }
 
 fn repo_id_of(interns: &KeyInternTable, key: RepoKey) -> Result<RepoId, GatewayError> {

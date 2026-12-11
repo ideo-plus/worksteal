@@ -80,7 +80,9 @@ fn active_state(world: &World) -> (String, String, String) {
 }
 
 fn reload(world: &mut World) -> Vec<ControlReply> {
-  world.drive(RuntimeInput::Config(ConfigInput::ReloadRequested)).replies
+  let report = world.drive(RuntimeInput::Config(ConfigInput::ReloadRequested));
+  assert!(report.fatal.is_none(), "reload must not be fatal: {:?}", report.fatal);
+  report.replies
 }
 
 fn reload_failed_notices(world: &World) -> Vec<IdempotencyKey> {

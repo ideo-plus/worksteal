@@ -76,11 +76,15 @@ fn unknown_orca_status_does_not_extend_or_fail() {
       repo: repo(ALPHA),
       worker: worker.clone(),
       status,
-      activity: WorktreeActivity::default(),
+      activity: WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false },
     })
   };
   world.drive(sample(OrcaStatusSample::Unknown));
-  assert_eq!(world.task(ALPHA, &task).active_lease, Some(lease), "Unknown neither extends nor expires the lease");
+  assert_eq!(
+    world.task(ALPHA, &task).active_lease,
+    Some(lease),
+    "Unknown neither extends nor expires the lease even with activity"
+  );
   assert_eq!(world.core().view().counters().unknown_status_samples, 1);
   world.drive(sample(OrcaStatusSample::Known(OrcaWorkerStatus::Working)));
   let extended = world.task(ALPHA, &task).active_lease.expect("still leased");

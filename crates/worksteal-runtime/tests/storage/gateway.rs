@@ -330,3 +330,54 @@ fn reload_of_max_workers_is_audited() {
   assert_eq!(repo_id.as_deref(), Some("acme/alpha"));
   assert!(summary.contains("\"max_workers\":3"), "{summary}");
 }
+
+/// 削除で空いたワーカーのキーを、同じバッチの追加・拡大のワーカーが使い回しても書ける。失敗は全体を捨てる。
+#[test]
+fn prepare_batch_removes_grows_and_adds_atomically() {
+  let mut fixture = Fixture::new();
+  for command in [
+    add_pool("acme/alpha", 2),
+    register("acme/alpha", "a-1"),
+    register("acme/alpha", "a-2"),
+    add_pool("acme/beta", 1),
+    register("acme/beta", "b-1"),
+  ] {
+    assert!(fixture.apply(command, 1));
+  }
+  let reload = |busy_removal: bool| {
+    let mut commands = vec![GatewayCommand::Pool(PoolCommand::Remove { repo: repo("acme/beta") })];
+    if busy_removal {
+      commands.push(GatewayCommand::Pool(PoolCommand::Remove { repo: repo("acme/missing") }));
+    }
+    commands.extend([
+      GatewayCommand::Pool(PoolCommand::ReloadMaxWorkers {
+        repo: repo("acme/alpha"),
+        max_workers: worksteal_domain::MaxWorkers::new(3).expect("mw"),
+      }),
+      register("acme/alpha", "a-3"),
+      add_pool("acme/gamma", 1),
+      register("acme/gamma", "b-1"),
+    ]);
+    commands
+  };
+  let before = (fixture.gateway.clone(), fixture.store.load().expect("load"));
+  assert!(matches!(
+    fixture.gateway.prepare_batch(reload(true), TimestampSecs::new(2)),
+    Err(GatewayError::UnknownRepo(_))
+  ));
+  assert_eq!((fixture.gateway.clone(), fixture.store.load().expect("load")), before, "a failed batch changes nothing");
+
+  let step = fixture.gateway.prepare_batch(reload(false), TimestampSecs::new(2)).expect("batch");
+  let receipt = fixture.store.commit(step, &CommitBatch::default()).map_err(|failure| failure.0).expect("persist");
+  fixture.gateway.commit(receipt.step).expect("commit");
+  let scheduler = fixture.gateway.scheduler();
+  let names: Vec<&str> = scheduler
+    .pools
+    .iter()
+    .map(|pool| fixture.gateway.interns().repo_id(pool.repo_key).expect("repo").as_str())
+    .collect();
+  assert_eq!(names, vec!["acme/alpha", "acme/gamma"]);
+  assert_eq!(scheduler.pools[0].slots.len(), 3);
+  assert_eq!(fixture.gateway.commit_seq(), before.0.commit_seq() + 1, "one batch is one commit");
+  assert_eq!(state_of(&fixture.reloaded()), state_of(&fixture.gateway));
+}

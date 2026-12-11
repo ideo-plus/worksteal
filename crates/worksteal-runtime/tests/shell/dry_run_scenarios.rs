@@ -79,6 +79,6 @@ fn read_only_snapshot_reads_a_residual_wal_without_writing() {
   );
   assert_eq!(bytes(&db), db_before, "the database file is byte-identical");
   assert_eq!(bytes(&wal), wal_before, "the WAL is byte-identical");
-  // `-shm` は SQLite が読み取りの索引として作ることがあり、保証の範囲外（本体と WAL だけを保証する）。
-  let _ = shm.exists();
+  // `-shm` は SQLite が読み取りの索引として扱うもので、保証の範囲外（本体と WAL だけを保証する）。観測した挙動を固定する。
+  assert!(shm.exists(), "SQLite creates the -shm index next to a residual WAL even for a read-only connection");
 }

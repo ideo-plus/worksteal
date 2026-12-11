@@ -131,8 +131,8 @@ mod tests {
     assert_eq!(staging.stage_worker(&a), Ok(ka));
     let kb = staging.stage_worker(&b).expect("b");
     staging.stage_repo(&repo).expect("repo");
-    assert_eq!(staging.staged_workers(), &[b.clone()]);
-    assert_eq!(staging.staged_repos(), &[repo.clone()]);
+    assert_eq!(staging.staged_workers(), std::slice::from_ref(&b));
+    assert_eq!(staging.staged_repos(), std::slice::from_ref(&repo));
     assert_eq!(staging.clone().rollback(), (1, 1));
     assert_eq!(table.worker_key(&b), None);
     let committed = staging.commit();
