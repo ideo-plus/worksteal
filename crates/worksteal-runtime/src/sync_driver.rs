@@ -9,8 +9,10 @@ use std::time::Instant;
 use worksteal_domain::TimestampSecs;
 
 mod drive_report;
+mod port_failure;
 
-pub use drive_report::{DriveReport, PortFailure};
+pub use drive_report::DriveReport;
+pub use port_failure::PortFailure;
 
 use crate::{
   CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,

@@ -1,11 +1,13 @@
 //! 常駐デーモン：起動の順序・単一イベントループ・受信口とシグナルのスレッド・停止の順序（設計書 §4.5）。
 
 mod control_route;
+mod control_ticket;
 mod daemon_exit;
 mod daemon_ports;
 mod daemon_process;
 mod daemon_runner;
 mod instance_lock;
+mod listener_closer;
 mod listener_set;
 mod loop_message;
 mod production_ports;
@@ -14,13 +16,15 @@ mod signal_thread;
 mod startup_sequence;
 mod system_clock;
 
+pub use control_ticket::ControlTicket;
 pub use daemon_exit::DaemonExit;
 pub use daemon_ports::DaemonPorts;
 pub use daemon_process::DaemonProcess;
 pub use daemon_runner::DaemonRunner;
 pub use instance_lock::InstanceLock;
-pub use listener_set::{ListenerCloser, ListenerSet};
-pub use loop_message::{ControlTicket, LoopMessage};
+pub use listener_closer::ListenerCloser;
+pub use listener_set::ListenerSet;
+pub use loop_message::LoopMessage;
 pub use production_ports::ProductionPorts;
 pub use shutdown_plan::ShutdownPlan;
 pub use signal_thread::SignalThread;

@@ -1,14 +1,12 @@
 //! 受信口のスレッド（制御ソケット・Webhook・`/metrics`）。どれも 1 接続ずつ逐次に処理し、ループとは `mpsc` だけで話す。
 
 use std::io;
-use std::net::{SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Duration;
 
-use super::{ControlTicket, LoopMessage, ShutdownPlan};
+use super::listener_closer::Wake;
+use super::{ControlTicket, ListenerCloser, LoopMessage, ShutdownPlan};
 use crate::{
   ClockPort, ControlErrorCode, ControlFrame, ControlRequest, ControlResponse, ControlSocketServer, LocalWebhookServer,
   MetricsHttpServer, WebhookDelivery,
@@ -16,38 +14,6 @@ use crate::{
 
 /// 受け付けに続けて失敗したときに間を空ける時間。
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-
-/// 停止を知らせた後に `accept` を起こす相手。
-#[derive(Debug, Clone)]
-enum Wake {
-  Tcp(SocketAddr),
-  Unix(PathBuf),
-}
-
-impl Wake {
-  fn poke(&self) {
-    match self {
-      | Self::Tcp(addr) => drop(TcpStream::connect_timeout(addr, Duration::from_millis(500))),
-      | Self::Unix(path) => drop(UnixStream::connect(path)),
-    }
-  }
-}
-
-/// 受信口へ停止を知らせる口（シグナルのスレッドへ渡し、停止の要求を受けたらすぐ新規の受付を閉じる）。
-#[derive(Debug, Clone, Default)]
-pub struct ListenerCloser {
-  stops: Vec<(Sender<()>, Wake)>,
-}
-
-impl ListenerCloser {
-  /// 停止を知らせ、`accept` で待つスレッドを起こす（何度呼んでもよい）。
-  pub fn close(&self) {
-    for (stop, wake) in &self.stops {
-      let _ = stop.send(());
-      wake.poke();
-    }
-  }
-}
 
 /// 起動した受信口のスレッド。`stop` で受付を止め、期限まで終了を待つ。
 #[derive(Debug)]
@@ -66,7 +32,7 @@ impl ListenerSet {
 
   /// 停止を知らせる口。
   pub fn closer(&self) -> ListenerCloser {
-    ListenerCloser { stops: self.stops.clone() }
+    ListenerCloser::new(self.stops.clone())
   }
 
   /// 起動中のスレッドの数。
