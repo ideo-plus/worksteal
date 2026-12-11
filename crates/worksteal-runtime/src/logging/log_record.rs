@@ -5,7 +5,8 @@ use serde_json::{Map, Value, json};
 use super::LogEvent;
 use crate::{LogLevel, RepoId, TaskUlid};
 
-/// 1 行分の欄。`repo`・`task`・`epoch` は検証済みの識別子、`code`・`port` は固定の名前だけを入れる。
+/// 1 行分の欄。`repo`・`task`・`epoch` は検証済みの識別子、`code`・`port` は固定の名前、`path` は設定の
+/// フィールドのパス（`FieldPath` の文字列。値は入れない）だけを入れる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRecord {
   /// UNIX 時刻（ミリ秒）。
@@ -24,12 +25,14 @@ pub struct LogRecord {
   pub port: Option<&'static str>,
   /// 所要時間。
   pub duration_ms: Option<u64>,
+  /// 設定の違反のフィールドのパス（`repositories[0].local_clone_path` など）。
+  pub path: Option<String>,
 }
 
 impl LogRecord {
   /// 欄の空いた記録。
   pub const fn new(ts_ms: u64, event: LogEvent) -> Self {
-    Self { ts_ms, event, repo: None, task: None, epoch: None, code: None, port: None, duration_ms: None }
+    Self { ts_ms, event, repo: None, task: None, epoch: None, code: None, port: None, duration_ms: None, path: None }
   }
 
   /// 符号を付ける。
@@ -46,19 +49,27 @@ impl LogRecord {
     self
   }
 
+  /// 設定のフィールドのパスを付ける。
+  #[must_use]
+  pub fn with_path(mut self, path: String) -> Self {
+    self.path = Some(path);
+    self
+  }
+
   /// 1 行の JSON（改行なし）。`level` は出来事の既定の重要度。
   pub fn to_json_line(&self) -> String {
     let mut line = Map::new();
     line.insert("ts".into(), json!(self.ts_ms));
     line.insert("level".into(), json!(level_name(self.event.level())));
     line.insert("event".into(), json!(self.event.name()));
-    let optional: [(&str, Option<Value>); 6] = [
+    let optional: [(&str, Option<Value>); 7] = [
       ("repo", self.repo.as_ref().map(|r| json!(r.as_str()))),
       ("task", self.task.as_ref().map(|t| json!(t.as_str()))),
       ("epoch", self.epoch.map(|e| json!(e))),
       ("code", self.code.map(|c| json!(c))),
       ("port", self.port.map(|p| json!(p))),
       ("duration_ms", self.duration_ms.map(|d| json!(d))),
+      ("path", self.path.as_ref().map(|p| json!(p))),
     ];
     for (key, value) in optional {
       if let Some(value) = value {

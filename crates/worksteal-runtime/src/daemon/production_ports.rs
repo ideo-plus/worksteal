@@ -1,5 +1,6 @@
 //! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,8 +9,8 @@ use super::{DaemonPorts, StartupSequence, SystemClock};
 use crate::{
   AbsoluteProgram, ChildWorktreeLayout, ConfigErrorCode, ConfigViolation, EnvVarName, FieldPath, GitHubGraphQlAdapter,
   GitWorktreeAdapter, HostBudgetMonitor, LabelPolicy, LieutenantNotifier, OrcaCaller, OrcaCliAdapter,
-  PollingAuthSource, PortBundle, RepoDisplayNames, RepoId, SecretValue, SocketPath, StartGateClient, ValidatedConfig,
-  WorktreePath,
+  PollingAuthSource, PortBundle, RateLimitWindow, RepoDisplayNames, RepoId, SecretValue, SocketPath, StartGateClient,
+  ValidatedConfig, WorktreePath,
 };
 
 /// ゲートを設定していないときの、呼ばれない起動前判定の置き場（`is_gated` が偽なら使われない）。
@@ -24,6 +25,19 @@ pub struct ProductionPorts {
   host: HostBudgetMonitor,
   notifier: LieutenantNotifier,
   origin: Origin,
+  names: Option<GateNames>,
+}
+
+/// 起動前ゲートの表示名と、それを引いたときの `orca_repo_id` の集合。
+type GateNames = (RepoDisplayNames, BTreeSet<String>);
+
+/// 再読込で前のポートから引き継ぐ観測の状態。
+#[derive(Clone, Default)]
+struct Carried {
+  /// GitHub の `rateLimit` の窓と冷却期限（RR46-004）。
+  rate: RateLimitWindow,
+  /// 起動前ゲートの表示名と、それを引いた `orca_repo_id` の集合（RR46-009）。
+  names: Option<GateNames>,
 }
 
 /// 組み直しに要る、設定以外の材料。
@@ -56,11 +70,11 @@ impl ProductionPorts {
     let orca = AbsoluteProgram::resolve("orca", search).map_err(|_| "a required command is not on PATH")?;
     let caller = orca_caller(config, orca, &env)?;
     let origin = Origin { caller, socket: socket.clone(), search: search.to_os_string(), home };
-    Self::build(config, origin)
+    Self::build(config, origin, Carried::default())
   }
 
-  /// 引き継いだ `origin` と設定から組む（起動と再読込の共通部分。Orca の Run は確かめ直さない）。
-  fn build(config: &ValidatedConfig, origin: Origin) -> Result<Self, &'static str> {
+  /// 引き継いだ `origin`・観測の状態と設定から組む（起動と再読込の共通部分。Orca の Run は確かめ直さない）。
+  fn build(config: &ValidatedConfig, origin: Origin, carried: Carried) -> Result<Self, &'static str> {
     let Origin { caller, socket, search, home } = origin.clone();
     let search = search.as_os_str();
     let env = child_env(search, home.as_deref());
@@ -78,12 +92,14 @@ impl ProductionPorts {
         Duration::from_secs(config.polling().timeout_sec.get()),
         config.polling().backoff_initial_sec,
         SystemClock,
-      ),
+      )
+      .with_rate_window(carried.rate),
       notifier: LieutenantNotifier::new(Some(caller.clone()), Box::new(std::io::stdout())),
       gate: start_gate(config, &env)?,
       orca: Vec::new(),
     };
-    let parts = register_repositories(config, &caller, &work_dir, parts)?;
+    let names = gate_names(config, &caller, carried.names)?;
+    let parts = register_repositories(config, names.as_ref().map(|(names, _)| names), &work_dir, parts)?;
     let mut orca = OrcaCliAdapter::new(caller, parts.gate, agent)
       .map_err(|_| "the orca adapter cannot be built")?
       .with_control_socket(socket);
@@ -91,7 +107,7 @@ impl ProductionPorts {
       orca = orca.with_repo(repo, layout);
     }
     let host = host_monitor(config, (sysctl, lsof), env, home.as_deref(), search)?;
-    Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier, origin })
+    Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier, origin, names })
   }
 }
 
@@ -111,7 +127,8 @@ impl DaemonPorts for ProductionPorts {
     if let Some(violation) = StartupSequence::production_violations(config).into_iter().next() {
       return Err(violation);
     }
-    Self::build(config, self.origin.clone())
+    let carried = Carried { rate: self.github.rate_limit_window().clone(), names: self.names.clone() };
+    Self::build(config, self.origin.clone(), carried)
       .map(Some)
       .map_err(|why| ConfigViolation::new(ConfigErrorCode::Inconsistent, FieldPath::root(), why))
   }
@@ -160,17 +177,33 @@ fn orca_caller(
   caller.with_run(&run.ok_or("orca.caller_handle has no current run")?).map_err(|_| "invalid run id")
 }
 
+/// 起動前ゲートの表示名。ゲートを設定していなければ引かない。前に引いた表示名がすべてのリポジトリを覆っていれば
+/// 引き継ぎ、新しいリポジトリがあるときだけ `orca repo list` を呼ぶ（RR46-009）。
+fn gate_names(
+  config: &ValidatedConfig,
+  caller: &OrcaCaller,
+  carried: Option<GateNames>,
+) -> Result<Option<GateNames>, &'static str> {
+  if config.orca().start_gate_command.is_none() {
+    return Ok(None);
+  }
+  let ids: BTreeSet<String> = config.repositories().iter().map(|s| s.orca_repo_id.clone()).collect();
+  if let Some((names, covered)) = carried
+    && ids.is_subset(&covered)
+  {
+    return Ok(Some((names, covered)));
+  }
+  let names = RepoDisplayNames::load(caller).map_err(|_| "orca repo list failed")?;
+  Ok(Some((names, ids)))
+}
+
 /// 各リポジトリの子作業ツリーの置き場・ラベル方針・連絡の経路・起動前ゲートの表示名を登録する。
 fn register_repositories(
   config: &ValidatedConfig,
-  caller: &OrcaCaller,
+  names: Option<&RepoDisplayNames>,
   work_dir: &Path,
   mut parts: Parts,
 ) -> Result<Parts, &'static str> {
-  let names = match config.orca().start_gate_command {
-    | Some(_) => Some(RepoDisplayNames::load(caller).map_err(|_| "orca repo list failed")?),
-    | None => None,
-  };
   for settings in config.repositories() {
     let repo = RepoId::parse(&settings.repo).map_err(|_| "invalid repository")?;
     let prefix = &settings.worktree.child_worktree_prefix;
@@ -178,7 +211,7 @@ fn register_repositories(
     parts.git = parts.git.with_repo(repo.clone(), layout.clone());
     parts.github = parts.github.with_label_policy(repo.clone(), LabelPolicy::from_settings(&settings.priority));
     parts.notifier = parts.notifier.with_channel(repo.clone(), settings.escalation.channel);
-    if let Some(names) = &names {
+    if let Some(names) = names {
       parts.gate = parts.gate.with_repo(repo.clone(), &settings.orca_repo_id, names);
     }
     parts.orca.push((repo, layout));

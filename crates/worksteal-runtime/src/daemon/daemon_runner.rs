@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use worksteal_domain::{TaskState, TimestampSecs};
 
 use super::control_route::{response, status, to_inputs};
-use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ShutdownPlan};
+use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ShutdownPlan, ShutdownSignal};
 use crate::{
   ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlInput, ControlReply, ControlRequest, ControlResponse,
   DispatchRecord, DriveReport, HeartbeatInput, LogEvent, LogRecord, LogSink, MetricsSnapshot, ObservationInput,
-  OrcaStatusSample, PortBundle, PortError, PortErrorKind, PortFailure, RepoId, RuntimeCore, RuntimeEnvelope,
-  RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, WorktreeActivity, render_prometheus,
+  OrcaStatusSample, PortBundle, PortError, PortErrorKind, PortFailure, PortRequest, RepoId, RuntimeCore,
+  RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, WorktreeActivity,
+  render_prometheus,
 };
 
 /// 保持期限の刈り込みの間隔。
@@ -54,11 +55,21 @@ enum Flow {
   Stop(DaemonExit),
 }
 
+/// 核が 1 入力（制御要求ならその入力の列）を確定した結果。出た要求（配送など）はまだ実行していない。
+struct Handled {
+  replies: Vec<ControlReply>,
+  now: TimestampSecs,
+  requests: Vec<PortRequest>,
+  flow: Flow,
+}
+
 /// ループの受け口。ティックの段の間で停止の要求を確かめ（REV46-004）、ほかの入力は順番を保って取り置く。
+/// 停止の要求は共有の印（`signal`）でも受け、受け口が詰まっていても原子的な読み取り 1 回で気づく（RR46-010）。
 struct Inbox {
   receiver: Receiver<LoopMessage>,
   held: VecDeque<LoopMessage>,
   shutdown: Option<ShutdownPlan>,
+  signal: ShutdownSignal,
   closer: Option<ListenerCloser>,
 }
 
@@ -72,6 +83,9 @@ impl Inbox {
 
   /// 停止の要求を受けていれば真。
   fn stop_requested(&mut self) -> bool {
+    if self.signalled() {
+      return true;
+    }
     while self.shutdown.is_none() && self.held.len() < HELD_LIMIT {
       match self.receiver.try_recv() {
         | Ok(LoopMessage::Shutdown(plan)) => self.begin_shutdown(plan),
@@ -82,12 +96,20 @@ impl Inbox {
     self.shutdown.is_some()
   }
 
-  /// 停止の期限を受けた時刻から始め、まず受信口の新規受付を閉じる。
+  /// 共有の印を見て、立っていれば停止を始める。受け口は読まない。
+  fn signalled(&mut self) -> bool {
+    if let Some(plan) = self.signal.plan() {
+      self.begin_shutdown(plan);
+    }
+    self.shutdown.is_some()
+  }
+
+  /// 停止の期限を受けた時刻から始め、まず受信口の新規受付を閉じる。印にも同じ期限を立てる（最初の要求の期限を保つ）。
   fn begin_shutdown(&mut self, plan: ShutdownPlan) {
     if self.shutdown.is_some() {
       return;
     }
-    self.shutdown = Some(plan);
+    self.shutdown = Some(self.signal.raise(plan));
     if let Some(closer) = &self.closer {
       closer.close();
     }
@@ -118,7 +140,13 @@ impl<S: CommitSink> DaemonRunner<S> {
     Self {
       core,
       driver,
-      inbox: Inbox { receiver: inbox, held: VecDeque::new(), shutdown: None, closer: None },
+      inbox: Inbox {
+        receiver: inbox,
+        held: VecDeque::new(),
+        shutdown: None,
+        signal: ShutdownSignal::new(),
+        closer: None,
+      },
       log,
       dry_run,
       tally: ShellTally::default(),
@@ -131,6 +159,13 @@ impl<S: CommitSink> DaemonRunner<S> {
   #[must_use]
   pub fn with_closer(mut self, closer: ListenerCloser) -> Self {
     self.inbox.closer = Some(closer);
+    self
+  }
+
+  /// シグナルのスレッドと共有する停止の印。
+  #[must_use]
+  pub fn with_shutdown_signal(mut self, signal: ShutdownSignal) -> Self {
+    self.inbox.signal = signal;
     self
   }
 
@@ -168,7 +203,7 @@ impl<S: CommitSink> DaemonRunner<S> {
     clock: &dyn ClockPort,
     next_tick: &mut Instant,
   ) -> Flow {
-    if self.inbox.shutdown.is_some() {
+    if self.inbox.signalled() {
       self.emit(clock, LogEvent::ShutdownRequested);
       return Flow::Stop(DaemonExit::Stopped);
     }
@@ -201,33 +236,58 @@ impl<S: CommitSink> DaemonRunner<S> {
     clock: &dyn ClockPort,
     input: RuntimeInput,
   ) -> (Vec<ControlReply>, Flow) {
+    let handled = self.handle(clock, input);
+    let flow = self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
+    (handled.replies, flow)
+  }
+
+  /// 核に 1 入力を確定させるだけで、出た要求は実行しない（応答は SQLite の確定の時点で決まる。RR46-001）。
+  fn handle(&mut self, clock: &dyn ClockPort, input: RuntimeInput) -> Handled {
     let now = clock.now_secs();
-    let (replies, fatal) = match ports.as_deref_mut() {
-      | Some(owner) => {
-        let report = self.drive(&mut owner.bundle(), clock, input);
-        (report.replies, report.fatal)
-      },
-      | None => {
-        let outputs = self.core.handle(RuntimeEnvelope { now, input });
-        (outputs.replies, outputs.fatal)
-      },
-    };
-    if fatal.is_some() {
+    let outputs = self.core.handle(RuntimeEnvelope { now, input });
+    if outputs.fatal.is_some() {
       self.emit(clock, LogEvent::FatalStop);
-      return (replies, Flow::Stop(DaemonExit::Fatal));
+      return Handled { replies: outputs.replies, now, requests: Vec::new(), flow: Flow::Stop(DaemonExit::Fatal) };
     }
-    (replies, Flow::Continue)
+    Handled { replies: outputs.replies, now, requests: outputs.requests, flow: Flow::Continue }
+  }
+
+  /// `handle` が出した要求を、停止の要求を確かめながら実行する（`flow` が止める流れなら実行しない）。
+  fn deliver<P: DaemonPorts>(
+    &mut self,
+    ports: &mut Option<&mut P>,
+    clock: &dyn ClockPort,
+    now: TimestampSecs,
+    requests: Vec<PortRequest>,
+    flow: Flow,
+  ) -> Flow {
+    let (Flow::Continue, Some(owner)) = (&flow, ports.as_deref_mut()) else { return flow };
+    if requests.is_empty() {
+      return flow;
+    }
+    let inbox = &mut self.inbox;
+    let report =
+      self.driver.resume_until(&mut self.core, &mut owner.bundle(), now, requests, &mut || inbox.stop_requested());
+    self.settle(clock, &report)
   }
 
   /// 要求を実行する前ごとに停止の要求を確かめながら駆動し、配送の失敗をログに出す。
-  fn drive(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> DriveReport {
+  fn drive_one(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
     let envelope = RuntimeEnvelope { now: clock.now_secs(), input };
     let inbox = &mut self.inbox;
     let report = self.driver.drive_until(&mut self.core, ports, envelope, &mut || inbox.stop_requested());
+    self.settle(clock, &report)
+  }
+
+  fn settle(&mut self, clock: &dyn ClockPort, report: &DriveReport) -> Flow {
     for failure in &report.failures {
       self.log_failure(clock, failure);
     }
-    report
+    if report.fatal.is_some() {
+      self.emit(clock, LogEvent::FatalStop);
+      return Flow::Stop(DaemonExit::Fatal);
+    }
+    Flow::Continue
   }
 
   fn log_failure(&mut self, clock: &dyn ClockPort, failure: &PortFailure) {
@@ -250,9 +310,9 @@ impl<S: CommitSink> DaemonRunner<S> {
         if !ticket.claim() {
           return Flow::Continue;
         }
-        let (answer, flow) = self.control(request, ports, clock);
+        let (answer, handled) = self.control(request, clock, ports);
         let _ = reply.try_send(answer);
-        flow
+        self.deliver(ports, clock, handled.now, handled.requests, handled.flow)
       },
       | LoopMessage::Metrics { reply } => self.metrics(&reply, ports, clock),
       | LoopMessage::Webhook(delivery) => {
@@ -264,7 +324,10 @@ impl<S: CommitSink> DaemonRunner<S> {
       },
       | LoopMessage::ListenerFailed(name) => self.note(clock, LogEvent::ListenerFailed, name),
       | LoopMessage::SignalReceived(name) => self.note(clock, LogEvent::SignalReceived, name),
-      | LoopMessage::Reload => self.reload(ports, clock).1,
+      | LoopMessage::Reload => {
+        let handled = self.reload(ports, clock);
+        self.deliver(ports, clock, handled.now, handled.requests, handled.flow)
+      },
       | LoopMessage::Shutdown(plan) => {
         self.inbox.begin_shutdown(plan);
         Flow::Continue
@@ -303,11 +366,12 @@ impl<S: CommitSink> DaemonRunner<S> {
 
   /// 再読込。設定ファイルを 1 回だけ読み、本番のポートをその内容から先に組み直す。組めなければ核へは
   /// `ConfigReadFailed` として渡し、設定とポートを両方とも現行のまま保つ。核が適用したときだけポートを差し替える。
-  fn reload<P: DaemonPorts>(&mut self, ports: &mut Option<&mut P>, clock: &dyn ClockPort) -> (Vec<ControlReply>, Flow) {
+  /// 核の確定で出た配送は実行せずに返す（呼び手が差し替えた後のポートで実行する。RR46-008）。
+  fn reload<P: DaemonPorts>(&mut self, ports: &mut Option<&mut P>, clock: &dyn ClockPort) -> Handled {
     self.emit(clock, LogEvent::ReloadRequested);
     let (input, staged) = self.stage_reload(ports.as_deref());
-    let (replies, flow) = self.input(ports, clock, RuntimeInput::Config(input));
-    match replies.first() {
+    let handled = self.handle(clock, RuntimeInput::Config(input));
+    match handled.replies.first() {
       | Some(ControlReply::Reloaded(..)) => {
         if let (Some(fresh), Some(owner)) = (staged, ports.as_deref_mut()) {
           *owner = fresh;
@@ -318,7 +382,7 @@ impl<S: CommitSink> DaemonRunner<S> {
       | _ => {},
     }
     self.log.set_level(self.core.view().config().daemon().log_level);
-    (replies, flow)
+    handled
   }
 
   fn stage_reload<P: DaemonPorts>(&self, ports: Option<&P>) -> (ConfigInput, Option<P>) {
@@ -335,52 +399,55 @@ impl<S: CommitSink> DaemonRunner<S> {
     }
   }
 
+  /// 制御要求に答える。応答は核の確定の時点で組み、配送は実行せずに返す（呼び手が応答を送ってから実行する）。
   fn control<P: DaemonPorts>(
     &mut self,
     request: ControlRequest,
-    ports: &mut Option<&mut P>,
     clock: &dyn ClockPort,
-  ) -> (ControlResponse, Flow) {
+    ports: &mut Option<&mut P>,
+  ) -> (ControlResponse, Handled) {
     let ControlRequest { id, command } = request;
+    let idle = Handled { replies: Vec::new(), now: clock.now_secs(), requests: Vec::new(), flow: Flow::Continue };
     if self.dry_run && !command.is_read_only() {
-      return (ControlResponse::error(Some(id), ControlErrorCode::DryRun), Flow::Continue);
+      return (ControlResponse::error(Some(id), ControlErrorCode::DryRun), idle);
     }
     if let crate::ControlCommand::Status { repo } = &command {
       let answer = match status(&self.core.view(), repo.as_ref()) {
         | Ok(result) => ControlResponse::ok(id, result),
         | Err(code) => ControlResponse::error(Some(id), code),
       };
-      return (answer, Flow::Continue);
+      return (answer, idle);
     }
-    let (replies, flow) = self.control_inputs(&command, ports, clock);
-    let answer = response(id, &command, &replies, &self.core.view());
+    let handled = self.control_inputs(&command, ports, clock, idle);
+    let answer = response(id, &command, &handled.replies, &self.core.view());
     if let Err(code) = &answer.outcome {
       let mut record = LogRecord::new(clock.now_millis(), LogEvent::ControlRejected).with_code(code.as_str());
       record.repo = command_repo(&command);
       self.log.emit(&record);
     }
-    (answer, flow)
+    (answer, handled)
   }
 
-  /// 要求の入力を順に通し、受理されなかった時点で止める（後の入力は前の入力の受理を前提にする）。
+  /// 要求の入力を順に核へ確定させ、受理されなかった時点で止める（後の入力は前の入力の受理を前提にする）。
+  /// 出た要求は実行せずに貯める（各入力の確定で配送の行は `InFlight` になるので、後の入力が同じ行を出し直すことはない）。
   fn control_inputs<P: DaemonPorts>(
     &mut self,
     command: &crate::ControlCommand,
     ports: &mut Option<&mut P>,
     clock: &dyn ClockPort,
-  ) -> (Vec<ControlReply>, Flow) {
-    let mut last = (Vec::new(), Flow::Continue);
+    mut last: Handled,
+  ) -> Handled {
+    let mut requests = Vec::new();
     for input in to_inputs(command) {
-      last = if matches!(input, RuntimeInput::Config(_)) {
-        self.reload(ports, clock)
-      } else {
-        self.input(ports, clock, input)
-      };
-      let accepted = matches!(last.0.first(), Some(ControlReply::Accepted));
-      if matches!(last.1, Flow::Stop(_)) || !accepted {
+      last =
+        if matches!(input, RuntimeInput::Config(_)) { self.reload(ports, clock) } else { self.handle(clock, input) };
+      requests.append(&mut last.requests);
+      let accepted = matches!(last.replies.first(), Some(ControlReply::Accepted));
+      if matches!(last.flow, Flow::Stop(_)) || !accepted {
         break;
       }
     }
+    last.requests = requests;
     last
   }
 
@@ -445,14 +512,6 @@ impl<S: CommitSink> DaemonRunner<S> {
     let flow = self.drive_one(ports, clock, RuntimeInput::Timer(TimerInput::Maintenance));
     self.emit(clock, LogEvent::MaintenanceDone);
     flow
-  }
-
-  fn drive_one(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
-    if self.drive(ports, clock, input).fatal.is_some() {
-      self.emit(clock, LogEvent::FatalStop);
-      return Flow::Stop(DaemonExit::Fatal);
-    }
-    Flow::Continue
   }
 
   /// ホスト資源と、今のリースの担当・引き継ぎ判定待ちの旧担当の標本を採る。`lsof` は 1 ティックに 1 回だけ

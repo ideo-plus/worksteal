@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use super::{
-  DaemonPorts, DaemonRunner, InstanceLock, ListenerSet, LoopMessage, ProductionPorts, ShutdownPlan, SignalThread,
-  StartupSequence, SystemClock,
+  DaemonPorts, DaemonRunner, InstanceLock, ListenerSet, LoopMessage, ProductionPorts, ShutdownPlan, ShutdownSignal,
+  SignalThread, StartupSequence, SystemClock,
 };
 use crate::{
   ClockPort, CommitSink, EnvSnapshot, LogEvent, LogLevel, LogRecord, LogSink, ProcessEnv, RuntimeCore, StartupOutcome,
@@ -28,6 +28,7 @@ struct Running {
   signals: SignalThread,
   lock: InstanceLock,
   inbox: Receiver<LoopMessage>,
+  shutdown: ShutdownSignal,
   dry_run: bool,
 }
 
@@ -45,7 +46,9 @@ impl DaemonProcess {
     match self.start(&mut log) {
       | Ok(code) => code,
       | Err(outcome) => {
-        log.emit(&LogRecord::new(clock.now_millis(), LogEvent::StartupFailed).with_code(outcome.code()));
+        for record in outcome.log_records(clock.now_millis()) {
+          log.emit(&record);
+        }
         outcome.exit_code()
       },
     }
@@ -83,11 +86,12 @@ fn listen(
   dry_run: bool,
 ) -> Result<Running, StartupOutcome> {
   let (inbox_sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
-  let signals = SignalThread::spawn(inbox_sender.clone(), config.daemon().mode)
+  let shutdown = ShutdownSignal::new();
+  let signals = SignalThread::spawn(inbox_sender.clone(), config.daemon().mode, shutdown.clone())
     .map_err(|_| StartupOutcome::runtime_failure("signals_unavailable", "signal handlers cannot be installed", true))?;
   let secret = StartupSequence::webhook_secret(config);
   match StartupSequence::bind(config, socket, &inbox_sender, dry_run, secret) {
-    | Ok(listeners) => Ok(Running { listeners, signals, lock, inbox, dry_run }),
+    | Ok(listeners) => Ok(Running { listeners, signals, lock, inbox, shutdown, dry_run }),
     | Err(outcome) => {
       signals.stop();
       Err(outcome)
@@ -95,9 +99,11 @@ fn listen(
   }
 }
 
-/// ループを回し、停止の順序を踏む。停止の期限（25 秒）は停止の要求を受けた時刻から数え、受けた時点で受信口の
-/// 新規受付を閉じ、ループは進行中の段の確定だけを終えて抜ける。残りの時間で受信口の終了を待ち、ソケットを
-/// 掃除し、ロックを解放する。配送はループのスレッドで同期に行うので、抜けた時点で配送中の効果は残っていない。
+/// ループを回し、停止の順序を踏む。停止の期限（25 秒）はシグナルを受けた時刻から数え、受けた時点で受信口の
+/// 新規受付を閉じる。ループは実行中の外部コマンド 1 回と実行済みの結果の確定だけを終えて抜け、次の段・配送・
+/// 起動命令の未開始の段は始めない（実行中の 1 回は止めないので、それが長ければ期限を超えうる。RR46-003、#47）。
+/// 残りの時間で受信口の終了を待ち、ソケットを掃除し、ロックを解放する。配送はループのスレッドで同期に行うので、
+/// 抜けた時点で配送中の効果は残っていない。
 fn serve<S: CommitSink, P: DaemonPorts>(
   core: RuntimeCore<S>,
   driver: SyncDriver,
@@ -106,9 +112,10 @@ fn serve<S: CommitSink, P: DaemonPorts>(
 ) -> u8 {
   let clock = SystemClock;
   let level = core.view().config().daemon().log_level;
-  let Running { listeners, signals, lock, inbox, dry_run } = running;
-  let mut runner =
-    DaemonRunner::new(core, driver, inbox, LogSink::stderr(level), dry_run).with_closer(listeners.closer());
+  let Running { listeners, signals, lock, inbox, shutdown, dry_run } = running;
+  let mut runner = DaemonRunner::new(core, driver, inbox, LogSink::stderr(level), dry_run)
+    .with_closer(listeners.closer())
+    .with_shutdown_signal(shutdown);
   let exit = runner.run(ports, &clock);
   let plan = runner.shutdown_plan().unwrap_or_else(ShutdownPlan::start);
   drop(runner);

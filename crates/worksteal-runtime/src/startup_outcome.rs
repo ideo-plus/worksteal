@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use worksteal_domain::GlobalHostBudget;
 
 use crate::{
-  ConfigReport, ConfigViolation, CoreGateway, EnvLookup, HydrateError, RuntimeCore, SqliteStore, StoreError,
-  ValidatedConfig, read_config_bounded,
+  ConfigReport, ConfigViolation, CoreGateway, EnvLookup, HydrateError, LogEvent, LogRecord, RuntimeCore, SqliteStore,
+  StoreError, ValidatedConfig, read_config_bounded,
 };
 
 /// 起動を止めたときの終了コード・標準エラーの文・構造化ログの固定の理由・DB を作ったか。
@@ -16,6 +16,7 @@ pub struct StartupOutcome {
   exit_code: u8,
   stderr: String,
   code: &'static str,
+  violations: Vec<ConfigViolation>,
   database_created: bool,
 }
 
@@ -27,17 +28,37 @@ impl StartupOutcome {
       let _ = writeln!(stderr, "{} {}: {}", violation.code(), violation.path(), violation.message());
     }
     let code = violations.first().map_or("CFG_INVALID", |violation| violation.code().as_str());
-    Self { exit_code: exit_code(ConfigReport::EXIT_CODE), stderr, code, database_created: false }
+    Self {
+      exit_code: exit_code(ConfigReport::EXIT_CODE),
+      stderr,
+      code,
+      violations: violations.to_vec(),
+      database_created: false,
+    }
   }
 
   /// 実行環境の異常で止めた（終了コード 3、固定の理由 1 行。`code` は構造化ログの固定の識別子。DB を作ったかを添える）。
   pub fn runtime_failure(code: &'static str, reason: &str, database_created: bool) -> Self {
-    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), code, database_created }
+    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), code, violations: Vec::new(), database_created }
   }
 
   /// 構造化ログ（`StartupFailed` の `code`）に入れる固定の識別子。設定の違反なら最初の違反の `CFG_*`。
   pub const fn code(&self) -> &'static str {
     self.code
+  }
+
+  /// 構造化ログの `StartupFailed` の行。設定の違反なら違反ごとに `code`（`CFG_*`）と `path` を持つ 1 行、
+  /// それ以外は固定の `code` の 1 行（RR46-005。値も理由の文も入れない）。
+  pub fn log_records(&self, ts_ms: u64) -> Vec<LogRecord> {
+    let failed = LogRecord::new(ts_ms, LogEvent::StartupFailed);
+    if self.violations.is_empty() {
+      return vec![failed.with_code(self.code)];
+    }
+    self
+      .violations
+      .iter()
+      .map(|violation| failed.clone().with_code(violation.code().as_str()).with_path(violation.path().to_string()))
+      .collect()
   }
 
   /// 終了コード。
@@ -87,6 +108,7 @@ fn store_failed(error: &StoreError) -> StartupOutcome {
     exit_code: error.exit_code(),
     stderr: format!("{error}\n"),
     code: "store_failed",
+    violations: Vec::new(),
     database_created: true,
   }
 }
@@ -96,6 +118,7 @@ fn hydrate_failed(error: &HydrateError) -> StartupOutcome {
     exit_code: error.exit_code(),
     stderr: format!("{error}\n"),
     code: "hydrate_failed",
+    violations: Vec::new(),
     database_created: true,
   }
 }

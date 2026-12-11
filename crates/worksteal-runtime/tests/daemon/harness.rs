@@ -3,6 +3,8 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
 use std::time::Duration;
@@ -14,10 +16,11 @@ use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
   ControlClient, ControlCommand, ControlRequest, ControlResponse, ControlSocketServer, DaemonExit, DaemonRunner,
-  EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort,
-  HostBudgetPort, HostBudgetSample, ListenerSet, LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer,
-  PortBundle, PortError, RepoId, RepoSnapshot, SecretValue, ShutdownPlan, SocketPath, StartupOutcome, SyncDriver,
-  TaskSnapshot, TaskSnapshotRequest, WorktreeActivity, WorktreePath,
+  DispatchId, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort,
+  HostBudgetPort, HostBudgetSample, LieutenantMessage, LieutenantNotifierPort, ListenerSet, LocalWebhookServer,
+  LogLevel, LogSink, LoopMessage, MetricsHttpServer, OrcaPort, OrcaStatusSample, PortBundle, PortError, RepoId,
+  RepoSnapshot, SecretValue, ShutdownPlan, SocketPath, StartGateVerdict, StartupOutcome, SyncDriver, TaskSnapshot,
+  TaskSnapshotRequest, WorkerLaunch, WorktreeActivity, WorktreePath,
 };
 
 pub const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -58,6 +61,76 @@ pub struct Endpoints {
   pub webhook: SocketAddr,
   pub metrics: SocketAddr,
   pub inbox: SyncSender<LoopMessage>,
+  pub slowdown: Slowdown,
+}
+
+/// 配送（`start_worker`・`stop_worker`・`record_start`・副官への通知）だけを、`arm` の後で `delay` ずつ遅らせる。
+/// ティックの標本（`worker_status`）や観測は遅らせない。
+#[derive(Clone, Default)]
+pub struct Slowdown {
+  armed: Arc<AtomicBool>,
+  delay: Duration,
+  calls: Arc<AtomicUsize>,
+}
+
+impl Slowdown {
+  pub fn arm(&self) {
+    self.armed.store(true, Ordering::SeqCst);
+  }
+
+  /// 遅らせた呼び出しの数。
+  pub fn calls(&self) -> usize {
+    self.calls.load(Ordering::SeqCst)
+  }
+
+  fn pause(&self) {
+    if self.armed.load(Ordering::SeqCst) {
+      self.calls.fetch_add(1, Ordering::SeqCst);
+      thread::sleep(self.delay);
+    }
+  }
+}
+
+struct SlowOrca<'a> {
+  inner: &'a mut FakeOrca,
+  slowdown: Slowdown,
+}
+
+impl OrcaPort for SlowOrca<'_> {
+  fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
+    self.inner.check_start_gate(repo)
+  }
+
+  fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError> {
+    self.slowdown.pause();
+    self.inner.record_start(repo)
+  }
+
+  fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
+    self.slowdown.pause();
+    self.inner.start_worker(launch)
+  }
+
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.inner.worker_status(dispatch)
+  }
+
+  fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
+    self.slowdown.pause();
+    self.inner.stop_worker(dispatch)
+  }
+}
+
+struct SlowNotifier<'a> {
+  inner: &'a mut FakeNotifier,
+  slowdown: Slowdown,
+}
+
+impl LieutenantNotifierPort for SlowNotifier<'_> {
+  fn deliver(&mut self, message: &LieutenantMessage) -> Result<(), PortError> {
+    self.slowdown.pause();
+    self.inner.deliver(message)
+  }
 }
 
 /// フェイクのポート。
@@ -78,11 +151,13 @@ pub struct Outcome<T> {
 }
 
 /// 遅い外部コマンドの代わり。`host_first` は最初のホスト資源の標本だけ、`host`・`github` は毎回の呼び出しを遅らせる。
+/// `delivery` は `Slowdown::arm` の後の配送の呼び出しを遅らせる。
 #[derive(Clone, Copy, Default)]
 pub struct Delays {
   pub host_first: Duration,
   pub host: Duration,
   pub github: Duration,
+  pub delivery: Duration,
 }
 
 struct SlowHost<'a> {
@@ -138,7 +213,7 @@ impl Write for Captured {
   }
 }
 
-fn healthy() -> GlobalHostBudget {
+pub fn healthy() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
@@ -186,8 +261,14 @@ pub fn run_daemon_with<T: Send + 'static>(
   let metrics = MetricsHttpServer::bind("127.0.0.1:0".parse().expect("addr"), "/metrics").expect("bind metrics");
   let metrics_addr = metrics.local_addr().expect("addr");
   listeners.spawn_metrics(metrics, inbox_sender.clone()).expect("metrics");
-  let endpoints =
-    Endpoints { socket: daemon.socket.clone(), webhook: webhook_addr, metrics: metrics_addr, inbox: inbox_sender };
+  let slowdown = Slowdown { delay: delays.delivery, ..Slowdown::default() };
+  let endpoints = Endpoints {
+    socket: daemon.socket.clone(),
+    webhook: webhook_addr,
+    metrics: metrics_addr,
+    inbox: inbox_sender,
+    slowdown: slowdown.clone(),
+  };
   let client = thread::spawn(move || client(endpoints));
 
   let (log_sender, log_lines) = mpsc::channel();
@@ -210,12 +291,14 @@ pub fn run_daemon_with<T: Send + 'static>(
   let exit = {
     let mut host = SlowHost { inner: &mut ports.host, delays, sampled: false };
     let mut github = SlowGitHub { inner: &mut ports.github, delay: delays.github };
+    let mut orca = SlowOrca { inner: &mut ports.orca, slowdown: slowdown.clone() };
+    let mut notifier = SlowNotifier { inner: &mut ports.notifier, slowdown };
     let mut bundle = PortBundle {
       github: &mut github,
-      orca: &mut ports.orca,
+      orca: &mut orca,
       git: &mut ports.git,
       host: &mut host,
-      notifier: &mut ports.notifier,
+      notifier: &mut notifier,
     };
     runner.run(Some(&mut bundle), &FakeClock::new(NOW))
   };

@@ -127,3 +127,35 @@ fn a_reload_answers_the_changed_field_paths_without_values() {
   assert_eq!(reloaded["changed"], json!(["repositories[0].max_workers"]), "{reloaded}");
   assert_eq!(reloaded["config_hash"].as_str().map(str::len), Some(64));
 }
+
+/// RR46-001：核が確定した制御要求の応答は、同じ確定で期限を迎えた配送（遅い外部コマンド）を待たずに返る。
+/// クライアントの応答待ち（2 秒）より配送（4 秒）が遅くても `Timeout` にならず、応答は適用済みの状態と一致する。
+#[test]
+fn rr46_001_a_slow_delivery_after_the_commit_never_delays_the_control_reply() {
+  let daemon = Daemon::new();
+  let delays = Delays { delivery: Duration::from_secs(4), ..Delays::default() };
+  let outcome = run_daemon_with(&daemon, delays, |endpoints| {
+    let task = control(&endpoints, "e", enqueue_seven()).outcome.expect("enqueued");
+    let task = TaskUlid::parse(task["task"].as_str().expect("task")).expect("ulid");
+    wait_status(&endpoints, |status| tasks_in(status, "Assigned") == 1);
+    endpoints.slowdown.arm();
+    let command = ControlCommand::ReportStatus {
+      repo: repo(),
+      task,
+      epoch: 1,
+      pr: None,
+      request_action: Some(RestrictedAction::ForcePush),
+    };
+    let request = ControlRequest { id: "slow".into(), command };
+    let answer = ControlClient::new(endpoints.socket.clone()).with_reply_within(Duration::from_secs(2)).send(&request);
+    let status = wait_status(&endpoints, |_| true);
+    shutdown(&endpoints);
+    (answer, status, endpoints.slowdown.calls())
+  });
+  assert_eq!(outcome.exit, DaemonExit::Stopped);
+  let (answer, status, slow_calls) = outcome.client;
+  let answer = answer.expect("answered before the slow delivery finished");
+  assert_eq!(answer.outcome, Ok(json!({"state": "Escalated"})), "{answer:?}");
+  assert_eq!(tasks_in(&status, "Escalated"), 1, "the reply matches the applied state: {status}");
+  assert!(slow_calls >= 1, "the request's own delivery went through the slow port");
+}

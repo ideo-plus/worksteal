@@ -49,7 +49,7 @@ pub use core_gateway::{
 };
 pub use daemon::{
   ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
-  LoopMessage, ProductionPorts, ShutdownPlan, SignalThread, StartupSequence, SystemClock,
+  LoopMessage, ProductionPorts, ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence, SystemClock,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,

@@ -10,8 +10,8 @@ use worksteal_runtime::{
   ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, ControlSocketServer, DaemonExit,
   DaemonMode, DaemonProcess, DaemonRunner, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget,
   FakeNotifier, FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, InstanceLock, ListenerSet, LogLevel, LogSink,
-  PortBundle, PortError, RepoId, RepoSnapshot, ShutdownPlan, SignalThread, SocketPath, StartupOutcome, SyncDriver,
-  TaskSnapshot, TaskSnapshotRequest, TaskUlid, WorktreeActivity, WorktreePath,
+  PortBundle, PortError, RepoId, RepoSnapshot, ShutdownPlan, ShutdownSignal, SignalThread, SocketPath, StartupOutcome,
+  SyncDriver, TaskSnapshot, TaskSnapshotRequest, TaskUlid, WorktreeActivity, WorktreePath,
 };
 
 fn config(dir: &std::path::Path, caller_handle: bool) -> String {
@@ -129,7 +129,8 @@ fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
   let validated = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
   let core = StartupOutcome::open(validated, budget()).expect("open");
   let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(64);
-  let signals = SignalThread::spawn(inbox_sender, DaemonMode::Launchd).expect("signals");
+  let signal = ShutdownSignal::new();
+  let signals = SignalThread::spawn(inbox_sender, DaemonMode::Launchd, signal.clone()).expect("signals");
   let slow = Duration::from_secs(3);
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("p"),
@@ -143,7 +144,8 @@ fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
     let (mut github, mut host) = (SlowGitHub(FakeGitHub::new(), slow), SlowHost(FakeHostBudget::new(sample), slow));
     let (mut orca, mut git, mut notifier) = (FakeOrca::new(), FakeGitWorktree::new(root), FakeNotifier::new());
     let mut runner =
-      DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
+      DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false)
+        .with_shutdown_signal(signal);
     let mut ports =
       PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
     let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
@@ -236,7 +238,8 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
   let core = StartupOutcome::open(validated, budget()).expect("open");
   let socket = SocketPath::for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
   let (inbox_sender, inbox) = std::sync::mpsc::sync_channel(64);
-  let signals = SignalThread::spawn(inbox_sender.clone(), DaemonMode::Launchd).expect("signals");
+  let signal = ShutdownSignal::new();
+  let signals = SignalThread::spawn(inbox_sender.clone(), DaemonMode::Launchd, signal.clone()).expect("signals");
   let mut listeners = ListenerSet::new();
   listeners.spawn_control(ControlSocketServer::bind(&socket).expect("bind"), inbox_sender).expect("control");
   let client_socket = socket.clone();
@@ -280,7 +283,8 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());
   let mut runner =
-    DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false);
+    DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false)
+      .with_shutdown_signal(signal);
   let mut ports =
     PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
   let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));

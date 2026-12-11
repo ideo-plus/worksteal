@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use worksteal_domain::FencingEpoch;
 use worksteal_runtime::{
   ChildWorktreePlan, ConfigErrorCode, DaemonPorts, DaemonProcess, EnvSnapshot, IdempotencyKey, LieutenantMessage,
-  LieutenantNotice, ProductionPorts, RepoId, SecretValue, ShutdownPlan, SocketPath, StartupOutcome, StartupSequence,
-  TaskUlid, ValidatedConfig, WorktreeBase,
+  LieutenantNotice, PortErrorKind, ProductionPorts, RepoId, SecretValue, ShutdownPlan, SocketPath, StartupOutcome,
+  StartupSequence, TaskUlid, ValidatedConfig, WorktreeBase,
 };
 
 const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -293,4 +293,104 @@ fn a_reload_that_breaks_production_preconditions_is_refused_before_the_ports_cha
     StartupOutcome::validate_config(&write_config(dir.path(), &mixed), &EnvSnapshot::default()).expect("valid");
   let refused = ports.rebuild(&next).expect_err("refused");
   assert_eq!(refused.path().to_string(), "repositories[1].allowed_agents");
+}
+
+/// `limited` という印のファイルがある間はレート制限で失敗し、呼ばれるたびに `gh.log` へ 1 行残す偽の `gh`。
+fn limited_gh() -> String {
+  format!(
+    "printf 'call\\n' >> \"${{0%/*}}/gh.log\"\nif [ -e \"${{0%/*}}/limited\" ]; then echo 'API rate limit exceeded' >&2; exit 1; fi\n{FAKE_GH}"
+  )
+}
+
+/// RR46-004：レート制限の冷却中に再読込でポートを組み直しても、冷却期限は引き継がれ `gh` を呼び始めない。
+#[test]
+fn a_reload_keeps_the_github_rate_limit_cooldown() {
+  let dir = tempfile::Builder::new().prefix("wsl").tempdir_in("/tmp").expect("tempdir");
+  let bin = bin_dir("\"run_1\"");
+  script(bin.path(), "gh", &limited_gh());
+  let search = OsString::from(bin.path());
+  let yaml = production_yaml(dir.path(), "", "", &repo_yaml("acme/alpha", 0, "/srv/r0", "claude", ""));
+  let config =
+    StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid");
+  let mut ports = ProductionPorts::assemble_with(&config, &socket(dir.path()), &search, None).expect("ports");
+  let alpha = RepoId::parse("acme/alpha").expect("repo");
+  fs::write(bin.path().join("limited"), "").expect("limit");
+  let limited = ports.bundle().github.fetch_repo_snapshot(&alpha).err().map(|e| e.kind());
+  assert_eq!(limited, Some(PortErrorKind::RateLimited));
+  fs::remove_file(bin.path().join("limited")).expect("unlimit");
+  let calls = fs::read_to_string(bin.path().join("gh.log")).expect("log").lines().count();
+  let mut ports = ports.rebuild(&config).expect("rebuilt").expect("production ports are rebuilt");
+  let paused = ports.bundle().github.fetch_repo_snapshot(&alpha).err().map(|e| e.detail().to_string());
+  assert_eq!(paused.as_deref(), Some("rate_limit_paused"), "the cooldown survives the reload");
+  let after = fs::read_to_string(bin.path().join("gh.log")).expect("log").lines().count();
+  assert_eq!(after, calls, "gh is not called while cooling down");
+}
+
+/// `repo list` には 3 つのリポジトリの表示名を、それ以外には今の Run を返し、引数を `orca.log` へ残す偽の `orca`。
+const LISTING_ORCA: &str = "printf '%s\\n' \"$*\" >> \"${0%/*}/orca.log\"\n\
+  case \"$*\" in *'repo list'*) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"repos\":[\
+{\"id\":\"00000000-0000-4000-8000-000000000000\",\"displayName\":\"alpha\"},\
+{\"id\":\"00000000-0000-4000-8000-000000000002\",\"displayName\":\"gamma\"}]}}\\n' ;; \
+  *) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"runId\":\"run_1\"}}\\n' ;; esac";
+
+fn repo_list_calls(bin: &Path) -> usize {
+  fs::read_to_string(bin.join("orca.log")).expect("log").lines().filter(|line| line.contains("repo list")).count()
+}
+
+/// RR46-009：起動前ゲートの表示名は再読込で引き継ぎ、既存のリポジトリだけの変更では `orca repo list` を呼ばない。
+/// リポジトリを足したときだけ引き直す。
+#[test]
+fn a_reload_reuses_the_gate_display_names_unless_a_repository_is_added() {
+  let dir = tempfile::Builder::new().prefix("wsg").tempdir_in("/tmp").expect("tempdir");
+  let bin = bin_dir("\"run_1\"");
+  script(bin.path(), "orca", LISTING_ORCA);
+  let search = OsString::from(bin.path());
+  let gate = "  start_gate_command: /usr/bin/true\n";
+  let alpha = |tail: &str| repo_yaml("acme/alpha", 0, "/srv/r0", "claude", tail);
+  let load = |yaml: String| {
+    StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid")
+  };
+  let config = load(production_yaml(dir.path(), "", gate, &alpha("")));
+  let ports = ProductionPorts::assemble_with(&config, &socket(dir.path()), &search, None).expect("ports");
+  assert_eq!(repo_list_calls(bin.path()), 1, "the display names are listed at startup");
+  let changed = load(production_yaml(dir.path(), "", gate, &alpha("").replace("max_workers: 1", "max_workers: 2")));
+  let ports = ports.rebuild(&changed).expect("rebuilt").expect("production ports are rebuilt");
+  assert_eq!(repo_list_calls(bin.path()), 1, "an existing repository's change reuses the names");
+  let added =
+    load(production_yaml(dir.path(), "", gate, &(alpha("") + &repo_yaml("acme/gamma", 2, "/srv/r2", "claude", ""))));
+  let _ports = ports.rebuild(&added).expect("rebuilt").expect("production ports are rebuilt");
+  assert_eq!(repo_list_calls(bin.path()), 2, "an added repository lists the names again");
+}
+
+/// RR46-005：起動時の設定違反は、違反ごとに `code` と `path` を持つ `startup_failed` の JSON 1 行になる。
+/// 設定の生の値（相対パスに埋めた番兵）は出さない。
+#[test]
+fn every_startup_violation_is_logged_with_its_code_and_path() {
+  let dir = tempfile::Builder::new().prefix("wsv").tempdir_in("/tmp").expect("tempdir");
+  let sentinel = "sentinel-raw-value-5d1e";
+  let repos = repo_yaml("acme/alpha", 0, &format!("srv/{sentinel}"), "claude", "");
+  let yaml = production_yaml(dir.path(), "", &format!("  start_gate_command: bin/{sentinel}\n"), &repos);
+  let config =
+    StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid");
+  let outcome = StartupSequence::admit(config, false).err().expect("refused");
+  let lines: Vec<serde_json::Value> = outcome
+    .log_records(1)
+    .iter()
+    .map(|record| {
+      let line = record.to_json_line();
+      assert!(!line.contains(sentinel), "no raw configuration value: {line}");
+      serde_json::from_str(&line).expect("json")
+    })
+    .collect();
+  let fields: Vec<(&str, &str, &str)> = lines
+    .iter()
+    .map(|line| {
+      (line["event"].as_str().unwrap_or(""), line["code"].as_str().unwrap_or(""), line["path"].as_str().unwrap_or(""))
+    })
+    .collect();
+  assert!(fields.len() >= 2, "{fields:?}");
+  assert!(fields.iter().all(|(event, code, _)| *event == "startup_failed" && code.starts_with("CFG_")), "{fields:?}");
+  for path in ["orca.start_gate_command", "repositories[0].local_clone_path"] {
+    assert!(fields.iter().any(|(_, _, logged)| *logged == path), "{path}: {fields:?}");
+  }
 }
