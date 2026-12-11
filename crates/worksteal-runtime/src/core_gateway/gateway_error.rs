@@ -24,6 +24,8 @@ pub enum GatewayError {
     /// 現在の確定済みステップ数。
     current: u64,
   },
+  /// `PersistedStep` が、このゲートウェイを復元したストアとは別のストアで永続化された。
+  ForeignStep,
 }
 
 impl fmt::Display for GatewayError {
@@ -36,6 +38,7 @@ impl fmt::Display for GatewayError {
       | Self::StaleStep { prepared_at, current } => {
         write!(f, "prepared step is based on commit {prepared_at}, but commit {current} is current")
       },
+      | Self::ForeignStep => f.write_str("persisted step belongs to another store"),
     }
   }
 }

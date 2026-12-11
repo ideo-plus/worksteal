@@ -10,8 +10,8 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-  Expr, ExprMethodCall, ExprPath, ExprStruct, Fields, GenericArgument, GenericParam, Generics, ImplItem, Item,
-  ItemImpl, ItemMod, ItemType, ItemUse, Lit, Macro, Meta, PathArguments, ReturnType, Signature, Token, Type,
+  Attribute, Expr, ExprMethodCall, ExprPath, ExprStruct, Fields, GenericArgument, GenericParam, Generics, ImplItem,
+  Item, ItemImpl, ItemMod, ItemType, ItemUse, Lit, Macro, Meta, PathArguments, ReturnType, Signature, Token, Type,
   TypeParamBound, TypeReference, UseTree, Visibility, WherePredicate,
 };
 use syn_check_judge::layer_boundary::CrateLayer;
@@ -77,12 +77,14 @@ pub fn check_core_confinement(file_path: &str, syntax: &syn::File, out: &mut Vec
     return;
   }
   let gateway = gateway_location(file_path);
-  let mut visitor = ConfinementVisitor { file_path, gateway, in_test_scope: false, out };
+  let lexicon = Lexicon::collect(syntax);
+  let mut visitor = ConfinementVisitor { file_path, gateway, lexicon, in_test_scope: false, out };
   visitor.visit_file(syntax);
 }
 
 /// Where a file sits relative to the allowed path. The match is a separator-aware prefix of the normalized relative
-/// path, so a look-alike directory elsewhere (`…/x/worksteal-runtime/src/core_gateway/a.rs`) is not allowed.
+/// path, so a look-alike directory elsewhere (`…/x/worksteal-runtime/src/core_gateway/a.rs`) is not allowed. The CLI
+/// passes repository-relative paths (`check_paths_from`); a path it could not make relative stays `Outside`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GatewayLocation {
   Outside,
@@ -107,6 +109,7 @@ fn gateway_location(file_path: &str) -> GatewayLocation {
 struct ConfinementVisitor<'a> {
   file_path: &'a str,
   gateway: GatewayLocation,
+  lexicon: Lexicon,
   in_test_scope: bool,
   out: &'a mut Vec<Violation>,
 }
@@ -154,7 +157,7 @@ impl ConfinementVisitor<'_> {
     let line = item.use_token.span().start().line;
     if self.in_gateway() {
       if self.leaks(&item.vis) {
-        for name in transition_names_in_use(&item.tree) {
+        for name in transition_names_in_use(&self.lexicon, &item.tree) {
           self.report(line, format!("`core_gateway` から遷移 `{name}` を再公開できません（`WS-LINT-010 (a')`）"));
         }
         if let Some(form) = domain_crate_escape(&item.tree, &[]) {
@@ -163,7 +166,7 @@ impl ConfinementVisitor<'_> {
       }
       return;
     }
-    for name in transition_names_in_use(&item.tree) {
+    for name in transition_names_in_use(&self.lexicon, &item.tree) {
       self.report_transition(line, &name);
     }
     for name in renamed_aggregates_in_use(&item.tree) {
@@ -182,7 +185,7 @@ impl ConfinementVisitor<'_> {
 
   fn check_type_alias(&mut self, item: &ItemType) {
     let line = item.type_token.span().start().line;
-    let Some(aggregate) = aggregate_in_type(&item.ty) else { return };
+    let Some(aggregate) = self.lexicon.aggregate_in(&item.ty) else { return };
     if !self.in_gateway() {
       self.report(
         line,
@@ -209,8 +212,11 @@ impl ConfinementVisitor<'_> {
       | ReturnType::Type(_, ty) => Some(&**ty),
       | ReturnType::Default => None,
     };
-    let found =
-      inputs.chain(output).find_map(mut_aggregate_in_type).or_else(|| mut_aggregate_in_generics(&sig.generics));
+    let lexicon = &self.lexicon;
+    let found = inputs
+      .chain(output)
+      .find_map(|ty| lexicon.mut_aggregate_in(ty))
+      .or_else(|| lexicon.mut_aggregate_in_generics(&sig.generics));
     if let Some(aggregate) = found {
       self.report(
         sig.ident.span().start().line,
@@ -230,7 +236,10 @@ impl ConfinementVisitor<'_> {
     }
     for field in fields {
       let leaks = enum_leaks.unwrap_or_else(|| self.leaks(&field.vis));
-      if leaks && let Some(aggregate) = aggregate_in_type(&field.ty).or_else(|| mut_aggregate_in_type(&field.ty)) {
+      if leaks
+        && let Some(aggregate) =
+          self.lexicon.aggregate_in(&field.ty).or_else(|| self.lexicon.mut_aggregate_in(&field.ty))
+      {
         self.report(
           field.ty.span().start().line,
           format!("`core_gateway` の公開フィールドに集約 `{aggregate}` を置けません（`WS-LINT-010 (a')`）"),
@@ -249,7 +258,8 @@ impl ConfinementVisitor<'_> {
       for item in &block.items {
         if let ImplItem::Type(target) = item
           && target.ident == "Target"
-          && let Some(aggregate) = aggregate_in_type(&target.ty)
+          && !has_cfg_test_attr(&target.attrs)
+          && let Some(aggregate) = self.lexicon.aggregate_in(&target.ty)
         {
           self.report(
             target.ident.span().start().line,
@@ -261,7 +271,9 @@ impl ConfinementVisitor<'_> {
       }
     }
     for item in &block.items {
-      if let ImplItem::Fn(f) = item {
+      if let ImplItem::Fn(f) = item
+        && !has_cfg_test_attr(&f.attrs)
+      {
         let leaks = block.trait_.is_some() || self.leaks(&f.vis);
         self.check_signature(leaks, &f.sig);
       }
@@ -327,13 +339,18 @@ impl ConfinementVisitor<'_> {
 impl<'ast> Visit<'ast> for ConfinementVisitor<'_> {
   fn visit_item(&mut self, item: &'ast Item) {
     let prev = self.in_test_scope;
-    if let Item::Mod(item_mod) = item {
-      self.in_test_scope |= has_cfg_test_attr(&item_mod.attrs);
-    }
+    self.in_test_scope |= has_cfg_test_attr(item_attrs(item));
     if !self.in_test_scope {
       self.check_item(item);
     }
     visit::visit_item(self, item);
+    self.in_test_scope = prev;
+  }
+
+  fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+    let prev = self.in_test_scope;
+    self.in_test_scope |= has_cfg_test_attr(impl_item_attrs(item));
+    visit::visit_impl_item(self, item);
     self.in_test_scope = prev;
   }
 
@@ -375,7 +392,7 @@ impl<'ast> Visit<'ast> for ConfinementVisitor<'_> {
   fn visit_type_reference(&mut self, node: &'ast TypeReference) {
     if self.active()
       && node.mutability.is_some()
-      && let Some(aggregate) = aggregate_in_type(&node.elem)
+      && let Some(aggregate) = self.lexicon.aggregate_in(&node.elem)
     {
       self.report(
         node.and_token.span().start().line,
@@ -406,54 +423,43 @@ fn last_type_segment(ty: &Type) -> Option<String> {
   }
 }
 
-/// Returns a confined aggregate named anywhere inside `ty`: path segments, generic arguments, references, slices,
-/// arrays, tuples, pointers and parentheses.
-fn aggregate_in_type(ty: &Type) -> Option<String> {
-  match ty {
-    | Type::Path(p) => {
-      if let Some(found) = p.qself.as_ref().and_then(|q| aggregate_in_type(&q.ty)) {
-        return Some(found);
-      }
-      p.path.segments.iter().find_map(|segment| {
-        let name = segment.ident.to_string();
-        if CONFINED_AGGREGATES.contains(&name.as_str()) {
-          return Some(name);
-        }
-        let PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
-        args.args.iter().find_map(|arg| match arg {
-          | GenericArgument::Type(inner) => aggregate_in_type(inner),
-          | _ => None,
-        })
-      })
-    },
-    | Type::Reference(r) => aggregate_in_type(&r.elem),
-    | Type::Paren(p) => aggregate_in_type(&p.elem),
-    | Type::Group(g) => aggregate_in_type(&g.elem),
-    | Type::Slice(s) => aggregate_in_type(&s.elem),
-    | Type::Array(a) => aggregate_in_type(&a.elem),
-    | Type::Ptr(p) => aggregate_in_type(&p.elem),
-    | Type::Tuple(t) => t.elems.iter().find_map(aggregate_in_type),
-    | _ => None,
+/// Attributes of the items that can carry `#[cfg(test)]` and hold code this rule inspects.
+fn item_attrs(item: &Item) -> &[Attribute] {
+  match item {
+    | Item::Fn(i) => &i.attrs,
+    | Item::Impl(i) => &i.attrs,
+    | Item::Struct(i) => &i.attrs,
+    | Item::Enum(i) => &i.attrs,
+    | Item::Use(i) => &i.attrs,
+    | Item::Type(i) => &i.attrs,
+    | Item::Mod(i) => &i.attrs,
+    | Item::Const(i) => &i.attrs,
+    | Item::Static(i) => &i.attrs,
+    | Item::Trait(i) => &i.attrs,
+    | Item::Macro(i) => &i.attrs,
+    | Item::ExternCrate(i) => &i.attrs,
+    | _ => &[],
   }
 }
 
-/// Returns an aggregate reached through a `&mut` anywhere inside `ty`, including closure and trait-object bounds
-/// (`impl FnOnce(&mut RepoPool)`, `Box<dyn FnMut(&mut RepoPool)>`) and associated-type bindings (`Target = …`).
-fn mut_aggregate_in_type(ty: &Type) -> Option<String> {
+fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+  match item {
+    | ImplItem::Fn(i) => &i.attrs,
+    | ImplItem::Const(i) => &i.attrs,
+    | ImplItem::Type(i) => &i.attrs,
+    | ImplItem::Macro(i) => &i.attrs,
+    | _ => &[],
+  }
+}
+
+/// The element type behind a wrapper that neither adds nor removes mutability.
+fn element_of(ty: &Type) -> Option<&Type> {
   match ty {
-    | Type::Reference(r) if r.mutability.is_some() => {
-      aggregate_in_type(&r.elem).or_else(|| mut_aggregate_in_type(&r.elem))
-    },
-    | Type::Reference(r) => mut_aggregate_in_type(&r.elem),
-    | Type::Path(p) => mut_aggregate_in_path(&p.path),
-    | Type::ImplTrait(t) => mut_aggregate_in_bounds(&t.bounds),
-    | Type::TraitObject(t) => mut_aggregate_in_bounds(&t.bounds),
-    | Type::Paren(p) => mut_aggregate_in_type(&p.elem),
-    | Type::Group(g) => mut_aggregate_in_type(&g.elem),
-    | Type::Slice(s) => mut_aggregate_in_type(&s.elem),
-    | Type::Array(a) => mut_aggregate_in_type(&a.elem),
-    | Type::Ptr(p) => mut_aggregate_in_type(&p.elem),
-    | Type::Tuple(t) => t.elems.iter().find_map(mut_aggregate_in_type),
+    | Type::Paren(p) => Some(&p.elem),
+    | Type::Group(g) => Some(&g.elem),
+    | Type::Slice(s) => Some(&s.elem),
+    | Type::Array(a) => Some(&a.elem),
+    | Type::Ptr(p) => Some(&p.elem),
     | _ => None,
   }
 }
@@ -461,47 +467,221 @@ fn mut_aggregate_in_type(ty: &Type) -> Option<String> {
 /// Traits whose type argument or `Target` is handed out mutably (`DerefMut<Target = RepoPool>`, `AsMut<Task>`).
 const MUT_ACCESS_TRAITS: &[&str] = &["DerefMut", "AsMut", "BorrowMut"];
 
-fn mut_aggregate_in_path(path: &syn::Path) -> Option<String> {
-  path.segments.iter().find_map(|segment| match &segment.arguments {
-    | PathArguments::AngleBracketed(args) => {
-      let mut_access = MUT_ACCESS_TRAITS.contains(&segment.ident.to_string().as_str());
-      let inner = |ty: &Type| if mut_access { aggregate_in_type(ty) } else { mut_aggregate_in_type(ty) };
-      args.args.iter().find_map(|arg| match arg {
-        | GenericArgument::Type(ty) => inner(ty).or_else(|| mut_aggregate_in_type(ty)),
-        | GenericArgument::AssocType(assoc) => inner(&assoc.ty).or_else(|| mut_aggregate_in_type(&assoc.ty)),
-        | GenericArgument::Constraint(constraint) => mut_aggregate_in_bounds(&constraint.bounds),
-        | _ => None,
-      })
-    },
-    | PathArguments::Parenthesized(args) => {
-      args.inputs.iter().find_map(mut_aggregate_in_type).or_else(|| match &args.output {
-        | ReturnType::Type(_, ty) => mut_aggregate_in_type(ty),
-        | ReturnType::Default => None,
-      })
-    },
-    | PathArguments::None => None,
-  })
+/// File-local names that stand for a confined aggregate or a transition: `type S = SchedulerState;`,
+/// `type M<'a> = &'a mut RepoPool;`, `use worksteal_domain::RepoPool as P;`, `use worksteal_domain::enqueue_task as
+/// enq;`. Rust resolves `use` and `type` regardless of item order, so the names are collected over the whole file up
+/// to a fixpoint before any check runs. Aliases defined in another file are not resolved.
+#[derive(Default)]
+struct Lexicon {
+  /// Alias name and the aggregate it contains.
+  aggregates: Vec<(String, String)>,
+  /// Alias name and the aggregate it hands out through `&mut` (or a closure / function pointer taking one).
+  mut_aggregates: Vec<(String, String)>,
+  /// Local names bound to a transition function or method.
+  transitions: Vec<String>,
 }
 
-fn mut_aggregate_in_bounds(bounds: &Punctuated<TypeParamBound, Token![+]>) -> Option<String> {
-  bounds.iter().find_map(|bound| match bound {
-    | TypeParamBound::Trait(trait_bound) => mut_aggregate_in_path(&trait_bound.path),
-    | _ => None,
-  })
-}
+impl Lexicon {
+  fn collect(syntax: &syn::File) -> Self {
+    let mut items = AliasItems::default();
+    items.visit_file(syntax);
+    let mut lexicon = Self::default();
+    loop {
+      let before = lexicon.len();
+      items.types.iter().for_each(|item| lexicon.learn_type(item));
+      items.uses.iter().for_each(|tree| lexicon.learn_use(tree));
+      if lexicon.len() == before {
+        return lexicon;
+      }
+    }
+  }
 
-/// Aggregates reached through `&mut` in the type-parameter bounds and `where` clause of a signature.
-fn mut_aggregate_in_generics(generics: &Generics) -> Option<String> {
-  let in_params = generics.params.iter().find_map(|param| match param {
-    | GenericParam::Type(t) => mut_aggregate_in_bounds(&t.bounds),
-    | _ => None,
-  });
-  in_params.or_else(|| {
-    generics.where_clause.iter().flat_map(|w| &w.predicates).find_map(|predicate| match predicate {
-      | WherePredicate::Type(t) => mut_aggregate_in_bounds(&t.bounds).or_else(|| mut_aggregate_in_type(&t.bounded_ty)),
+  fn len(&self) -> usize {
+    self.aggregates.len() + self.mut_aggregates.len() + self.transitions.len()
+  }
+
+  fn learn_type(&mut self, item: &ItemType) {
+    let name = item.ident.to_string();
+    if let Some(aggregate) = self.aggregate_in(&item.ty) {
+      insert_pair(&mut self.aggregates, &name, aggregate);
+    }
+    if let Some(aggregate) = self.mut_aggregate_in(&item.ty) {
+      insert_pair(&mut self.mut_aggregates, &name, aggregate);
+    }
+  }
+
+  fn learn_use(&mut self, tree: &UseTree) {
+    for (source, local) in use_bindings(tree) {
+      if source == local {
+        continue;
+      }
+      if let Some(aggregate) = self.aggregate_named(&source) {
+        insert_pair(&mut self.aggregates, &local, aggregate);
+      }
+      if let Some(aggregate) = lookup(&self.mut_aggregates, &source) {
+        insert_pair(&mut self.mut_aggregates, &local, aggregate);
+      }
+      if self.is_transition(&source) && !self.transitions.contains(&local) {
+        self.transitions.push(local);
+      }
+    }
+  }
+
+  fn is_transition(&self, name: &str) -> bool {
+    TRANSITION_FUNCTIONS.contains(&name)
+      || TRANSITION_METHODS.contains(&name)
+      || self.transitions.iter().any(|t| t == name)
+  }
+
+  fn aggregate_named(&self, name: &str) -> Option<String> {
+    if CONFINED_AGGREGATES.contains(&name) { Some(name.to_string()) } else { lookup(&self.aggregates, name) }
+  }
+
+  /// Returns a confined aggregate named anywhere inside `ty`: path segments (aggregates and their local aliases),
+  /// generic arguments, references, slices, arrays, tuples, pointers and parentheses.
+  fn aggregate_in(&self, ty: &Type) -> Option<String> {
+    match ty {
+      | Type::Path(p) => {
+        if let Some(found) = p.qself.as_ref().and_then(|q| self.aggregate_in(&q.ty)) {
+          return Some(found);
+        }
+        p.path.segments.iter().find_map(|segment| {
+          if let Some(found) = self.aggregate_named(&segment.ident.to_string()) {
+            return Some(found);
+          }
+          let PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
+          args.args.iter().find_map(|arg| match arg {
+            | GenericArgument::Type(inner) => self.aggregate_in(inner),
+            | _ => None,
+          })
+        })
+      },
+      | Type::Reference(r) => self.aggregate_in(&r.elem),
+      | Type::Tuple(t) => t.elems.iter().find_map(|elem| self.aggregate_in(elem)),
+      | _ => element_of(ty).and_then(|elem| self.aggregate_in(elem)),
+    }
+  }
+
+  /// Returns an aggregate reached through a `&mut` anywhere inside `ty`, including closure and trait-object bounds
+  /// (`impl FnOnce(&mut RepoPool)`, `Box<dyn FnMut(&mut RepoPool)>`), function pointers (`fn(&mut RepoPool)`),
+  /// associated-type bindings (`Target = …`) and local aliases that hide one (`type M<'a> = &'a mut RepoPool`).
+  fn mut_aggregate_in(&self, ty: &Type) -> Option<String> {
+    match ty {
+      | Type::Reference(r) if r.mutability.is_some() => {
+        self.aggregate_in(&r.elem).or_else(|| self.mut_aggregate_in(&r.elem))
+      },
+      | Type::Reference(r) => self.mut_aggregate_in(&r.elem),
+      | Type::Path(p) => self.mut_aggregate_in_path(&p.path),
+      | Type::ImplTrait(t) => self.mut_aggregate_in_bounds(&t.bounds),
+      | Type::TraitObject(t) => self.mut_aggregate_in_bounds(&t.bounds),
+      | Type::BareFn(f) => f
+        .inputs
+        .iter()
+        .find_map(|arg| self.mut_aggregate_in(&arg.ty))
+        .or_else(|| self.mut_aggregate_in_output(&f.output)),
+      | Type::Tuple(t) => t.elems.iter().find_map(|elem| self.mut_aggregate_in(elem)),
+      | _ => element_of(ty).and_then(|elem| self.mut_aggregate_in(elem)),
+    }
+  }
+
+  fn mut_aggregate_in_output(&self, output: &ReturnType) -> Option<String> {
+    match output {
+      | ReturnType::Type(_, ty) => self.mut_aggregate_in(ty),
+      | ReturnType::Default => None,
+    }
+  }
+
+  fn mut_aggregate_in_path(&self, path: &syn::Path) -> Option<String> {
+    path.segments.iter().find_map(|segment| {
+      if let Some(found) = lookup(&self.mut_aggregates, &segment.ident.to_string()) {
+        return Some(found);
+      }
+      match &segment.arguments {
+        | PathArguments::AngleBracketed(args) => {
+          let mut_access = MUT_ACCESS_TRAITS.contains(&segment.ident.to_string().as_str());
+          args.args.iter().find_map(|arg| self.mut_aggregate_in_argument(arg, mut_access))
+        },
+        | PathArguments::Parenthesized(args) => args
+          .inputs
+          .iter()
+          .find_map(|ty| self.mut_aggregate_in(ty))
+          .or_else(|| self.mut_aggregate_in_output(&args.output)),
+        | PathArguments::None => None,
+      }
+    })
+  }
+
+  fn mut_aggregate_in_argument(&self, arg: &GenericArgument, mut_access: bool) -> Option<String> {
+    let inner = |ty: &Type| if mut_access { self.aggregate_in(ty) } else { self.mut_aggregate_in(ty) };
+    match arg {
+      | GenericArgument::Type(ty) => inner(ty).or_else(|| self.mut_aggregate_in(ty)),
+      | GenericArgument::AssocType(assoc) => inner(&assoc.ty).or_else(|| self.mut_aggregate_in(&assoc.ty)),
+      | GenericArgument::Constraint(constraint) => self.mut_aggregate_in_bounds(&constraint.bounds),
+      | _ => None,
+    }
+  }
+
+  fn mut_aggregate_in_bounds(&self, bounds: &Punctuated<TypeParamBound, Token![+]>) -> Option<String> {
+    bounds.iter().find_map(|bound| match bound {
+      | TypeParamBound::Trait(trait_bound) => self.mut_aggregate_in_path(&trait_bound.path),
       | _ => None,
     })
-  })
+  }
+
+  /// Aggregates reached through `&mut` in the type-parameter bounds and `where` clause of a signature.
+  fn mut_aggregate_in_generics(&self, generics: &Generics) -> Option<String> {
+    let in_params = generics.params.iter().find_map(|param| match param {
+      | GenericParam::Type(t) => self.mut_aggregate_in_bounds(&t.bounds),
+      | _ => None,
+    });
+    in_params.or_else(|| {
+      generics.where_clause.iter().flat_map(|w| &w.predicates).find_map(|predicate| match predicate {
+        | WherePredicate::Type(t) => {
+          self.mut_aggregate_in_bounds(&t.bounds).or_else(|| self.mut_aggregate_in(&t.bounded_ty))
+        },
+        | _ => None,
+      })
+    })
+  }
+}
+
+fn lookup(pairs: &[(String, String)], name: &str) -> Option<String> {
+  pairs.iter().find(|(alias, _)| alias == name).map(|(_, aggregate)| aggregate.clone())
+}
+
+fn insert_pair(pairs: &mut Vec<(String, String)>, name: &str, aggregate: String) {
+  if !pairs.iter().any(|(alias, _)| alias == name) {
+    pairs.push((name.to_string(), aggregate));
+  }
+}
+
+/// Every `type` item and `use` tree in the file, nested modules and blocks included.
+#[derive(Default)]
+struct AliasItems<'ast> {
+  types: Vec<&'ast ItemType>,
+  uses: Vec<&'ast UseTree>,
+}
+
+impl<'ast> Visit<'ast> for AliasItems<'ast> {
+  fn visit_item_type(&mut self, node: &'ast ItemType) {
+    self.types.push(node);
+    visit::visit_item_type(self, node);
+  }
+
+  fn visit_item_use(&mut self, node: &'ast ItemUse) {
+    self.uses.push(&node.tree);
+  }
+}
+
+/// `(imported name, local name)` for every leaf of a `use` tree (`a::b` → `(b, b)`, `a::b as c` → `(b, c)`).
+fn use_bindings(tree: &UseTree) -> Vec<(String, String)> {
+  match tree {
+    | UseTree::Path(p) => use_bindings(&p.tree),
+    | UseTree::Name(n) => vec![(n.ident.to_string(), n.ident.to_string())],
+    | UseTree::Rename(r) => vec![(r.ident.to_string(), r.rename.to_string())],
+    | UseTree::Group(g) => g.items.iter().flat_map(use_bindings).collect(),
+    | UseTree::Glob(_) => Vec::new(),
+  }
 }
 
 /// `path = "…"` values of an attribute, including those nested in `cfg_attr(…, path = "…")`.
@@ -522,23 +702,10 @@ fn path_attr_values(meta: &Meta) -> Vec<String> {
   }
 }
 
-/// Collects every transition name imported by `tree`, whatever the prefix and including renames.
-fn transition_names_in_use(tree: &UseTree) -> Vec<String> {
-  match tree {
-    | UseTree::Path(p) => transition_names_in_use(&p.tree),
-    | UseTree::Name(n) => transition_name(&n.ident.to_string()),
-    | UseTree::Rename(r) => transition_name(&r.ident.to_string()),
-    | UseTree::Group(g) => g.items.iter().flat_map(transition_names_in_use).collect(),
-    | UseTree::Glob(_) => Vec::new(),
-  }
-}
-
-fn transition_name(ident: &str) -> Vec<String> {
-  if TRANSITION_FUNCTIONS.contains(&ident) || TRANSITION_METHODS.contains(&ident) {
-    vec![ident.to_string()]
-  } else {
-    Vec::new()
-  }
+/// Collects every transition name imported by `tree`, whatever the prefix and including renames and local aliases
+/// of a transition (`use self::enq as submit` after `use worksteal_domain::enqueue_task as enq`).
+fn transition_names_in_use(lexicon: &Lexicon, tree: &UseTree) -> Vec<String> {
+  use_bindings(tree).into_iter().map(|(source, _)| source).filter(|source| lexicon.is_transition(source)).collect()
 }
 
 /// Collects aggregates imported under another name (`use worksteal_domain::{RepoPool as P}`).

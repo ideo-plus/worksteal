@@ -2,7 +2,7 @@
 
 use worksteal_domain::FencingEpoch;
 
-use super::PoolRecord;
+use super::{PoolRecord, StoreBinding};
 
 /// 永続化済みの全状態を行の単位で写した DTO。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,4 +15,6 @@ pub struct HydrationInput {
   pub commit_seq: u64,
   /// `repo_key` 昇順のプール。
   pub pools: Vec<PoolRecord>,
+  /// 読んだストアの識別子（復元した `CoreGateway` はこのストアにだけ書ける）。
+  pub(crate) binding: StoreBinding,
 }

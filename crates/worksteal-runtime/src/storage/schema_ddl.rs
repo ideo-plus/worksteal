@@ -82,7 +82,7 @@ CREATE TRIGGER task_issues_activity_consistent BEFORE INSERT ON task_issues
   WHEN NEW.is_active IS NOT (SELECT state != 'Completed' FROM tasks
                               WHERE repo_id = NEW.repo_id AND task_key = NEW.task_key)
   BEGIN SELECT RAISE(ABORT, 'task_issues.is_active mismatch'); END;
-CREATE TRIGGER task_issues_activity_consistent_on_update BEFORE UPDATE OF is_active ON task_issues
+CREATE TRIGGER task_issues_activity_consistent_on_update BEFORE UPDATE OF repo_id, task_key, is_active ON task_issues
   WHEN NEW.is_active IS NOT (SELECT state != 'Completed' FROM tasks
                               WHERE repo_id = NEW.repo_id AND task_key = NEW.task_key)
   BEGIN SELECT RAISE(ABORT, 'task_issues.is_active mismatch'); END;

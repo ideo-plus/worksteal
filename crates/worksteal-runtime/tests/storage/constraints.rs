@@ -137,6 +137,23 @@ fn task_issue_activity_must_match_task_state() {
   assert!(!active, "tasks_sync_issue_activity must clear is_active on completion");
 }
 
+/// 非アクティブな行を `task_key` の付け替えでアクティブなタスクへ移しても、`is_active` の不一致は通らない。
+#[test]
+fn moving_an_issue_row_to_another_task_rechecks_activity() {
+  const TASK_C: &str = "00000000000000000000000003";
+  let fixture = Fixture::new();
+  let db = fixture.raw();
+  insert_repo(&db, "acme/alpha", 1);
+  insert_task(&db, "acme/alpha", TASK_A, 0, "Queued", None).expect("active task");
+  insert_task(&db, "acme/alpha", TASK_B, 1, "Completed", None).expect("completed task");
+  insert_task(&db, "acme/alpha", TASK_C, 2, "Completed", None).expect("another completed task");
+  insert_issue(&db, "acme/alpha", TASK_B, 5, false).expect("inactive row");
+  let to_active = db.execute("UPDATE task_issues SET task_key = ?1 WHERE task_key = ?2", [TASK_A, TASK_B]);
+  assert!(constraint_message(to_active).contains("is_active mismatch"));
+  let to_completed = db.execute("UPDATE task_issues SET task_key = ?1 WHERE task_key = ?2", [TASK_C, TASK_B]);
+  assert_eq!(to_completed.expect("completed to completed keeps is_active consistent"), 1);
+}
+
 #[test]
 fn store_rejects_foreign_and_drifted_databases() {
   let dir = tempfile::tempdir().expect("tempdir");

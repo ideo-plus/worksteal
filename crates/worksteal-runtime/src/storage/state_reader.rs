@@ -8,10 +8,10 @@ use super::column_codec::{
   corrupt, from_sql_int, opt_time_from_sql, parse_observed, parse_priority, parse_slot_state, parse_task_key,
   parse_task_state,
 };
-use super::{HydrationInput, LeaseRecord, PoolRecord, SlotRecord, StoreError, TaskRecord};
+use super::{HydrationInput, LeaseRecord, PoolRecord, SlotRecord, StoreBinding, StoreError, TaskRecord};
 use crate::{RepoId, WorkerId};
 
-pub(crate) fn read_all(connection: &Connection) -> Result<HydrationInput, StoreError> {
+pub(crate) fn read_all(connection: &Connection, binding: StoreBinding) -> Result<HydrationInput, StoreError> {
   let (next_epoch, global_paused, commit_seq) = read_meta(connection)?;
   let mut statement =
     connection.prepare("SELECT repo_id, repo_key, max_workers, paused FROM repo_state ORDER BY repo_key")?;
@@ -21,15 +21,16 @@ pub(crate) fn read_all(connection: &Connection) -> Result<HydrationInput, StoreE
     .into_iter()
     .map(|row| read_pool(connection, row))
     .collect::<Result<Vec<_>, _>>()?;
-  Ok(HydrationInput { next_epoch, global_paused, commit_seq, pools })
+  Ok(HydrationInput { next_epoch, global_paused, commit_seq, pools, binding })
 }
 
 fn read_meta(connection: &Connection) -> Result<(FencingEpoch, bool, u64), StoreError> {
-  let (next_epoch, global_paused, commit_seq): (i64, bool, i64) = connection.query_row(
-    "SELECT next_epoch, global_paused, commit_seq FROM scheduler_meta WHERE id = 1",
-    [],
-    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-  )?;
+  let (next_epoch, global_paused, commit_seq): (i64, bool, i64) = connection
+    .query_row("SELECT next_epoch, global_paused, commit_seq FROM scheduler_meta WHERE id = 1", [], |row| {
+      Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .optional()?
+    .ok_or_else(|| corrupt("scheduler_meta.id", "missing row 1"))?;
   let epoch = FencingEpoch::new(from_sql_int(next_epoch, "scheduler_meta.next_epoch")?)
     .map_err(|_| corrupt("scheduler_meta.next_epoch", next_epoch))?;
   Ok((epoch, global_paused, from_sql_int(commit_seq, "scheduler_meta.commit_seq")?))

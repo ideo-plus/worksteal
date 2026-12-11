@@ -12,6 +12,7 @@ mod slot_record;
 mod sqlite_store;
 mod state_reader;
 mod step_writer;
+mod store_binding;
 mod store_error;
 mod task_record;
 
@@ -21,5 +22,6 @@ pub use persisted_step::PersistedStep;
 pub use pool_record::PoolRecord;
 pub use slot_record::SlotRecord;
 pub use sqlite_store::SqliteStore;
+pub(crate) use store_binding::StoreBinding;
 pub use store_error::StoreError;
 pub use task_record::TaskRecord;

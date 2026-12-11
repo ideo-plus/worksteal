@@ -28,6 +28,7 @@ pub use ids::{
   WorkerId,
 };
 pub use runtime_bootstrap::RuntimeBootstrap;
+pub(crate) use storage::StoreBinding;
 pub use storage::{
   HydrationInput, LeaseRecord, PersistedStep, PoolRecord, SlotRecord, SqliteStore, StoreError, TaskRecord,
 };

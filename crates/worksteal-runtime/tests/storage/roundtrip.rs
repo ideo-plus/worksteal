@@ -10,7 +10,7 @@ use worksteal_runtime::{
   FencedReport, GatewayCommand, ObservationCommand, PoolCommand, TaskCommand, TickCommand, WorkerCommand,
 };
 
-use crate::support::{Fixture, add_pool, budget, register, repo, worker};
+use crate::support::{Fixture, add_pool, budget, register, repo, state_of, worker};
 
 const REPOS: [&str; 3] = ["acme/alpha", "acme/beta", "other/gamma"];
 const WORKERS: [&str; 6] = ["w-1", "w-2", "w-3", "w-4", "w-5", "w-6"];
@@ -277,7 +277,11 @@ fn run_walk(seed: u64, steps: usize, coverage: &mut Coverage) {
     let reloaded = fixture.reloaded();
     assert_eq!(reloaded, fixture.gateway, "seed {seed} step {step}: hydrate(load(save(s))) != s after {command:?}");
   }
-  assert_eq!(fixture.reopened(), fixture.gateway, "seed {seed}: state differs after reopening the database");
+  assert_eq!(
+    state_of(&fixture.reopened()),
+    state_of(&fixture.gateway),
+    "seed {seed}: state differs after reopening the database"
+  );
   let db = fixture.raw();
   let mut statement = db.prepare("SELECT DISTINCT effect_type FROM outbox_entries").expect("outbox query");
   for effect_type in statement.query_map([], |row| row.get::<_, String>(0)).expect("outbox rows") {

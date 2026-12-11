@@ -5,11 +5,12 @@ use worksteal_domain::{
 };
 
 use super::GatewayAudit;
-use crate::{KeyInternTable, RepoId};
+use crate::{KeyInternTable, RepoId, StoreBinding};
 
 /// 遷移を適用した後のプールの複製と、確定に必要な値。作れるのは `core_gateway` 配下だけである。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedStep {
+  pub(super) binding: StoreBinding,
   pub(super) base_seq: u64,
   pub(super) prepared_at: TimestampSecs,
   pub(super) pools: Vec<RepoPool>,
@@ -27,6 +28,11 @@ impl PreparedStep {
   pub(super) fn with_audit(mut self, audit: GatewayAudit) -> Self {
     self.audit = Some(audit);
     self
+  }
+
+  /// 準備したゲートウェイを復元したストア（別のストアでは書かず、別のゲートウェイでは確定しない）。
+  pub(crate) const fn binding(&self) -> StoreBinding {
+    self.binding
   }
 
   /// 準備した時点の確定済みステップ数（`scheduler_meta.commit_seq` と一致しなければ書き込まない）。

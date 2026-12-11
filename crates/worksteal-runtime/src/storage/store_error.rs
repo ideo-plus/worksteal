@@ -54,6 +54,8 @@ pub enum StoreError {
     /// `PreparedStep` の基点。
     expected: u64,
   },
+  /// `PreparedStep` を準備したゲートウェイが、このストアから復元したものではない。
+  ForeignStep,
   /// Outbox のペイロードを JSON にできなかった。
   Payload(serde_json::Error),
 }
@@ -89,6 +91,7 @@ impl fmt::Display for StoreError {
       | Self::OutOfRange { column } => write!(f, "value for `{column}` exceeds SQLite INTEGER range"),
       | Self::UnknownKey { key } => write!(f, "no external id is interned for {key}"),
       | Self::StaleStep { expected } => write!(f, "prepared step is based on commit {expected}, which is not current"),
+      | Self::ForeignStep => f.write_str("prepared step belongs to a gateway hydrated from another store"),
       | Self::Payload(e) => write!(f, "outbox payload: {e}"),
     }
   }

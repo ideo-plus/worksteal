@@ -592,3 +592,80 @@ fn ws_lint_010_rejects_path_attribute_nested_in_cfg_attr() {
   let nested = "//! Lib.\n#[cfg_attr(unix, cfg_attr(test, path = \"core_gateway/evil.rs\"))]\nmod evil;\n";
   assert_eq!(ws010_count("crates/worksteal-runtime/src/lib.rs", nested), 1);
 }
+
+/// PR #35（CodeRabbit）：関数ポインタの引数・戻り値に隠れた `&mut` 集約も漏出として拒否する。
+#[test]
+fn ws_lint_010_a_prime_rejects_function_pointers_handing_out_mut_aggregates() {
+  let leak = "crates/worksteal-runtime/src/core_gateway/leak.rs";
+  let cases = [
+    "pub fn with_scheduler(f: fn(&mut SchedulerState)) {}",
+    "pub fn hook() -> fn() -> &'static mut RepoPool { todo() }",
+    "pub fn hooks(f: Vec<fn(&mut Task) -> u32>) {}",
+  ];
+  for case in cases {
+    assert_eq!(ws010_count(leak, &format!("//! M.\n{case}\n")), 1, "not detected: {case}");
+  }
+  let read_only = "//! M.\npub fn view(f: fn(&SchedulerState) -> u32) {}\nfn private(f: fn(&mut SchedulerState)) {}\n";
+  assert_eq!(ws010_count(leak, read_only), 0);
+}
+
+/// PR #35（CodeRabbit）：`#[cfg(test)]` の付いた項目は、モジュールでなくても試験コードとして扱う。
+#[test]
+fn ws_lint_010_skips_items_and_impl_items_under_cfg_test() {
+  let path = "crates/worksteal-runtime/src/foo.rs";
+  let test_only = "//! M.\n#[cfg(test)]\nfn helper(p: &mut RepoPool) { worksteal_domain::schedule_next(p); }\n#[cfg(test)]\nuse worksteal_domain::enqueue_task;\nimpl Shell {\n  #[cfg(test)]\n  fn helper(p: &mut RepoPool) {}\n}\n";
+  assert_eq!(ws010_count(path, test_only), 0);
+  let prod = "//! M.\n#[cfg(any(test, unix))]\nfn a(p: &mut RepoPool) {}\n#[cfg(not(test))]\nfn b(p: &mut RepoPool) {}\nimpl Shell {\n  #[cfg(any(test, unix))]\n  fn c(p: &mut RepoPool) {}\n}\n";
+  assert_eq!(ws010_count(path, prod), 3);
+  let gateway = "crates/worksteal-runtime/src/core_gateway.rs";
+  let test_leak = "//! M.\nimpl CoreGateway {\n  #[cfg(test)]\n  pub fn raw(&mut self) -> &mut SchedulerState { &mut self.scheduler }\n}\n";
+  assert_eq!(ws010_count(gateway, test_leak), 0);
+}
+
+/// PR #35（CodeRabbit）：許可パスの中の非公開の別名（`use … as`・`type`）を経由した再公開・`&mut` の受け渡しを拒否する。
+#[test]
+fn ws_lint_010_a_prime_resolves_local_aliases_of_transitions_and_aggregates() {
+  let gateway = "crates/worksteal-runtime/src/core_gateway.rs";
+  let cases = [
+    "use worksteal_domain::enqueue_task as enq;\npub use self::enq as submit;",
+    "pub use self::enq as submit;\nuse worksteal_domain::enqueue_task as enq;",
+    "use worksteal_domain::enqueue_task as enq;\nuse self::enq as e2;\npub(crate) use self::e2;",
+    "type S = SchedulerState;\nimpl CoreGateway {\n  pub fn raw(&mut self) -> &mut S { &mut self.scheduler }\n}",
+    "impl CoreGateway {\n  pub fn raw(&mut self) -> &mut S { &mut self.scheduler }\n}\ntype S = SchedulerState;",
+    "type A = SchedulerState;\ntype B = A;\npub fn raw(g: &mut CoreGateway) -> &mut B { todo() }",
+    "use worksteal_domain::SchedulerState as S;\npub fn raw(g: &mut CoreGateway) -> &mut S { todo() }",
+    "type M<'a> = &'a mut RepoPool;\npub fn pool(&mut self) -> M<'_> { todo() }",
+    "type F = fn(&mut SchedulerState);\npub fn run(f: F) {}",
+    "type S = SchedulerState;\npub type Exposed = S;",
+    "type S = SchedulerState;\npub struct Handle {\n  pub inner: S,\n}",
+  ];
+  for case in cases {
+    assert!(ws010_count(gateway, &format!("//! M.\n{case}\n")) >= 1, "not detected: {case}");
+  }
+  let internal = "//! M.\nuse worksteal_domain::enqueue_task as enq;\ntype S = SchedulerState;\ntype M<'a> = &'a mut RepoPool;\nfn apply(s: &mut S, p: M<'_>) { enq(p); }\npub fn view(&self) -> &S { &self.scheduler }\npub use self::other as submit;\n";
+  assert_eq!(ws010_count(gateway, internal), 0);
+}
+
+/// PR #35（CodeRabbit）：CLI に絶対パスを渡しても、リポジトリ相対の形で許可パスを判定する。似た名前の別ディレクトリは
+/// 引き続き許可しない。
+#[test]
+fn ws_lint_010_classifies_absolute_paths_relative_to_the_root() {
+  let root = std::env::temp_dir().join(format!("syn-check-abs-{}", std::process::id()));
+  let gateway = root.join("crates/worksteal-runtime/src/core_gateway.rs");
+  let look_alike = root.join("crates/worksteal-cli/src/x/worksteal-runtime/src/core_gateway.rs");
+  let body = "//! Gateway.\nuse worksteal_domain::enqueue_task;\nfn f(p: &mut RepoPool) { enqueue_task(p); }\n";
+  for file in [&gateway, &look_alike] {
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("create dirs");
+    std::fs::write(file, body).expect("write source");
+  }
+  let count = |root: &std::path::Path, file: &std::path::PathBuf| {
+    let report = syn_check::check_paths_from(root, std::slice::from_ref(file));
+    report.violations.iter().filter(|v| v.rule == WS010).count()
+  };
+  assert!(gateway.is_absolute());
+  assert_eq!(count(&root, &gateway), 0);
+  assert!(count(&root, &look_alike) >= 2);
+  // 根の外にある（相対化できない）パスは許可しない。
+  assert!(count(&root.join("elsewhere"), &gateway) >= 2);
+  std::fs::remove_dir_all(&root).expect("cleanup");
+}

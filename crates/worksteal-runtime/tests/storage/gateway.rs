@@ -6,7 +6,7 @@ use worksteal_runtime::{
   TickCommand,
 };
 
-use crate::support::{Fixture, add_pool, budget, register, repo};
+use crate::support::{Fixture, add_pool, budget, register, repo, state_of};
 
 fn enqueue(key: u64, issue: u64) -> GatewayCommand {
   GatewayCommand::Task {
@@ -144,11 +144,25 @@ fn assignment_writes_outbox_and_audit_rows_in_the_same_commit() {
 fn reopened_database_passes_schema_check_and_restores_state() {
   let mut fixture = seeded();
   assert!(fixture.apply(schedule(), 70));
-  let expected = fixture.gateway.clone();
+  let expected = state_of(&fixture.gateway);
   let path = fixture.path();
   drop(fixture.store);
-  let store = SqliteStore::open(&path, 1_000).expect("reopen");
-  assert_eq!(CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate"), expected);
+  let mut store = SqliteStore::open(&path, 1_000).expect("reopen");
+  let mut gateway = CoreGateway::hydrate(store.load().expect("load"), budget(true)).expect("hydrate");
+  assert_eq!(state_of(&gateway), expected);
+  let step = gateway.prepare(enqueue(3, 13), TimestampSecs::new(71)).expect("prepare");
+  let persisted = store.commit(step).map_err(|failure| failure.0).expect("reopened store accepts its own gateway");
+  gateway.commit(persisted).expect("commit");
+  assert_eq!(gateway.commit_seq(), 6);
+}
+
+#[test]
+fn missing_scheduler_meta_row_is_corruption_with_exit_code_3() {
+  let fixture = seeded();
+  fixture.raw().execute("DELETE FROM scheduler_meta", []).expect("delete meta row");
+  let error = fixture.store.load().expect_err("missing meta row");
+  assert!(matches!(error, StoreError::Corrupt { column: "scheduler_meta.id", .. }), "{error:?}");
+  assert_eq!(error.exit_code(), 3);
 }
 
 #[test]
@@ -172,17 +186,36 @@ fn corrupt_value_that_passes_check_is_rejected_on_load_with_exit_code_3() {
   assert_eq!(error.exit_code(), 3);
 }
 
-/// 別インスタンスで永続化したステップは、基点の違う `CoreGateway` では確定できない。
+/// 同じストアでも、基点の違う `CoreGateway` では永続化済みのステップを確定できない。
 #[test]
-fn persisted_step_from_another_instance_is_rejected_by_gateway() {
-  let mut first = seeded();
-  let mut second = seeded();
-  assert!(second.apply(schedule(), 80));
-  let step = first.gateway.prepare(enqueue(3, 13), TimestampSecs::new(81)).expect("prepare");
-  let persisted = first.store.commit(step).map_err(|failure| failure.0).expect("persist");
-  let before = second.gateway.clone();
-  assert!(matches!(second.gateway.commit(persisted), Err(GatewayError::StaleStep { prepared_at: 4, current: 5 })));
-  assert_eq!(second.gateway, before);
+fn persisted_step_with_another_base_is_rejected_by_gateway() {
+  let mut fixture = seeded();
+  let mut lagging = fixture.reloaded();
+  assert!(fixture.apply(schedule(), 80));
+  let step = fixture.gateway.prepare(enqueue(3, 13), TimestampSecs::new(81)).expect("prepare");
+  let persisted = fixture.store.commit(step).map_err(|failure| failure.0).expect("persist");
+  let before = lagging.clone();
+  assert!(matches!(lagging.commit(persisted), Err(GatewayError::StaleStep { prepared_at: 5, current: 4 })));
+  assert_eq!(lagging, before);
+}
+
+/// 空の DB から作った 2 組は、どちらも `commit_seq = 0` である。同じ基点でも、別のストア・別のゲートウェイの
+/// ステップは書かず、確定もしない。
+#[test]
+fn step_with_the_same_seq_from_another_store_is_rejected_by_store_and_gateway() {
+  let mut first = Fixture::new();
+  let mut second = Fixture::new();
+  assert_eq!((first.gateway.commit_seq(), second.gateway.commit_seq()), (0, 0));
+  let before = (second.gateway.clone(), second.store.load().expect("load"));
+
+  let step = first.gateway.prepare(add_pool("acme/alpha", 2), TimestampSecs::new(1)).expect("prepare");
+  let persisted = first.store.commit(step).map_err(|failure| failure.0).expect("persist into its own store");
+  assert!(matches!(second.gateway.commit(persisted), Err(GatewayError::ForeignStep)));
+
+  let step = first.gateway.prepare(add_pool("acme/beta", 2), TimestampSecs::new(2)).expect("prepare");
+  let foreign = second.store.commit(step).map(|_| ()).map_err(|failure| failure.0);
+  assert!(matches!(foreign, Err(StoreError::ForeignStep)));
+  assert_eq!((second.gateway.clone(), second.store.load().expect("load")), before);
 }
 
 #[test]

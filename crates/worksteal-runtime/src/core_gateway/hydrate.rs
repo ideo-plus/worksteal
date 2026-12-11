@@ -28,7 +28,7 @@ impl CoreGateway {
         return Err(HydrateError::PoolRejected { repo, error, diagnostics });
       }
     }
-    Ok(Self { scheduler, interns, commit_seq: input.commit_seq })
+    Ok(Self { scheduler, interns, commit_seq: input.commit_seq, binding: input.binding })
   }
 }
 

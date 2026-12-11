@@ -7,13 +7,14 @@ use std::time::Duration;
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
-use super::{HydrationInput, PersistedStep, StoreError, state_reader, step_writer};
+use super::{HydrationInput, PersistedStep, StoreBinding, StoreError, state_reader, step_writer};
 use crate::PreparedStep;
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
 #[derive(Debug)]
 pub struct SqliteStore {
   connection: Connection,
+  binding: StoreBinding,
 }
 
 impl SqliteStore {
@@ -42,7 +43,7 @@ impl SqliteStore {
     } else {
       verify_schema(&connection)?;
     }
-    Ok(Self { connection })
+    Ok(Self { connection, binding: StoreBinding::fresh() })
   }
 
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
@@ -57,16 +58,19 @@ impl SqliteStore {
   /// 全表を 1 つの読み取りトランザクション（`BEGIN DEFERRED`）で読み、行データを返す（ドメインの集約は組まない）。
   pub fn load(&self) -> Result<HydrationInput, StoreError> {
     let tx = self.connection.unchecked_transaction()?;
-    let input = state_reader::read_all(&tx)?;
+    let input = state_reader::read_all(&tx, self.binding)?;
     tx.finish()?;
     Ok(input)
   }
 
   /// 準備済みステップを 1 トランザクションで書き、永続化の証明 `PersistedStep` を返す。
   ///
-  /// `commit_seq` が基点と一致しないなど書けなかった場合は、何も書かずにエラーと元のステップを返す
-  /// （組が大きいので箱に入れる）。
+  /// このストアから復元したゲートウェイが準備したステップでない場合（`ForeignStep`）や、`commit_seq` が基点と
+  /// 一致しないなど書けなかった場合は、何も書かずにエラーと元のステップを返す（組が大きいので箱に入れる）。
   pub fn commit(&mut self, step: PreparedStep) -> Result<PersistedStep, Box<(StoreError, PreparedStep)>> {
+    if step.binding() != self.binding {
+      return Err(Box::new((StoreError::ForeignStep, step)));
+    }
     match self.write(&step) {
       | Ok(()) => Ok(PersistedStep::new(step)),
       | Err(error) => Err(Box::new((error, step))),

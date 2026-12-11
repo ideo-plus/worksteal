@@ -37,8 +37,16 @@ pub fn check_source(file_path: &str, source: &str) -> CheckReport {
   }
 }
 
-/// Recursively collects `.rs` files under `targets` and runs all rules and metrics.
+/// Recursively collects `.rs` files under `targets` and runs all rules and metrics, reporting each file relative to
+/// the current directory (the repository root when run as `scripts/check_pr.sh` does).
 pub fn check_paths(targets: &[PathBuf]) -> CheckReport {
+  check_paths_from(&std::env::current_dir().unwrap_or_default(), targets)
+}
+
+/// Like [`check_paths`], with `root` as the directory that rules see paths relative to. An absolute target under
+/// `root` is checked as its `root`-relative form, so `/repo/crates/…` and `crates/…` get the same verdict. A path
+/// outside `root` is checked as given.
+pub fn check_paths_from(root: &Path, targets: &[PathBuf]) -> CheckReport {
   let mut rs_files = Vec::new();
   let mut parse_failures = Vec::new();
 
@@ -52,7 +60,7 @@ pub fn check_paths(targets: &[PathBuf]) -> CheckReport {
   let mut violations = Vec::new();
   let mut metrics = Vec::new();
   for path in &rs_files {
-    let display = path.to_string_lossy().replace('\\', "/");
+    let display = display_path(root, path);
     match fs::read_to_string(path) {
       | Ok(content) => {
         let single = check_source(&display, &content);
@@ -67,6 +75,18 @@ pub fn check_paths(targets: &[PathBuf]) -> CheckReport {
   }
 
   CheckReport { files_checked: rs_files.len(), violations, parse_failures, metrics }
+}
+
+fn display_path(root: &Path, path: &Path) -> String {
+  let canonical = || Some((fs::canonicalize(root).ok()?, fs::canonicalize(path).ok()?));
+  let relative = match path.strip_prefix(root) {
+    | Ok(relative) => relative.to_path_buf(),
+    | Err(_) if path.is_absolute() => canonical()
+      .and_then(|(root, path)| path.strip_prefix(&root).ok().map(Path::to_path_buf))
+      .unwrap_or_else(|| path.to_path_buf()),
+    | Err(_) => path.to_path_buf(),
+  };
+  relative.to_string_lossy().replace('\\', "/")
 }
 
 fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {

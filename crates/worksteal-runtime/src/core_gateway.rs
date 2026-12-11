@@ -35,7 +35,7 @@ use worksteal_domain::{
   apply_max_workers_reload, pause_repo, resume_repo, set_pool_paused,
 };
 
-use crate::{KeyInternTable, PersistedStep, RepoId, WorkerId};
+use crate::{KeyInternTable, PersistedStep, RepoId, StoreBinding, WorkerId};
 
 /// `SchedulerState` とキー対応表の唯一の所有者。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,7 @@ pub struct CoreGateway {
   scheduler: SchedulerState,
   interns: KeyInternTable,
   commit_seq: u64,
+  binding: StoreBinding,
 }
 
 impl CoreGateway {
@@ -87,9 +88,13 @@ impl CoreGateway {
   }
 
   /// 永続化済みのステップを確定し、遷移のイベントと効果を返す。`PersistedStep` は `SqliteStore::commit` が
-  /// 成功したときだけ作られるので、永続化していないステップでメモリを替えることはできない。
+  /// 成功したときだけ作られるので、永続化していないステップでメモリを替えることはできない。別のストアで
+  /// 永続化したステップは、`commit_seq` が同じでも `ForeignStep` で拒否する。
   pub fn commit(&mut self, step: PersistedStep) -> Result<TransitionOutcome, GatewayError> {
     let step = step.into_prepared();
+    if step.binding != self.binding {
+      return Err(GatewayError::ForeignStep);
+    }
     if step.base_seq != self.commit_seq {
       return Err(GatewayError::StaleStep { prepared_at: step.base_seq, current: self.commit_seq });
     }
@@ -208,6 +213,7 @@ impl CoreGateway {
 
   fn base_step(&self, now: TimestampSecs) -> PreparedStep {
     PreparedStep {
+      binding: self.binding,
       base_seq: self.commit_seq,
       prepared_at: now,
       pools: Vec::new(),

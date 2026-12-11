@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use worksteal_domain::{GlobalHostBudget, MaxWorkers, Permille, TimestampSecs};
-use worksteal_runtime::{CoreGateway, GatewayCommand, PoolCommand, RepoId, SqliteStore, WorkerId};
+use worksteal_domain::{GlobalHostBudget, MaxWorkers, Permille, SchedulerState, TimestampSecs};
+use worksteal_runtime::{CoreGateway, GatewayCommand, KeyInternTable, PoolCommand, RepoId, SqliteStore, WorkerId};
 
 pub struct Fixture {
   pub dir: TempDir,
@@ -50,6 +50,11 @@ impl Fixture {
   pub fn reloaded(&self) -> CoreGateway {
     CoreGateway::hydrate(self.store.load().expect("load"), self.gateway.scheduler().host_budget).expect("hydrate")
   }
+}
+
+/// 復元した状態の比較用。別のストアから復元したゲートウェイは所有元が違うので、`==` ではなく状態だけを比べる。
+pub fn state_of(gateway: &CoreGateway) -> (SchedulerState, KeyInternTable, u64) {
+  (gateway.scheduler().clone(), gateway.interns().clone(), gateway.commit_seq())
 }
 
 fn db_path(dir: &TempDir) -> PathBuf {
