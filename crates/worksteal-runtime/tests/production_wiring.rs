@@ -372,7 +372,7 @@ fn every_startup_violation_is_logged_with_its_code_and_path() {
   let yaml = production_yaml(dir.path(), "", &format!("  start_gate_command: bin/{sentinel}\n"), &repos);
   let config =
     StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid");
-  let outcome = StartupSequence::admit(config, false).err().expect("refused");
+  let outcome = StartupSequence::admit(config, false).expect_err("refused");
   let lines: Vec<serde_json::Value> = outcome
     .log_records(1)
     .iter()

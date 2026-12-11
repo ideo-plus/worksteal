@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use worksteal_domain::{IssueNumber, Permille, PriorityTier};
 use worksteal_runtime::{
-  ControlInput, DaemonExit, DaemonRunner, DispatchId, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree,
-  FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort, HostBudgetSample, IssueSnapshot, LogLevel, LogSink, OrcaPort,
-  OrcaStatusSample, PortBundle, PortError, RepoId, RepoSnapshot, RuntimeEnvelope, RuntimeInput, ShutdownPlan,
-  ShutdownSignal, StartGateVerdict, StartupOutcome, SyncDriver, TaskControl, TaskSnapshot, TaskSnapshotRequest,
-  WorkerLaunch, WorktreePath,
+  ControlInput, ControlReply, DaemonExit, DaemonRunner, DispatchId, EnvSnapshot, FakeClock, FakeGitHub,
+  FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort, HostBudgetSample, IssueSnapshot, LogLevel,
+  LogSink, OrcaPort, OrcaStatusSample, PortBundle, PortError, RepoId, RepoSnapshot, RuntimeEnvelope, RuntimeInput,
+  ShutdownPlan, ShutdownSignal, StartGateVerdict, StartupOutcome, SyncDriver, TaskControl, TaskSnapshot,
+  TaskSnapshotRequest, WorkerLaunch, WorktreePath,
 };
 
 use crate::harness::{Daemon, NOW, SECRET_ENV, healthy};
@@ -73,7 +73,10 @@ fn rr46_007_the_first_tick_polls_github_before_it_assigns() {
     blocked_by_issues: Vec::new(),
     priority: PriorityTier::Normal,
   };
+  let restarted = core.handle(RuntimeEnvelope { now: NOW, input: RuntimeInput::Restarted });
+  assert!(restarted.fatal.is_none(), "the pools are reconciled first");
   let queued = core.handle(RuntimeEnvelope { now: NOW, input: RuntimeInput::Control(ControlInput::Task(enqueue)) });
+  assert!(matches!(queued.replies.as_slice(), [ControlReply::Enqueued(_)]), "{:?}", queued.replies);
   assert!(queued.fatal.is_none() && queued.requests.is_empty());
   let (_sender, inbox) = mpsc::sync_channel(8);
   let signal = ShutdownSignal::new();
