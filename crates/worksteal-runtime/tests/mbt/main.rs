@@ -39,7 +39,7 @@ use step_record::StepRecord;
 use trace_replay::TraceReplay;
 use undecidable::Undecidable;
 use verdict::Verdict;
-use worksteal_domain::TaskState;
+use worksteal_domain::{PriorityTier, TaskState};
 
 const MAIN_TRACES: usize = 47;
 const RANDOM_TRACES: usize = 20;
@@ -118,4 +118,26 @@ fn a_corrupted_expectation_is_reported_as_a_mismatch() {
   states[3].as_mut().expect("state").metrics.stale_epoch_rejections += 1;
   let records = TraceReplay::run(&corpus.name, &corpus.steps, &states).expect("replay");
   assert!(matches!(&records[2].verdict, Verdict::Mismatch(d) if d.contains("counter")), "got {:?}", records[2].verdict);
+}
+
+/// ネガティブ対照（REV38-001）：Quint で一度も回復 tier を持たなかったタスクを Rust が回復 tier にしたら、D8 で
+/// 比較から外さずに不一致にする。`sc004` の Quint 側から `StalePrRecovery` を消すと、#11 の実際の `StalePrSweep`
+/// で Rust だけが回復 tier になる。
+#[test]
+fn a_recovery_tier_quint_never_had_is_reported_as_a_mismatch() {
+  let corpora = Corpus::main().unwrap_or_else(|e| panic!("{e}"));
+  let corpus = corpora.iter().find(|c| c.name == "sc004FourTierPriorityTest").expect("sc004");
+  let mut states = corpus.states.clone();
+  for task in states.iter_mut().flatten().flat_map(|s| s.tasks.values_mut()) {
+    if task.recovery_tier == Some(PriorityTier::StalePrRecovery) {
+      task.recovery_tier = None;
+    }
+  }
+  let records = TraceReplay::run(&corpus.name, &corpus.steps, &states).expect("replay");
+  assert_eq!(records[11].action, "promoteStalePr");
+  assert!(
+    matches!(&records[11].verdict, Verdict::Mismatch(d) if d.contains("StalePrRecovery")),
+    "got {:?}",
+    records[11].verdict
+  );
 }

@@ -10,7 +10,7 @@ use crate::action_driver::ActionDriver;
 use crate::applied::Applied;
 use crate::harness_mirror::HarnessMirror;
 use crate::harness_world::HarnessWorld;
-use crate::projection::{ProjectedState, keeps_recovery_tier};
+use crate::projection::{D8Tasks, ProjectedState, keeps_recovery_tier};
 use crate::quint_metrics::QuintMetrics;
 use crate::quint_state::QuintState;
 use crate::step_record::StepRecord;
@@ -61,7 +61,7 @@ impl TraceReplay {
 
   fn check_init(&self, init: &QuintState) -> Result<(), String> {
     let quint = ProjectedState::from_quint(init, &BTreeSet::new(), &BTreeSet::new());
-    let rust = ProjectedState::from_rust(&self.world, init, &self.mirror.held)?;
+    let rust = ProjectedState::from_rust(&self.world, &BTreeSet::new(), &self.mirror.held)?;
     quint.diff(&rust).map_or(Ok(()), Err)
   }
 
@@ -69,6 +69,7 @@ impl TraceReplay {
     if self.truncated {
       return Ok(Verdict::Undecidable(Undecidable::AfterTruncation));
     }
+    self.mirror.ever_recovered.extend(pre.tasks.values().filter(|t| t.recovery_tier.is_some()).map(|t| t.key));
     let before = Before { counters: self.world.core()?.view().counters(), notices: self.world.escalation_notices() };
     let applied = ActionDriver { world: &mut self.world, mirror: &mut self.mirror, pre, post }.apply(call)?;
     match applied {
@@ -97,14 +98,15 @@ impl TraceReplay {
     replies: &[ControlReply],
   ) -> Result<Verdict, String> {
     let expected = post.unwrap_or(pre);
-    let kept: BTreeSet<u64> = expected
+    let d8: D8Tasks = expected
       .tasks
-      .keys()
-      .copied()
+      .values()
+      .filter(|t| t.recovery_tier.is_none() && self.mirror.ever_recovered.contains(&t.key))
+      .map(|t| t.key)
       .filter(|k| self.world.task(*k).is_some_and(|(_, t)| keeps_recovery_tier(t)))
       .collect();
-    let quint = ProjectedState::from_quint(expected, &kept, &self.mirror.detached);
-    let rust = ProjectedState::from_rust(&self.world, expected, &self.mirror.held)?;
+    let quint = ProjectedState::from_quint(expected, &d8, &self.mirror.detached);
+    let rust = ProjectedState::from_rust(&self.world, &d8, &self.mirror.held)?;
     let mut problems: Vec<String> = quint.diff(&rust).into_iter().collect();
     let quint_delta = post.map_or_else(QuintMetrics::default, |post| post.metrics.since(pre.metrics));
     let rust_delta = self.rust_delta(before, replies)?;

@@ -21,7 +21,8 @@ use crate::quint_task::QuintTask;
 struct ProjectedTask {
   repo: u64,
   state: TaskState,
-  /// D8：Quint の回復 tier が消えた後も Rust の `priority` が回復 tier のままなら `None`（比べない）。
+  /// D8：Quint で回復 tier を持ったことのあるタスクの回復 tier が消えた後も、Rust の `priority` が回復 tier のままなら
+  /// `None`（比べない）。
   priority: Option<PriorityTier>,
   excluded_locally: bool,
   excluded_by_label: bool,
@@ -68,11 +69,14 @@ pub struct ProjectedState {
 /// D4 保留中のタスク（Quint の `Queued` を Rust の `Cooldown` と対応させる）。
 pub type HeldTasks = BTreeSet<u64>;
 
+/// D8 で実効優先度を比べないタスク。
+pub type D8Tasks = BTreeSet<u64>;
+
 impl ProjectedState {
   /// Quint の状態から。
   /// `detached` は再読込の縮小で Rust がスロットを捨てた Quint のワーカー（比べない）。
-  pub fn from_quint(state: &QuintState, rust_recovery_kept: &BTreeSet<u64>, detached: &BTreeSet<u64>) -> Self {
-    let tasks = state.tasks.values().map(|t| (t.key, quint_task(t, rust_recovery_kept.contains(&t.key)))).collect();
+  pub fn from_quint(state: &QuintState, d8: &D8Tasks, detached: &BTreeSet<u64>) -> Self {
+    let tasks = state.tasks.values().map(|t| (t.key, quint_task(t, d8.contains(&t.key)))).collect();
     let workers = state
       .workers
       .values()
@@ -96,8 +100,8 @@ impl ProjectedState {
     }
   }
 
-  /// Rust の状態から。`quint` は D8 の判定（回復 tier が消えたか）に使う。
-  pub fn from_rust(world: &HarnessWorld, quint: &QuintState, held: &HeldTasks) -> Result<Self, String> {
+  /// Rust の状態から。
+  pub fn from_rust(world: &HarnessWorld, d8: &D8Tasks, held: &HeldTasks) -> Result<Self, String> {
     let core = world.core()?;
     let view = core.view();
     let mut tasks = BTreeMap::new();
@@ -118,8 +122,7 @@ impl ProjectedState {
       );
       for task in &pool.tasks {
         let key = world.keys.quint_task(task.key).ok_or_else(|| format!("unmapped Rust task {:?}", task.key))?;
-        let quint_task = quint.tasks.get(&key);
-        tasks.insert(key, rust_task(world, quint_repo, task, quint_task, held.contains(&key))?);
+        tasks.insert(key, rust_task(world, quint_repo, task, d8.contains(&key), held.contains(&key))?);
       }
       for slot in &pool.slots {
         let Some(id) = view.interns().worker_id(slot.worker_key) else { continue };
@@ -172,8 +175,7 @@ fn diff_maps<V: PartialEq + std::fmt::Debug>(
   }
 }
 
-fn quint_task(task: &QuintTask, rust_recovery_kept: bool) -> ProjectedTask {
-  let d8 = rust_recovery_kept && task.recovery_tier.is_none();
+fn quint_task(task: &QuintTask, d8: bool) -> ProjectedTask {
   ProjectedTask {
     repo: task.repo,
     state: task.state,
@@ -203,10 +205,9 @@ fn rust_task(
   world: &HarnessWorld,
   repo: u64,
   task: &Task,
-  quint: Option<&QuintTask>,
+  d8: bool,
   held: bool,
 ) -> Result<ProjectedTask, String> {
-  let d8 = keeps_recovery_tier(task) && quint.is_some_and(|q| q.recovery_tier.is_none());
   let d4 = held && task.state == TaskState::Cooldown;
   let lease = match task.active_lease {
     | Some(lease) => {
