@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use worksteal_domain::{FencingEpoch, GlobalHostBudget, IssueNumber, Permille, PriorityTier, TimestampSecs};
 use worksteal_runtime::{
   ControlInput, ControlReply, EnvSnapshot, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca,
-  HostBudgetSample, PortBundle, RepoId, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver, TaskControl,
-  TaskUlid, TimerInput, WorktreePath,
+  HostBudgetSample, PortBundle, PortError, RepoId, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver,
+  TaskControl, TaskUlid, TimerInput, WorktreePath,
 };
 
 /// ビルド済みの `worksteal`（pre-push 防護が呼ぶものと同じ実行ファイル）。
@@ -96,7 +96,8 @@ pub fn fake_command(bin: &Path, log: &Path, name: &str, body: &str) {
 }
 
 /// 本番のデーモンが起動に使う偽の `orca`（`run-current`・`repo list`・`bot list`・`worker-start --help`）と、
-/// 何もしない `gh`・`git`・`heavy-queue`。
+/// 何もしない `gh`・`git`・`heavy-queue`・`lsof`・`sysctl`（`lsof`・`sysctl` は macOS の固定の場所が優先なので、
+/// 偽物が使われるのはそこに無い環境だけ）。
 pub fn fake_commands(dir: &Scratch) -> (PathBuf, PathBuf) {
   let (bin, log) = (dir.join("bin"), dir.join("log"));
   fs::create_dir_all(&bin).expect("bin");
@@ -111,7 +112,7 @@ pub fn fake_commands(dir: &Scratch) -> (PathBuf, PathBuf) {
      esac"
   );
   fake_command(&bin, &log, "orca", &orca);
-  for name in ["gh", "git", "heavy-queue"] {
+  for name in ["gh", "git", "heavy-queue", "lsof", "sysctl"] {
     fake_command(&bin, &log, name, "exit 1");
   }
   (bin, log)
@@ -234,6 +235,16 @@ pub fn bytes(path: &Path) -> Vec<u8> {
 /// 設定ファイルと DB を、フェイクのポートで駆動した核で用意する（Issue ごとに 1 タスク、空きスロットに割り当てる）。
 /// 返すのは各タスクと、そのリースの世代。
 pub fn seed_leased_tasks(config: &Path, issues: &[u64]) -> Vec<(TaskUlid, FencingEpoch)> {
+  seed(config, issues, None)
+}
+
+/// `seed_leased_tasks` と同じだが、最初の起動命令の配送を `failure` で失敗させる（再試行できる失敗なら行は
+/// `failed_retry` のまま残る）。
+pub fn seed_with_failed_launch(config: &Path, issue: u64, failure: PortError) -> Vec<(TaskUlid, FencingEpoch)> {
+  seed(config, &[issue], Some(failure))
+}
+
+fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskUlid, FencingEpoch)> {
   let env = EnvSnapshot::default();
   let mut core = StartupOutcome::boot(config, &env, healthy_budget()).expect("boot");
   let root = WorktreePath::parse(Path::new("/tmp/wse-fake-trees")).expect("root");
@@ -243,6 +254,9 @@ pub fn seed_leased_tasks(config: &Path, issues: &[u64]) -> Vec<(TaskUlid, Fencin
     active_apalache_runs: 0,
   };
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
+  if let Some(failure) = failure {
+    orca.fail_next_start(failure);
+  }
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(config.to_path_buf(), env);
   let mut drive = |input: RuntimeInput| {

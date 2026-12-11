@@ -81,10 +81,14 @@ mod tests {
 
   use super::ControlFrame;
 
-  fn read_after_sending(bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+  /// `parts` を順に書く（間を少し空けるので、受け手の読み取りの区切りがずれる）。
+  fn read_after_sending(parts: Vec<Vec<u8>>) -> std::io::Result<Vec<u8>> {
     let (mut writer, mut reader) = UnixStream::pair().expect("pair");
     let sender = thread::spawn(move || {
-      let _ = writer.write_all(&bytes);
+      for part in parts {
+        let _ = writer.write_all(&part);
+        thread::sleep(Duration::from_millis(50));
+      }
     });
     let line = ControlFrame::read_line(&mut reader, Duration::from_secs(5));
     drop(reader);
@@ -94,19 +98,41 @@ mod tests {
 
   #[test]
   fn a_line_up_to_64_kib_including_the_newline_is_read_and_a_longer_one_is_refused() {
-    let mut fits = vec![b'a'; ControlFrame::MAX_BYTES - 1];
-    fits.push(b'\n');
-    assert_eq!(read_after_sending(fits).expect("fits").len(), ControlFrame::MAX_BYTES - 1);
-    let mut over = vec![b'a'; ControlFrame::MAX_BYTES];
-    over.push(b'\n');
-    assert_eq!(read_after_sending(over).map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::InvalidData));
     assert_eq!(ControlFrame::MAX_BYTES, 65_536);
+    let line = |len: usize| {
+      let mut bytes = vec![b'a'; len];
+      bytes.push(b'\n');
+      bytes
+    };
+    assert_eq!(read_after_sending(vec![line(ControlFrame::MAX_BYTES - 1)]).expect("fits").len(), 65_535);
+    // 1 バイトを先に送ると、最後の読み取りの塊が改行を含み、そこで行が 65 536 バイトになる（`<` の境界）。
+    let mut rest = line(ControlFrame::MAX_BYTES);
+    let first = rest.drain(..1).collect();
+    let over = read_after_sending(vec![first, rest]).map_err(|e| e.kind());
+    assert_eq!(over.err(), Some(std::io::ErrorKind::InvalidData));
+    let flood = read_after_sending(vec![vec![b'a'; ControlFrame::MAX_BYTES + 10]]).map_err(|e| e.kind());
+    assert_eq!(flood.err(), Some(std::io::ErrorKind::InvalidData), "no newline within the limit");
   }
 
   #[test]
   fn a_short_line_is_returned_without_its_newline_and_eof_before_it_is_reported() {
-    assert_eq!(read_after_sending(b"{}\nrest".to_vec()).expect("line"), b"{}");
-    let eof = read_after_sending(b"{}".to_vec()).map_err(|e| e.kind());
+    assert_eq!(read_after_sending(vec![b"{}\nrest".to_vec()]).expect("line"), b"{}");
+    let eof = read_after_sending(vec![b"{}".to_vec()]).map_err(|e| e.kind());
+    assert_eq!(eof.err(), Some(std::io::ErrorKind::UnexpectedEof));
+  }
+
+  /// デーモンが応答を書いて閉じた後にクライアントが読み始める並び（macOS は期限の設定を `EINVAL` で断る）でも、
+  /// 応答の行を読む。
+  #[test]
+  fn a_reply_from_a_peer_that_already_closed_is_still_read() {
+    let (mut writer, mut reader) = UnixStream::pair().expect("pair");
+    writer.write_all(b"{\"v\":1}\n").expect("reply");
+    drop(writer);
+    let line = ControlFrame::read_line(&mut reader, Duration::from_secs(5)).expect("the buffered reply");
+    assert_eq!(line, b"{\"v\":1}");
+    let (writer, mut closed) = UnixStream::pair().expect("pair");
+    drop(writer);
+    let eof = ControlFrame::read_line(&mut closed, Duration::from_secs(5)).map_err(|e| e.kind());
     assert_eq!(eof.err(), Some(std::io::ErrorKind::UnexpectedEof));
   }
 }

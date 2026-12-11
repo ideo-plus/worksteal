@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::support::{
-  BIN, ConfigSpec, Daemon, REPO, Scratch, bytes, code, fake_commands, wait_for, worksteal, write_config,
+  BIN, ConfigSpec, Daemon, REPO, Scratch, bytes, code, fake_commands, stderr, wait_for, worksteal, write_config,
 };
 
 const SECRET_ENV: &str = "WS_E2E_WEBHOOK_SECRET";
@@ -143,8 +143,12 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   let enqueue = cli(&["enqueue", "--socket", &socket, "--repo", REPO, "--issues", "41"]);
   assert_eq!(code(&enqueue), 0);
   captured.add("enqueue stdout", enqueue.stdout);
-  let gh_called = wait_for(Duration::from_secs(20), || log.join("gh.env").exists() && log.join("git.env").exists());
-  assert!(gh_called, "the daemon ran gh (GitHub polling) and git (worktree preparation)");
+  // `git` は割当（作業ツリーの用意）で呼ばれる。割当にはホスト資源の標本（macOS の `sysctl kern.num_files`）が
+  // 要るので、`git` の呼び出しを必須にするのは macOS だけ（ほかの OS では呼ばれていれば同じ検査をする）。
+  let needs_git = cfg!(target_os = "macos");
+  let called =
+    wait_for(Duration::from_secs(20), || log.join("gh.env").exists() && (!needs_git || log.join("git.env").exists()));
+  assert!(called, "the daemon ran gh (GitHub polling) and, on macOS, git (worktree preparation)");
 
   let metrics = http(metrics_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", b"");
   assert!(metrics.starts_with("HTTP/1.1 200") && metrics.contains("worksteal_"), "{metrics}");
@@ -179,6 +183,10 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   captured.add("doctor on the invalid config", doctor_invalid.stdout);
   fs::write(&config, &valid_yaml).expect("restore");
 
+  let offline =
+    worksteal(&dir, None, &[]).args(["status", "--offline", "--config", &config_arg]).output().expect("offline");
+  assert_eq!(code(&offline), 0, "--offline needs no secret in the environment: {}", stderr(&offline));
+  captured.add("status --offline", offline.stdout);
   let doctor = cli(&["doctor", "--config", &config_arg]);
   captured.add("doctor", doctor.stdout);
   let plist = cli(&["launchd-plist", "--config", &config_arg, "--binary", BIN]);
@@ -209,6 +217,9 @@ fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_ar
   assert!(gh_env.lines().any(|line| line == format!("GH_TOKEN={token}")), "gh receives GH_TOKEN");
   assert!(!gh_env.contains(&secret) && !gh_env.contains(&unrelated), "gh receives nothing else");
   for name in ["orca.env", "git.env"] {
+    if name == "git.env" && !needs_git && !log.join(name).exists() {
+      continue;
+    }
     let env = fs::read_to_string(log.join(name)).expect("env");
     assert!(!env.contains("GH_TOKEN="), "{name} has no GH_TOKEN");
   }

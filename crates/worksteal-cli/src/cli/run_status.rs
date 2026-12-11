@@ -17,7 +17,7 @@ pub(crate) fn run_status(
 ) -> CliExit {
   let summary = if offline {
     let Some(config) = &target.config else { return CliExit::Usage };
-    match OfflineStatus::read(config, context.env, repo.as_ref()) {
+    match OfflineStatus::read(config, repo.as_ref()) {
       | Ok(Ok(summary)) => summary,
       | Ok(Err(code)) => {
         let _ = writeln!(err, "worksteal: rejected: {}", code.as_str());

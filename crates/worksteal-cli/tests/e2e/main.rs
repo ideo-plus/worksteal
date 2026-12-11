@@ -2,6 +2,7 @@
 
 mod control_exit_codes;
 mod launchd_plist_lint;
+mod rev46_006_orca_run_changed;
 mod sc_026_dry_run_has_no_side_effects;
 mod sc_027_pause_resume;
 mod sc_034_no_secret_exposure;

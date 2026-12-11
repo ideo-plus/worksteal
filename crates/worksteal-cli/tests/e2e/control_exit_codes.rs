@@ -207,7 +207,10 @@ fn the_real_push_guard_passes_the_current_epoch_and_stops_an_older_one() {
     "child-",
   )
   .expect("layout");
-  let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH)).unwrap_or_else(|_| program("lsof"));
+  // 防護の設置は `lsof` を呼ばない（アダプタの構築に絶対パスが要るだけ）。
+  let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH))
+    .or_else(|_| AbsoluteProgram::resolve("lsof", &search))
+    .unwrap_or_else(|_| program("true"));
   std::fs::create_dir_all(root.join("work")).expect("work dir");
   let mut adapter = GitWorktreeAdapter::new(program("git"), lsof, env, root.join("work"), BIN.into())
     .expect("adapter")
