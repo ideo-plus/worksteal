@@ -73,7 +73,7 @@ def code_lines(source: str):
     chunks = []
     pos = 0
     while token := LEXEME.search(source, pos):
-        chunks.append(source[pos:token.start()])
+        chunks.append(source[pos : token.start()])
         end = token.end()
         if token.group() == "/*":
             depth = 1
@@ -88,7 +88,7 @@ def code_lines(source: str):
             closer = '"' + token.group("hash")
             closing = source.find(closer, end)
             end = len(source) if closing < 0 else closing + len(closer)
-        chunks.append(re.sub(r"[^\n]+", " ", source[token.start():end]))
+        chunks.append(re.sub(r"[^\n]+", " ", source[token.start() : end]))
         pos = end
     chunks.append(source[pos:])
     return "".join(chunks).splitlines()
