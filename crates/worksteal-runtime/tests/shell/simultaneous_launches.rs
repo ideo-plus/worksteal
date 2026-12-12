@@ -124,8 +124,8 @@ fn same_deadline(first: FirstStart) {
   let report =
     driver.drive_until(&mut core, &mut ports, initial, &mut || stop_after_first && root.join("starts").exists());
   assert!(report.fatal.is_none() && report.interrupted == stop_after_first, "{report:?}");
-  let mut drive = |core: &mut _, now, input| {
-    let report = driver.drive(core, &mut ports, RuntimeEnvelope { now: TimestampSecs::new(now), input });
+  let drive = |core: &mut _, ports: &mut _, now, input| {
+    let report = driver.drive(core, ports, RuntimeEnvelope { now: TimestampSecs::new(now), input });
     assert!(report.fatal.is_none() && !report.interrupted, "{report:?}");
   };
   let held_beta = || {
@@ -140,21 +140,21 @@ fn same_deadline(first: FirstStart) {
       held_beta();
       check_alpha("OrcaStartUnconfirmed", None);
       assert_eq!(calls(), "list\nstart\nlist\n");
-      drive(&mut core, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
+      drive(&mut core, &mut ports, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
       held_beta();
       fs::remove_file(root.join("hidden")).unwrap();
       if first == FirstStart::Located {
         fs::write(root.join("gate-down"), "").unwrap();
-        drive(&mut core, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
+        drive(&mut core, &mut ports, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
         check_alpha("GateRecordPendingLocated", Some("ctx_clock"));
         held_beta();
         drop(core);
+        restart_daemon(boot(), &driver, &mut ports, world.now + 1);
         core = boot();
-        drive(&mut core, world.now + 1, RuntimeInput::Restarted);
         held_beta();
         fs::remove_file(root.join("gate-down")).unwrap();
       }
-      drive(&mut core, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
+      drive(&mut core, &mut ports, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
     },
     | FirstStart::Direct | FirstStart::DirectAtRestart | FirstStart::Legacy => {
       check_alpha("GateRecordPendingDirect", Some("ctx_clock"));
@@ -169,8 +169,8 @@ fn same_deadline(first: FirstStart) {
             )
             .unwrap();
         }
+        restart_daemon(boot(), &driver, &mut ports, world.now + 1);
         core = boot();
-        drive(&mut core, world.now + 1, RuntimeInput::Restarted);
       }
       if first == FirstStart::Legacy {
         held_beta();
@@ -179,7 +179,7 @@ fn same_deadline(first: FirstStart) {
         assert_eq!(receipt(BETA).0, "delivered");
       }
       fs::remove_file(root.join("gate-down")).unwrap();
-      drive(&mut core, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
+      drive(&mut core, &mut ports, next_at(), RuntimeInput::Timer(TimerInput::OutboxDue));
     },
     | FirstStart::Confirmed => {},
   }
@@ -200,10 +200,24 @@ fn same_deadline(first: FirstStart) {
   };
   assert_completed();
   drop(core);
-  let mut restarted = boot();
-  drive(&mut restarted, world.now + 1000, RuntimeInput::Restarted);
+  restart_daemon(boot(), &driver, &mut ports, world.now + 1000);
   assert_completed();
   assert!(ReadOnlySnapshot::load(&db).unwrap().1.outbox.is_empty());
+}
+
+/// 本番のデーモンループが新しい核で Restarted と初回の巡回を処理し、閉じた受信口で停止する。
+fn restart_daemon(
+  core: worksteal_runtime::RuntimeCore<worksteal_runtime::SqliteStore>,
+  driver: &SyncDriver,
+  ports: &mut PortBundle<'_>,
+  now: u64,
+) {
+  use worksteal_runtime::{DaemonExit, DaemonRunner, FakeClock, LogLevel, LogSink};
+  let (sender, inbox) = std::sync::mpsc::sync_channel(1);
+  drop(sender);
+  let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
+  let mut daemon = DaemonRunner::new(core, driver.clone(), inbox, log, false);
+  assert_eq!(daemon.run(Some(ports), &FakeClock::new(TimestampSecs::new(now))), DaemonExit::Stopped);
 }
 
 /// 正常応答の証拠があっても、同じタスクの次世代と別プールのゲート対象は保留する。
@@ -252,12 +266,12 @@ fn sc_035_direct_receipt_holds_a_new_epoch_of_the_same_task_and_a_gated_sibling(
       json_set(payload_json,'$.epoch',3,'$.record_start',json('false')),'pending',0,created_at FROM outbox_entries WHERE repo_id=?1 AND effect_type='SpawnWorker'",[ALPHA]).unwrap();
   tx.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.record_start',json('true')) WHERE repo_id=?1 AND effect_type='SpawnWorker'",[BETA]).unwrap();
   tx.commit().unwrap();
-  let mut core = boot();
   let drive = |core: &mut _, ports: &mut _, now, input| {
     let report = driver.drive(core, ports, envelope(now, input));
     assert!(report.fatal.is_none(), "{report:?}");
   };
-  drive(&mut core, &mut ports, world.now + 1, RuntimeInput::Restarted);
+  restart_daemon(boot(), &driver, &mut ports, world.now + 1);
+  let mut core = boot();
   let status = |repo, epoch| -> (String, u32) {
     db.query_row(
       "SELECT status,attempt FROM outbox_entries WHERE repo_id=?1 AND epoch=?2 AND effect_type='SpawnWorker'",
