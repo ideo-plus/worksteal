@@ -673,6 +673,7 @@ fn command_repo(command: &crate::ControlCommand) -> Option<RepoId> {
 const fn kind_name(kind: PortErrorKind) -> &'static str {
   match kind {
     | PortErrorKind::Unavailable => "unavailable",
+    | PortErrorKind::StartUnconfirmed => "start_unconfirmed",
     | PortErrorKind::RateLimited => "rate_limited",
     | PortErrorKind::Malformed => "malformed",
     | PortErrorKind::Rejected => "rejected",

@@ -28,19 +28,22 @@ pub(crate) fn read_shell(connection: &Connection) -> Result<ShellRecords, StoreE
   })
 }
 
-type OutboxColumns = (String, String, String, i64, Option<i64>, String);
+type OutboxColumns = (String, String, String, i64, Option<i64>, String, Option<String>);
 
 fn read_open_outbox(connection: &Connection) -> Result<Vec<OutboxRecord>, StoreError> {
   let mut statement = connection.prepare(
-    "SELECT idempotency_key, repo_id, status, attempt, next_at, payload_json FROM outbox_entries
+    "SELECT idempotency_key, repo_id, status, attempt, next_at, payload_json, last_error_code FROM outbox_entries
        WHERE status IN ('pending', 'in_flight', 'failed_retry') ORDER BY commit_seq, effect_index",
   )?;
-  let rows = statement
-    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
+  let rows = statement.query_map([], |row| {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+  })?;
   rows.collect::<Result<Vec<OutboxColumns>, _>>()?.into_iter().map(outbox_record).collect()
 }
 
-fn outbox_record((key, repo, status, attempt, next_at, json): OutboxColumns) -> Result<OutboxRecord, StoreError> {
+fn outbox_record(
+  (key, repo, status, attempt, next_at, json, last_error): OutboxColumns,
+) -> Result<OutboxRecord, StoreError> {
   let key = IdempotencyKey::parse(&key).map_err(|_| corrupt("outbox_entries.idempotency_key", &key))?;
   let repo = RepoId::parse(&repo).map_err(|_| corrupt("outbox_entries.repo_id", &repo))?;
   let attempts = u32::try_from(attempt).map_err(|_| corrupt("outbox_entries.attempt", attempt))?;
@@ -50,6 +53,7 @@ fn outbox_record((key, repo, status, attempt, next_at, json): OutboxColumns) -> 
   let payload = decode_payload(&key, &repo, &json)?;
   let mut record = OutboxRecord::pending(key, repo, payload);
   record.status = status;
+  record.start_unconfirmed = last_error.as_deref() == Some(OutboxRecord::START_UNCONFIRMED);
   record.attempts = attempts;
   Ok(record)
 }

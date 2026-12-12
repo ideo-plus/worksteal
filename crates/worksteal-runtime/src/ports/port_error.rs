@@ -36,7 +36,7 @@ impl PortError {
 
   /// 再試行してよい失敗か（`Unavailable` か `RateLimited`）。
   pub const fn is_retryable(&self) -> bool {
-    matches!(self.kind, PortErrorKind::Unavailable | PortErrorKind::RateLimited)
+    matches!(self.kind, PortErrorKind::Unavailable | PortErrorKind::RateLimited | PortErrorKind::StartUnconfirmed)
   }
 }
 

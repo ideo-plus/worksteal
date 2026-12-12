@@ -155,3 +155,33 @@ fn invalid_address_diagnostics_keep_the_field_and_omit_the_rejected_value() {
     assert!(diagnostic.contains("webhook.bind_addr") && !diagnostic.contains("VALUE_SENTINEL"), "{diagnostic}");
   }
 }
+
+#[test]
+fn doctor_resolves_the_configured_heavy_queue_executable() {
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  let yaml = std::fs::read_to_string(&config)
+    .unwrap()
+    .replace("  heavy_queue:\n    enabled: false", "  heavy_queue:\n    enabled: true\n    binary_path: hq");
+  std::fs::write(&config, yaml).unwrap();
+  let (bin, log) = fake_commands(&dir);
+  std::fs::rename(bin.join("heavy-queue"), bin.join("hq")).unwrap();
+  fake_command(&bin, &log, "lsof", "exit 0");
+  let doctor =
+    worksteal(&dir, Some(&bin), &[]).args(["doctor", "--config", config.to_str().unwrap()]).output().unwrap();
+  assert_eq!(code(&doctor), 0, "{}", stdout(&doctor));
+}
+#[test]
+fn doctor_requires_path_to_be_a_worktree_option_value() {
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  let (bin, log) = crate::support::fake_commands_with_orca(
+    &dir,
+    "*'worker-start --help'*) echo 'Usage: --from <handle> --worktree none --output path:<path>'; exit 0 ;;",
+  );
+  fake_command(&bin, &log, "lsof", "exit 0");
+  let doctor =
+    worksteal(&dir, Some(&bin), &[]).args(["doctor", "--config", config.to_str().unwrap()]).output().unwrap();
+  assert_eq!(code(&doctor), 3, "{}", stdout(&doctor));
+  assert!(stdout(&doctor).contains("fail orca:worker_start"));
+}

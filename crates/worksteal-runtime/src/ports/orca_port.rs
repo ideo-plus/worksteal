@@ -1,6 +1,6 @@
 //! Orca（ワーカーの起動・状態・停止と起動前ゲート）の操作口。
 
-use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, WorkerLaunch};
+use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, WorkerLaunch, WorkerLookup};
 use crate::RepoId;
 
 /// Orca のワーカー操作。
@@ -33,6 +33,13 @@ pub trait OrcaPort {
   ) -> Result<Option<DispatchId>, PortError> {
     if stop() { Ok(None) } else { self.start_worker(launch).map(Some) }
   }
+
+  /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。
+  fn lookup_worker(
+    &mut self,
+    key: &crate::IdempotencyKey,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<WorkerLookup, PortError>;
 
   /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError>;

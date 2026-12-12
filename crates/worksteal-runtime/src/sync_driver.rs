@@ -17,7 +17,7 @@ pub use port_failure::PortFailure;
 use crate::{
   CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,
   LaunchOrder, LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest, RuntimeCore,
-  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, read_config_bounded,
+  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, WorktreePath, read_config_bounded,
 };
 
 /// 設定ファイルの場所を知っている同期ドライバ。
@@ -119,10 +119,6 @@ impl SyncDriver {
       }
       let (input, failure) = self.execute_traced(ports, request, now, stop);
       report.failures.extend(failure);
-      let Some(input) = input else {
-        report.interrupted = true;
-        break;
-      };
       report.steps += 1;
       if stop() {
         core.hold_dispatch();
@@ -151,20 +147,24 @@ impl SyncDriver {
   }
 
   /// `execute` に、配送の失敗の記録（操作口・種類・タスク・世代・所要時間）を添える。起動命令の段の間で
-  /// 停止を受けて打ち切ったら `None`（核へは何も戻さない）。
+  /// 起動前に中断した場合も結果を核へ返し、予約済みの試行を戻す。
   fn execute_traced(
     &self,
     ports: &mut PortBundle<'_>,
     request: PortRequest,
     now: TimestampSecs,
     stop: &mut dyn FnMut() -> bool,
-  ) -> (Option<RuntimeInput>, Option<PortFailure>) {
+  ) -> (RuntimeInput, Option<PortFailure>) {
     let (key, payload) = match request {
       | PortRequest::Deliver { key, payload } => (key, payload),
-      | other => return (Some(self.execute_other(ports, other, now)), None),
+      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
+        return (RuntimeInput::Delivery(DeliveryInput { key, outcome }), None);
+      },
+      | other => return (self.execute_other(ports, other, now), None),
     };
     let started = Instant::now();
-    let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
+    let (outcome, port) = deliver_from(ports, &payload, stop).unwrap_or((DeliveryOutcome::Interrupted, "orca"));
     let failure = match &outcome {
       | DeliveryOutcome::Failed(error) | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
         let (task, epoch) = payload_target(&payload);
@@ -173,13 +173,17 @@ impl SyncDriver {
       },
       | _ => None,
     };
-    (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), failure)
+    (RuntimeInput::Delivery(DeliveryInput { key, outcome }), failure)
   }
 
   fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
     match request {
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
+      },
+      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, &mut || false);
+        RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
       | PortRequest::RecordStart { key, repo } => {
         let outcome = match ports.orca.record_start(&repo) {
@@ -276,14 +280,41 @@ fn launch(
   let dispatch = match ports.orca.start_worker_until(&started, stop) {
     | Ok(Some(dispatch)) => dispatch,
     | Ok(None) => return None,
+    | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
+      return Some((DeliveryOutcome::StartUnconfirmed(worktree), "orca"));
+    },
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
   };
-  if order.record_start
-    && let Err(error) = ports.orca.record_start(&launch.repo)
-  {
-    return Some((DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error }, "orca"));
+  Some((finish_start(ports, &launch.repo, order.record_start, dispatch, worktree), "orca"))
+}
+
+fn lookup_start(
+  ports: &mut PortBundle<'_>,
+  key: &crate::IdempotencyKey,
+  repo: &crate::RepoId,
+  worktree: WorktreePath,
+  record: bool,
+  stop: &mut dyn FnMut() -> bool,
+) -> DeliveryOutcome {
+  match ports.orca.lookup_worker(key, stop) {
+    | Ok(crate::WorkerLookup::Found(dispatch)) => finish_start(ports, repo, record, dispatch, worktree),
+    | Ok(crate::WorkerLookup::Absent) => DeliveryOutcome::StartAbsent,
+    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::Interrupted,
+    | Err(_) => DeliveryOutcome::StartUnconfirmed(worktree),
   }
-  Some((DeliveryOutcome::Launched { dispatch, worktree }, "orca"))
+}
+
+fn finish_start(
+  ports: &mut PortBundle<'_>,
+  repo: &crate::RepoId,
+  record: bool,
+  dispatch: crate::DispatchId,
+  worktree: WorktreePath,
+) -> DeliveryOutcome {
+  if record && let Err(error) = ports.orca.record_start(repo) {
+    return DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error };
+  }
+  DeliveryOutcome::Launched { dispatch, worktree }
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。

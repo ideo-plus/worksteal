@@ -153,7 +153,12 @@ impl OrcaCaller {
     let spec = plain_spec(&self.program, argv, &self.env, self.timeout, None);
     let output = ExitedOutput::from_outcome(BoundedProcessRunner::run(&spec), LABEL)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    Ok(output.code == 0 && text.contains("--from <handle>") && text.contains("path:<path>"))
+    Ok(
+      output.code == 0
+        && !output.truncated
+        && option_mentions(&text, "--from", "<handle>")
+        && option_mentions(&text, "--worktree", "path:<path>"),
+    )
   }
 
   /// `orca orchestration <verb> [--from] [--run] <args> --json` を実行し、`ok == true` かつ終了コード 0 のときだけ `result` を返す。
@@ -209,6 +214,26 @@ fn error_code(envelope: &Value) -> String {
 
 fn error(kind: PortErrorKind, what: &str, detail: &str) -> PortError {
   PortError::new(kind, &format!("{LABEL} {what}: {detail}"))
+}
+
+/// 説明は同じ行の次のオプションで終わる。別の引数の例に含まれる値を受理しない。
+fn option_mentions(help: &str, flag: &str, value: &str) -> bool {
+  help.lines().any(|line| {
+    let mut active = false;
+    for word in line.split_whitespace() {
+      let word = word.trim_matches(['[', ']', ',']);
+      if word.starts_with("--") {
+        let (name, arg) = word.split_once('=').unwrap_or((word, ""));
+        active = name == flag;
+        if active && arg == value {
+          return true;
+        }
+      } else if active && word.split('|').any(|v| v == value) {
+        return true;
+      }
+    }
+    false
+  })
 }
 
 #[cfg(test)]

@@ -22,6 +22,12 @@ pub enum DeliveryOutcome {
     /// `record_start` の失敗。
     error: PortError,
   },
+  /// 起動前の停止。予約した試行を配送回数に含めない。
+  Interrupted,
+  /// 起動を送信したが応答または照合が未確定。作業ツリーとキーを保持する。
+  StartUnconfirmed(WorktreePath),
+  /// 完全な照合の結果、該当する起動がなかった。
+  StartAbsent,
   /// 中断・通知を届けた。
   Completed,
   /// 配送に失敗した（再試行するかは `PortError::is_retryable` で決まる）。

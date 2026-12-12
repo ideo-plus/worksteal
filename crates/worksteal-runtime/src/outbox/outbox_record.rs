@@ -22,9 +22,13 @@ pub struct OutboxRecord {
   pub status: OutboxStatus,
   /// これまでの配送回数。
   pub attempts: u32,
+  /// worker-start の応答を失い、新規起動の前に印の照合だけを行う。
+  pub start_unconfirmed: bool,
 }
 
 impl OutboxRecord {
+  pub(crate) const START_UNCONFIRMED: &'static str = "OrcaStartUnconfirmed";
+
   /// 確定直後（`Pending`・配送 0 回）の行を作る。
   pub fn pending(key: IdempotencyKey, repo: RepoId, payload: OutboxPayload) -> Self {
     let (task, epoch) = match &payload {
@@ -32,12 +36,15 @@ impl OutboxRecord {
       | OutboxPayload::Interrupt(order) => (Some(order.task.clone()), Some(order.stale_epoch)),
       | OutboxPayload::Notice(message) => (notice_task(message), None),
     };
-    Self { key, repo, task, epoch, payload, status: OutboxStatus::Pending, attempts: 0 }
+    Self { key, repo, task, epoch, payload, status: OutboxStatus::Pending, attempts: 0, start_unconfirmed: false }
   }
 
   /// 遷移を適用した写しを返す。
   pub fn advanced(&self, transition: &OutboxTransition) -> Self {
     let mut next = self.clone();
+    if let Some(code) = &transition.last_error {
+      next.start_unconfirmed = code == Self::START_UNCONFIRMED;
+    }
     next.status = transition.status;
     next.attempts = transition.attempts;
     next

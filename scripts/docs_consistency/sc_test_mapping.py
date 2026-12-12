@@ -60,7 +60,7 @@ def quint_numbers(first: str, links: str) -> list[int]:
 
 # Consume a whole literal so comment delimiters or declarations in its body never
 # become tokens. A Rust lifetime does not match the single-character literal.
-LEXEME = re.compile(
+RUST_LEXEME = re.compile(
     r'//[^\n]*|/\*|(?:br|cr|r)(?P<hash>\#{0,255})"|"(?:\\.|[^"\\])*"|'
     r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'",
     re.DOTALL,
@@ -68,11 +68,11 @@ LEXEME = re.compile(
 BLOCK_DELIMITER = re.compile(r"/\*|\*/")
 
 
-def code_lines(source: str):
+def rust_code_lines(source: str):
     """Mask comments and literals, preserving line numbers and token boundaries."""
     chunks = []
     pos = 0
-    while token := LEXEME.search(source, pos):
+    while token := RUST_LEXEME.search(source, pos):
         chunks.append(source[pos : token.start()])
         end = token.end()
         if token.group() == "/*":
@@ -94,10 +94,23 @@ def code_lines(source: str):
     return "".join(chunks).splitlines()
 
 
+# Quint 0.35.0 strings end at the next double quote, including after a backslash.
+# Its block comments end at the first closing delimiter.
+QUINT_NON_CODE = re.compile(r'//[^\n]*|/\*.*?(?:\*/|\Z)|"[^"]*(?:"|\Z)', re.DOTALL)
+
+
+def quint_code_lines(source: str):
+    return QUINT_NON_CODE.sub(
+        lambda m: re.sub(r"[^\n]+", " ", m.group()), source
+    ).splitlines()
+
+
 def collect_quint(quint_dir: Path, root: Path, mapping: TestMapping) -> None:
     for path in sorted(quint_dir.rglob("*.qnt")):
         rel = rel_str(path, root)
-        for lineno, line in enumerate(code_lines(path.read_text(encoding="utf-8")), 1):
+        for lineno, line in enumerate(
+            quint_code_lines(path.read_text(encoding="utf-8")), 1
+        ):
             match = QUINT_RUN_RE.match(line)
             if not match:
                 continue
@@ -110,7 +123,7 @@ def rust_test_functions(text: str) -> list[tuple[int, str, int]]:
     found: list[tuple[int, str, int]] = []
     pending_test = False
     proptest_depth = 0
-    for lineno, line in enumerate(code_lines(text), 1):
+    for lineno, line in enumerate(rust_code_lines(text), 1):
         stripped = line.strip()
         if proptest_depth == 0 and PROPTEST_RE.match(line):
             proptest_depth = max(

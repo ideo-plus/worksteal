@@ -13,20 +13,46 @@ use crate::support::{
 
 #[test]
 fn sc_035_acknowledging_the_changed_run_recovers_an_unstarted_launch() {
-  recover_old_launch(false);
+  recover_old_launch(RecoveryCase::NotStarted);
 }
 
 #[test]
 fn sc_035_acknowledging_the_changed_run_waits_for_the_previous_worker_to_exit() {
-  recover_old_launch(true);
+  recover_old_launch(RecoveryCase::Exited);
 }
 
-fn recover_old_launch(was_started: bool) {
+#[test]
+fn sc_035_saved_path_must_still_be_the_registered_worktree() {
+  recover_old_launch(RecoveryCase::SavedPath);
+}
+
+#[test]
+fn sc_035_two_run_changes_before_recording_the_gate_never_repeat_the_start() {
+  recover_old_launch(RecoveryCase::GateReceipt);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryCase {
+  NotStarted,
+  Exited,
+  SavedPath,
+  GateReceipt,
+}
+
+fn recover_old_launch(case: RecoveryCase) {
+  let was_started = case != RecoveryCase::NotStarted;
   let dir = Scratch::new();
   let config = write_config(
     &dir,
     &ConfigSpec { production: true, extra: "", repo_extra: "    retry:\n      backoff_secs: [1, 1]\n" },
   );
+  if case == RecoveryCase::GateReceipt {
+    let yaml = std::fs::read_to_string(&config).unwrap().replace(
+      "  caller_handle:",
+      &format!("  start_gate_command: {}\n  caller_handle:", dir.join("bin/test-gate").display()),
+    );
+    std::fs::write(&config, yaml).unwrap();
+  }
   let db = dir.join("s/ws.db");
   std::fs::create_dir_all(dir.join("s")).expect("db dir");
   let mut store = SqliteStore::open(&db, 1_000).expect("open");
@@ -39,7 +65,8 @@ fn recover_old_launch(was_started: bool) {
   let [prior] = shell.dispatches.as_slice() else { panic!("one dispatch attempt") };
   assert_eq!((&prior.task, prior.epoch), (task, *epoch));
   assert!(prior.dispatch.is_none() && prior.worktree.is_none());
-  let cases = r#"*'task-list'*'--run=run_previous'*)
+  let cases = r#"*'run-current'*) cat '@DIR@/current-run' ;;
+*'task-list'*'--run=run_previous'*)
   cat '@DIR@/old-tasks' || exit 1 ;;
 *'worker-list'*'--run=run_previous'*) printf '{"ok":true,"result":{"workers":[{"taskId":"task_old","dispatchId":"ctx_old"}],"page":{"hasMore":false}}}\n' ;;
 *'worker-show'*'--dispatch=ctx_old'*) cat '@DIR@/old-show' ;;
@@ -49,6 +76,11 @@ fn recover_old_launch(was_started: bool) {
   let evidence = dir.join("old-tasks");
   let (bin, log) =
     crate::support::fake_commands_with_orca(&dir, &cases.replace("@DIR@", &dir.path().display().to_string()));
+  let current_run = |run: &str| {
+    std::fs::write(dir.join("current-run"), format!(r#"{{"ok":true,"result":{{"runId":"{run}"}}}}"#)).unwrap()
+  };
+  current_run(RUN_ID);
+  fake_command(&bin, &log, "test-gate", "exit 0");
   let config_arg = config.display().to_string();
   let cli = |args: &[&str]| worksteal(&dir, Some(&bin), &[]).args(args).output().expect("worksteal");
   let acknowledge = |extra: &[&str]| cli(&[&["acknowledge-orca-run", "--config", &config_arg][..], extra].concat());
@@ -135,9 +167,82 @@ fn recover_old_launch(was_started: bool) {
     assert_eq!(ReadOnlySnapshot::inspect(&db).expect("held"), stored);
     std::fs::rename(tree, dir.join("other-repo")).expect("preserve the other repository");
     std::fs::rename(saved_tree, tree).expect("restore the registered tree");
+    if case == RecoveryCase::SavedPath {
+      use worksteal_runtime::{CommitBatch, CommitSink, WorktreePath};
+      let mut delivery = prior.clone();
+      delivery.worktree = Some(WorktreePath::parse(tree).unwrap());
+      delivery.dispatch = Some(worksteal_runtime::DispatchId::parse("ctx_old").unwrap());
+      SqliteStore::open(&db, 1000)
+        .unwrap()
+        .persist_side(
+          &CommitBatch { dispatches: vec![delivery], ..Default::default() },
+          worksteal_domain::TimestampSecs::new(1),
+        )
+        .unwrap();
+      let other = dir.join("other-registered");
+      run_git(&dir, &["-C", "clone", "worktree", "add", "-qb", "unrelated", other.to_str().unwrap(), "HEAD"]);
+      let moved = dir.join("moved-original");
+      run_git(&dir, &["-C", "clone", "worktree", "move", tree.to_str().unwrap(), moved.to_str().unwrap()]);
+      std::fs::rename(&other, tree).unwrap();
+      assert_eq!(code(&acknowledge(&[])), 3, "same Git repository but registered elsewhere");
+      assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
+      std::fs::rename(tree, other).unwrap();
+      run_git(&dir, &["-C", "clone", "worktree", "move", moved.to_str().unwrap(), tree.to_str().unwrap()]);
+    }
+    run_git(&dir, &["-C", tree.to_str().unwrap(), "switch", "-qc", "different-branch"]);
+    assert_eq!(code(&acknowledge(&[])), 3, "candidate branch exists but the worktree has switched branches");
+    assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
+    run_git(&dir, &["-C", tree.to_str().unwrap(), "switch", "-q", branch]);
+    if case == RecoveryCase::Exited {
+      let moved = dir.join("original-with-edits");
+      std::fs::write(tree.join("draft"), "keep this change").unwrap();
+      run_git(&dir, &["-C", "clone", "worktree", "move", tree.to_str().unwrap(), moved.to_str().unwrap()]);
+      run_git(&dir, &["-C", moved.to_str().unwrap(), "branch", "-m", "preserved-original"]);
+      run_git(&dir, &["-C", "clone", "worktree", "add", "-q", "-b", "replacement", tree.to_str().unwrap(), "HEAD"]);
+      assert_eq!(code(&acknowledge(&[])), 3, "replacement at the old name after the original branch was renamed");
+      assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
+      assert_eq!(std::fs::read_to_string(moved.join("draft")).unwrap(), "keep this change");
+      run_git(
+        &dir,
+        &["-C", "clone", "worktree", "move", tree.to_str().unwrap(), dir.join("replacement").to_str().unwrap()],
+      );
+      run_git(&dir, &["-C", moved.to_str().unwrap(), "branch", "-m", branch]);
+      run_git(&dir, &["-C", "clone", "worktree", "move", moved.to_str().unwrap(), tree.to_str().unwrap()]);
+      std::fs::rename(tree.join("draft"), dir.join("saved-draft")).unwrap();
+    }
   }
   let recovered = acknowledge(&[]);
   assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
+  if case == RecoveryCase::GateReceipt {
+    assert!(stdout(&recovered).contains("record_start_pending"));
+    assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap().open_launches, 1);
+    current_run("run_third");
+    std::fs::remove_file(dir.join("old-tasks")).unwrap();
+    let before = std::fs::read_to_string(log.join("orca.args")).unwrap();
+    let carried = acknowledge(&["--json"]);
+    assert_eq!(code(&carried), 0, "{}", stderr(&carried));
+    assert!(stdout(&carried).contains("\"record_start_pending\":true"));
+    let after = std::fs::read_to_string(log.join("orca.args")).unwrap();
+    assert!(!after[before.len()..].contains("task-list"));
+    finish_assignment(&dir, &config, &bin, Some(prior.started_at.get() + 6));
+    finish_assignment(&dir, &config, &bin, Some(prior.started_at.get() + 6));
+    let snapshot = ReadOnlySnapshot::load(&db).unwrap().1;
+    assert_eq!(
+      ReadOnlySnapshot::inspect(&db).unwrap(),
+      StoredMeta { orca_run_id: Some("run_third".into()), open_launches: 0 }
+    );
+    assert_eq!(snapshot.dispatches[0].dispatch.as_ref().unwrap().as_str(), "ctx_old");
+    assert_eq!(
+      std::fs::read_to_string(log.join("test-gate.args"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("record-start"))
+        .count(),
+      1
+    );
+    assert!(!std::fs::read_to_string(log.join("orca.args")).unwrap().contains("worker-start --from"));
+    return;
+  }
   let listed = format!(
     "orca_run=acknowledged dead_lettered=1\ndead_letter repo={REPO} task_id={} epoch={} effect_type=SpawnWorker \
      previous_status=failed_retry attempts=1\n",
@@ -160,10 +265,9 @@ fn recover_old_launch(was_started: bool) {
   assert_eq!(code(&status), 0, "{}", stderr(&status));
   let live = acknowledge(&[]);
   assert_eq!(code(&live), 3, "the running daemon refuses an offline acknowledgement: {}", stderr(&live));
-  let socket = daemon.socket_arg();
-  let control = |args: &[&str]| cli(&[args, &["--socket", &socket, "--repo", REPO]].concat());
+  let control = |args: &[&str]| cli(&[args, &["--config", &config_arg, "--repo", REPO]].concat());
   assert_eq!(code(&control(&["pause"])), 0);
-  let counts = || stdout(&cli(&["status", "--socket", &socket, "--json"]));
+  let counts = || stdout(&cli(&["status", "--config", &config_arg, "--json"]));
   let after_restart = counts();
   if after_restart.contains("\"Assigned\":1") {
     let status = control(&[
@@ -184,7 +288,7 @@ fn recover_old_launch(was_started: bool) {
   assert!(available.contains("\"Queued\":1") || (was_started && available.contains("\"Cooldown\":1")), "{available}");
   assert_eq!(code(&control(&["resume"])), 0);
   assert_eq!(daemon.stop(), 0);
-  finish_assignment(&dir, &config, &bin);
+  finish_assignment(&dir, &config, &bin, None);
   let (_, shell) = ReadOnlySnapshot::load(&db).expect("new epoch");
   assert!(
     shell.dispatches.iter().any(|d| d.task == *task
@@ -203,7 +307,7 @@ fn recover_old_launch(was_started: bool) {
 }
 
 // 実ホストの負荷や macOS 専用の sysctl に依存せず、同じ DB で通常の次回割当を行う。
-fn finish_assignment(dir: &Scratch, config: &std::path::Path, bin: &std::path::Path) {
+fn finish_assignment(dir: &Scratch, config: &std::path::Path, bin: &std::path::Path, retry_due_at: Option<u64>) {
   use worksteal_domain::TimestampSecs;
   use worksteal_runtime::{
     ClockPort, DaemonPorts, EnvSnapshot, ProductionPorts, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver,
@@ -231,7 +335,10 @@ fn finish_assignment(dir: &Scratch, config: &std::path::Path, bin: &std::path::P
     let report = driver.drive(
       &mut core,
       &mut ports,
-      RuntimeEnvelope { now: TimestampSecs::new(SystemClock.now_secs().get() + 1), input },
+      RuntimeEnvelope {
+        now: TimestampSecs::new(retry_due_at.unwrap_or_else(|| SystemClock.now_secs().get() + 1)),
+        input,
+      },
     );
     assert!(report.fatal.is_none() && report.failures.is_empty(), "{report:?}");
   }

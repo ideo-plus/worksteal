@@ -94,14 +94,32 @@ class ScTestMappingTest(unittest.TestCase):
 
     def test_comments_and_literals_do_not_supply_declarations(self) -> None:
         decoy = RUST.replace("002", "099")
-        self.write("crates/x/tests/t.rs", f'/* nested /* x */\n{decoy}*/\nconst S: &str = r##"\n{decoy}"##;\n' + RUST)
-        self.write("verification/quint/t.qnt", "/*\n run sc099GhostTest = init\n*/\n" + QUINT)
+        self.write(
+            "crates/x/tests/t.rs",
+            f'/* nested /* x */\n{decoy}*/\nconst S: &str = r##"\n{decoy}"##;\n' + RUST,
+        )
+        self.write(
+            "verification/quint/t.qnt", "/*\n run sc099GhostTest = init\n*/\n" + QUINT
+        )
         self.assertEqual(self.check(), [])
-        self.write("crates/x/tests/t.rs", f'/*\n{RUST}*/\n')
-        self.write("verification/quint/t.qnt", f'/*\n{QUINT}*/\n')
+        self.write("crates/x/tests/t.rs", f"/*\n{RUST}*/\n")
+        self.write("verification/quint/t.qnt", f"/*\n{QUINT}*/\n")
         errors = self.check()
         self.assertTrue(any("SC-001: no Quint" in e for e in errors))
         self.assertTrue(any("SC-002: outside" in e for e in errors))
+
+    def test_quint_backslash_is_a_literal_character(self) -> None:
+        self.write(
+            "verification/quint/t.qnt",
+            'module t {\n  val slash = "\\"\n  run sc001FirstTest = true\n  val end = "ok"\n}\n',
+        )
+        self.assertEqual(self.check(), [])
+
+    def test_quint_comment_ends_at_first_closing_delimiter(self) -> None:
+        self.write(
+            "verification/quint/t.qnt", "/* verification/quint/*.qnt */\n" + QUINT
+        )
+        self.assertEqual(self.check(), [])
 
     def test_a_readme_without_the_marker_fails(self) -> None:
         self.write("verification/quint/README.md", "# Quint\n")

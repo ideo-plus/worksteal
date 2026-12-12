@@ -66,12 +66,11 @@ fn acknowledge(path: &Path, context: &CliContext<'_>) -> Result<(OrcaRunBinding,
   let mut store = SqliteStore::open(&db, config.storage().busy_timeout_ms)
     .map_err(|_| failure(CliExit::Environment, "the database cannot be opened"))?;
   store
-    .acknowledge_orca_run(&current, SystemClock.now_secs(), |(previous, hash), order, prior| {
-      if hash != config.config_hash().to_hex() {
-        return Err(StoreError::RecoveryHeld("recovery held: restore the configuration recorded by the daemon".into()));
-      }
-      reconcile(&caller, previous, (&config, context), order, prior)
-    })
+    .acknowledge_orca_run(
+      (&current, &config.config_hash().to_hex()),
+      SystemClock.now_secs(),
+      |previous, order, prior| reconcile(&caller, previous, (&config, context), order, prior),
+    )
     .map_err(|err| match err {
       | StoreError::RecoveryHeld(reason) => failure(CliExit::Environment, &reason),
       | _ => failure(CliExit::Environment, "the database cannot be updated"),
@@ -143,15 +142,19 @@ fn reconcile_worktree(
   .map_err(|_| "invalid worktree layout")?;
   let git = AbsoluteProgram::resolve("git", &context.search_path).map_err(|_| "git is unavailable")?;
   let env = child_env(context);
-  match (prior, &launch.worktree) {
-    | (Some(path), _) | (None, WorktreeAssignment::Existing(path)) => {
+  let found = match &launch.worktree {
+    | WorktreeAssignment::Existing(path) => {
       layout.verify_recovery_tree(path, &git, &env).map_err(|_| "restore the registered worktree before retrying")?;
-      Ok(Some(path.clone()))
+      Some(path.clone())
     },
-    | (None, WorktreeAssignment::NewChild(plan)) => layout
+    | WorktreeAssignment::NewChild(plan) => layout
       .reconcile_child(plan, &git, &env)
-      .map_err(|_| "verify the registered worktree, local branch and directory before retrying"),
+      .map_err(|_| "verify the registered worktree, checked-out branch and directory before retrying")?,
+  };
+  if prior.is_some() && prior != found.as_ref() {
+    return Err("restore the previous worktree at its registered location before retrying");
   }
+  Ok(found)
 }
 
 fn failure(exit: CliExit, why: &str) -> Failure {

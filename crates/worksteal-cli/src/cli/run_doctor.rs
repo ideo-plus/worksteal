@@ -83,7 +83,7 @@ fn commands(
 ) -> (Option<AbsoluteProgram>, Option<AbsoluteProgram>) {
   let search = context.search_path.as_os_str();
   // 固定の場所は実際にファイルがあるときだけ使い、なければ `search` を引く（デーモンの `fixed_programs` と同じ）。
-  let mut resolve = |name: &str, fixed: Option<&str>, search: &OsStr, required: bool| {
+  let mut resolve = |label: &str, name: &str, fixed: Option<&str>, search: &OsStr, required: bool| {
     let found = match fixed {
       | Some(fixed) => AbsoluteProgram::fixed_or_resolve(Path::new(fixed), name, search).ok(),
       | None => AbsoluteProgram::resolve(name, search).ok(),
@@ -94,24 +94,24 @@ fn commands(
       | (None, false) => CheckLevel::Warn,
     };
     let detail = if found.is_some() { "resolved to an absolute path" } else { "not found" };
-    checks.push(DoctorCheck::new(format!("command:{name}"), level, detail));
+    checks.push(DoctorCheck::new(format!("command:{label}"), level, detail));
     found
   };
   for name in ["gh", "git"] {
-    resolve(name, None, search, true);
+    resolve(name, name, None, search, true);
   }
-  let orca = resolve("orca", None, search, true);
-  let lsof = resolve("lsof", Some(HostBudgetMonitor::LSOF_PATH), search, true);
-  resolve("sysctl", Some(HostBudgetMonitor::SYSCTL_PATH), search, true);
+  let orca = resolve("orca", "orca", None, search, true);
+  let lsof = resolve("lsof", "lsof", Some(HostBudgetMonitor::LSOF_PATH), search, true);
+  resolve("sysctl", "sysctl", Some(HostBudgetMonitor::SYSCTL_PATH), search, true);
   let heavy = &config.global_limits().heavy_queue;
   if heavy.enabled {
     // 絶対パスの `binary_path` はデーモンもその場所だけを使うので、検索パスへは戻らない。
     let fixed = Path::new(&heavy.binary_path).is_absolute().then_some(heavy.binary_path.as_str());
     let search = if fixed.is_some() { OsStr::new("") } else { search };
-    resolve("heavy-queue", fixed, search, true);
+    resolve("heavy-queue", &heavy.binary_path, fixed, search, true);
   }
   if cfg!(target_os = "macos") {
-    resolve("plutil", Some("/usr/bin/plutil"), search, false);
+    resolve("plutil", "plutil", Some("/usr/bin/plutil"), search, false);
   }
   (orca, lsof)
 }

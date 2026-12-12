@@ -155,13 +155,9 @@ impl SqliteStore {
   /// 新しい Run を同じトランザクションで保存する。照合失敗は全件をロールバックし、同じ Run の再実行は書かない。
   pub fn acknowledge_orca_run(
     &mut self,
-    current: &str,
+    (current, expected_hash): (&str, &str),
     at: TimestampSecs,
-    mut reconcile: impl FnMut(
-      (Option<&str>, &str),
-      &LaunchOrder,
-      &DispatchRecord,
-    ) -> Result<LaunchReconciliation, StoreError>,
+    mut reconcile: impl FnMut(Option<&str>, &LaunchOrder, &DispatchRecord) -> Result<LaunchReconciliation, StoreError>,
   ) -> Result<(OrcaRunBinding, Vec<AcknowledgedLaunch>), StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let meta = read_meta(&tx)?;
@@ -170,19 +166,10 @@ impl SqliteStore {
     if binding == OrcaRunBinding::Refused {
       let mut batch = CommitBatch::default();
       let hash: String = tx.query_row("SELECT config_hash FROM scheduler_meta WHERE id=1", [], |row| row.get(0))?;
-      for (order, mut launch) in open_launches(&tx)? {
-        let prior = shell_reader::previous_delivery(&tx, &order.launch)?;
-        let resolution = reconcile((meta.orca_run_id.as_deref(), &hash), &order, &prior)?;
-        apply_reconciliation(
-          &mut batch,
-          &mut launch,
-          order,
-          prior,
-          resolution,
-          (meta.orca_run_id.as_deref(), current),
-        )?;
-        acknowledged.push(launch);
+      if hash != expected_hash {
+        return Err(StoreError::RecoveryHeld("recovery held: restore the configuration recorded by the daemon".into()));
       }
+      acknowledged = reconcile_open_launches(&tx, (meta.orca_run_id.as_deref(), current), &mut batch, &mut reconcile)?;
       batch_writer::write_side_batch(&tx, &batch, at)?;
     }
     if binding != OrcaRunBinding::Unchanged {
@@ -270,22 +257,35 @@ pub(super) fn read_meta(connection: &Connection) -> Result<StoredMeta, StoreErro
   Ok(StoredMeta { orca_run_id, open_launches: u64::try_from(open).unwrap_or(0) })
 }
 
-type LaunchColumns = (String, String, String, i64, String, String, i64, String);
+type LaunchColumns = (String, String, String, i64, String, String, i64, String, bool);
 
 /// 配送を始めた未完了の起動命令を、確定の順に読む。
 fn open_launches(connection: &Connection) -> Result<Vec<(LaunchOrder, AcknowledgedLaunch)>, StoreError> {
   let mut statement = connection.prepare(&format!(
-    "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt, payload_json FROM outbox_entries
-       WHERE {STARTED_LAUNCHES} ORDER BY commit_seq, effect_index"
+    "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt, payload_json,
+       (last_error_code IS 'OrcaRunExited' OR EXISTS (
+          SELECT 1 FROM audit_events a WHERE a.repo_id=o.repo_id AND a.task_key=o.task_key AND a.epoch=o.epoch
+            AND a.event_type='OrcaRunAcknowledged' AND json_extract(a.summary, '$.record_start_pending')=1
+       )) FROM outbox_entries o WHERE {STARTED_LAUNCHES} ORDER BY commit_seq, effect_index"
   ))?;
   let rows = statement.query_map([], |row| {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+    Ok((
+      row.get(0)?,
+      row.get(1)?,
+      row.get(2)?,
+      row.get(3)?,
+      row.get(4)?,
+      row.get(5)?,
+      row.get(6)?,
+      row.get(7)?,
+      row.get(8)?,
+    ))
   })?;
   rows.collect::<Result<Vec<LaunchColumns>, _>>()?.into_iter().map(acknowledged_launch).collect()
 }
 
 fn acknowledged_launch(
-  (key, repo, task, epoch, effect_type, status, attempt, payload): LaunchColumns,
+  (key, repo, task, epoch, effect_type, status, attempt, payload, record_start_pending): LaunchColumns,
 ) -> Result<(LaunchOrder, AcknowledgedLaunch), StoreError> {
   let key = IdempotencyKey::parse(&key).map_err(|_| corrupt("outbox_entries.idempotency_key", &key))?;
   let repo = RepoId::parse(&repo).map_err(|_| corrupt("outbox_entries.repo_id", repo))?;
@@ -307,9 +307,37 @@ fn acknowledged_launch(
     effect_type,
     previous_status: status,
     attempts,
-    record_start_pending: false,
+    record_start_pending,
   };
   Ok((order, launch))
+}
+
+fn reconcile_open_launches(
+  tx: &Connection,
+  runs: (Option<&str>, &str),
+  batch: &mut CommitBatch,
+  reconcile: &mut impl FnMut(Option<&str>, &LaunchOrder, &DispatchRecord) -> Result<LaunchReconciliation, StoreError>,
+) -> Result<Vec<AcknowledgedLaunch>, StoreError> {
+  let mut acknowledged = Vec::new();
+  for (order, mut launch) in open_launches(tx)? {
+    let prior = shell_reader::previous_delivery(tx, &order.launch)?;
+    let resolution =
+      if launch.record_start_pending { verified_gate_receipt(&prior)? } else { reconcile(runs.0, &order, &prior)? };
+    let key = order.launch.idempotency_key.clone();
+    apply_reconciliation(batch, &mut launch, order, prior, resolution, runs)?;
+    if launch.record_start_pending {
+      tx.execute("UPDATE outbox_entries SET last_error_code='OrcaRunExited' WHERE idempotency_key=?1", [key.as_str()])?;
+    }
+    acknowledged.push(launch);
+  }
+  Ok(acknowledged)
+}
+
+fn verified_gate_receipt(prior: &DispatchRecord) -> Result<LaunchReconciliation, StoreError> {
+  let (Some(dispatch), Some(worktree)) = (prior.dispatch.clone(), prior.worktree.clone()) else {
+    return Err(StoreError::RecoveryHeld("verified gate receipt lacks its dispatch or worktree".into()));
+  };
+  Ok(LaunchReconciliation::Exited { dispatch, worktree })
 }
 
 fn apply_reconciliation(
