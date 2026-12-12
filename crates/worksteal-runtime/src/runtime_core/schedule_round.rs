@@ -4,7 +4,7 @@ use worksteal_domain::{RepoPool, TimestampSecs, WorkerSlotState};
 
 use super::assignment::Assignment;
 use super::metric_tally::{Series, gate_denial_reason};
-use super::pending_assignments::InspectionSlot;
+use super::pending_assignments::{InspectionSlot, RecheckedHandover};
 use super::{CommitSink, GateInput, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::{OutboxPayload, RepoId, StartGateVerdict, WorkerId};
 
@@ -19,7 +19,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         return;
       }
       if self.is_gated(&repo) {
-        self.gated_round(&repo, now, out);
+        self.gated_round(&repo, now, None, out);
       } else {
         self.open_round(&repo, now, out);
       }
@@ -30,25 +30,67 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_gate(&mut self, input: GateInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {
       | GateInput::StartGateChecked { repo, seq, verdict } => {
-        let Some(inquiry) = self.pending.take_gate(&repo, seq) else { return };
-        if let StartGateVerdict::Denied(denial) = verdict
-          && self.settings(&repo).is_some()
+        self.on_start_gate(&repo, seq, verdict, now, out);
+      },
+      | GateInput::WorktreeInspected { repo, task, seq, worktree, result } => {
+        let fresh_since = self.inspection_fresh_since(now);
+        if !self.pending.matches_inspection(&repo, &task, seq, &worktree)
+          || result.as_ref().is_ok_and(|inspection| inspection.inspected_at.get() < fresh_since)
         {
-          self.tally.bump(Series::GateDenial, &repo, gate_denial_reason(denial));
-        }
-        if verdict != StartGateVerdict::Allowed || self.is_stale(inquiry.at, now) || self.gated_launch_open() {
           return;
         }
-        if let Some(worker) = self.idle_workers(&repo).into_iter().next() {
-          self.assign_one(&repo, &worker, now, out);
+        let Some(slot) = self.pending.take_inspection(&repo, &task) else { return };
+        let Ok(inspection) = result else {
+          self.fail_inspection(slot.prior(), now, out);
+          return;
+        };
+        if slot.at().get() < fresh_since {
+          return;
+        }
+        match slot {
+          | InspectionSlot::Confirming { at, worker, prior, .. } => {
+            let at = at.min(inspection.inspected_at);
+            let handover = RecheckedHandover { at, worker, prior, inspection };
+            self.confirm_handover(handover, self.is_gated(&repo), now, out);
+          },
+          | InspectionSlot::Requested { prior, .. } => {
+            let at = inspection.inspected_at.min(now);
+            self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, inspection, prior });
+          },
+          | InspectionSlot::Done { .. } => {},
         }
       },
-      | GateInput::WorktreeInspected { repo, task, result } => {
-        if self.pending.is_inspection_requested(&repo, &task) {
-          let at = result.as_ref().map_or(now, |inspection| inspection.inspected_at.min(now));
-          self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, result });
-        }
-      },
+    }
+  }
+
+  fn on_start_gate(
+    &mut self,
+    repo: &RepoId,
+    seq: u64,
+    verdict: StartGateVerdict,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let Some(inquiry) = self.pending.take_gate(repo, seq) else { return };
+    if let StartGateVerdict::Denied(denial) = verdict
+      && self.settings(repo).is_some()
+    {
+      self.tally.bump(Series::GateDenial, repo, gate_denial_reason(denial));
+    }
+    if !self.is_gated(repo)
+      || verdict != StartGateVerdict::Allowed
+      || self.is_stale(inquiry.at, now)
+      || self.gated_launch_open()
+    {
+      return;
+    }
+    let Some(worker) = self.idle_workers(repo).into_iter().next() else { return };
+    if let Some(handover) = inquiry.handover {
+      if handover.worker == worker && handover.at.get() >= self.inspection_fresh_since(now) {
+        self.confirm_handover(handover, false, now, out);
+      }
+    } else {
+      self.assign_one(repo, &worker, now, out);
     }
   }
 
@@ -70,13 +112,19 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 未完了（`Pending`・`InFlight`・`FailedRetry`）の間は問い合わせない（起動の記録が済むまで 1 本ずつ）。
   /// 一時停止中のプールは許可を受けても割り当てられないので、問い合わせ枠を取らない。
   /// dry-run は外部判定を持たないので、許可された場合の割当を 1 本だけ計画する。
-  fn gated_round(&mut self, repo: &RepoId, now: TimestampSecs, out: &mut RuntimeOutputs) {
+  pub(super) fn gated_round(
+    &mut self,
+    repo: &RepoId,
+    now: TimestampSecs,
+    handover: Option<RecheckedHandover>,
+    out: &mut RuntimeOutputs,
+  ) {
     if self.pending.any_gate() || self.gated_launch_open() || !self.can_start(repo) {
       return;
     }
     let Some(worker) = self.idle_workers(repo).into_iter().next() else { return };
     if S::EMITS_REQUESTS {
-      let seq = self.pending.request_gate(repo, now);
+      let seq = self.pending.request_gate(repo, now, handover);
       Self::request(out, PortRequest::CheckStartGate { repo: repo.clone(), seq });
     } else {
       self.assign_one(repo, &worker, now, out);

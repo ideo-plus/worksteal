@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
-  DispatchId, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, RepoId, RuntimeEnvelope, RuntimeInput,
-  StartGateVerdict, SyncDriver, TimerInput, WorkerLaunch,
+  DispatchId, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, RepoId, RuntimeInput, StartGateVerdict,
+  SyncDriver, TimerInput, WorkerLaunch,
 };
 
 use crate::support::{RepoSpec, World, env};
@@ -36,9 +36,10 @@ impl OrcaPort for CountingOrca<'_> {
   fn lookup_worker(
     &mut self,
     key: &worksteal_runtime::IdempotencyKey,
+    run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
-    self.inner.lookup_worker(key, stop)
+    self.inner.lookup_worker(key, run, stop)
   }
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.inner.worker_status(dispatch)
@@ -68,9 +69,9 @@ fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
       notifier: &mut world.notifier,
     };
     let core = world.core.as_mut().expect("core");
-    let envelope =
-      RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) };
-    driver.drive_until(core, &mut ports, envelope, &mut || started.get() > 0)
+    let clock = worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now));
+    let input = RuntimeInput::Timer(TimerInput::ScheduleRound);
+    driver.drive_until(core, &mut ports, &clock, input, &mut || started.get() > 0)
   };
   assert!(report.fatal.is_none(), "{:?}", report.fatal);
   assert!(report.interrupted, "the second launch is cut by the stop");
@@ -109,9 +110,9 @@ fn rrr46_002_the_final_settlement_after_a_stop_does_not_spend_attempts() {
       notifier: &mut world.notifier,
     };
     let core = world.core.as_mut().expect("core");
-    let envelope =
-      RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) };
-    driver.drive_until(core, &mut ports, envelope, &mut || started.get() > 0)
+    let clock = worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now));
+    let input = RuntimeInput::Timer(TimerInput::ScheduleRound);
+    driver.drive_until(core, &mut ports, &clock, input, &mut || started.get() > 0)
   };
   assert!(report.fatal.is_none(), "{:?}", report.fatal);
   assert_eq!(started.get(), 1);

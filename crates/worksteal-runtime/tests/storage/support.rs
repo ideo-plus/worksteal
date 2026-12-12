@@ -133,7 +133,14 @@ fn effect_row(effect: &DomainEffect, repo: &RepoId, step: &PreparedStep, seq: u6
     | DomainEffect::InterruptWorker { worker_key, task_key, stale_epoch } => {
       let task = TaskUlid::from_key(*task_key);
       let key = IdempotencyKey::parse(&format!("interrupt:{repo}:{task}:{}", stale_epoch.get())).expect("key");
-      let order = InterruptOrder { worker: worker(*worker_key), dispatch: None, task, stale_epoch: *stale_epoch };
+      let order = InterruptOrder {
+        lookup_run: None,
+        repo: repo.clone(),
+        worker: worker(*worker_key),
+        dispatch: None,
+        task,
+        stale_epoch: *stale_epoch,
+      };
       (key, OutboxPayload::Interrupt(order))
     },
     | DomainEffect::NotifyLieutenant { task_key, pr_number, reason, unclosed_issues } => {

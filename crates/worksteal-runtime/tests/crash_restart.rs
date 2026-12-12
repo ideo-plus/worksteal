@@ -96,6 +96,23 @@ impl CommitSink for CrashingSink {
     self.inner.prune(webhook_before, audit_before).map(|_| ())
   }
 
+  fn latest_owner(
+    &self,
+    repo: &worksteal_runtime::RepoId,
+    task: &worksteal_runtime::TaskUlid,
+  ) -> Result<Option<worksteal_runtime::DispatchRecord>, StoreError> {
+    self.inner.latest_owner(repo, task)
+  }
+
+  fn launch_confirmed(
+    &self,
+    repo: &worksteal_runtime::RepoId,
+    task: &worksteal_runtime::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError> {
+    self.inner.launch_confirmed(repo, task, epoch)
+  }
+
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
     self.inner.outbox_counts()
   }
@@ -331,7 +348,7 @@ impl Harness {
       notifier: &mut self.notifier,
     };
     let PortRequest::Deliver { key, payload } = &request else {
-      return Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now)));
+      return Some(driver.execute(&mut ports, request));
     };
     match crash {
       | Some(CrashPoint::AfterInFlightBeforeDelivery) => None,
@@ -345,7 +362,7 @@ impl Harness {
         }
         None
       },
-      | _ => Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now))),
+      | _ => Some(driver.execute(&mut ports, request)),
     }
   }
 

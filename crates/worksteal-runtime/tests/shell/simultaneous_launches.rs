@@ -4,7 +4,7 @@ use crate::support::{RepoSpec, World, env, repo, restart_daemon};
 use serde_json::json;
 use std::fs;
 use worksteal_domain::TimestampSecs;
-use worksteal_runtime::{OrcaCliAdapter, PortBundle, RuntimeEnvelope, RuntimeInput, SyncDriver, TimerInput};
+use worksteal_runtime::{OrcaCliAdapter, PortBundle, RuntimeInput, SyncDriver, TimerInput};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FirstStart {
   Confirmed,
@@ -119,13 +119,14 @@ fn same_deadline(first: FirstStart) {
   let starts = || fs::read_to_string(root.join("starts")).unwrap();
   let calls = || fs::read_to_string(root.join("calls")).unwrap();
   let mut core = boot();
-  let initial = RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Restarted };
+  let clock = worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now));
+  let input = RuntimeInput::Restarted;
   let stop_after_first = matches!(first, FirstStart::DirectAtRestart | FirstStart::Legacy);
   let report =
-    driver.drive_until(&mut core, &mut ports, initial, &mut || stop_after_first && root.join("starts").exists());
+    driver.drive_until(&mut core, &mut ports, &clock, input, &mut || stop_after_first && root.join("starts").exists());
   assert!(report.fatal.is_none() && report.interrupted == stop_after_first, "{report:?}");
   let drive = |core: &mut _, ports: &mut _, now, input| {
-    let report = driver.drive(core, ports, RuntimeEnvelope { now: TimestampSecs::new(now), input });
+    let report = driver.drive(core, ports, &worksteal_runtime::FakeClock::new(TimestampSecs::new(now)), input);
     assert!(report.fatal.is_none() && !report.interrupted, "{report:?}");
   };
   let held_beta = || {
@@ -232,8 +233,8 @@ fn sc_035_direct_receipt_holds_a_new_epoch_of_the_same_task_and_a_gated_sibling(
     host: &mut world.host,
     notifier: &mut world.notifier,
   };
-  let envelope = |now, input| RuntimeEnvelope { now: TimestampSecs::new(now), input };
-  let halted = driver.drive_until(&mut core, &mut ports, envelope(world.now, RuntimeInput::Restarted), &mut || {
+  let clock = |now| worksteal_runtime::FakeClock::new(TimestampSecs::new(now));
+  let halted = driver.drive_until(&mut core, &mut ports, &clock(world.now), RuntimeInput::Restarted, &mut || {
     root.join("starts").exists()
   });
   assert!(halted.interrupted && halted.fatal.is_none());
@@ -252,7 +253,7 @@ fn sc_035_direct_receipt_holds_a_new_epoch_of_the_same_task_and_a_gated_sibling(
   tx.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.record_start',json('true')) WHERE repo_id=?1 AND effect_type='SpawnWorker'",[BETA]).unwrap();
   tx.commit().unwrap();
   let drive = |core: &mut _, ports: &mut _, now, input| {
-    let report = driver.drive(core, ports, envelope(now, input));
+    let report = driver.drive(core, ports, &clock(now), input);
     assert!(report.fatal.is_none(), "{report:?}");
   };
   restart_daemon(boot(), &driver, &mut ports, world.now + 1);

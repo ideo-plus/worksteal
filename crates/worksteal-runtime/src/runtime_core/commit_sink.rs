@@ -22,6 +22,21 @@ pub trait CommitSink {
   /// WAL をチェックポイントする。
   fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError>;
 
+  /// 未起動が確定した予約を除いた、タスクの直近の担当を読み戻す。
+  fn latest_owner(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+  ) -> Result<Option<crate::DispatchRecord>, StoreError>;
+
+  /// 指定したリポジトリ・タスク・世代の起動成功が永続化されているか。
+  fn launch_confirmed(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError>;
+
   /// Outbox の行数を状態の列の値（`pending` など）ごとに返す（`worksteal_outbox_entries`）。
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError>;
 }
@@ -42,6 +57,23 @@ impl CommitSink for SqliteStore {
 
   fn prune(&mut self, webhook_before: TimestampSecs, audit_before: TimestampSecs) -> Result<(), StoreError> {
     SqliteStore::prune(self, webhook_before, audit_before).map(|_| ())
+  }
+
+  fn latest_owner(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+  ) -> Result<Option<crate::DispatchRecord>, StoreError> {
+    self.read_latest_owner(repo, task)
+  }
+
+  fn launch_confirmed(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError> {
+    SqliteStore::launch_confirmed(self, repo, task, epoch)
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {

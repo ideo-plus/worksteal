@@ -10,6 +10,142 @@ use crate::support::{RepoSpec, World, repo};
 
 const ALPHA: &str = "acme/alpha";
 
+#[test]
+fn handover_after_dead_letter() {
+  check_handover_after_retry("dead_letter");
+}
+
+#[test]
+fn handover_after_superseded_launch() {
+  check_handover_after_retry("superseded");
+}
+
+#[test]
+fn handover_after_successful_launch() {
+  check_handover_after_retry("delivered");
+}
+
+fn check_handover_after_retry(expected: &str) {
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
+  if expected == "superseded" {
+    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
+  } else if expected == "dead_letter" {
+    world.orca.fail_next_start(PortError::new(PortErrorKind::Rejected, "refused"));
+  }
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&spawn), [expected]);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  let started = expected == "delivered";
+  assert_eq!(world.recorded_dispatch(ALPHA, &task, epoch).is_some(), started);
+  let notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
+  assert_eq!(notices, usize::from(started));
+  assert_eq!(world.outbox_status(&notice), [if started { "delivered" } else { "superseded" }]);
+}
+
+fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::FencingEpoch, String, String) {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[9]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    epoch: world.lease_epoch(ALPHA, &task).expect("first lease"),
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  world.control(ControlInput::Pool(worksteal_runtime::PoolControl::RecoverWorker { repo: repo(ALPHA), worker }));
+  world.advance(3600);
+  world.timer(TimerInput::CooldownSweep);
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).expect("path");
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "busy"));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("reassigned");
+  let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+  let notice = format!("handover:{ALPHA}:{task}:{}", epoch.get());
+  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+  world.boot();
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+  (world, task, epoch, spawn, notice)
+}
+
+#[test]
+fn a_handover_rejected_after_an_in_flight_crash_keeps_the_uncertain_owner() {
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
+    now: worksteal_domain::TimestampSecs::new(world.now),
+    input: RuntimeInput::Timer(TimerInput::OutboxDue),
+  });
+  assert_eq!(step.requests.len(), 1);
+  assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: false,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.boot();
+  assert_eq!(world.outbox_status(&spawn), ["superseded"]);
+  assert_eq!(world.outbox_status(&notice), ["superseded"]);
+  world.boot();
+  assert_eq!(world.core().view().dispatches().find(|r| r.task == task).unwrap().epoch, epoch);
+}
+
+#[test]
+fn sc_014_handover_sent_before_crash_is_redelivered_with_the_same_key() {
+  use worksteal_runtime::{PortBundle, RuntimeEnvelope, SyncDriver};
+  let (mut world, _, _, spawn, notice) = pending_handover();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  let now = worksteal_domain::TimestampSecs::new(world.now);
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let step =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: RuntimeInput::Timer(TimerInput::OutboxDue) });
+  let [launch] = step.requests.try_into().expect("one launch");
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let input = driver.execute(&mut ports, launch);
+  let next = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input });
+  let [send] = next.requests.try_into().expect("one handover");
+  let _uncommitted = driver.execute(&mut ports, send);
+  assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+  assert_eq!(world.outbox_status(&notice), ["in_flight"]);
+  world.boot();
+  world.boot();
+  let keys: Vec<_> = world
+    .notifier
+    .delivered()
+    .iter()
+    .filter(|m| matches!(m.body, LieutenantNotice::Handover { .. }))
+    .map(|m| m.idempotency_key.as_str())
+    .collect();
+  assert_eq!(keys, [notice.as_str(), notice.as_str()]);
+  assert_eq!(world.outbox_status(&notice), ["delivered"]);
+}
+
 /// 確定と配送の間に禁止操作で `Escalated` になったタスクの起動命令は `Superseded` になり、届かない。
 #[test]
 fn superseded_launch_never_delivered() {
@@ -146,4 +282,69 @@ fn record_start_failure_is_retried_on_the_same_worker() {
   assert_eq!(records, 2, "record_start is retried");
   assert_eq!(world.orca.distinct_starts(), 1, "the retry reuses the started worker");
   assert_eq!(worktree(&world), Some(first), "the worktree of the running worker does not change");
+}
+
+#[test]
+fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
+  for started in [true, false] {
+    let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+    let task = world.enqueue(ALPHA, &[70]);
+    if started {
+      world.orca.lose_next_start_response();
+    } else {
+      world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "start unavailable"));
+    }
+    world.timer(TimerInput::ScheduleRound);
+    let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+    let spawn = worksteal_runtime::IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).unwrap();
+    let interrupt = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+    assert!(world.recorded_dispatch(ALPHA, &task, epoch).is_none());
+    let dispatch = world.orca.dispatch_for(&spawn).cloned();
+    assert_eq!(dispatch.is_some(), started);
+
+    world.orca.set_lookup_unavailable(true);
+    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task, action }));
+    for _ in 0..=RetrySchedule::MAX_ATTEMPTS {
+      world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+      world.timer(TimerInput::OutboxDue);
+      assert_eq!(world.outbox_status(&interrupt), vec!["failed_retry"]);
+    }
+    world.boot();
+    let notices = |world: &World| {
+      world.notifier.delivered().iter().filter(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
+    };
+    assert_eq!(notices(&world), 0);
+    world.orca.set_lookup_unavailable(false);
+    if started {
+      for _ in 0..2 {
+        world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, "stop refused"));
+        world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+        world.timer(TimerInput::OutboxDue);
+        assert_eq!(world.outbox_status(&interrupt), ["failed_retry"]);
+        assert_eq!(notices(&world), 1);
+        world.boot();
+        world.orca.set_lookup_unavailable(true);
+      }
+    }
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+    assert_eq!(world.outbox_status(&interrupt), vec!["delivered"]);
+    world.boot();
+    world.timer(TimerInput::OutboxDue);
+    if let Some(dispatch) = dispatch {
+      assert!(world.orca.is_stopped(&dispatch));
+      let message = world
+        .notifier
+        .delivered()
+        .iter()
+        .find(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed {dispatch: found, ..} if found == &dispatch))
+        .unwrap();
+      assert_eq!(message.repo, repo(ALPHA));
+      assert_eq!(message.target_bot, "lieutenant");
+    }
+    let stops = world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
+    assert_eq!(stops, if started { 3 } else { 0 });
+    assert_eq!(notices(&world), usize::from(started));
+  }
 }

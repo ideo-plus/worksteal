@@ -9,13 +9,13 @@ use worksteal_domain::{
 
 use super::commit_flow::rejection_audit;
 use super::outbox_rendering::notice;
-use super::pending_assignments::InspectionSlot;
+use super::pending_assignments::{InspectionSlot, RecheckedHandover};
 use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::{handover_key, interrupt_key};
 use crate::{
   AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, InterruptOrder,
-  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand,
-  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection,
+  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PreparedStep, RepoId, TaskCommand, TaskUlid,
+  TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 /// 1 本割当の結果。
@@ -63,13 +63,65 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(prior) = prior else {
       return self.commit_assignment(step, None, out);
     };
-    match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
-      | Some(InspectionSlot::Done { result, .. }) => self.decide_handover(step, &granted, prior, result, now, out),
-      | Some(slot @ InspectionSlot::Requested { .. }) => {
+    let fresh_since = self.inspection_fresh_since(now);
+    match self.pending.take_inspection(repo, &task).filter(|slot| slot.at().get() >= fresh_since) {
+      | Some(InspectionSlot::Done { prior: inspected, inspection, .. }) if inspected == prior => {
+        if inspection.safe_existing_handover()
+          && let Some(worktree) = prior.worktree.clone()
+        {
+          return self.park_inspection(&prior, Some(worker), worktree, now, out);
+        }
+        match self.plan_handover(&granted, &prior, &inspection, now, out) {
+          | Ok(assignment) => self.commit_assignment(step, Some((prior, assignment)), out),
+          | Err(outcome) => outcome,
+        }
+      },
+      | Some(slot @ (InspectionSlot::Requested { .. } | InspectionSlot::Confirming { .. })) => {
         self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
-      | None => self.request_inspection(repo, &task, &prior, now, out),
+      | None | Some(InspectionSlot::Done { .. }) => self.request_inspection(repo, &task, &prior, now, out),
+    }
+  }
+
+  /// 検査不能なら、同じ旧担当のまま次の割当を待っているタスクを直ちに昇格する。
+  pub(super) fn fail_inspection(&mut self, prior: &DispatchRecord, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let key = prior.task.to_key();
+    if self.dispatches.get(&(prior.repo.clone(), prior.task.clone())) == Some(prior)
+      && self.pool(&prior.repo).is_some_and(|pool| {
+        pool.tasks.iter().any(|task| task.key == key && task.state == worksteal_domain::TaskState::Queued)
+      })
+    {
+      self.escalate_unsafe(&prior.repo, &prior.task, "worktree inspection failed", now, out);
+    }
+  }
+
+  /// 再検査を要求した担当と世代がまだ割当候補のときだけ、最新結果を消費する。
+  pub(super) fn confirm_handover(
+    &mut self,
+    handover: RecheckedHandover,
+    needs_gate: bool,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let prior = &handover.prior;
+    let repo = &prior.repo;
+    let task = &prior.task;
+    if self.dispatches.get(&(repo.clone(), task.clone())) != Some(prior) {
+      return;
+    }
+    let command = GatewayCommand::Tick {
+      repo: repo.clone(),
+      command: TickCommand::ScheduleOne { worker: handover.worker.clone() },
+    };
+    let Ok(step) = self.gateway.prepare(command, now) else { return };
+    let Some(granted) = granted(&step).filter(|candidate| candidate.task == task.to_key()) else { return };
+    let Ok(assignment) = self.plan_handover(&granted, prior, &handover.inspection, now, out) else { return };
+    if needs_gate {
+      let repo = repo.clone();
+      self.gated_round(&repo, now, Some(handover), out);
+    } else {
+      self.commit_assignment(step, Some((handover.prior, assignment)), out);
     }
   }
 
@@ -107,38 +159,57 @@ impl<S: CommitSink> RuntimeCore<S> {
     if !self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out) {
       return Assignment::Aborted;
     }
+    self.park_inspection(prior, None, worktree, now, out)
+  }
+
+  fn park_inspection(
+    &mut self,
+    prior: &DispatchRecord,
+    worker: Option<&WorkerId>,
+    worktree: WorktreePath,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
     if S::EMITS_REQUESTS {
-      Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
-      self.pending.set_inspection(repo, task, InspectionSlot::Requested { at: now });
+      let Some(seq) = self.pending.inspection_seq() else {
+        out.fatal = Some(FatalError::Inconsistent("inspection sequence exhausted".into()));
+        return Assignment::Aborted;
+      };
+      let slot = match worker {
+        | Some(worker) => InspectionSlot::Confirming { seq, at: now, worker: worker.clone(), prior: prior.clone() },
+        | None => InspectionSlot::Requested { seq, at: now, prior: prior.clone() },
+      };
+      self.pending.set_inspection(&prior.repo, &prior.task, slot);
+      Self::request(
+        out,
+        PortRequest::InspectWorktree { seq, repo: prior.repo.clone(), task: prior.task.clone(), worktree },
+      );
     }
     Assignment::Parked
   }
 
   /// N13：`existing_worktree_handover_safe = inspection.unpushed_safe ∧ 旧ワーカーの exited` で判定する。
-  fn decide_handover(
+  fn plan_handover(
     &mut self,
-    step: PreparedStep,
     granted: &Granted,
-    prior: DispatchRecord,
-    result: Result<WorktreeInspection, PortError>,
+    prior: &DispatchRecord,
+    inspection: &WorktreeInspection,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
-  ) -> Assignment {
+  ) -> Result<WorktreeAssignment, Assignment> {
     let repo = prior.repo.clone();
     let task = prior.task.clone();
-    let Ok(inspection) = result else {
-      return self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out);
-    };
     let Some(policy) = self.settings(&repo).map(|settings| settings.worktree.unpushed_diff_policy) else {
-      return self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out);
+      return Err(self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out));
     };
-    let safe = inspection.unpushed_safe && self.prior_exited(&prior);
+    let safe = inspection.unpushed_safe && self.prior_exited(prior);
     let decision = decide_worktree_handover(inspection.state, policy, safe);
     let pr_base = |pr| self.pr_base(&repo, pr);
-    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch, pr_base) else {
-      return self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out);
+    let Some(assignment) = handover_worktree(decision, prior, granted, inspection.pushed_branch.clone(), pr_base)
+    else {
+      return Err(self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out));
     };
-    self.commit_assignment(step, Some((prior, assignment)), out)
+    Ok(assignment)
   }
 
   /// 旧ワーカーの、旧担当の世代で採った直近の Orca 状態が終了（`Completed`・`Errored`）なら真。
@@ -177,6 +248,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     let new = granted(step).ok_or("assignment has no launch effect")?;
     let settings = self.settings(&prior.repo).ok_or("repository is not configured")?;
     let interrupt = InterruptOrder {
+      lookup_run: prior.lookup_run.clone(),
+      repo: prior.repo.clone(),
       worker: prior.worker.clone(),
       dispatch: prior.dispatch.clone(),
       task: prior.task.clone(),

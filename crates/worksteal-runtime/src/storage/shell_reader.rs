@@ -58,27 +58,47 @@ fn outbox_record(
   Ok(record)
 }
 
-type DispatchColumns = (String, String, i64, String, Option<String>, Option<String>, i64);
+type DispatchColumns = (String, String, i64, String, Option<String>, Option<String>, i64, Option<String>);
+
+// 配送予約だけの世代は、未起動が確定した場合に限り担当候補から外す。
+const OWNERS: &str = "WITH owners AS (
+       SELECT d.*, (SELECT json_extract(o.payload_json,'$.lookup_run') FROM outbox_entries o
+         WHERE o.repo_id=d.repo_id AND o.task_key=d.task_key AND o.epoch=d.epoch
+           AND o.effect_type IN ('SpawnWorker','ResumeWorker')) AS lookup_run
+       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
+         SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
+           AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
+           AND ((o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+             OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart'))
+       )
+     )";
+
+pub(super) fn latest_owner(
+  connection: &Connection,
+  repo: &RepoId,
+  task: &TaskUlid,
+) -> Result<Option<DispatchRecord>, StoreError> {
+  use rusqlite::OptionalExtension;
+  let sql = format!(
+    "{OWNERS} SELECT repo_id, worker_id, epoch, task_key, dispatch_id, worktree_path, started_at, lookup_run
+    FROM owners WHERE repo_id = ?1 AND task_key = ?2 ORDER BY epoch DESC LIMIT 1"
+  );
+  connection
+    .query_row(&sql, [repo.as_str(), task.as_str()], dispatch_columns)
+    .optional()?
+    .map(dispatch_record)
+    .transpose()
+}
 
 fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
-  let mut statement = connection.prepare(
-    "WITH owners AS (
-       SELECT d.* FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
-         SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
-           AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted'
-       )
-     )
-     SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at
-       FROM owners d
-       WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
-       ORDER BY d.repo_id, d.task_key",
-  )?;
+  let sql = latest_dispatches_sql();
+  let mut statement = connection.prepare(&sql)?;
   let rows = statement.query_map([], dispatch_columns)?;
   rows.collect::<Result<Vec<DispatchColumns>, _>>()?.into_iter().map(dispatch_record).collect()
 }
 
 fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns> {
-  Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+  Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
 }
 
 pub(super) fn previous_delivery(
@@ -88,7 +108,7 @@ pub(super) fn previous_delivery(
   use rusqlite::OptionalExtension;
   let fields = connection
     .query_row(
-      "SELECT repo_id, worker_id, epoch, task_key, dispatch_id, worktree_path, started_at
+      "SELECT repo_id, worker_id, epoch, task_key, dispatch_id, worktree_path, started_at, NULL
        FROM worker_dispatches WHERE repo_id = ?1 AND worker_id = ?2 AND epoch = ?3 AND task_key = ?4",
       rusqlite::params![
         launch.repo.as_str(),
@@ -104,7 +124,7 @@ pub(super) fn previous_delivery(
 }
 
 fn dispatch_record(
-  (repo, worker, epoch, task, dispatch, worktree, started_at): DispatchColumns,
+  (repo, worker, epoch, task, dispatch, worktree, started_at, lookup_run): DispatchColumns,
 ) -> Result<DispatchRecord, StoreError> {
   const TABLE: &str = "worker_dispatches";
   let epoch = FencingEpoch::new(from_sql_int(epoch, TABLE)?).map_err(|_| corrupt(TABLE, epoch))?;
@@ -116,6 +136,7 @@ fn dispatch_record(
     epoch,
     task: TaskUlid::parse(&task).map_err(|_| corrupt(TABLE, &task))?,
     dispatch,
+    lookup_run,
     worktree,
     started_at: TimestampSecs::new(from_sql_int(started_at, TABLE)?),
   })
@@ -133,4 +154,46 @@ fn read_webhooks(connection: &Connection) -> Result<Vec<(u64, TimestampSecs)>, S
       Ok((hash, TimestampSecs::new(from_sql_int(at, "webhook_dedup.received_at")?)))
     })
     .collect()
+}
+
+fn latest_dispatches_sql() -> String {
+  format!(
+    "{OWNERS}
+     SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at, d.lookup_run
+       FROM owners d
+       WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
+       ORDER BY d.repo_id, d.task_key"
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::latest_dispatches_sql;
+  use crate::storage::schema_ddl::{OWNER_INDEX, SCHEMA_DDL};
+  use rusqlite::Connection;
+
+  #[test]
+  fn owner_subqueries_use_the_repository_task_epoch_index() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA_DDL).unwrap();
+    let explain = || {
+      let sql = format!("EXPLAIN QUERY PLAN {}", latest_dispatches_sql());
+      db.prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert!(explain().iter().any(|detail| detail == "SCAN o"));
+    db.execute_batch(OWNER_INDEX).unwrap();
+    let indexed = explain();
+    assert!(
+      indexed.iter().any(
+        |detail| detail.contains("SEARCH o USING INDEX outbox_entries_owner (repo_id=? AND task_key=? AND epoch=?)")
+      ),
+      "{indexed:?}"
+    );
+    assert!(!indexed.iter().any(|detail| detail == "SCAN o"));
+  }
 }

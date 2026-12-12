@@ -20,6 +20,8 @@ pub struct DispatchRecord {
   pub task: TaskUlid,
   /// Orca の dispatch（起動を確認するまで `None`）。
   pub dispatch: Option<DispatchId>,
+  /// Run 切替をまたいだ担当の冪等印を照合する Run。
+  pub lookup_run: Option<String>,
   /// ワーカーに渡した作業ツリー（確定するまで `None`）。
   pub worktree: Option<WorktreePath>,
   /// 配送へ出した時刻。

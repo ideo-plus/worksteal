@@ -276,3 +276,46 @@ fn a_verified_empty_attempt_preserves_the_previous_owner_and_both_history_rows()
     2
   );
 }
+
+#[test]
+fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
+  for (status, code, dispatch, path, expected) in [
+    ("superseded", "HandoverRejectedBeforeStart", None, None, 1),
+    ("superseded", "Unavailable", None, None, 2),
+    ("failed_retry", "OrcaStartUnconfirmed", None, Some("/new"), 2),
+    ("superseded", "HandoverRejectedBeforeStart", Some("ctx_started"), Some("/new"), 2),
+  ] {
+    let fixture = Fixture::new();
+    insert_launch(&fixture, "b", "ResumeWorker", status);
+    let db = fixture.raw();
+    db.execute(
+      "INSERT INTO worker_dispatches(repo_id,worker_id,epoch,task_key,dispatch_id,worktree_path,started_at)
+       SELECT repo_id,'old-worker',1,task_key,'ctx_earlier','/old/tree',0 FROM worker_dispatches WHERE epoch=2",
+      [],
+    )
+    .unwrap();
+    db.execute("UPDATE worker_dispatches SET dispatch_id=?1,worktree_path=?2 WHERE epoch=2", params![dispatch, path])
+      .unwrap();
+    db.execute("UPDATE outbox_entries SET last_error_code=?1", [code]).unwrap();
+    let (_, shell) = ReadOnlySnapshot::load(&fixture.path()).unwrap();
+    assert_eq!(shell.dispatches[0].epoch.get(), expected);
+    assert_eq!(db.query_row("SELECT count(*) FROM worker_dispatches", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+  }
+}
+
+#[test]
+fn reopening_an_existing_database_indexes_owner_history_without_changing_the_owners() {
+  let fixture = Fixture::new();
+  insert_launch(&fixture, "a", "SpawnWorker", "delivered");
+  insert_launch(&fixture, "b", "ResumeWorker", "delivered");
+  let db = fixture.raw();
+  db.execute_batch("DROP INDEX outbox_entries_owner").unwrap();
+  let owners = ReadOnlySnapshot::load(&fixture.path()).unwrap().1.dispatches;
+  assert_eq!(owners.len(), 2);
+  let store = SqliteStore::open(&fixture.path(), 1000).unwrap();
+  assert_eq!(store.load_shell().unwrap().dispatches, owners);
+  let columns: String = db
+    .query_row("SELECT group_concat(name, ',') FROM pragma_index_info('outbox_entries_owner')", [], |r| r.get(0))
+    .unwrap();
+  assert_eq!(columns, "repo_id,task_key,epoch");
+}
