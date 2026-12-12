@@ -799,3 +799,64 @@ fn inspection_reply_gate_after_one_second_assigns_once() {
 fn inspection_reply_gate_after_twenty_five_seconds_has_no_side_effects() {
   timed_reauthorization(25, 0);
 }
+
+#[test]
+fn expired_inspection_error_escalates_only_the_matching_confirmation() {
+  let (mut world, task, _) = ready_for_recheck(false);
+  let old = inspection_request(&mut world);
+  world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "old request"));
+  let old_error = inspection_response(&mut world, old);
+  world.advance(21);
+  let first = inspection_request(&mut world);
+  let path = WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
+  world.git.set_inspection(
+    path,
+    WorktreeInspection {
+      state: WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  let first = inspection_response(&mut world, first);
+  handle(&mut world, first);
+  let current = inspection_request(&mut world);
+  world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "current request"));
+  let error = inspection_response(&mut world, current);
+  let before = world.next_epoch();
+  world.advance(21);
+  handle(&mut world, old_error);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+  handle(&mut world, error);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  assert_eq!(world.next_epoch(), before);
+}
+
+#[test]
+fn expired_inspection_error_is_consumed_on_the_next_initial_assignment() {
+  let (mut world, task, _) = ready_for_recheck(false);
+  world.advance(21);
+  let initial = inspection_request(&mut world);
+  world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "initial inspection failed"));
+  let error = inspection_response(&mut world, initial);
+  world.advance(21);
+  let before = world.next_epoch();
+  handle(&mut world, error);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  assert_eq!(world.next_epoch(), before);
+}
+
+#[test]
+fn expired_inspection_request_cannot_assign_even_with_a_new_success_timestamp() {
+  let (mut world, task, mut inspection) = ready_for_recheck(false);
+  let request = inspection_request(&mut world);
+  let before = world.next_epoch();
+  world.advance(21);
+  inspection.inspected_at = TimestampSecs::new(world.now);
+  world.git.set_inspection(WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap(), inspection);
+  let success = inspection_response(&mut world, request);
+  handle(&mut world, success);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
+  assert_eq!(world.next_epoch(), before);
+}

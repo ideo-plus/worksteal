@@ -39,7 +39,12 @@ impl<S: CommitSink> RuntimeCore<S> {
         {
           return;
         }
-        match self.pending.take_inspection(&repo, &task, fresh_since) {
+        // 現行要求の検査失敗は、応答が期限を過ぎても引き継ぎ不能として扱う。
+        match self
+          .pending
+          .take_inspection(&repo, &task)
+          .filter(|slot| result.is_err() || slot.at().get() >= fresh_since)
+        {
           | Some(InspectionSlot::Confirming { at, worker, prior, .. }) => {
             let at = result.as_ref().map_or(at, |inspection| at.min(inspection.inspected_at));
             let handover = RecheckedHandover { at, worker, prior, result };

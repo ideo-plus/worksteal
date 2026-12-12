@@ -63,7 +63,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(prior) = prior else {
       return self.commit_assignment(step, None, out);
     };
-    match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
+    let fresh_since = self.inspection_fresh_since(now);
+    match self.pending.take_inspection(repo, &task).filter(|slot| slot.at().get() >= fresh_since) {
       | Some(InspectionSlot::Done { prior: inspected, result, .. }) if inspected == prior => {
         if result.as_ref().is_ok_and(WorktreeInspection::safe_existing_handover)
           && let Some(worktree) = prior.worktree.clone()

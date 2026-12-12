@@ -29,7 +29,7 @@ pub(crate) enum InspectionSlot {
 }
 
 impl InspectionSlot {
-  const fn at(&self) -> TimestampSecs {
+  pub(super) const fn at(&self) -> TimestampSecs {
     match self {
       | Self::Requested { at, .. } | Self::Confirming { at, .. } | Self::Done { at, .. } => *at,
     }
@@ -86,9 +86,9 @@ impl PendingAssignments {
     self.gates.retain(|repo, inquiry| keep(repo, inquiry));
   }
 
-  /// 期限内の検査の状態を取り出す。期限切れは捨てて `None` を返す（呼び出し側が検査し直す）。
-  pub(crate) fn take_inspection(&mut self, repo: &RepoId, task: &TaskUlid, fresh_since: u64) -> Option<InspectionSlot> {
-    self.inspections.remove(&(repo.clone(), task.clone())).filter(|slot| slot.at().get() >= fresh_since)
+  /// 対象タスクの検査状態を取り出す。
+  pub(crate) fn take_inspection(&mut self, repo: &RepoId, task: &TaskUlid) -> Option<InspectionSlot> {
+    self.inspections.remove(&(repo.clone(), task.clone()))
   }
 
   pub(crate) fn inspection_seq(&mut self) -> Option<u64> {
