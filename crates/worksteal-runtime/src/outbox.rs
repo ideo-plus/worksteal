@@ -16,7 +16,7 @@ pub use delivery_outcome::DeliveryOutcome;
 pub use interrupt_order::InterruptOrder;
 pub use launch_order::LaunchOrder;
 pub(crate) use outbox_key::{
-  dead_letter_key, effect_key, handover_key, interrupt_key, reload_failed_key, snapshot_unavailable_key,
+  dead_letter_key, effect_key, handover_key, interrupt_key, reload_failed_key, snapshot_unavailable_key, spawn_key,
 };
 pub use outbox_ledger::OutboxLedger;
 pub use outbox_payload::OutboxPayload;

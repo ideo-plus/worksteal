@@ -27,6 +27,8 @@ pub enum DeliveryOutcome {
   StartUnconfirmed(WorktreePath),
   /// 送信済みの起動を一覧でまだ確認できない。同じキーで照合を続ける。
   StartStillUnconfirmed,
+  /// 起動前に再検査した作業ツリーを安全に引き継げなかった。
+  HandoverUnsafe(PortError),
   /// 中断・通知を届けた。
   Completed,
   /// 配送に失敗した（再試行するかは `PortError::is_retryable` で決まる）。

@@ -76,7 +76,13 @@ impl<S: CommitSink> RuntimeCore<S> {
           .filter(|d| d.epoch == *stale_epoch)
           .and_then(|d| d.dispatch.clone());
         let worker = worker_id(interns, *worker_key)?;
-        Ok(OutboxPayload::Interrupt(InterruptOrder { worker, dispatch, task, stale_epoch: *stale_epoch }))
+        Ok(OutboxPayload::Interrupt(InterruptOrder {
+          repo: repo.clone(),
+          worker,
+          dispatch,
+          task,
+          stale_epoch: *stale_epoch,
+        }))
       },
       | DomainEffect::NotifyLieutenant { task_key, pr_number, reason, unclosed_issues } => {
         let body = LieutenantNotice::Escalated {

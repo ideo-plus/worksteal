@@ -170,7 +170,9 @@ impl SyncDriver {
     let started = Instant::now();
     let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
     let failure = match &outcome {
-      | DeliveryOutcome::Failed(error) | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
+      | DeliveryOutcome::Failed(error)
+      | DeliveryOutcome::HandoverUnsafe(error)
+      | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
         let (task, epoch) = payload_target(&payload);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Some(PortFailure { port, kind: error.kind(), task, epoch, duration_ms })
@@ -236,7 +238,7 @@ fn deliver_from(
 ) -> Option<(DeliveryOutcome, &'static str)> {
   let (result, port) = match payload {
     | OutboxPayload::Launch(order) => return launch(ports, order, stop),
-    | OutboxPayload::Interrupt(order) => (interrupt(ports, order), "orca"),
+    | OutboxPayload::Interrupt(order) => (interrupt(ports, order, stop), "orca"),
     | OutboxPayload::Notice(message) => (send_notice(ports, message), "notifier"),
   };
   match result {
@@ -265,12 +267,54 @@ fn launch(
 ) -> Option<(DeliveryOutcome, &'static str)> {
   let launch = &order.launch;
   let worktree = match &launch.worktree {
-    | WorktreeAssignment::Existing(path) => path.clone(),
+    | WorktreeAssignment::Existing(path) => return handover(ports, order, path, stop),
     | WorktreeAssignment::NewChild(plan) => match ports.git.prepare_child_worktree(plan) {
       | Ok(path) => path,
       | Err(error) => return Some((DeliveryOutcome::Failed(error), "git")),
     },
   };
+  start_in_worktree(ports, order, worktree, stop)
+}
+
+fn handover(
+  ports: &mut PortBundle<'_>,
+  order: &LaunchOrder,
+  path: &WorktreePath,
+  stop: &mut dyn FnMut() -> bool,
+) -> Option<(DeliveryOutcome, &'static str)> {
+  let launch = &order.launch;
+  // 起動後・記録前に落ちた場合、動作中の新担当自身を危険な旧担当と取り違えない。
+  match ports.orca.lookup_worker(&launch.idempotency_key, stop) {
+    | Ok(crate::WorkerLookup::Found(dispatch)) => {
+      return Some((
+        finish_start(ports, &launch.repo, order.record_start, crate::StartReceipt::Located(dispatch), path.clone()),
+        "orca",
+      ));
+    },
+    | Ok(crate::WorkerLookup::Interrupted) => return None,
+    | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
+    | Ok(crate::WorkerLookup::Absent) => {},
+  }
+  match ports.git.inspect_worktree(path) {
+    | Ok(inspection) if inspection.safe_existing_handover() => start_in_worktree(ports, order, path.clone(), stop),
+    | Ok(_) => Some((
+      DeliveryOutcome::HandoverUnsafe(PortError::new(
+        crate::PortErrorKind::Rejected,
+        "worktree no longer safe for handover",
+      )),
+      "git",
+    )),
+    | Err(error) => Some((DeliveryOutcome::HandoverUnsafe(error), "git")),
+  }
+}
+
+fn start_in_worktree(
+  ports: &mut PortBundle<'_>,
+  order: &LaunchOrder,
+  worktree: WorktreePath,
+  stop: &mut dyn FnMut() -> bool,
+) -> Option<(DeliveryOutcome, &'static str)> {
+  let launch = &order.launch;
   if stop() {
     return None;
   }
@@ -323,10 +367,24 @@ fn finish_start(
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。
-fn interrupt(ports: &mut PortBundle<'_>, order: &InterruptOrder) -> Result<(), PortError> {
+fn interrupt(
+  ports: &mut PortBundle<'_>,
+  order: &InterruptOrder,
+  stop: &mut dyn FnMut() -> bool,
+) -> Result<(), PortError> {
   match &order.dispatch {
     | Some(dispatch) => ports.orca.stop_worker(dispatch),
-    | None => Ok(()),
+    | None => {
+      let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
+        .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
+      match ports.orca.lookup_worker(&key, stop)? {
+        | crate::WorkerLookup::Found(dispatch) => ports.orca.stop_worker(&dispatch),
+        | crate::WorkerLookup::Absent => Ok(()),
+        | crate::WorkerLookup::Interrupted => {
+          Err(PortError::new(crate::PortErrorKind::Unavailable, "interrupt lookup interrupted"))
+        },
+      }
+    },
   }
 }
 

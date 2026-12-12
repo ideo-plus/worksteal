@@ -610,3 +610,174 @@ fn a_stash_survives_a_rename_and_recreation_of_its_branch_name() {
   sandbox.git(&child, &["branch", &original]);
   assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
 }
+
+#[test]
+fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
+  use worksteal_runtime::{
+    DeliveryOutcome, FakeGitHub, FakeHostBudget, FakeNotifier, FakeOrca, HostBudgetSample, IdempotencyKey, LaunchOrder,
+    ModelName, OutboxPayload, PortBundle, WorkerId, WorkerLaunch, WorktreeAssignment, deliver,
+  };
+  let mut sandbox = Sandbox::new();
+  let child = sandbox.child(1);
+  sandbox.commit(&child, "local.txt");
+  fs::write(child.join("README.md"), "modified").unwrap();
+  fs::write(child.join("untracked"), "unsaved").unwrap();
+  let head = sandbox.git(&child, &["rev-parse", "HEAD"]);
+  let initial = sandbox.inspect(&child);
+  assert_eq!(initial.state, WorktreeState::NoPrWithUnpushedLocalDiff);
+  assert!(initial.unpushed_safe);
+  let lock = sandbox.git_path(&child, "index.lock");
+  fs::write(&lock, "held").unwrap();
+  let order = OutboxPayload::Launch(LaunchOrder {
+    launch: WorkerLaunch {
+      repo: RepoId::parse("o/r").unwrap(),
+      orca_repo_id: "repo-1".into(),
+      worker: WorkerId::parse("worker-2").unwrap(),
+      task: task(),
+      epoch: FencingEpoch::new(2).unwrap(),
+      issues: Vec::new(),
+      pr: None,
+      resume: false,
+      model: ModelName::parse("claude-opus").unwrap(),
+      worktree: WorktreeAssignment::Existing(wt(&child)),
+      idempotency_key: IdempotencyKey::parse(&format!("spawn:o/r:{TASK}:2")).unwrap(),
+    },
+    record_start: false,
+  });
+  let mut orca = FakeOrca::new();
+  let mut github = FakeGitHub::new();
+  let mut host = FakeHostBudget::new(HostBudgetSample {
+    kern_num_files_ratio: worksteal_domain::Permille::new(100).unwrap(),
+    active_lean_builds: 0,
+    active_apalache_runs: 0,
+  });
+  let mut notifier = FakeNotifier::new();
+  let mut attempt = |sandbox: &mut Sandbox, orca: &mut FakeOrca| {
+    deliver(
+      &mut PortBundle {
+        github: &mut github,
+        git: &mut sandbox.adapter,
+        orca,
+        host: &mut host,
+        notifier: &mut notifier,
+      },
+      &order,
+    )
+  };
+  let blocked = attempt(&mut sandbox, &mut orca);
+  assert_eq!(orca.distinct_starts(), 0, "{blocked:?}");
+  assert!(!sandbox.root.join("work/guards").join(format!("{TASK}-e2")).exists());
+  assert_eq!(fs::read_to_string(&lock).unwrap(), "held");
+  fs::remove_file(lock).unwrap();
+  assert!(matches!(attempt(&mut sandbox, &mut orca), DeliveryOutcome::Launched { .. }));
+  assert_eq!(orca.distinct_starts(), 1);
+  assert_eq!(sandbox.git(&child, &["rev-parse", "HEAD"]), head);
+  assert_eq!(fs::read(child.join("README.md")).unwrap(), b"modified");
+  assert_eq!(fs::read(child.join("untracked")).unwrap(), b"unsaved");
+}
+
+#[path = "shell/support.rs"]
+pub mod support;
+
+#[test]
+fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
+  use support::{RepoSpec, World, env, repo};
+  use worksteal_domain::{EscalationReason, OrcaWorkerStatus, TaskState, TimestampSecs};
+  use worksteal_runtime::{
+    ControlInput, HeartbeatInput, LieutenantNotice, OrcaStatusSample, PoolControl, PortBundle, RuntimeEnvelope,
+    RuntimeInput, SyncDriver, TimerInput, WorktreeActivity,
+  };
+
+  enum Change {
+    Lock,
+    Redirect,
+    LockBeforeRetry,
+    None,
+  }
+  for change in [Change::Lock, Change::Redirect, Change::LockBeforeRetry, Change::None] {
+    let mut sandbox = Sandbox::new();
+    let mut world = World::start(&[RepoSpec::new("o/r", 1)], false);
+    let item = world.enqueue("o/r", &[83]);
+    let round = |world: &mut World, sandbox: &mut Sandbox| {
+      let driver = SyncDriver::new(world.config_path(), env());
+      let report = driver.drive(
+        world.core.as_mut().unwrap(),
+        &mut PortBundle {
+          git: &mut sandbox.adapter,
+          orca: &mut world.orca,
+          github: &mut world.github,
+          notifier: &mut world.notifier,
+          host: &mut world.host,
+        },
+        RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
+      );
+      assert!(report.fatal.is_none(), "{report:?}");
+    };
+    round(&mut world, &mut sandbox);
+    let worker = world.task_worker("o/r", &item);
+    let epoch = world.lease_epoch("o/r", &item).unwrap();
+    let child = fs::read_dir(sandbox.root.join("ws")).unwrap().next().unwrap().unwrap().path();
+    sandbox.commit(&child, "local.txt");
+    fs::write(child.join("README.md"), "modified").unwrap();
+    fs::write(child.join("untracked"), "unsaved").unwrap();
+    let head = sandbox.git(&child, &["rev-parse", "HEAD"]);
+    world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+      repo: repo("o/r"),
+      worker: worker.clone(),
+      epoch,
+      status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+      activity: WorktreeActivity::default(),
+    }));
+    world.control(ControlInput::Pool(PoolControl::RecoverWorker { repo: repo("o/r"), worker }));
+    world.advance(3600);
+    world.timer(TimerInput::CooldownSweep);
+    round(&mut world, &mut sandbox);
+    assert_eq!(world.state("o/r", &item), TaskState::Queued);
+    let before = world.next_epoch();
+    let mut preserved = child.clone();
+    match change {
+      | Change::Lock => fs::write(sandbox.git_path(&child, "index.lock"), "held").unwrap(),
+      | Change::Redirect => {
+        let other = sandbox.child(77);
+        sandbox.commit(&other, "other.txt");
+        preserved = sandbox.root.join("ws").join("preserved");
+        sandbox.git(
+          &sandbox.root.join("clone"),
+          &["worktree", "move", child.to_str().unwrap(), preserved.to_str().unwrap()],
+        );
+        std::os::unix::fs::symlink(other, &child).unwrap();
+      },
+      | Change::LockBeforeRetry => {
+        world.orca.fail_next_start(worksteal_runtime::PortError::new(PortErrorKind::Unavailable, "defer launch"));
+        round(&mut world, &mut sandbox);
+        fs::write(sandbox.git_path(&child, "index.lock"), "held").unwrap();
+        world.advance(3600);
+      },
+      | Change::None => {},
+    }
+    round(&mut world, &mut sandbox);
+    let handovers = world
+      .notifier
+      .delivered()
+      .iter()
+      .filter(|notice| matches!(notice.body, LieutenantNotice::Handover { .. }))
+      .count();
+    if !matches!(change, Change::None) {
+      assert_eq!(world.state("o/r", &item), TaskState::Escalated);
+      assert_eq!(world.next_epoch(), before + u64::from(matches!(change, Change::LockBeforeRetry)));
+      assert_eq!(world.orca.distinct_starts(), 1);
+      assert_eq!(handovers, 0);
+      assert!(world.notifier.delivered().iter().any(|notice| matches!(
+        notice.body,
+        LieutenantNotice::Escalated { reason: EscalationReason::UnpushedDiffUnsafe, .. }
+      )));
+    } else {
+      assert!(world.lease_epoch("o/r", &item).is_some_and(|current| current > epoch));
+      assert_eq!(world.orca.distinct_starts(), 2);
+      assert_eq!(handovers, 1);
+    }
+    assert_eq!(sandbox.git(&preserved, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(preserved.join("README.md")).unwrap(), b"modified");
+    assert_eq!(fs::read(preserved.join("untracked")).unwrap(), b"unsaved");
+  }
+}

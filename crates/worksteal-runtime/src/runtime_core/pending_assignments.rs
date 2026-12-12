@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::TimestampSecs;
 
-use crate::{PortError, RepoId, TaskUlid, WorktreeInspection};
+use crate::{DispatchRecord, PortError, RepoId, TaskUlid, WorkerId, WorktreeInspection};
 
 /// 作業ツリー検査の状態。どちらも核の時刻を持ち、`2 * tick_interval_sec` を過ぎたら捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +14,8 @@ pub(crate) enum InspectionSlot {
     /// 要求した時刻。
     at: TimestampSecs,
   },
+  /// 割当直前の再検査を要求した。
+  Confirming { at: TimestampSecs, worker: WorkerId, prior: DispatchRecord },
   /// 結果が来た（次にそのタスクを割り当てるときに消費する）。
   Done {
     /// 検査した時刻（`inspected_at`。検査失敗は受け取った時刻）。
@@ -26,7 +28,7 @@ pub(crate) enum InspectionSlot {
 impl InspectionSlot {
   const fn at(&self) -> TimestampSecs {
     match self {
-      | Self::Requested { at } | Self::Done { at, .. } => *at,
+      | Self::Requested { at } | Self::Confirming { at, .. } | Self::Done { at, .. } => *at,
     }
   }
 }
@@ -82,10 +84,6 @@ impl PendingAssignments {
 
   pub(crate) fn set_inspection(&mut self, repo: &RepoId, task: &TaskUlid, slot: InspectionSlot) {
     self.inspections.insert((repo.clone(), task.clone()), slot);
-  }
-
-  pub(crate) fn is_inspection_requested(&self, repo: &RepoId, task: &TaskUlid) -> bool {
-    matches!(self.inspections.get(&(repo.clone(), task.clone())), Some(InspectionSlot::Requested { .. }))
   }
 
   /// 消費されないまま期限を過ぎた検査を捨てる。

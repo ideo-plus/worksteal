@@ -64,13 +64,53 @@ impl<S: CommitSink> RuntimeCore<S> {
       return self.commit_assignment(step, None, out);
     };
     match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
-      | Some(InspectionSlot::Done { result, .. }) => self.decide_handover(step, &granted, prior, result, now, out),
-      | Some(slot @ InspectionSlot::Requested { .. }) => {
+      | Some(InspectionSlot::Done { result, .. }) => {
+        if result.as_ref().is_ok_and(WorktreeInspection::safe_existing_handover)
+          && let Some(worktree) = prior.worktree.clone()
+        {
+          self.pending.set_inspection(
+            repo,
+            &task,
+            InspectionSlot::Confirming { at: now, worker: worker.clone(), prior },
+          );
+          Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task, worktree });
+          return Assignment::Parked;
+        }
+        self.decide_handover(step, &granted, prior, result, now, out)
+      },
+      | Some(slot @ (InspectionSlot::Requested { .. } | InspectionSlot::Confirming { .. })) => {
         self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
       | None => self.request_inspection(repo, &task, &prior, now, out),
     }
+  }
+
+  /// 再検査を要求した担当と世代がまだ割当候補のときだけ、最新結果を消費する。
+  pub(super) fn confirm_handover(
+    &mut self,
+    worker: WorkerId,
+    prior: DispatchRecord,
+    result: Result<WorktreeInspection, PortError>,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let repo = &prior.repo;
+    let task = &prior.task;
+    if self.dispatches.get(&(repo.clone(), task.clone())) != Some(&prior) {
+      return;
+    }
+    let command = GatewayCommand::Tick { repo: repo.clone(), command: TickCommand::ScheduleOne { worker } };
+    let Ok(step) = self.gateway.prepare(command, now) else { return };
+    let Some(granted) = granted(&step).filter(|candidate| candidate.task == task.to_key()) else { return };
+    if !result
+      .as_ref()
+      .is_ok_and(|inspection| inspection.state == worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff)
+    {
+      self.escalate_unsafe(repo, task, "previous worktree changed or could not be inspected", now, out);
+      return;
+    }
+    self.decide_handover(step, &granted, prior, result, now, out);
   }
 
   /// 拒否を監査行に残して `Failed` を返す（`ScheduleWorker` はこれを `Rejected` で応答する）。
@@ -177,6 +217,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let new = granted(step).ok_or("assignment has no launch effect")?;
     let settings = self.settings(&prior.repo).ok_or("repository is not configured")?;
     let interrupt = InterruptOrder {
+      repo: prior.repo.clone(),
       worker: prior.worker.clone(),
       dispatch: prior.dispatch.clone(),
       task: prior.task.clone(),

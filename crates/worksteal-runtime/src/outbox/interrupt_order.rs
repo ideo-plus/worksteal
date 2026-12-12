@@ -2,11 +2,13 @@
 
 use worksteal_domain::FencingEpoch;
 
-use crate::{DispatchId, TaskUlid, WorkerId};
+use crate::{DispatchId, RepoId, TaskUlid, WorkerId};
 
-/// 失効した世代で動くワーカーを止める命令。dispatch が分からなければ止める相手はいない（未起動）。
+/// 失効した世代で動くワーカーを止める命令。dispatch 未記録の場合は元の起動キーで照合する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptOrder {
+  /// 元の起動キーのリポジトリ。
+  pub repo: RepoId,
   /// 旧担当ワーカー。
   pub worker: WorkerId,
   /// 旧担当の dispatch（起動を確認できていなければ `None`）。

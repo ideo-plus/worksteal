@@ -147,3 +147,44 @@ fn record_start_failure_is_retried_on_the_same_worker() {
   assert_eq!(world.orca.distinct_starts(), 1, "the retry reuses the started worker");
   assert_eq!(worktree(&world), Some(first), "the worktree of the running worker does not change");
 }
+
+#[test]
+fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
+  for started in [true, false] {
+    let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+    let task = world.enqueue(ALPHA, &[70]);
+    if started {
+      world.orca.lose_next_start_response();
+    } else {
+      world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "start unavailable"));
+    }
+    world.timer(TimerInput::ScheduleRound);
+    let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+    let spawn = worksteal_runtime::IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).unwrap();
+    let interrupt = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+    assert!(world.recorded_dispatch(ALPHA, &task, epoch).is_none());
+    let dispatch = world.orca.dispatch_for(&spawn).cloned();
+    assert_eq!(dispatch.is_some(), started);
+
+    world.orca.set_lookup_unavailable(true);
+    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task, action }));
+    for _ in 0..=RetrySchedule::MAX_ATTEMPTS {
+      world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+      world.timer(TimerInput::OutboxDue);
+      assert_eq!(world.outbox_status(&interrupt), vec!["failed_retry"]);
+    }
+    world.boot();
+    world.orca.set_lookup_unavailable(false);
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+    assert_eq!(world.outbox_status(&interrupt), vec!["delivered"]);
+    world.boot();
+    world.timer(TimerInput::OutboxDue);
+    if let Some(dispatch) = dispatch {
+      assert!(world.orca.is_stopped(&dispatch));
+    }
+    let stops = world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
+    assert_eq!(stops, usize::from(started));
+  }
+}

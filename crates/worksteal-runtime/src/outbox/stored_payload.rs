@@ -77,6 +77,7 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
     | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
+        repo: repo.clone(),
         worker: worker(&worker_id)?,
         dispatch,
         task: ulid(&task_ulid)?,
@@ -400,7 +401,8 @@ mod tests {
       roundtrip(OutboxPayload::Launch(LaunchOrder { launch, record_start: resume == 1 }), &key, &repo);
     }
     for dispatch in [None, Some(DispatchId::parse("ctx_1").expect("dispatch"))] {
-      let order = InterruptOrder { worker: worker.clone(), dispatch, task: task.clone(), stale_epoch: epoch };
+      let order =
+        InterruptOrder { repo: repo.clone(), worker: worker.clone(), dispatch, task: task.clone(), stale_epoch: epoch };
       roundtrip(OutboxPayload::Interrupt(order), &key, &repo);
     }
     let violation = ConfigViolation::new(ConfigErrorCode::ShrinkBelowBusy, FieldPath::root().key("a").index(0), "m");

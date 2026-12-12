@@ -57,6 +57,16 @@ impl<S: CommitSink> RuntimeCore<S> {
 
   /// 1 行の配送を計画する。配送しない行（`Superseded` にした起動命令）は `None`。
   fn plan_delivery(&self, row: OutboxRecord, now: TimestampSecs, batch: &mut CommitBatch) -> Option<PortRequest> {
+    if let OutboxPayload::Notice(message) = &row.payload
+      && let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body
+      && self.outbox.rows().iter().any(|launch| {
+        matches!(&launch.payload, OutboxPayload::Launch(order)
+        if matches!(order.launch.worktree, crate::WorktreeAssignment::Existing(_)) && launch.repo == row.repo &&
+           &order.launch.task == task && order.launch.epoch == *new_epoch)
+      })
+    {
+      return None;
+    }
     if self.launched_unrecorded(&row) {
       let attempt = row.attempts;
       batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
@@ -153,13 +163,40 @@ impl<S: CommitSink> RuntimeCore<S> {
       | DeliveryOutcome::StartStillUnconfirmed => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
-      | DeliveryOutcome::Failed(_) if self.launched_unrecorded(&row) => {
+      | DeliveryOutcome::Failed(_)
+        if self.launched_unrecorded(&row)
+          || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none()) =>
+      {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
+      | DeliveryOutcome::HandoverUnsafe(error) => return self.reject_handover(&row, &error, now, out),
       | DeliveryOutcome::Completed => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
       },
       | DeliveryOutcome::Failed(error) => self.fail_delivery(&row, attempt, &error, now, &mut batch),
+    }
+    self.record_side(batch, now, out);
+  }
+
+  fn reject_handover(&mut self, row: &OutboxRecord, error: &PortError, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let mut batch = CommitBatch::default();
+    let OutboxPayload::Launch(order) = &row.payload else { return };
+    batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, Some(error.detail().into())));
+    if let Ok(key) = crate::outbox::handover_key(&row.repo, &order.launch.task, order.launch.epoch)
+      && let Some(notice) = self.outbox.get(&key)
+    {
+      batch.transitions.push(transition(notice, OutboxStatus::Superseded, notice.attempts, None));
+    }
+    if self.lease_matches(row) {
+      let command = crate::GatewayCommand::task(
+        row.repo.clone(),
+        crate::TaskCommand::Escalate {
+          task: order.launch.task.to_key(),
+          cause: worksteal_domain::ExternalEscalationCause::UnpushedDiffUnsafe,
+        },
+      );
+      self.apply_command_with(command, batch, now, out);
+      return;
     }
     self.record_side(batch, now, out);
   }
