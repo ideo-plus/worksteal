@@ -16,8 +16,17 @@ const COLUMN: &str = "outbox_entries.payload_json";
 #[serde(tag = "type")]
 enum Stored {
   Launch(StoredLaunch),
-  Interrupt { worker_id: String, task_ulid: String, stale_epoch: u64, dispatch_id: Option<String> },
-  Notice { target_bot: String, notice: StoredNotice },
+  Interrupt {
+    worker_id: String,
+    task_ulid: String,
+    stale_epoch: u64,
+    dispatch_id: Option<String>,
+    lookup_run: Option<String>,
+  },
+  Notice {
+    target_bot: String,
+    notice: StoredNotice,
+  },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,6 +62,7 @@ enum StoredNotice {
   Escalated { task_ulid: String, reason: String, attempts: u8, pr_number: Option<u64>, unclosed_issues: Vec<u64> },
   Handover { task_ulid: String, old_worker: String, stale_epoch: u64, new_worker: String, new_epoch: u64 },
   ReloadFailed { attempted_hash: Option<String>, active_hash: String, violations: Vec<StoredViolation> },
+  StopUnconfirmed { task_ulid: String, dispatch_id: String },
   DeliveryAbandoned { abandoned_key: String, task_ulid: Option<String>, detail: String },
   SnapshotUnavailable { task_ulid: String, failures: u32, detail: String },
 }
@@ -74,10 +84,12 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
   let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
   match stored {
     | Stored::Launch(launch) => decode_launch(key, repo, launch),
-    | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id } => {
+    | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
+        repo: repo.clone(),
         worker: worker(&worker_id)?,
+        lookup_run,
         dispatch,
         task: ulid(&task_ulid)?,
         stale_epoch: fencing(stale_epoch)?,
@@ -134,6 +146,7 @@ fn stored(payload: &OutboxPayload) -> Stored {
       worker_id: order.worker.as_str().to_string(),
       task_ulid: order.task.as_str().to_string(),
       stale_epoch: order.stale_epoch.get(),
+      lookup_run: order.lookup_run.clone(),
       dispatch_id: order.dispatch.as_ref().map(|d| d.as_str().to_string()),
     },
     | OutboxPayload::Notice(message) => {
@@ -202,6 +215,9 @@ fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
         })
         .collect(),
     },
+    | LieutenantNotice::StopUnconfirmed { task, dispatch } => {
+      StoredNotice::StopUnconfirmed { task_ulid: task.to_string(), dispatch_id: dispatch.to_string() }
+    },
     | LieutenantNotice::DeliveryAbandoned { abandoned_key, task, detail } => StoredNotice::DeliveryAbandoned {
       abandoned_key: abandoned_key.as_str().to_string(),
       task_ulid: task.as_ref().map(|t| t.as_str().to_string()),
@@ -221,17 +237,15 @@ fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
       decode_escalated(&task_ulid, &reason, attempts, pr_number, unclosed_issues)
     },
     | StoredNotice::Handover { task_ulid, old_worker, stale_epoch, new_worker, new_epoch } => {
-      Ok(LieutenantNotice::Handover {
-        task: ulid(&task_ulid)?,
-        old_worker: worker(&old_worker)?,
-        stale_epoch: fencing(stale_epoch)?,
-        new_worker: worker(&new_worker)?,
-        new_epoch: fencing(new_epoch)?,
-      })
+      decode_handover(&task_ulid, &old_worker, stale_epoch, &new_worker, new_epoch)
     },
     | StoredNotice::ReloadFailed { attempted_hash, active_hash, violations } => {
       decode_reload_failed(attempted_hash, &active_hash, violations)
     },
+    | StoredNotice::StopUnconfirmed { task_ulid, dispatch_id } => Ok(LieutenantNotice::StopUnconfirmed {
+      task: ulid(&task_ulid)?,
+      dispatch: DispatchId::parse(&dispatch_id).map_err(|_| corrupt(&dispatch_id))?,
+    }),
     | StoredNotice::DeliveryAbandoned { abandoned_key, task_ulid, detail } => Ok(LieutenantNotice::DeliveryAbandoned {
       abandoned_key: IdempotencyKey::parse(&abandoned_key).map_err(|_| corrupt(&abandoned_key))?,
       task: task_ulid.map(|t| ulid(&t)).transpose()?,
@@ -241,6 +255,22 @@ fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
       Ok(LieutenantNotice::SnapshotUnavailable { task: ulid(&task_ulid)?, failures, detail })
     },
   }
+}
+
+fn decode_handover(
+  task_ulid: &str,
+  old_worker: &str,
+  stale_epoch: u64,
+  new_worker: &str,
+  new_epoch: u64,
+) -> Result<LieutenantNotice, StoreError> {
+  Ok(LieutenantNotice::Handover {
+    task: ulid(task_ulid)?,
+    old_worker: worker(old_worker)?,
+    stale_epoch: fencing(stale_epoch)?,
+    new_worker: worker(new_worker)?,
+    new_epoch: fencing(new_epoch)?,
+  })
 }
 
 fn decode_escalated(
@@ -400,7 +430,14 @@ mod tests {
       roundtrip(OutboxPayload::Launch(LaunchOrder { launch, record_start: resume == 1 }), &key, &repo);
     }
     for dispatch in [None, Some(DispatchId::parse("ctx_1").expect("dispatch"))] {
-      let order = InterruptOrder { worker: worker.clone(), dispatch, task: task.clone(), stale_epoch: epoch };
+      let order = InterruptOrder {
+        lookup_run: Some("run_old".into()),
+        repo: repo.clone(),
+        worker: worker.clone(),
+        dispatch,
+        task: task.clone(),
+        stale_epoch: epoch,
+      };
       roundtrip(OutboxPayload::Interrupt(order), &key, &repo);
     }
     let violation = ConfigViolation::new(ConfigErrorCode::ShrinkBelowBusy, FieldPath::root().key("a").index(0), "m");

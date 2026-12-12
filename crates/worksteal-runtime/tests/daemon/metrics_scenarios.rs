@@ -81,10 +81,11 @@ impl worksteal_runtime::OrcaPort for CountingOrca {
   fn lookup_worker(
     &mut self,
     key: &worksteal_runtime::IdempotencyKey,
+    run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<worksteal_runtime::WorkerLookup, worksteal_runtime::PortError> {
     self.count();
-    self.inner.lookup_worker(key, stop)
+    self.inner.lookup_worker(key, run, stop)
   }
 
   fn worker_status(

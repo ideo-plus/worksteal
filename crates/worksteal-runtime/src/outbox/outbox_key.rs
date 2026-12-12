@@ -14,7 +14,7 @@ pub(crate) fn effect_key(
 ) -> Result<IdempotencyKey, IdError> {
   let text = match effect {
     | DomainEffect::SpawnWorker { task_key, epoch, .. } | DomainEffect::ResumeWorker { task_key, epoch, .. } => {
-      format!("spawn:{repo}:{}:{}", TaskUlid::from_key(*task_key), epoch.get())
+      return spawn_key(repo, &TaskUlid::from_key(*task_key), *epoch);
     },
     | DomainEffect::InterruptWorker { task_key, stale_epoch, .. } => {
       return interrupt_key(repo, &TaskUlid::from_key(*task_key), *stale_epoch);
@@ -24,6 +24,10 @@ pub(crate) fn effect_key(
     },
   };
   IdempotencyKey::parse(&text)
+}
+
+pub(crate) fn spawn_key(repo: &RepoId, task: &TaskUlid, epoch: FencingEpoch) -> Result<IdempotencyKey, IdError> {
+  IdempotencyKey::parse(&format!("spawn:{repo}:{task}:{}", epoch.get()))
 }
 
 /// 旧担当の中断（ドメインの失効と Q13 の引き継ぎで同じ形。重なれば 1 行にまとまる）。

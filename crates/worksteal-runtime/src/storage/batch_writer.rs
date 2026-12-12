@@ -102,7 +102,8 @@ fn write_transition(tx: &Transaction<'_>, transition: &OutboxTransition) -> Resu
     | _ => None,
   };
   tx.prepare_cached(
-    "UPDATE outbox_entries SET status = ?2, attempt = ?3, next_at = ?4, last_error_code = COALESCE(?5, last_error_code)
+    "UPDATE outbox_entries SET status = ?2, attempt = ?3, next_at = ?4, last_error_code = COALESCE(?5, last_error_code),
+       payload_json = CASE WHEN ?6 IS NULL THEN payload_json ELSE json_set(payload_json,'$.dispatch_id',?6) END
        WHERE idempotency_key = ?1",
   )?
   .execute(params![
@@ -110,7 +111,7 @@ fn write_transition(tx: &Transaction<'_>, transition: &OutboxTransition) -> Resu
     transition.status.column(),
     transition.attempts,
     next_at,
-    transition.last_error
+    transition.last_error, transition.located_dispatch.as_ref().map(crate::DispatchId::as_str)
   ])?;
   Ok(())
 }

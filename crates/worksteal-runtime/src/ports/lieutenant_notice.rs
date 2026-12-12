@@ -41,6 +41,8 @@ pub enum LieutenantNotice {
     /// 違反（最大 `MAX_REPORTED_VIOLATIONS` 件）。
     violations: Vec<ReportedViolation>,
   },
+  /// 旧担当の停止を確認できず、同じ dispatch の停止を再試行する。
+  StopUnconfirmed { task: TaskUlid, dispatch: crate::DispatchId },
   /// Outbox の行の配送をあきらめた（`DeadLetter`）。`Notice` の行があきらめられても新しい通知は作らない。
   DeliveryAbandoned {
     /// あきらめた行の冪等キー。

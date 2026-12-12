@@ -57,7 +57,6 @@ enum Flow {
 /// 核が 1 入力（制御要求ならその入力の列）を確定した結果。出た要求（配送など）はまだ実行していない。
 struct Handled {
   replies: Vec<ControlReply>,
-  now: TimestampSecs,
   requests: Vec<PortRequest>,
   flow: Flow,
 }
@@ -221,7 +220,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     if !yielding && self.inbox.signal.take_reload() {
       self.reloaded_last_turn = true;
       let handled = self.reload(ports, clock);
-      return self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
+      return self.deliver(ports, clock, handled.requests, handled.flow);
     }
     let wait = if yielding { Duration::ZERO } else { next_tick.saturating_duration_since(now) };
     match self.inbox.next(wait) {
@@ -247,7 +246,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     input: RuntimeInput,
   ) -> (Vec<ControlReply>, Flow) {
     let handled = self.handle(clock, input);
-    let flow = self.deliver(ports, clock, handled.now, handled.requests, handled.flow);
+    let flow = self.deliver(ports, clock, handled.requests, handled.flow);
     (handled.replies, flow)
   }
 
@@ -257,9 +256,9 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     let outputs = self.core.handle(RuntimeEnvelope { now, input });
     if outputs.fatal.is_some() {
       self.emit(clock, LogEvent::FatalStop);
-      return Handled { replies: outputs.replies, now, requests: Vec::new(), flow: Flow::Stop(DaemonExit::Fatal) };
+      return Handled { replies: outputs.replies, requests: Vec::new(), flow: Flow::Stop(DaemonExit::Fatal) };
     }
-    Handled { replies: outputs.replies, now, requests: outputs.requests, flow: Flow::Continue }
+    Handled { replies: outputs.replies, requests: outputs.requests, flow: Flow::Continue }
   }
 
   /// `handle` が出した要求を、停止の要求を確かめながら実行する（`flow` が止める流れなら実行しない）。
@@ -267,7 +266,6 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     &mut self,
     ports: &mut Option<&mut P>,
     clock: &dyn ClockPort,
-    now: TimestampSecs,
     requests: Vec<PortRequest>,
     flow: Flow,
   ) -> Flow {
@@ -277,15 +275,14 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     }
     let inbox = &mut self.inbox;
     let report =
-      self.driver.resume_until(&mut self.core, &mut owner.bundle(), now, requests, &mut || inbox.stop_requested());
+      self.driver.resume_until(&mut self.core, &mut owner.bundle(), clock, requests, &mut || inbox.stop_requested());
     self.settle(clock, &report)
   }
 
   /// 要求を実行する前ごとに停止の要求を確かめながら駆動し、配送の失敗をログに出す。
   fn drive_one(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
-    let envelope = RuntimeEnvelope { now: clock.now_secs(), input };
     let inbox = &mut self.inbox;
-    let report = self.driver.drive_until(&mut self.core, ports, envelope, &mut || inbox.stop_requested());
+    let report = self.driver.drive_until(&mut self.core, ports, clock, input, &mut || inbox.stop_requested());
     self.settle(clock, &report)
   }
 
@@ -322,7 +319,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
         }
         let (answer, handled) = self.control(request, clock, ports);
         let _ = reply.try_send(answer);
-        self.deliver(ports, clock, handled.now, handled.requests, handled.flow)
+        self.deliver(ports, clock, handled.requests, handled.flow)
       },
       | LoopMessage::Metrics { reply } => self.metrics(&reply, clock),
       | LoopMessage::Webhook(delivery) => {
@@ -407,7 +404,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     ports: &mut Option<&mut P>,
   ) -> (ControlResponse, Handled) {
     let ControlRequest { id, command } = request;
-    let idle = Handled { replies: Vec::new(), now: clock.now_secs(), requests: Vec::new(), flow: Flow::Continue };
+    let idle = Handled { replies: Vec::new(), requests: Vec::new(), flow: Flow::Continue };
     if self.dry_run && !command.is_read_only() {
       return (ControlResponse::error(Some(id), ControlErrorCode::DryRun), idle);
     }

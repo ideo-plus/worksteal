@@ -45,16 +45,35 @@ impl SqliteStore {
     let objects: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     let fresh = match (application_id, user_version) {
       | (0, 0) if objects == 0 => true,
-      | (APPLICATION_ID, USER_VERSION) => false,
+      | (APPLICATION_ID, USER_VERSION) => {
+        verify_schema(&connection)?;
+        false
+      },
       | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
     };
     configure(&connection, busy_timeout_ms)?;
     if fresh {
       initialize(&mut connection)?;
-    } else {
-      verify_schema(&connection)?;
     }
     Ok(Self { connection, binding: StoreBinding::fresh() })
+  }
+
+  pub(crate) fn read_latest_owner(&self, repo: &RepoId, task: &TaskUlid) -> Result<Option<DispatchRecord>, StoreError> {
+    shell_reader::latest_owner(&self.connection, repo, task)
+  }
+
+  /// 過去の世代も含め、対象の起動で dispatch を記録したか調べる。
+  pub(crate) fn launch_confirmed(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError> {
+    Ok(self.connection.query_row(
+      "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE repo_id = ?1 AND task_key = ?2 AND epoch = ?3 AND dispatch_id IS NOT NULL)",
+      rusqlite::params![repo.as_str(), task.as_str(), to_sql_int(epoch.get(), "epoch")?],
+      |row| row.get(0),
+    )?)
   }
 
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
@@ -144,7 +163,7 @@ impl SqliteStore {
     let meta = read_meta(&tx)?;
     let binding = OrcaRunBinding::decide(meta.orca_run_id.as_deref(), current, meta.open_launches);
     if binding == OrcaRunBinding::Recorded {
-      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+      record_run(&tx, meta.orca_run_id.as_deref(), current)?;
     }
     tx.commit()?;
     Ok(binding)
@@ -173,7 +192,7 @@ impl SqliteStore {
       batch_writer::write_side_batch(&tx, &batch, at)?;
     }
     if binding != OrcaRunBinding::Unchanged {
-      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+      record_run(&tx, meta.orca_run_id.as_deref(), current)?;
     }
     tx.commit()?;
     Ok((binding, acknowledged))
@@ -240,6 +259,28 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 /// 新しい Run で配送しても二重起動にならず、数えない（REV47-001）。
 const STARTED_LAUNCHES: &str =
   "effect_type IN ('SpawnWorker', 'ResumeWorker') AND status IN ('in_flight', 'failed_retry')";
+
+/// Run の変更と同じトランザクションで、未解決の停止が次回も元の Run を照合するようにする。
+fn record_run(tx: &rusqlite::Transaction<'_>, previous: Option<&str>, current: &str) -> Result<(), StoreError> {
+  tx.execute(
+    "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.lookup_run',?1)
+     WHERE effect_type IN ('SpawnWorker','ResumeWorker') AND json_extract(payload_json,'$.lookup_run') IS NULL
+       AND EXISTS (SELECT 1 FROM worker_dispatches d WHERE d.repo_id=outbox_entries.repo_id
+         AND d.task_key=outbox_entries.task_key AND d.epoch=outbox_entries.epoch AND d.dispatch_id IS NULL)",
+    [previous],
+  )?;
+  let pending = tx.execute(
+    "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.lookup_run',?1)
+     WHERE effect_type='InterruptWorker' AND status IN ('pending','in_flight','failed_retry')
+       AND json_extract(payload_json,'$.dispatch_id') IS NULL AND json_extract(payload_json,'$.lookup_run') IS NULL",
+    [previous],
+  )?;
+  if pending > 0 && previous.is_none() {
+    return Err(StoreError::RecoveryHeld("cannot resolve interrupt without the original Orca run".into()));
+  }
+  tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+  Ok(())
+}
 
 /// 前の Run の配送を照合した監査行の種類。
 const ORCA_RUN_ACKNOWLEDGED: &str = "OrcaRunAcknowledged";
@@ -373,6 +414,7 @@ fn apply_reconciliation(
   batch.audits.push(acknowledgement_audit(launch, runs.0, runs.1, reason, record_only)?);
   if !record_only {
     batch.transitions.push(OutboxTransition {
+      located_dispatch: None,
       key: order.launch.idempotency_key,
       status: OutboxStatus::DeadLetter,
       attempts: launch.attempts,

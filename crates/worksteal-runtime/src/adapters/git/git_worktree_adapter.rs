@@ -134,8 +134,10 @@ impl GitWorktreeAdapter {
   fn resolve(&self, target: &WorktreePath) -> Result<(&RepoId, &ChildWorktreeLayout), PortError> {
     let (repo, layout) = self.layout_for(target)?;
     let resolved = canonical(target.as_path())?;
-    if !resolved.starts_with(canonical(layout.child_root().as_path())?) {
-      return Err(rejected("worktree resolves outside the configured child root"));
+    let root = layout.child_root().as_path();
+    let relative = target.as_path().strip_prefix(root).map_err(|_| rejected("invalid child worktree path"))?;
+    if resolved != canonical(root)?.join(relative) {
+      return Err(rejected("child worktree path redirects to a different checkout"));
     }
     let toplevel = self.git_path(target.as_path(), &GitArg::Toplevel)?;
     let common = self.git_path(target.as_path(), &GitArg::CommonDir)?;

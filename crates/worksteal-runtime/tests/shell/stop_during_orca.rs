@@ -8,8 +8,8 @@ use crate::support::{RepoSpec, World, env, repo};
 use serde_json::json;
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
-  AbsoluteProgram, ChildWorktreeLayout, OrcaCaller, OrcaCliAdapter, PortBundle, RepoDisplayNames, RuntimeEnvelope,
-  RuntimeInput, StartGateClient, SyncDriver, TimerInput, WorktreePath,
+  AbsoluteProgram, ChildWorktreeLayout, OrcaCaller, OrcaCliAdapter, PortBundle, RepoDisplayNames, RuntimeInput,
+  StartGateClient, SyncDriver, TimerInput, WorktreePath,
 };
 
 pub(super) const ALPHA: &str = "acme/alpha";
@@ -20,7 +20,8 @@ fn program(root: &Path) -> AbsoluteProgram {
 cd '@ROOT@' || exit 1
 case "$1:$2" in
   check:*) echo 'OK: 0/8'; exit 0 ;;
-  orchestration:task-list) verb=list; seconds=59; result='{"runId":"run_clock","count":0,"tasks":[]}'; if [ -f marked ] && [ ! -f hidden ]; then result=$(cat listing); fi ;;
+  orchestration:task-list) verb=list; seconds=59; result='{"runId":"run_clock","count":0,"tasks":[]}'; if [ -f marked ] && [ ! -f hidden ]; then result=$(cat listing); fi; case "$*" in *--run=run_old*) result=$(cat old-listing) ;; esac ;;
+  orchestration:worker-stop) [ "$3" = "--dispatch=ctx_clock" ] || exit 1; verb=stop; seconds=1; result='{}' ;;
   orchestration:worker-start)
     for arg do case "$arg" in --task-title=*) echo "${arg#--task-title=}" >> start-titles ;; esac; done
     verb=start; seconds=59; result='{"dispatchId":"ctx_clock"}'; case "$*" in
@@ -63,7 +64,8 @@ fn stop_at(second: u64, expected: &[&str]) {
   let report = driver.drive_until(
     world.core.as_mut().expect("core"),
     &mut ports,
-    RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now)),
+    RuntimeInput::Timer(TimerInput::ScheduleRound),
     &mut || read_clock() >= second,
   );
   assert!(report.fatal.is_none(), "{report:?}");
@@ -178,7 +180,7 @@ fn final_attempt(stage: StopDuring) {
   let driver = SyncDriver::new(world.config_path(), env());
   let config = world.config_path();
   let now = TimestampSecs::new(world.now);
-  let envelope = || RuntimeEnvelope { now, input: RuntimeInput::Restarted };
+  let clock = worksteal_runtime::FakeClock::new(now);
   let mut ports = PortBundle {
     github: &mut world.github,
     orca: &mut orca,
@@ -187,7 +189,7 @@ fn final_attempt(stage: StopDuring) {
     notifier: &mut world.notifier,
   };
   let mut core = StartupOutcome::boot(&config, &env(), healthy_budget()).unwrap();
-  let report = driver.drive_until(&mut core, &mut ports, envelope(), &mut || {
+  let report = driver.drive_until(&mut core, &mut ports, &clock, RuntimeInput::Restarted, &mut || {
     fs::read_to_string(root.join("clock")).unwrap().trim().parse::<u64>().unwrap()
       >= if stage == StopDuring::TaskList { 1 } else { 60 }
   });
@@ -216,7 +218,8 @@ fn final_attempt(stage: StopDuring) {
     let pending = driver.drive(
       &mut core,
       &mut ports,
-      RuntimeEnvelope { now: TimestampSecs::new(now.get() + 1), input: RuntimeInput::Restarted },
+      &worksteal_runtime::FakeClock::new(TimestampSecs::new(now.get() + 1)),
+      RuntimeInput::Restarted,
     );
     assert!(pending.fatal.is_none(), "{pending:?}");
     assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "list\nstart\nlist\n");
@@ -228,7 +231,8 @@ fn final_attempt(stage: StopDuring) {
   let report = driver.drive(
     &mut core,
     &mut ports,
-    RuntimeEnvelope { now: TimestampSecs::new(now.get() + 2), input: RuntimeInput::Restarted },
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(now.get() + 2)),
+    RuntimeInput::Restarted,
   );
   assert!(report.fatal.is_none(), "{report:?}");
   let calls = fs::read_to_string(root.join("calls")).unwrap();
@@ -258,4 +262,64 @@ pub(super) fn seed_retry(world: &mut World, repository: &str, issue: u64) {
     .orca
     .fail_next_start(worksteal_runtime::PortError::new(worksteal_runtime::PortErrorKind::Unavailable, "fixture"));
   world.timer(TimerInput::ScheduleRound);
+}
+
+#[test]
+fn sc_014_a_run_switch_stops_the_unidentified_worker_in_its_original_run() {
+  use worksteal_domain::{RequestedAction, RestrictedAction};
+  use worksteal_runtime::{ControlInput, SqliteStore, TaskControl};
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let mut store = SqliteStore::open(&world.db_path(), 1000).unwrap();
+  store.bind_orca_run("run_old").unwrap();
+  world.boot();
+  let task = world.enqueue(ALPHA, &[70]);
+  world.orca.fail_next_start(worksteal_runtime::PortError::new(
+    worksteal_runtime::PortErrorKind::Unavailable,
+    "dispatch unavailable",
+  ));
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).unwrap();
+  world.orca.set_lookup_unavailable(true);
+  world.control(ControlInput::Task(TaskControl::RequestRestricted {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+  }));
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())), ["superseded"]);
+  world.core = None;
+  assert!(store.bind_orca_run("run_mid").unwrap().admits());
+  assert!(store.bind_orca_run("run_clock").unwrap().admits());
+  let owner = store.load_shell().unwrap().dispatches.pop().unwrap();
+  assert_eq!(owner.lookup_run.as_deref(), Some("run_old"));
+  let key = worksteal_runtime::IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).unwrap();
+  let root = world.dir.path().to_owned();
+  fs::write(root.join("clock"), "0\n").unwrap();
+  fs::write(
+    root.join("old-listing"),
+    json!({"runId":"run_old","count":1,"tasks":[{"id":"old","title":OrcaCliAdapter::idempotency_marker(&key)}]})
+      .to_string(),
+  )
+  .unwrap();
+  let mut orca = clocked_orca(&root);
+  let config = world.config_path();
+  let mut core = worksteal_runtime::StartupOutcome::boot(&config, &env(), crate::support::healthy_budget()).unwrap();
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let report = SyncDriver::new(config, env()).drive(
+    &mut core,
+    &mut ports,
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now + 3600)),
+    RuntimeInput::Restarted,
+  );
+  assert!(report.fatal.is_none(), "{report:?}");
+  assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "list\nworkers\nstop\n");
+  assert_eq!(world.outbox_status(&format!("interrupt:{ALPHA}:{task}:{}", epoch.get())), ["delivered"]);
 }

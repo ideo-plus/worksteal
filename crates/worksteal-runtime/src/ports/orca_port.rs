@@ -35,10 +35,11 @@ pub trait OrcaPort {
     if stop() { Ok(None) } else { self.start_worker(launch).map(|id| Some(StartReceipt::Located(id))) }
   }
 
-  /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。
+  /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。`run` を指定したときはその Run だけを照合する。
   fn lookup_worker(
     &mut self,
     key: &crate::IdempotencyKey,
+    run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<WorkerLookup, PortError>;
 

@@ -11,6 +11,8 @@ use crate::{
   OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
 };
 
+const LOCATED_STOP_FAILED: &str = "LocatedStopFailed";
+
 impl<S: CommitSink> RuntimeCore<S> {
   /// 期限の来た行を配送へ出す。起動命令は有効リースの世代と照合し、違えば `Superseded` にする。
   /// 起動済みで起動の記録だけが残った命令は、リースと関係なく記録だけを出し直す（起動はし直さない）。
@@ -28,6 +30,14 @@ impl<S: CommitSink> RuntimeCore<S> {
       if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
         continue;
       }
+      match self.handover_ready(row, &mut batch) {
+        | Ok(true) => {},
+        | Ok(false) => continue,
+        | Err(error) => {
+          out.fatal = Some(super::FatalError::Store(error));
+          return;
+        },
+      }
       if let Some(request) = self.plan_delivery(row.clone(), now, &mut batch) {
         launch_in_flight |= row.is_launch();
         requests.push(request);
@@ -38,6 +48,24 @@ impl<S: CommitSink> RuntimeCore<S> {
         Self::request(out, request);
       }
     }
+  }
+
+  fn handover_ready(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Result<bool, crate::StoreError> {
+    let OutboxPayload::Notice(message) = &row.payload else { return Ok(true) };
+    let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body else { return Ok(true) };
+    if self.sink.launch_confirmed(&row.repo, task, *new_epoch)? {
+      return Ok(true);
+    }
+    let pending = self.outbox.rows().iter().any(|launch| {
+      launch.is_launch()
+        && launch.repo == row.repo
+        && launch.task.as_ref() == Some(task)
+        && launch.epoch == Some(*new_epoch)
+    });
+    if !pending {
+      batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, None));
+    }
+    Ok(false)
   }
 
   fn needs_receipt(&self, row: &OutboxRecord) -> bool {
@@ -78,6 +106,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
     if let OutboxPayload::Launch(order) = &row.payload {
       batch.dispatches.push(DispatchRecord {
+        lookup_run: None,
         repo: row.repo.clone(),
         worker: order.launch.worker.clone(),
         epoch: order.launch.epoch,
@@ -150,18 +179,104 @@ impl<S: CommitSink> RuntimeCore<S> {
         batch.dispatches.extend(started(&row, None, worktree, now));
         batch.transitions.push(defer(&row, attempt, now, Some(OutboxRecord::START_UNCONFIRMED.into())));
       },
-      | DeliveryOutcome::StartStillUnconfirmed => {
+      | DeliveryOutcome::StartStillUnconfirmed | DeliveryOutcome::HandoverLookupFailed(_) => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
-      | DeliveryOutcome::Failed(_) if self.launched_unrecorded(&row) => {
+      | DeliveryOutcome::LocatedStopFailed { dispatch, .. } => {
+        return self.retry_located_stop(&row, attempt, dispatch, now, out);
+      },
+      | DeliveryOutcome::Failed(_) if self.must_retry_delivery(&row) => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
+      | DeliveryOutcome::HandoverUnsafe(error) => return self.reject_handover(&row, &error, now, out),
       | DeliveryOutcome::Completed => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
       },
-      | DeliveryOutcome::Failed(error) => self.fail_delivery(&row, attempt, &error, now, &mut batch),
+      | DeliveryOutcome::Failed(error) => {
+        self.fail_delivery(&row, attempt, &error, now, &mut batch);
+      },
     }
     self.record_side(batch, now, out);
+  }
+
+  fn must_retry_delivery(&self, row: &OutboxRecord) -> bool {
+    row.last_error.as_deref() == Some(LOCATED_STOP_FAILED)
+      || self.launched_unrecorded(row)
+      || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none())
+  }
+  fn retry_located_stop(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    dispatch: DispatchId,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let mut batch = CommitBatch::default();
+    let mut retry = defer(row, attempt, now, Some(LOCATED_STOP_FAILED.into()));
+    retry.located_dispatch = Some(dispatch.clone());
+    batch.transitions.push(retry);
+    batch.audits.push(AuditRecord {
+      event_type: "LocatedStopFailed",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: row.epoch.map(|e| e.get()),
+      summary: json!({"dispatch":dispatch.as_str()}),
+    });
+    if let (Some(settings), Some(task)) = (self.settings(&row.repo), row.task.clone()) {
+      let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key)) else {
+        out.fatal = Some(super::FatalError::Inconsistent("invalid stop notification key".into()));
+        return;
+      };
+      let body = LieutenantNotice::StopUnconfirmed { task, dispatch };
+      let message = notice(&key, &row.repo, settings, body);
+      batch.outbox.push(OutboxRecord::pending(key, row.repo.clone(), OutboxPayload::Notice(message)));
+    }
+    self.record_side(batch, now, out);
+  }
+
+  fn reject_handover(&mut self, row: &OutboxRecord, error: &PortError, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let mut batch = CommitBatch::default();
+    let OutboxPayload::Launch(order) = &row.payload else { return };
+    // この結果は元の Run の完全な一覧で配送印の不在を確認してから返る。
+    let code = "HandoverRejectedBeforeStart";
+    batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, Some(code.into())));
+    batch.audits.push(AuditRecord {
+      event_type: "WorktreeHandoverRejected",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: Some(order.launch.epoch.get()),
+      summary: json!({ "reason": error.detail() }),
+    });
+    if let Ok(key) = crate::outbox::handover_key(&row.repo, &order.launch.task, order.launch.epoch)
+      && let Some(notice) = self.outbox.get(&key)
+    {
+      batch.transitions.push(transition(notice, OutboxStatus::Superseded, notice.attempts, None));
+    }
+    if self.lease_matches(row) {
+      let command = crate::GatewayCommand::task(
+        row.repo.clone(),
+        crate::TaskCommand::Escalate {
+          task: order.launch.task.to_key(),
+          cause: worksteal_domain::ExternalEscalationCause::UnpushedDiffUnsafe,
+        },
+      );
+      self.apply_command_with(command, batch, now, out);
+    } else {
+      self.record_side(batch, now, out);
+    }
+    if out.fatal.is_none() {
+      let slot = (row.repo.clone(), order.launch.task.clone());
+      match self.sink.latest_owner(&row.repo, &order.launch.task) {
+        | Ok(Some(owner)) => {
+          self.dispatches.insert(slot, owner);
+        },
+        | Ok(None) => {
+          self.dispatches.remove(&slot);
+        },
+        | Err(error) => out.fatal = Some(super::FatalError::Store(error)),
+      }
+    }
   }
 
   /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
@@ -174,7 +289,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     batch: &mut CommitBatch,
   ) {
     let status = RetrySchedule::after_failure(attempt, error, now);
-    batch.transitions.push(transition(row, status, attempt, Some(format!("{:?}", error.kind()))));
+    let code = format!("{:?}", error.kind());
+    batch.transitions.push(transition(row, status, attempt, Some(code)));
     if status == OutboxStatus::DeadLetter {
       self.counters.outbox_dead_letters = self.counters.outbox_dead_letters.saturating_add(1);
       batch.outbox.extend(self.dead_letter_notice(row, error.detail()));
@@ -241,6 +357,7 @@ fn started(
 ) -> Option<DispatchRecord> {
   let OutboxPayload::Launch(order) = &row.payload else { return None };
   Some(DispatchRecord {
+    lookup_run: None,
     repo: row.repo.clone(),
     worker: order.launch.worker.clone(),
     epoch: order.launch.epoch,
@@ -258,7 +375,7 @@ fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<Stri
 }
 
 fn transition(row: &OutboxRecord, status: OutboxStatus, attempts: u32, last_error: Option<String>) -> OutboxTransition {
-  OutboxTransition { key: row.key.clone(), status, attempts, last_error }
+  OutboxTransition { located_dispatch: None, key: row.key.clone(), status, attempts, last_error }
 }
 
 /// 一度でも配送に出した起動命令を `Superseded` にするときの監査行。応答を失った配送で Orca が起動していれば、

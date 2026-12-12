@@ -8,8 +8,8 @@ use worksteal_domain::{
 };
 use worksteal_runtime::{
   ControlInput, ControlReply, DriveReport, EnvSnapshot, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier,
-  FakeOrca, HostBudgetSample, PortBundle, RepoId, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore,
-  StartupOutcome, SyncDriver, TaskControl, TaskUlid, TimerInput, WorktreePath,
+  FakeOrca, HostBudgetSample, PortBundle, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartupOutcome, SyncDriver,
+  TaskControl, TaskUlid, TimerInput, WorktreePath,
 };
 
 pub const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
@@ -146,7 +146,7 @@ impl World {
       notifier: &mut self.notifier,
     };
     let core = self.core.as_mut().expect("core");
-    driver.drive(core, &mut ports, RuntimeEnvelope { now: TimestampSecs::new(self.now), input })
+    driver.drive(core, &mut ports, &worksteal_runtime::FakeClock::new(TimestampSecs::new(self.now)), input)
   }
 
   pub fn advance(&mut self, secs: u64) {

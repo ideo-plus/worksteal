@@ -65,6 +65,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   ) -> Option<TransitionOutcome> {
     for row in self.removed_launches(&step) {
       batch.transitions.push(OutboxTransition {
+        located_dispatch: None,
         key: row.key.clone(),
         status: OutboxStatus::Superseded,
         attempts: row.attempts,

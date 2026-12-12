@@ -29,6 +29,7 @@ pub struct FakeOrca {
   record_failures: VecDeque<PortError>,
   start_script: VecDeque<StartScript>,
   status_failures: VecDeque<PortError>,
+  lookup_unavailable: bool,
   stop_failures: VecDeque<PortError>,
   statuses: BTreeMap<DispatchId, OrcaStatusSample>,
   issued: BTreeMap<IdempotencyKey, DispatchId>,
@@ -66,6 +67,11 @@ impl FakeOrca {
   /// 次の `worker_status` 1 回を `error` で失敗させる（積んだ順に消費する）。
   pub fn fail_next_status(&mut self, error: PortError) {
     self.status_failures.push_back(error);
+  }
+
+  /// 起動の照合一覧を取得できるかを設定する。
+  pub fn set_lookup_unavailable(&mut self, unavailable: bool) {
+    self.lookup_unavailable = unavailable;
   }
 
   /// 次の `stop_worker` 1 回を、停止せずに `error` で失敗させる（積んだ順に消費する）。
@@ -145,10 +151,14 @@ impl OrcaPort for FakeOrca {
   fn lookup_worker(
     &mut self,
     key: &IdempotencyKey,
+    _run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<crate::WorkerLookup, PortError> {
     if stop() {
       return Ok(crate::WorkerLookup::Interrupted);
+    }
+    if self.lookup_unavailable {
+      return Err(PortError::new(PortErrorKind::Unavailable, "worker list unavailable"));
     }
     Ok(self.issued.get(key).cloned().map_or(crate::WorkerLookup::Absent, crate::WorkerLookup::Found))
   }

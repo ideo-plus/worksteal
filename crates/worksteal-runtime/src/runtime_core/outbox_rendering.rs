@@ -70,13 +70,16 @@ impl<S: CommitSink> RuntimeCore<S> {
       },
       | DomainEffect::InterruptWorker { worker_key, task_key, stale_epoch } => {
         let task = TaskUlid::from_key(*task_key);
-        let dispatch = self
-          .dispatches
-          .get(&(repo.clone(), task.clone()))
-          .filter(|d| d.epoch == *stale_epoch)
-          .and_then(|d| d.dispatch.clone());
+        let prior = self.dispatches.get(&(repo.clone(), task.clone())).filter(|d| d.epoch == *stale_epoch);
         let worker = worker_id(interns, *worker_key)?;
-        Ok(OutboxPayload::Interrupt(InterruptOrder { worker, dispatch, task, stale_epoch: *stale_epoch }))
+        Ok(OutboxPayload::Interrupt(InterruptOrder {
+          lookup_run: prior.and_then(|d| d.lookup_run.clone()),
+          repo: repo.clone(),
+          worker,
+          dispatch: prior.and_then(|d| d.dispatch.clone()),
+          task,
+          stale_epoch: *stale_epoch,
+        }))
       },
       | DomainEffect::NotifyLieutenant { task_key, pr_number, reason, unclosed_issues } => {
         let body = LieutenantNotice::Escalated {

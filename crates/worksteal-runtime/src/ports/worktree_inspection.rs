@@ -19,3 +19,10 @@ pub struct WorktreeInspection {
   /// 最新の変更を push したリモート作業ブランチの実名（`NoPrWithPushedBranch` のとき。核は名前を推測しない）。
   pub pushed_branch: Option<String>,
 }
+
+impl WorktreeInspection {
+  /// Git 側で既存ツリーの引き継ぎ条件を満たすか。
+  pub(crate) fn safe_existing_handover(&self) -> bool {
+    self.unpushed_safe && self.state == WorktreeState::NoPrWithUnpushedLocalDiff
+  }
+}

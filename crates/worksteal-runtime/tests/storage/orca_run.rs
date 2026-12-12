@@ -276,3 +276,56 @@ fn a_verified_empty_attempt_preserves_the_previous_owner_and_both_history_rows()
     2
   );
 }
+
+#[test]
+fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
+  for (status, code, dispatch, path, expected) in [
+    ("superseded", "HandoverRejectedBeforeStart", None, None, 1),
+    ("superseded", "Unavailable", None, None, 2),
+    ("failed_retry", "OrcaStartUnconfirmed", None, Some("/new"), 2),
+    ("superseded", "HandoverRejectedBeforeStart", Some("ctx_started"), Some("/new"), 2),
+  ] {
+    let fixture = Fixture::new();
+    insert_launch(&fixture, "b", "ResumeWorker", status);
+    let db = fixture.raw();
+    db.execute(
+      "INSERT INTO worker_dispatches(repo_id,worker_id,epoch,task_key,dispatch_id,worktree_path,started_at)
+       SELECT repo_id,'old-worker',1,task_key,'ctx_earlier','/old/tree',0 FROM worker_dispatches WHERE epoch=2",
+      [],
+    )
+    .unwrap();
+    db.execute("UPDATE worker_dispatches SET dispatch_id=?1,worktree_path=?2 WHERE epoch=2", params![dispatch, path])
+      .unwrap();
+    db.execute("UPDATE outbox_entries SET last_error_code=?1", [code]).unwrap();
+    let (_, shell) = ReadOnlySnapshot::load(&fixture.path()).unwrap();
+    assert_eq!(shell.dispatches[0].epoch.get(), expected);
+    assert_eq!(db.query_row("SELECT count(*) FROM worker_dispatches", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+  }
+}
+
+#[test]
+fn missing_owner_index_is_refused_without_modifying_the_database() {
+  let fixture = Fixture::new();
+  insert_launch(&fixture, "a", "SpawnWorker", "delivered");
+  insert_launch(&fixture, "b", "ResumeWorker", "delivered");
+  let path = fixture.path();
+  let db = fixture.raw();
+  insert_launch(&fixture, "c", "NotifyLieutenant", "pending");
+  db.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.notice.kind','StopUnconfirmed','$.notice.dispatch_id','ctx_old') WHERE idempotency_key='c'", []).unwrap();
+  db.execute("INSERT INTO outbox_entries (idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,next_at,created_at)
+    SELECT 'interrupt',0,3,repo_id,task_key,epoch,'InterruptWorker',json_object('type','Interrupt','worker_id','w-1','task_ulid',task_key,'stale_epoch',epoch,'dispatch_id','ctx_old','lookup_run','run_old'),'failed_retry',1,10,0 FROM outbox_entries WHERE idempotency_key='b'", []).unwrap();
+  let shell = fixture.store.load_shell().unwrap();
+  assert_eq!(shell.dispatches.len(), 2);
+  assert_eq!(shell.outbox.len(), 2);
+  assert_eq!(SqliteStore::open(&path, 1000).unwrap().load_shell().unwrap(), shell);
+  drop(db);
+  drop(fixture.store);
+  let db = rusqlite::Connection::open(&path).unwrap();
+  db.execute_batch("DROP INDEX outbox_entries_owner; PRAGMA journal_mode=DELETE").unwrap();
+  drop(db);
+  let before = std::fs::read(&path).unwrap();
+  assert!(matches!(ReadOnlySnapshot::inspect(&path), Err(StoreError::SchemaMismatch)));
+  assert!(matches!(ReadOnlySnapshot::load(&path), Err(StoreError::SchemaMismatch)));
+  assert!(matches!(SqliteStore::open(&path, 1000), Err(StoreError::SchemaMismatch)));
+  assert_eq!(std::fs::read(&path).unwrap(), before);
+}

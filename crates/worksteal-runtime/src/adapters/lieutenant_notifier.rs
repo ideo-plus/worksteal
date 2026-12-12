@@ -48,6 +48,7 @@ impl LieutenantNotifier {
       | LieutenantNotice::Escalated { .. } => "worksteal: タスクをエスカレーションしました",
       | LieutenantNotice::Handover { .. } => "worksteal: タスクを別のワーカーへ引き継ぎました",
       | LieutenantNotice::ReloadFailed { .. } => "worksteal: 設定の再読込に失敗しました",
+      | LieutenantNotice::StopUnconfirmed { .. } => "worksteal: 旧担当の停止を確認できず再試行しています",
       | LieutenantNotice::DeliveryAbandoned { .. } => "worksteal: 外部への配送をあきらめました",
       | LieutenantNotice::SnapshotUnavailable { .. } => "worksteal: タスクの取り直しを止めました",
     }
@@ -152,6 +153,9 @@ fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {
       ("active_hash", json!(active_hash.to_hex())),
       ("violations", json!(violations.iter().map(|v| format!("{} {}", v.code, v.path)).collect::<Vec<_>>())),
     ],
+    | LieutenantNotice::StopUnconfirmed { task, dispatch } => {
+      vec![("kind", json!("stop_unconfirmed")), ("task", json!(task.as_str())), ("dispatch", json!(dispatch.as_str()))]
+    },
     | LieutenantNotice::DeliveryAbandoned { abandoned_key, task, detail: _ } => vec![
       ("kind", json!("delivery_abandoned")),
       ("abandoned_key", json!(abandoned_key.as_str())),

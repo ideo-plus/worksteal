@@ -182,6 +182,7 @@ CREATE TABLE outbox_entries (
   created_at      INTEGER NOT NULL,
   UNIQUE (commit_seq, effect_index)
 ) STRICT;
+CREATE INDEX outbox_entries_owner ON outbox_entries(repo_id, task_key, epoch);
 CREATE INDEX outbox_entries_open ON outbox_entries(status, commit_seq, effect_index)
   WHERE status IN ('pending', 'in_flight', 'failed_retry');
 

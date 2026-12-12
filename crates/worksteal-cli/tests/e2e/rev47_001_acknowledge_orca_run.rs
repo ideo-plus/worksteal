@@ -320,8 +320,8 @@ fn recover_old_launch(case: RecoveryCase) {
 fn finish_assignment(dir: &Scratch, config: &std::path::Path, bin: &std::path::Path, retry_due_at: Option<u64>) {
   use worksteal_domain::TimestampSecs;
   use worksteal_runtime::{
-    ClockPort, DaemonPorts, EnvSnapshot, ProductionPorts, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver,
-    SystemClock, TimerInput,
+    ClockPort, DaemonPorts, EnvSnapshot, ProductionPorts, RuntimeInput, StartupOutcome, SyncDriver, SystemClock,
+    TimerInput,
   };
   let env = EnvSnapshot::default();
   let mut core = StartupOutcome::boot(config, &env, crate::support::healthy_budget()).expect("rehydrate");
@@ -345,10 +345,10 @@ fn finish_assignment(dir: &Scratch, config: &std::path::Path, bin: &std::path::P
     let report = driver.drive(
       &mut core,
       &mut ports,
-      RuntimeEnvelope {
-        now: TimestampSecs::new(retry_due_at.unwrap_or_else(|| SystemClock.now_secs().get() + 1)),
-        input,
-      },
+      &worksteal_runtime::FakeClock::new(TimestampSecs::new(
+        retry_due_at.unwrap_or_else(|| SystemClock.now_secs().get() + 1),
+      )),
+      input,
     );
     assert!(report.fatal.is_none() && report.failures.is_empty(), "{report:?}");
   }

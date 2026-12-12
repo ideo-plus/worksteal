@@ -9,8 +9,8 @@ use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, RepoPool, Task, TimestampSecs, WorktreePolicy};
 use worksteal_runtime::{
   DriveReport, EnvSnapshot, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, HeartbeatInput,
-  HostBudgetSample, LieutenantNotice, PortBundle, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore,
-  StartupOutcome, SyncDriver, TaskUlid, WorkerId, WorktreePath,
+  HostBudgetSample, LieutenantNotice, PortBundle, RuntimeCore, RuntimeInput, SqliteStore, StartupOutcome, SyncDriver,
+  TaskUlid, WorkerId, WorktreePath,
 };
 
 use crate::key_map::{KeyMap, REPO_NAMES};
@@ -142,7 +142,7 @@ impl HarnessWorld {
       notifier: &mut self.notifier,
     };
     let core = self.core.as_mut().ok_or("core is down")?;
-    let report = driver.drive(core, &mut ports, RuntimeEnvelope { now: rust_time(quint_now), input });
+    let report = driver.drive(core, &mut ports, &worksteal_runtime::FakeClock::new(rust_time(quint_now)), input);
     match &report.fatal {
       | Some(fatal) => Err(format!("fatal: {fatal:?}")),
       | None => Ok(report),

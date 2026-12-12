@@ -325,7 +325,7 @@ impl OrcaPort for OrcaCliAdapter {
   ) -> Result<Option<StartReceipt>, PortError> {
     let marker = Self::idempotency_marker(&launch.idempotency_key);
     let args = self.launch_args(launch, &marker)?;
-    match self.lookup_worker(&launch.idempotency_key, stop)? {
+    match self.lookup_worker(&launch.idempotency_key, None, stop)? {
       | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::found_before_start(dispatch, stop()))),
       | WorkerLookup::Interrupted => return Ok(None),
       | WorkerLookup::Absent => {},
@@ -347,15 +347,27 @@ impl OrcaPort for OrcaCliAdapter {
       | _ => {},
     }
     if !stop()
-      && let Ok(WorkerLookup::Found(dispatch)) = self.lookup_worker(&launch.idempotency_key, stop)
+      && let Ok(WorkerLookup::Found(dispatch)) = self.lookup_worker(&launch.idempotency_key, None, stop)
     {
       return Ok(Some(StartReceipt::Located(dispatch)));
     }
     Err(PortError::new(PortErrorKind::StartUnconfirmed, "worker-start sent; its dispatch still needs reconciliation"))
   }
 
-  fn lookup_worker(&mut self, key: &IdempotencyKey, stop: &mut dyn FnMut() -> bool) -> Result<WorkerLookup, PortError> {
-    find_marked_dispatch(&self.caller, &Self::idempotency_marker(key), stop).map_err(undecidable)
+  fn lookup_worker(
+    &mut self,
+    key: &IdempotencyKey,
+    run: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<WorkerLookup, PortError> {
+    let scoped;
+    let caller = if let Some(run) = run {
+      scoped = self.caller.clone().with_run(run)?;
+      &scoped
+    } else {
+      &self.caller
+    };
+    find_marked_dispatch(caller, &Self::idempotency_marker(key), stop).map_err(undecidable)
   }
 
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {

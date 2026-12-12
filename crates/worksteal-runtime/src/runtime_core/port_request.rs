@@ -40,6 +40,8 @@ pub enum PortRequest {
   },
   /// D3：前の担当の作業ツリーを検査する。
   InspectWorktree {
+    /// この検査要求の通し番号。
+    seq: u64,
     /// 対象リポジトリ。
     repo: RepoId,
     /// 対象タスク。

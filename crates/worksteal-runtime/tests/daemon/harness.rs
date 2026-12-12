@@ -114,9 +114,10 @@ impl OrcaPort for SlowOrca<'_> {
   fn lookup_worker(
     &mut self,
     key: &worksteal_runtime::IdempotencyKey,
+    run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
-    self.inner.lookup_worker(key, stop)
+    self.inner.lookup_worker(key, run, stop)
   }
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.inner.worker_status(dispatch)
