@@ -2,7 +2,7 @@
 
 use worksteal_domain::{EscalationReason, FencingEpoch, IssueNumber, PrNumber};
 
-use super::ReportedViolation;
+use super::{ReportedViolation, WorktreeDisclosure};
 use crate::{ConfigHash, ConfigViolation, IdempotencyKey, TaskUlid, WorkerId};
 
 /// 担当中将への連絡の本文。
@@ -18,6 +18,8 @@ pub enum LieutenantNotice {
     pr: Option<PrNumber>,
     /// 閉じていない Issue。
     unclosed_issues: Vec<IssueNumber>,
+    /// `UnpushedDiffUnsafe` の元の作業ツリー（不明・他の理由は `None`）。
+    worktree: Option<WorktreeDisclosure>,
   },
   /// 前の担当があるタスクの再割当。
   Handover {
@@ -64,6 +66,14 @@ pub enum LieutenantNotice {
 }
 
 impl LieutenantNotice {
+  /// 元の作業ツリーを開示する通知なら、その開示（生成時の経路つき）。
+  pub const fn disclosure(&self) -> Option<&WorktreeDisclosure> {
+    match self {
+      | Self::Escalated { worktree: Some(disclosure), .. } => Some(disclosure),
+      | _ => None,
+    }
+  }
+
   /// `ReloadFailed` に載せる違反の最大件数。
   pub const MAX_REPORTED_VIOLATIONS: usize = 50;
 

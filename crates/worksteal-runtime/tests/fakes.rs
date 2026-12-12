@@ -68,6 +68,7 @@ fn message(idempotency_key: &str) -> LieutenantMessage {
       reason: EscalationReason::UnpushedDiffUnsafe,
       pr: None,
       unclosed_issues: Vec::new(),
+      worktree: None,
     },
   }
 }

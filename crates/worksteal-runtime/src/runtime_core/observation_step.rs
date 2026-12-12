@@ -277,7 +277,8 @@ impl<S: CommitSink> RuntimeCore<S> {
       observed_state: event.state,
     };
     let command = ObservationCommand::Apply { new_task_key: task.key, observation, retry_policy, grace };
-    let applied = self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, now, out);
+    let applied =
+      self.apply_command_with(GatewayCommand::Observation { repo: repo.clone(), command }, mark, None, now, out);
     if applied.is_some() && event.state == ObservedGitHubState::Merged {
       self.request_reconcile(&repo, Some(event.pr), &[], out);
     }

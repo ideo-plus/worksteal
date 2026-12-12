@@ -3,11 +3,12 @@
 use serde_json::json;
 use worksteal_domain::{TimestampSecs, TransitionOutcome};
 
+use super::outbox_rendering::RenderHints;
 use super::outbox_step::superseded_after_attempt;
 use super::{CommitSink, ControlReply, FatalError, RuntimeCore, RuntimeOutputs};
 use crate::{
   AuditRecord, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, IdempotencyKey, OutboxRecord, OutboxStatus,
-  OutboxTransition, PreparedStep, RepoId, TaskUlid,
+  OutboxTransition, PreparedStep, RepoId, TaskUlid, WorktreePath,
 };
 
 impl<S: CommitSink> RuntimeCore<S> {
@@ -18,20 +19,23 @@ impl<S: CommitSink> RuntimeCore<S> {
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) -> Option<TransitionOutcome> {
-    self.apply_command_with(command, CommitBatch::default(), now, out)
+    self.apply_command_with(command, CommitBatch::default(), None, now, out)
   }
 
   /// `apply_command` に Shell 側の行を添える。拒否のときも添えた行（Webhook の処理済み記録など）は書く。
+  /// `unsafe_tree` は引き継げない未 push 差分の元の作業ツリー（`UnpushedDiffUnsafe` の通知に載せる）。
   pub(super) fn apply_command_with(
     &mut self,
     command: GatewayCommand,
     extra: CommitBatch,
+    unsafe_tree: Option<WorktreePath>,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) -> Option<TransitionOutcome> {
     match self.gateway.prepare(command, now) {
       | Ok(step) => {
-        let rows = self.render_effects(&step, None, out)?;
+        let hints = RenderHints { unsafe_tree, ..RenderHints::default() };
+        let rows = self.render_effects(&step, hints, out)?;
         let mut batch = extra;
         batch.outbox.splice(0..0, rows);
         self.commit_step(step, batch, out)

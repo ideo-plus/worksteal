@@ -147,8 +147,13 @@ fn effect_row(effect: &DomainEffect, repo: &RepoId, step: &PreparedStep, seq: u6
       let task = TaskUlid::from_key(*task_key);
       let key =
         IdempotencyKey::parse(&format!("notify:{repo}:{task}:{}:{seq}:{index}", reason_code(*reason))).expect("key");
-      let body =
-        LieutenantNotice::Escalated { task, reason: *reason, pr: *pr_number, unclosed_issues: unclosed_issues.clone() };
+      let body = LieutenantNotice::Escalated {
+        task,
+        reason: *reason,
+        pr: *pr_number,
+        unclosed_issues: unclosed_issues.clone(),
+        worktree: None,
+      };
       let message =
         LieutenantMessage { idempotency_key: key.clone(), repo: repo.clone(), target_bot: "bot".to_string(), body };
       (key, OutboxPayload::Notice(message))

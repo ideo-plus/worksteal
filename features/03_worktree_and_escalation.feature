@@ -39,6 +39,7 @@ Feature: 作業ツリー引き継ぎ 3 分岐・ポイズンピル対策・権�
       When worksteal が Issue #83 のスティーリング可否を判定する
       Then Issue #83 は差分を保持したまま Escalated 状態へ遷移する
       And 担当中将 "worksteal中将" へ未保存差分ありの原因サマリと worktree パスが通知される
+      And worktree パスは通知の生成時に確定した宛先と経路の通知本文にだけ含まれ、宛先または経路が変わった間は送られない
       And 未 push 差分は一切削除・上書きされない
 
   Rule: ポイズンピル 3 回上限とバックオフ、および禁止操作 5 領域の無条件 Escalated を守る

@@ -11,7 +11,8 @@ use worksteal_runtime::{
   AbsoluteProgram, ChildWorktreeLayout, ChildWorktreePlan, DispatchId, EnvVarName, EscalationChannel, GateDenial,
   IdempotencyKey, LieutenantMessage, LieutenantNotice, LieutenantNotifier, LieutenantNotifierPort, ModelName,
   OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortErrorKind, RepoDisplayNames, RepoId, StartGateClient,
-  StartGateVerdict, StartReceipt, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreePath,
+  StartGateVerdict, StartReceipt, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase,
+  WorktreeDisclosure, WorktreePath,
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -461,6 +462,7 @@ fn orca_mail_sends_the_key_first_through_stdin_without_secrets() {
       reason: EscalationReason::UnpushedDiffUnsafe,
       pr: None,
       unclosed_issues: Vec::new(),
+      worktree: None,
     },
   };
   notifier.deliver(&message).expect("sent");
@@ -475,6 +477,137 @@ fn orca_mail_sends_the_key_first_through_stdin_without_secrets() {
 
   let unsafe_bot = LieutenantMessage { target_bot: "-x".to_string(), ..message };
   assert_eq!(notifier.deliver(&unsafe_bot).expect_err("unsafe").kind(), PortErrorKind::Rejected);
+  assert_eq!(orca.calls_of("send").len(), 1);
+}
+
+#[derive(Clone, Default)]
+struct Sink(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    self.0.borrow_mut().extend_from_slice(buf);
+    Ok(buf.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+fn disclosed(channel: EscalationChannel, path: &str) -> LieutenantMessage {
+  LieutenantMessage {
+    idempotency_key: IdempotencyKey::parse(&format!("notify:o/r:{TASK}:UnpushedDiffUnsafe:3:0")).expect("key"),
+    repo: repo(),
+    target_bot: "worksteal中将".to_string(),
+    body: LieutenantNotice::Escalated {
+      task: TaskUlid::parse(TASK).expect("ulid"),
+      reason: EscalationReason::UnpushedDiffUnsafe,
+      pr: None,
+      unclosed_issues: Vec::new(),
+      worktree: Some(WorktreeDisclosure { path: wt(Path::new(path)), channel }),
+    },
+  }
+}
+
+/// SC-018：パスは標準入力の本文の 1 行にだけ載り、引数・件名・`stdout` の経路には出ない。
+#[test]
+fn sc_018_the_worktree_path_travels_only_in_the_orca_mail_body() {
+  let path = "/tmp/ws 83\nrepo: evil/x";
+  let orca = FakeOrca::new();
+  orca.reply("send", &ok(&json!({"messageId": "msg_1"})));
+  let sink = Sink::default();
+  let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(sink.clone()))
+    .with_channel(repo(), EscalationChannel::OrcaMail);
+  notifier.deliver(&disclosed(EscalationChannel::OrcaMail, path)).expect("sent");
+  let [call] = orca.calls_of("send").try_into().expect("one send");
+  assert!(
+    call.contains("--to=bot:worksteal中将") && call.contains("--subject=worksteal: タスクをエスカレーションしました")
+  );
+  assert!(!call.contains("ws 83") && !call.contains("evil"), "{call}");
+  let body = orca.stdin("send", 1);
+  assert!(body.contains("worktree_path: \"/tmp/ws 83\\nrepo: evil/x\"\n"), "{body}");
+  assert_eq!(body.lines().filter(|line| line.starts_with("repo: ")).count(), 1, "{body}");
+  assert!(sink.0.borrow().is_empty());
+
+  let stdout = Sink::default();
+  let mut notifier =
+    LieutenantNotifier::new(None, Box::new(stdout.clone())).with_channel(repo(), EscalationChannel::Stdout);
+  notifier.deliver(&disclosed(EscalationChannel::Stdout, path)).expect("written");
+  let line = String::from_utf8(stdout.0.borrow().clone()).expect("utf8");
+  assert_eq!(line.matches('\n').count(), 1);
+  assert!(!line.contains("ws 83") && !line.contains("worktree"), "{line}");
+}
+
+/// SC-018：開示を持つ通知は生成時の経路でだけ送る。登録が違う・ない場合は送らずに失敗し、既定の経路へ振り替えない。
+#[test]
+fn sc_018_a_disclosed_notice_is_never_rerouted() {
+  let orca = FakeOrca::new();
+  orca.reply("send", &ok(&json!({"messageId": "msg_1"})));
+  let sink = Sink::default();
+  let unregistered = LieutenantMessage {
+    repo: RepoId::parse("o/removed").expect("repo"),
+    ..disclosed(EscalationChannel::OrcaMail, "/tmp/ws-83")
+  };
+  let cases = [
+    (Some(EscalationChannel::Stdout), disclosed(EscalationChannel::OrcaMail, "/tmp/ws-83")),
+    (Some(EscalationChannel::OrcaMail), disclosed(EscalationChannel::Stdout, "/tmp/ws-83")),
+    (Some(EscalationChannel::OrcaMail), unregistered),
+  ];
+  for (registered, message) in cases {
+    let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(sink.clone()));
+    if let Some(channel) = registered {
+      notifier = notifier.with_channel(repo(), channel);
+    }
+    let error = notifier.deliver(&message).expect_err("not rerouted");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert!(!error.detail().contains("ws-83"));
+  }
+  assert!(orca.calls_of("send").is_empty());
+  assert!(sink.0.borrow().is_empty());
+}
+
+fn config_accepts_target(name: &str) -> bool {
+  let yaml = format!(
+    "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: /var/lib/worksteal/s.db\n\
+     webhook:\n  secret_env: WORKSTEAL_WEBHOOK_SECRET\nrepositories:\n  - repo: o/r\n    \
+     orca_repo_id: 00000000-0000-4000-8000-000000000000\n    local_clone_path: /srv/repos/r0\n    \
+     lieutenant_bot: lieutenant\n    max_workers: 1\n    allowed_agents: [antigravity]\n    \
+     allowed_models: [gemini-4-neon-medium]\n    forbidden_models: [\"*high*\"]\n    escalation:\n      \
+     target_bot: {}\n",
+    serde_json::to_string(name).expect("yaml string")
+  );
+  let env = worksteal_runtime::EnvSnapshot::from_names(["WORKSTEAL_WEBHOOK_SECRET"]);
+  worksteal_runtime::ValidatedConfig::from_yaml(yaml.as_bytes(), &env).is_ok()
+}
+
+/// SC-018：設定が受け付ける宛先の名前と、送信側が送れる名前を一致させる（受理した宛先が配送で拒否されない）。
+#[test]
+fn sc_018_config_and_sender_agree_on_target_bot_names() {
+  let long = "a".repeat(65);
+  let names =
+    ["worksteal中将", "Orca-Bot_1", "worksteal 中将", "-bot", "tab\tbot", "line\nbot", "\u{7f}bot", long.as_str()];
+  for name in names {
+    let orca = FakeOrca::new();
+    orca.reply("send", &ok(&json!({"messageId": "msg_1"})));
+    let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(std::io::sink()))
+      .with_channel(repo(), EscalationChannel::OrcaMail);
+    let message =
+      LieutenantMessage { target_bot: name.to_string(), ..disclosed(EscalationChannel::OrcaMail, "/tmp/ws-83") };
+    let sent = notifier.deliver(&message).is_ok();
+    assert_eq!(config_accepts_target(name), sent, "{name:?}: config and sender disagree");
+  }
+}
+
+/// SC-018：偽の Orca の `ok:false` は `Rejected` になり、失敗の内容にパスを写さない。
+#[test]
+fn sc_018_orca_ok_false_is_rejected_without_the_path() {
+  let orca = FakeOrca::new();
+  orca.reply("send", &refused("bot_not_found"));
+  let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(std::io::sink()))
+    .with_channel(repo(), EscalationChannel::OrcaMail);
+  let error = notifier.deliver(&disclosed(EscalationChannel::OrcaMail, "/tmp/ws 83")).expect_err("refused");
+  assert_eq!(error.kind(), PortErrorKind::Rejected);
+  assert!(!error.detail().contains("ws 83"), "{}", error.detail());
   assert_eq!(orca.calls_of("send").len(), 1);
 }
 

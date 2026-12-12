@@ -95,7 +95,11 @@
 
 #### 3.3 要求・シナリオ別検証境界の整理
 
-- **Quint 仕様で直接再生・検査済み**：`SC-001`〜`SC-021`, `SC-025`〜`SC-032`, `SC-035`〜`SC-043`（`REQ-WS-001`〜`026`, `REQ-WS-028`, `REQ-WS-032`〜`037`）。
+- **Quint 仕様で直接再生・検査済み**：`SC-001`〜`SC-021`, `SC-025`〜`SC-032`, `SC-035`〜`SC-043`（`REQ-WS-001`〜`026`, `REQ-WS-028`, `REQ-WS-032`〜`037`）。ただし `SC-018` で検査済みなのはドメインの遷移だけである（次項）。
+- **`SC-018` の Quint・MBT の対象と対象外**：
+  - 対象：`sc018WorktreeUnpushedUnsafeEscalateTest` とその MBT トレース（`traces/main/sc018WorktreeUnpushedUnsafeEscalateTest.steps.json`）で、`Escalated` への遷移、理由 `EscUnpushedDiffUnsafe`、担当の Orca Bot への通知 1 件、差分の保全を検査する。
+  - 対象外：通知本文への元の作業ツリーのパスの載せ方、生成時の `escalation.target_bot`・経路への固定、宛先・経路の変更・削除・無効な名前・`Rejected`・`Malformed` のときの保留と試行の非消費、上限に達した一時エラーでの保留、ログ・メトリクス・診断への非露出。これらは Outbox の配送（Imperative Shell）の振る舞いで、モデルの状態に Outbox・設定の再読込・配送の結果を持たないため、Quint・MBT では検査していない。
+  - 代わりの検査：`crates/worksteal-runtime/tests/shell/sc018_notice_scenarios.rs` の `sc_018_*`（保留・再起動・設定の変更と復旧・`Rejected` の保留・`sc_018_a_malformed_send_holds_without_spending_attempts`・`sc_018_unavailable_respects_backoff_and_holds_at_the_limit`・`sc_018_alternating_failures_beyond_the_limit_never_abandon_the_path_notice`・`sc_018_notices_without_a_path_keep_the_existing_limits`・別の配送の進行・保存失敗・ログ・`sc_018_a_type_mismatched_row_never_echoes_the_path_in_diagnostics`）、`tests/orca_adapter.rs` の `sc_018_*`（本文・引数・経路・宛先名の規則の一致・`ok:false`）、`src/outbox/stored_payload.rs` の単体試験（保存形式）。
 - **Imperative Shell / PBT / AST リンタ境界で検証（Quint モデル外）**：
   - `SC-022`, `SC-023`, `SC-024`（`REQ-WS-031`）：起動時 YAML 構文・未知キー・型・`forbidden_models` グロブ照合の境界検証（PBT 対象）。
   - `SC-033`（`REQ-WS-027`, `REQ-WS-029`）：Rust Functional Core の Lean 4 7 定理および `worksteal-lint`（`syn` AST リンタ）・ITF 1:1 MBT リプレイ。

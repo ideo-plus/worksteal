@@ -5,9 +5,9 @@ use worksteal_domain::{AttemptCount, EscalationReason, FencingEpoch, IssueNumber
 
 use super::{InterruptOrder, LaunchOrder, OutboxPayload};
 use crate::{
-  ChildWorktreePlan, ConfigErrorCode, ConfigHash, DispatchId, FieldPath, IdempotencyKey, LieutenantMessage,
-  LieutenantNotice, ModelName, RepoId, ReportedViolation, StoreError, TaskUlid, WorkerId, WorkerLaunch,
-  WorktreeAssignment, WorktreeBase, WorktreePath,
+  ChildWorktreePlan, ConfigErrorCode, ConfigHash, DispatchId, EscalationChannel, FieldPath, IdempotencyKey,
+  LieutenantMessage, LieutenantNotice, ModelName, RepoId, ReportedViolation, StoreError, TaskUlid, WorkerId,
+  WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreeDisclosure, WorktreePath,
 };
 
 const COLUMN: &str = "outbox_entries.payload_json";
@@ -59,12 +59,48 @@ enum StoredWorktree {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind")]
 enum StoredNotice {
-  Escalated { task_ulid: String, reason: String, attempts: u8, pr_number: Option<u64>, unclosed_issues: Vec<u64> },
-  Handover { task_ulid: String, old_worker: String, stale_epoch: u64, new_worker: String, new_epoch: u64 },
-  ReloadFailed { attempted_hash: Option<String>, active_hash: String, violations: Vec<StoredViolation> },
-  StopUnconfirmed { task_ulid: String, dispatch_id: String },
-  DeliveryAbandoned { abandoned_key: String, task_ulid: Option<String>, detail: String },
-  SnapshotUnavailable { task_ulid: String, failures: u32, detail: String },
+  Escalated {
+    task_ulid: String,
+    reason: String,
+    attempts: u8,
+    pr_number: Option<u64>,
+    unclosed_issues: Vec<u64>,
+    /// 欄の欠けた行は読まない（`Option` の暗黙の `None` で「パス不明」と読み替えない）。
+    #[serde(deserialize_with = "Option::deserialize")]
+    worktree: Option<StoredDisclosure>,
+  },
+  Handover {
+    task_ulid: String,
+    old_worker: String,
+    stale_epoch: u64,
+    new_worker: String,
+    new_epoch: u64,
+  },
+  ReloadFailed {
+    attempted_hash: Option<String>,
+    active_hash: String,
+    violations: Vec<StoredViolation>,
+  },
+  StopUnconfirmed {
+    task_ulid: String,
+    dispatch_id: String,
+  },
+  DeliveryAbandoned {
+    abandoned_key: String,
+    task_ulid: Option<String>,
+    detail: String,
+  },
+  SnapshotUnavailable {
+    task_ulid: String,
+    failures: u32,
+    detail: String,
+  },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDisclosure {
+  path: String,
+  channel: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,12 +112,12 @@ struct StoredViolation {
 
 /// 配送内容を JSON にする。
 pub(crate) fn encode_payload(payload: &OutboxPayload) -> Result<String, StoreError> {
-  serde_json::to_string(&stored(payload)).map_err(StoreError::Payload)
+  serde_json::to_string(&stored(payload)).map_err(|e| StoreError::payload(&e))
 }
 
 /// 行の `repo_id` と JSON から配送内容を戻す。値域外は破損として拒否する。
 pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) -> Result<OutboxPayload, StoreError> {
-  let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
+  let stored: Stored = serde_json::from_str(json).map_err(|e| StoreError::payload(&e))?;
   match stored {
     | Stored::Launch(launch) => decode_launch(key, repo, launch),
     | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {
@@ -186,7 +222,7 @@ fn decode_worktree(
 
 fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
   match notice {
-    | LieutenantNotice::Escalated { task, reason, pr, unclosed_issues } => StoredNotice::Escalated {
+    | LieutenantNotice::Escalated { task, reason, pr, unclosed_issues, worktree } => StoredNotice::Escalated {
       task_ulid: task.as_str().to_string(),
       reason: crate::storage::reason_code(*reason),
       attempts: match reason {
@@ -195,6 +231,10 @@ fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
       },
       pr_number: pr.map(|p| p.get()),
       unclosed_issues: unclosed_issues.iter().map(|i| i.get()).collect(),
+      worktree: worktree.as_ref().map(|disclosure| StoredDisclosure {
+        path: disclosure.path.to_stored(),
+        channel: channel_name(disclosure.channel).to_string(),
+      }),
     },
     | LieutenantNotice::Handover { task, old_worker, stale_epoch, new_worker, new_epoch } => StoredNotice::Handover {
       task_ulid: task.as_str().to_string(),
@@ -233,8 +273,8 @@ fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
 
 fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
   match stored {
-    | StoredNotice::Escalated { task_ulid, reason, attempts, pr_number, unclosed_issues } => {
-      decode_escalated(&task_ulid, &reason, attempts, pr_number, unclosed_issues)
+    | StoredNotice::Escalated { task_ulid, reason, attempts, pr_number, unclosed_issues, worktree } => {
+      decode_escalated(&task_ulid, &reason, attempts, pr_number, unclosed_issues, worktree)
     },
     | StoredNotice::Handover { task_ulid, old_worker, stale_epoch, new_worker, new_epoch } => {
       decode_handover(&task_ulid, &old_worker, stale_epoch, &new_worker, new_epoch)
@@ -279,13 +319,32 @@ fn decode_escalated(
   attempts: u8,
   pr_number: Option<u64>,
   unclosed_issues: Vec<u64>,
+  worktree: Option<StoredDisclosure>,
 ) -> Result<LieutenantNotice, StoreError> {
   Ok(LieutenantNotice::Escalated {
     task: ulid(task_ulid)?,
     reason: escalation_reason(reason, attempts)?,
     pr: pr_number.map(pr).transpose()?,
     unclosed_issues: unclosed_issues.into_iter().map(issue).collect::<Result<_, _>>()?,
+    worktree: worktree.map(disclosure).transpose()?,
   })
+}
+
+fn disclosure(stored: StoredDisclosure) -> Result<WorktreeDisclosure, StoreError> {
+  let channel = EscalationChannel::CHOICES
+    .iter()
+    .find(|(name, _)| *name == stored.channel)
+    .map(|(_, channel)| *channel)
+    .ok_or_else(|| corrupt(&stored.channel))?;
+  let path = WorktreePath::from_stored(&stored.path).map_err(|_| corrupt("worktree path"))?;
+  Ok(WorktreeDisclosure { path, channel })
+}
+
+const fn channel_name(channel: EscalationChannel) -> &'static str {
+  match channel {
+    | EscalationChannel::OrcaMail => "orca-mail",
+    | EscalationChannel::Stdout => "stdout",
+  }
 }
 
 fn decode_reload_failed(
@@ -369,9 +428,9 @@ mod tests {
 
   use super::{decode_payload, encode_payload};
   use crate::{
-    ChildWorktreePlan, ConfigErrorCode, ConfigHash, ConfigViolation, DispatchId, FieldPath, IdempotencyKey,
-    InterruptOrder, LaunchOrder, LieutenantMessage, LieutenantNotice, ModelName, OutboxPayload, RepoId, TaskUlid,
-    WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreePath,
+    ChildWorktreePlan, ConfigErrorCode, ConfigHash, ConfigViolation, DispatchId, EscalationChannel, FieldPath,
+    IdempotencyKey, InterruptOrder, LaunchOrder, LieutenantMessage, LieutenantNotice, ModelName, OutboxPayload, RepoId,
+    TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreeDisclosure, WorktreePath,
   };
 
   fn roundtrip(payload: OutboxPayload, key: &IdempotencyKey, repo: &RepoId) {
@@ -448,12 +507,14 @@ mod tests {
         reason: EscalationReason::PoisonPill { attempts: AttemptCount::new(3) },
         pr: Some(PrNumber::new(4).expect("pr")),
         unclosed_issues: vec![IssueNumber::new(5).expect("issue")],
+        worktree: None,
       },
       LieutenantNotice::Escalated {
         task: task.clone(),
         reason: EscalationReason::RestrictedAction(RestrictedAction::CiWorkflowChangeApproval),
         pr: None,
         unclosed_issues: Vec::new(),
+        worktree: None,
       },
       LieutenantNotice::Handover {
         task: task.clone(),
@@ -474,6 +535,52 @@ mod tests {
       let message =
         LieutenantMessage { idempotency_key: key.clone(), repo: repo.clone(), target_bot: "bot".to_string(), body };
       roundtrip(OutboxPayload::Notice(message), &key, &repo);
+    }
+  }
+
+  /// SC-018：元の作業ツリー（空白・改行・UTF-8 でないバイト）と生成時の経路を保存し、同じ値へ戻す。
+  #[test]
+  fn escalated_notices_keep_the_disclosed_tree_and_route() {
+    let repo = RepoId::parse("acme/alpha").expect("repo");
+    let key = IdempotencyKey::parse("notify:acme/alpha:k:1").expect("key");
+    let raws: [&[u8]; 3] = [b"/tmp/ws 83", b"/tmp/a\nrepo: evil/x", b"/tmp/ws-\xff"];
+    for raw in raws {
+      for channel in [EscalationChannel::OrcaMail, EscalationChannel::Stdout] {
+        let path = WorktreePath::parse(Path::new(std::ffi::OsStr::from_bytes(raw))).expect("path");
+        let body = LieutenantNotice::Escalated {
+          task: TaskUlid::from_key(TaskKey::new(1, 2)),
+          reason: EscalationReason::UnpushedDiffUnsafe,
+          pr: None,
+          unclosed_issues: Vec::new(),
+          worktree: Some(WorktreeDisclosure { path, channel }),
+        };
+        let message = LieutenantMessage {
+          idempotency_key: key.clone(),
+          repo: repo.clone(),
+          target_bot: "worksteal中将".to_string(),
+          body,
+        };
+        roundtrip(OutboxPayload::Notice(message), &key, &repo);
+      }
+    }
+  }
+
+  /// 欄の欠けた行・未知の経路・壊れたパスは「パス不明」と読み替えずに拒否する（未リリースなので旧形式を読まない）。
+  #[test]
+  fn escalated_rows_without_a_valid_disclosure_field_are_rejected() {
+    let repo = RepoId::parse("acme/alpha").expect("repo");
+    let key = IdempotencyKey::parse("notify:acme/alpha:k:1").expect("key");
+    let head = r#"{"type":"Notice","target_bot":"b","notice":{"kind":"Escalated","task_ulid":"00000000000000000000000001","reason":"UnpushedDiffUnsafe","attempts":0,"pr_number":null,"unclosed_issues":[]"#;
+    let explicit_null = format!("{head},\"worktree\":null}}}}");
+    assert!(decode_payload(&key, &repo, &explicit_null).is_ok());
+    for tail in [
+      String::new(),
+      r#","worktree":{"path":"/w","channel":"slack"}"#.to_string(),
+      r#","worktree":{"path":"relative","channel":"orca-mail"}"#.to_string(),
+      r#","worktree":{"path":"bytes:zz","channel":"stdout"}"#.to_string(),
+    ] {
+      let json = format!("{head}{tail}}}}}");
+      assert!(decode_payload(&key, &repo, &json).is_err(), "{json}");
     }
   }
 
