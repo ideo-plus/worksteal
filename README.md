@@ -31,7 +31,6 @@ SRS / EARS (docs/spec/srs.md)
 | [docs/design/config-schema.md](docs/design/config-schema.md) | `worksteal.yaml` 設定スキーマ仕様・起動時／再読込エラー仕様・PBT クラス |
 | [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | 文書・仕様・Gherkin・YAML・Markdown リンクの決定論的整合チェッカ |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応） |
-| [.github/workflows/review-thread-resolution.yml](.github/workflows/review-thread-resolution.yml) | 未解決レビュースレッド 0 件検証ワークフロー |
 | [AGENTS.md](AGENTS.md) | リポジトリ固有の永続運用規約（開発・レビュー参加時の必読文書） |
 
 ## ローカル整合チェック
