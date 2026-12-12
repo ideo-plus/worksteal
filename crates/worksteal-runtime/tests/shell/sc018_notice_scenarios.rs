@@ -325,22 +325,46 @@ fn sc_018_a_reregistered_repository_must_match_the_fixed_route() {
   assert_eq!(unsafe_notices(&world).len(), 1, "same name, same target and channel");
 }
 
-/// 本当の送信失敗が上限に達したら `dead_letter` にして、配送断念の通知を連鎖させない（パスを他へ出さない）。
+/// 一時エラーは従来のバックオフで試行を消費するが、上限に達しても `dead_letter` にせず、試行を戻して保留する。
+/// 配送断念の通知も連鎖させない（パスを他へ出さない）。上限を越えて失敗が続いても、受理されれば 1 回だけ届く。
 #[test]
-fn sc_018_exhausted_retries_dead_letter_without_a_chained_notice() {
-  let (mut world, _task, _prior) = unsafe_prior();
-  for _ in 0..10 {
-    world.notifier.fail_next(worksteal_runtime::PortError::new(worksteal_runtime::PortErrorKind::Unavailable, "down"));
+fn sc_018_unavailable_respects_backoff_and_holds_at_the_limit() {
+  use worksteal_runtime::PortErrorKind::Unavailable;
+  let (mut world, _task, prior) = unsafe_prior();
+  for _ in 0..14 {
+    world.notifier.fail_next(port_error(Unavailable));
   }
   world.timer(TimerInput::ScheduleRound);
   world.timer(TimerInput::ScheduleRound);
-  for _ in 0..12 {
-    world.advance(3_600);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (1, ("failed_retry".to_string(), 1)));
+  world.advance(4);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.notifier.attempts(), 1, "the 5 second backoff is respected");
+  world.advance(1);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (2, ("failed_retry".to_string(), 2)));
+  for sent in 3..=14 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+    assert_eq!(world.notifier.attempts(), sent);
+    let spent = i64::try_from(sent.min(9)).expect("small");
+    assert_eq!(notice_row(&world), ("failed_retry".to_string(), spent), "failure {sent}");
+  }
+  world.advance(299);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.notifier.attempts(), 14, "a held notice waits 300 seconds");
+  world.advance(1);
+  world.timer(TimerInput::ScheduleRound);
+  for _ in 0..3 {
+    world.advance(300);
     world.timer(TimerInput::ScheduleRound);
   }
-  assert_eq!(world.notifier.attempts(), 10);
-  assert!(world.notifier.delivered().is_empty(), "nothing reached another bot");
-  assert_eq!(world.outbox_status("notify:"), vec!["dead_letter".to_string()]);
+  assert_eq!(world.notifier.attempts(), 15, "nothing is sent after the success");
+  let sent = unsafe_notices(&world);
+  let [notice] = sent.as_slice() else { panic!("delivered once: {sent:?}") };
+  assert_eq!(notice.target_bot, "lieutenant");
+  assert_eq!(notice.body.disclosure().map(|d| &d.path), Some(&prior));
+  assert_eq!(notice_row(&world).0, "delivered");
   assert!(world.outbox().iter().all(|(key, ..)| !key.starts_with("dead-letter:")), "{:?}", world.outbox());
 }
 
@@ -656,7 +680,7 @@ fn sc_018_escalate_only_names_the_prior_tree() {
 fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
   use std::sync::mpsc::sync_channel;
   use std::time::Duration;
-  use worksteal_runtime::PortErrorKind::{Rejected, Unavailable};
+  use worksteal_runtime::PortErrorKind::{Malformed, Rejected, Unavailable};
   use worksteal_runtime::{
     ControlCommand, ControlRequest, ControlTicket, DaemonRunner, FakeClock, LogLevel, LogSink, LoopMessage, PortBundle,
   };
@@ -665,6 +689,7 @@ fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
   let (mut world, task, _prior) = prior_under(Some(root), false);
   world.notifier.fail_next(port_error(Unavailable));
   world.notifier.fail_next(port_error(Rejected));
+  world.notifier.fail_next(port_error(Malformed));
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "the capture starts before the escalation");
   let fast = |yaml: String| yaml.replacen("daemon:\n", "daemon:\n  tick_interval_sec: 1\n", 1);
   world.rewrite_config(&fast(config_with(&world, None, &[RepoSpec::new(ALPHA, 1)])));
@@ -676,7 +701,7 @@ fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
   let mut runs = 0;
   let mut retargeted = false;
   while !retargeted {
-    if world.notifier.attempts() >= 2 {
+    if world.notifier.attempts() >= 3 {
       world.rewrite_config(&fast(config_with(
         &world,
         Some("      target_bot: other-bot\n"),
@@ -719,16 +744,227 @@ fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
   }
   world.boot();
   assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "escalated inside the captured runs");
-  assert_eq!(world.notifier.attempts(), 2, "a transient failure and a rejection were both logged runs");
+  assert_eq!(
+    world.notifier.attempts(),
+    3,
+    "a transient failure, a rejection and a malformed reply ran under the capture"
+  );
   assert!(unsafe_notices(&world).is_empty());
   let log = String::from_utf8_lossy(&captured.0.lock().expect("lock")).to_string();
   let failures =
     log.lines().filter(|line| line.contains("\"event\":\"port_failed\"") && line.contains("\"port\":\"notifier\""));
-  assert_eq!(failures.count(), 2, "both notifier failures were logged: {log}");
+  assert_eq!(failures.count(), 3, "every notifier failure was logged: {log}");
   surfaces.push(log);
   for surface in &surfaces {
     for needle in ["sc018 canary", "sc018\\u0020canary", "child-1"] {
       assert!(!surface.contains(needle), "leaks {needle:?}: {surface}");
     }
   }
+}
+
+/// 応答の形が壊れた失敗（`ok` を欠く `bot_not_found` など `Malformed`）も、宛先不明を否定できないので、
+/// 試行を消費せず 300 秒ごとに保留し、受理されたら 1 回だけ届けて止まる。
+#[test]
+fn sc_018_a_malformed_send_holds_without_spending_attempts() {
+  use worksteal_runtime::PortErrorKind::Malformed;
+  let (mut world, _task, prior) = unsafe_prior();
+  for _ in 0..12 {
+    world.notifier.fail_next(port_error(Malformed));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (1, ("failed_retry".to_string(), 0)));
+  world.advance(299);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.notifier.attempts(), 1, "no retry before 300 seconds");
+  world.advance(1);
+  world.timer(TimerInput::ScheduleRound);
+  for round in 2..=12 {
+    if round > 2 {
+      world.advance(300);
+      world.timer(TimerInput::ScheduleRound);
+    }
+    assert_eq!((world.notifier.attempts(), notice_row(&world)), (round, ("failed_retry".to_string(), 0)));
+  }
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  for _ in 0..3 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert_eq!(world.notifier.attempts(), 13, "nothing is sent after the success");
+  let sent = unsafe_notices(&world);
+  let [notice] = sent.as_slice() else { panic!("delivered once: {sent:?}") };
+  assert_eq!(
+    notice.body.disclosure().map(|d| (&d.path, d.channel)),
+    Some((&prior, worksteal_runtime::EscalationChannel::OrcaMail))
+  );
+  assert_eq!(notice_row(&world).0, "delivered");
+}
+
+/// 失敗の種類が入れ替わり上限を越えて続いても、再起動・設定の変更と復旧・別の配送の進行を挟んで、打ち切らず・
+/// 振り替えずに保留し、同じキー・宛先・経路で 1 回だけ届く。
+#[test]
+fn sc_018_alternating_failures_beyond_the_limit_never_abandon_the_path_notice() {
+  use worksteal_runtime::PortErrorKind::{Malformed, Rejected, Unavailable};
+  const BETA: &str = "acme/beta";
+  let repos = [RepoSpec::new(ALPHA, 1), RepoSpec::new(BETA, 1)];
+  let (mut world, _task, prior) = prior_with(&repos, "", None, Some(false));
+  let kinds = [
+    Unavailable,
+    Malformed,
+    Rejected,
+    Unavailable,
+    Unavailable,
+    Malformed,
+    Rejected,
+    Unavailable,
+    Unavailable,
+    Unavailable,
+    Unavailable,
+    Unavailable,
+    Unavailable,
+    Unavailable,
+    Malformed,
+    Unavailable,
+    Unavailable,
+  ];
+  for kind in kinds {
+    world.notifier.fail_next(port_error(kind));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let rows: Vec<_> = world.outbox().into_iter().filter(|(k, ..)| k.starts_with("notify:")).collect();
+  let key = rows[0].0.clone();
+  let original = crate::support::config_yaml(&world.db_path(), &repos, false);
+  let changed = original.replacen(
+    "    lieutenant_bot: lieutenant\n",
+    "    lieutenant_bot: lieutenant\n    escalation:\n      target_bot: other-bot\n",
+    1,
+  );
+  let mut beta = None;
+  while world.notifier.attempts() < kinds.len() {
+    let sent = world.notifier.attempts();
+    if sent == 4 {
+      world.boot();
+    }
+    if sent == 7 && beta.is_none() {
+      reload(&mut world, &changed);
+      let starts = world.orca.distinct_starts();
+      let task = world.enqueue(BETA, &[90]);
+      for _ in 0..3 {
+        world.advance(300);
+        world.timer(TimerInput::ScheduleRound);
+      }
+      assert_eq!(world.state(BETA, &task), TaskState::Assigned, "other deliveries progress");
+      assert_eq!(world.orca.distinct_starts(), starts + 1);
+      assert_eq!(world.notifier.attempts(), 7, "nothing is sent while the target differs");
+      beta = Some(task);
+      reload(&mut world, &original);
+    }
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+    let (status, spent) = notice_row(&world);
+    assert_eq!(status, "failed_retry", "after {} failures", world.notifier.attempts());
+    assert!(spent <= 9, "the limit is never exceeded: {spent}");
+  }
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  for _ in 0..3 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert_eq!(world.notifier.attempts(), kinds.len() + 1, "one success, then nothing more");
+  let sent = unsafe_notices(&world);
+  let [notice] = sent.as_slice() else { panic!("delivered once: {sent:?}") };
+  assert_eq!(notice.idempotency_key.as_str(), key);
+  assert_eq!(notice.target_bot, "lieutenant");
+  let disclosure = notice.body.disclosure().expect("disclosure");
+  assert_eq!((&disclosure.path, disclosure.channel), (&prior, worksteal_runtime::EscalationChannel::OrcaMail));
+  assert_eq!(notice_row(&world).0, "delivered");
+  assert!(world.outbox().iter().all(|(k, ..)| !k.starts_with("dead-letter:")));
+}
+
+/// パスを持たない通知の上限と打ち切りは変えない（一時エラーは 10 回、`Malformed` は 1 回で `dead_letter`）。
+#[test]
+fn sc_018_notices_without_a_path_keep_the_existing_limits() {
+  use worksteal_runtime::PortErrorKind::{Malformed, Unavailable};
+  let forget = |world: &mut World| {
+    world.raw().execute("UPDATE worker_dispatches SET worktree_path = NULL", []).expect("forget the tree");
+    world.boot();
+  };
+  let (mut world, _task, _prior) = unsafe_prior();
+  forget(&mut world);
+  for _ in 0..10 {
+    world.notifier.fail_next(port_error(Unavailable));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  for _ in 0..12 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert_eq!(notice_row(&world), ("dead_letter".to_string(), 10));
+
+  let (mut world, _task, _prior) = unsafe_prior();
+  forget(&mut world);
+  world.notifier.fail_next(port_error(Malformed));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(notice_row(&world), ("dead_letter".to_string(), 1));
+}
+
+/// 型が食い違う保存行で起動が止まっても、診断（stderr の欄・Debug 表示）に保存値のパスを写さない。
+#[test]
+fn sc_018_a_type_mismatched_row_never_echoes_the_path_in_diagnostics() {
+  let root = WorktreePath::parse(std::path::Path::new("/tmp/sc018 secret-tree")).expect("root");
+  let (mut world, _task, _prior) = prior_under(Some(root), false);
+  world.notifier.fail_next(port_error(worksteal_runtime::PortErrorKind::Unavailable));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let changed = world
+    .raw()
+    .execute(
+      "UPDATE outbox_entries SET payload_json = json_set(payload_json, '$.notice.worktree', \
+       json_extract(payload_json, '$.notice.worktree.path')) WHERE idempotency_key LIKE 'notify:%'",
+      [],
+    )
+    .expect("mismatch the type");
+  assert_eq!(changed, 1);
+  world.core = None;
+  let outcome = worksteal_runtime::StartupOutcome::boot(
+    &world.config_path(),
+    &crate::support::env(),
+    crate::support::healthy_budget(),
+  );
+  let Err(error) = outcome else { panic!("a mismatched row stops the startup") };
+  assert_eq!(error.code(), "store_failed");
+  for surface in [error.stderr().to_string(), format!("{error:?}")] {
+    assert!(!surface.contains("secret-tree"), "{surface}");
+    assert!(surface.contains("outbox payload"), "the diagnostic still names the column: {surface}");
+  }
+}
+
+/// `lieutenant_bot` から来た既定の宛先が無効なら、書いた欄（`lieutenant_bot`）を指す。
+#[test]
+fn sc_018_a_defaulted_invalid_target_points_at_lieutenant_bot() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let yaml = config_with(&world, None, &[RepoSpec::new(ALPHA, 1)]).replacen(
+    "    lieutenant_bot: lieutenant\n",
+    "    lieutenant_bot: \"-5\"\n",
+    1,
+  );
+  world.rewrite_config(&yaml);
+  let report = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+  let rejected: Vec<String> = report
+    .replies
+    .iter()
+    .filter_map(|reply| match reply {
+      | worksteal_runtime::ControlReply::ReloadRejected(violations) => Some(format!("{violations:?}")),
+      | _ => None,
+    })
+    .collect();
+  let [violations] = rejected.as_slice() else { panic!("rejected once: {:?}", report.replies) };
+  assert!(violations.contains("repositories[0].lieutenant_bot"), "{violations}");
+  assert!(!violations.contains("escalation.target_bot"), "{violations}");
 }
