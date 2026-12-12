@@ -15,8 +15,8 @@ pub enum DeliveryOutcome {
   /// ワーカーを起動したが、ゲートへの起動の記録（`record_start`）だけが失敗した。dispatch と作業ツリーは記録し、
   /// 行は失敗として再試行する（再配送の起動は冪等キーで同じ dispatch に重なり、記録をやり直す）。
   LaunchedUnrecorded {
-    /// Orca が返した dispatch。
-    dispatch: DispatchId,
+    /// dispatch と、その ID を得た応答。
+    receipt: crate::StartReceipt,
     /// ワーカーに渡した作業ツリー。
     worktree: WorktreePath,
     /// `record_start` の失敗。

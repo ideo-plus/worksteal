@@ -1,6 +1,6 @@
 //! Orca（ワーカーの起動・状態・停止と起動前ゲート）の操作口。
 
-use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, WorkerLaunch, WorkerLookup};
+use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, StartReceipt, WorkerLaunch, WorkerLookup};
 use crate::RepoId;
 
 /// Orca のワーカー操作。
@@ -25,13 +25,14 @@ pub trait OrcaPort {
   /// 応答を失ったときだけ探す設計（3de §3.2）より強く、起動後・記録前のクラッシュも同じ照合で覆う。
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError>;
 
-  /// 停止要求を観測しながら起動する。未開始で中断した場合だけ `Ok(None)` を返す。
+  /// 停止を観測しながら起動し、dispatch の取得元を返す。未開始で中断した場合だけ `Ok(None)` を返す。
+  /// 元の応答か確かめられないポートでは、照合で得た dispatch と同じ保留条件を使う。
   fn start_worker_until(
     &mut self,
     launch: &WorkerLaunch,
     stop: &mut dyn FnMut() -> bool,
-  ) -> Result<Option<DispatchId>, PortError> {
-    if stop() { Ok(None) } else { self.start_worker(launch).map(Some) }
+  ) -> Result<Option<StartReceipt>, PortError> {
+    if stop() { Ok(None) } else { self.start_worker(launch).map(|id| Some(StartReceipt::Located(id))) }
   }
 
   /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。

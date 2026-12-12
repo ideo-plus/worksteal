@@ -10,7 +10,7 @@ use super::super::git::ChildWorktreeLayout;
 use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
 use crate::{
   DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, SocketPath,
-  StartGateVerdict, WorkerLaunch, WorkerLookup, WorktreeAssignment, WorktreePath,
+  StartGateVerdict, StartReceipt, WorkerLaunch, WorkerLookup, WorktreeAssignment, WorktreePath,
 };
 
 const MARKER_PREFIX: &str = "ws-idem:";
@@ -186,11 +186,9 @@ fn find_marked_dispatch(
   if tasks.len() != 1 {
     return Err(unavailable("more than one task carries the same idempotency marker"));
   }
-  let Some(dispatches) = dispatches_of(caller, &tasks, stop)? else { return Ok(WorkerLookup::Interrupted) };
-  match dispatches.as_slice() {
-    | [only] => Ok(WorkerLookup::Found(only.clone())),
-    | [] => Err(unavailable("a marked task exists but its dispatch is not listed yet")),
-    | _ => Err(unavailable("more than one dispatch carries the same idempotency marker")),
+  match dispatches_of(caller, &tasks, stop) {
+    | Err(_) if stop() => Ok(WorkerLookup::Interrupted),
+    | result => result,
   }
 }
 
@@ -200,8 +198,8 @@ fn marked_task_ids(caller: &OrcaCaller, marker: &str) -> Result<BTreeSet<String>
     return Err(malformed("task-list without tasks[]"));
   };
   if result.get("runId").and_then(Value::as_str) != caller.run_id()
-    || result.pointer("/page/hasMore").is_some_and(|more| more.as_bool() != Some(false))
-    || result.get("hasMore").is_some_and(|more| more.as_bool() != Some(false))
+    || has_continuation(&result)
+    || result.get("page").is_some_and(has_continuation)
     || result.get("count").and_then(Value::as_u64) != u64::try_from(tasks.len()).ok()
   {
     return Err(malformed("task-list did not confirm the complete requested run"));
@@ -221,17 +219,22 @@ fn marked_task_ids(caller: &OrcaCaller, marker: &str) -> Result<BTreeSet<String>
   Ok(ids)
 }
 
+fn has_continuation(page: &Value) -> bool {
+  page.get("hasMore").is_some_and(|more| more.as_bool() != Some(false))
+    || page.get("nextCursor").is_some_and(|cursor| !cursor.is_null() && cursor.as_str() != Some(""))
+}
+
 /// 一致が 2 件そろった時点で判別不能が決まるので、残りのページは読まない。
 fn dispatches_of(
   caller: &OrcaCaller,
   tasks: &BTreeSet<String>,
   stop: &mut dyn FnMut() -> bool,
-) -> Result<Option<Vec<DispatchId>>, PortError> {
-  let mut found = Vec::new();
+) -> Result<WorkerLookup, PortError> {
+  let mut found = None;
   let mut cursor: Option<String> = None;
   for _ in 0..MAX_PAGES {
     if stop() {
-      return Ok(None);
+      return Ok(WorkerLookup::Interrupted);
     }
     let mut args = vec![OsString::from("--full"), OsString::from(PAGE_LIMIT)];
     args.extend(cursor.as_ref().map(|c| OsString::from(format!("--cursor={c}"))));
@@ -246,15 +249,19 @@ fn dispatches_of(
         return Err(malformed("worker row without taskId or dispatchId"));
       };
       if tasks.contains(task) {
-        found.push(DispatchId::parse(dispatch).map_err(|e| malformed(&e.to_string()))?);
-        if found.len() > 1 {
-          return Ok(Some(found));
+        if found.is_some() {
+          return Err(unavailable("more than one dispatch carries the same idempotency marker"));
         }
+        found = Some(DispatchId::parse(dispatch).map_err(|e| malformed(&e.to_string()))?);
       }
     }
     match next_cursor(&page)? {
       | Some(next) => cursor = Some(next),
-      | None => return Ok(Some(found)),
+      | None => {
+        return found
+          .map(WorkerLookup::Found)
+          .ok_or_else(|| unavailable("a marked task exists but its dispatch is not listed yet"));
+      },
     }
   }
   Err(unavailable("worker-list did not end within the page limit"))
@@ -305,18 +312,21 @@ impl OrcaPort for OrcaCliAdapter {
   }
 
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
-    self.start_worker_until(launch, &mut || false)?.ok_or_else(|| unavailable("launch interrupted"))
+    self
+      .start_worker_until(launch, &mut || false)?
+      .map(StartReceipt::into_id)
+      .ok_or_else(|| unavailable("launch interrupted"))
   }
 
   fn start_worker_until(
     &mut self,
     launch: &WorkerLaunch,
     stop: &mut dyn FnMut() -> bool,
-  ) -> Result<Option<DispatchId>, PortError> {
+  ) -> Result<Option<StartReceipt>, PortError> {
     let marker = Self::idempotency_marker(&launch.idempotency_key);
     let args = self.launch_args(launch, &marker)?;
     match self.lookup_worker(&launch.idempotency_key, stop)? {
-      | WorkerLookup::Found(dispatch) => return Ok(Some(dispatch)),
+      | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::Located(dispatch))),
       | WorkerLookup::Interrupted => return Ok(None),
       | WorkerLookup::Absent => {},
     }
@@ -328,7 +338,7 @@ impl OrcaPort for OrcaCliAdapter {
     match response {
       | Ok(result) => {
         if let Some(dispatch) = started_dispatch(&result) {
-          return Ok(Some(dispatch));
+          return Ok(Some(StartReceipt::Direct(dispatch)));
         }
       },
       | Err(error) if matches!(error.kind(), PortErrorKind::Rejected | PortErrorKind::RateLimited) => {
@@ -339,7 +349,7 @@ impl OrcaPort for OrcaCliAdapter {
     if !stop()
       && let Ok(WorkerLookup::Found(dispatch)) = self.lookup_worker(&launch.idempotency_key, stop)
     {
-      return Ok(Some(dispatch));
+      return Ok(Some(StartReceipt::Located(dispatch)));
     }
     Err(PortError::new(PortErrorKind::StartUnconfirmed, "worker-start sent; its dispatch still needs reconciliation"))
   }

@@ -281,15 +281,15 @@ fn launch(
     return None;
   }
   let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
-  let dispatch = match ports.orca.start_worker_until(&started, stop) {
-    | Ok(Some(dispatch)) => dispatch,
+  let receipt = match ports.orca.start_worker_until(&started, stop) {
+    | Ok(Some(receipt)) => receipt,
     | Ok(None) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
       return Some((DeliveryOutcome::StartUnconfirmed(worktree), "orca"));
     },
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
   };
-  Some((finish_start(ports, &launch.repo, order.record_start, dispatch, worktree), "orca"))
+  Some((finish_start(ports, &launch.repo, order.record_start, receipt, worktree), "orca"))
 }
 
 fn lookup_start(
@@ -301,7 +301,9 @@ fn lookup_start(
   stop: &mut dyn FnMut() -> bool,
 ) -> DeliveryOutcome {
   match ports.orca.lookup_worker(key, stop) {
-    | Ok(crate::WorkerLookup::Found(dispatch)) => finish_start(ports, repo, record, dispatch, worktree),
+    | Ok(crate::WorkerLookup::Found(dispatch)) => {
+      finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
+    },
     | Ok(crate::WorkerLookup::Absent) => DeliveryOutcome::StartAbsent,
     | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::Interrupted,
     | Err(_) => DeliveryOutcome::StartUnconfirmed(worktree),
@@ -312,13 +314,13 @@ fn finish_start(
   ports: &mut PortBundle<'_>,
   repo: &crate::RepoId,
   record: bool,
-  dispatch: crate::DispatchId,
+  receipt: crate::StartReceipt,
   worktree: WorktreePath,
 ) -> DeliveryOutcome {
   if record && let Err(error) = ports.orca.record_start(repo) {
-    return DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error };
+    return DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error };
   }
-  DeliveryOutcome::Launched { dispatch, worktree }
+  DeliveryOutcome::Launched { dispatch: receipt.into_id(), worktree }
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。

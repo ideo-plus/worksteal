@@ -71,8 +71,8 @@ pub use ports::{
   ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
   HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort,
   OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot,
-  ReportedViolation, StartGateVerdict, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch,
-  WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
+  ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent,
+  WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
 pub use runtime_bootstrap::RuntimeBootstrap;

@@ -53,7 +53,7 @@ fn outbox_record(
   let payload = decode_payload(&key, &repo, &json)?;
   let mut record = OutboxRecord::pending(key, repo, payload);
   record.status = status;
-  record.start_unconfirmed = last_error.as_deref() == Some(OutboxRecord::START_UNCONFIRMED);
+  record.last_error = last_error;
   record.attempts = attempts;
   Ok(record)
 }

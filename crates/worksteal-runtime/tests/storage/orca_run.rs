@@ -215,6 +215,40 @@ fn a_confirmed_prior_start_keeps_its_gate_receipt_pending_across_a_run_change() 
 }
 
 #[test]
+fn two_run_changes_preserve_whether_the_original_response_supplied_the_dispatch() {
+  for (source, expected) in
+    [("GateRecordPendingDirect", "OrcaRunExitedDirect"), ("GateRecordPendingLocated", "OrcaRunExited")]
+  {
+    let mut fixture = Fixture::new();
+    fixture.store.bind_orca_run("run_a").unwrap();
+    insert_launch(&fixture, "a", "SpawnWorker", "failed_retry");
+    let db = fixture.raw();
+    db.execute(
+      "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.record_start',json('true')),last_error_code=?1",
+      [source],
+    )
+    .unwrap();
+    db.execute("UPDATE worker_dispatches SET dispatch_id='ctx_old',worktree_path='/old/tree'", []).unwrap();
+    fixture
+      .store
+      .acknowledge_orca_run(("run_b", ""), TimestampSecs::new(300), |_, _, prior| {
+        Ok(LaunchReconciliation::Exited {
+          dispatch: prior.dispatch.clone().unwrap(),
+          worktree: prior.worktree.clone().unwrap(),
+        })
+      })
+      .unwrap();
+    fixture
+      .store
+      .acknowledge_orca_run(("run_c", ""), TimestampSecs::new(301), |_, _, _| panic!("already reconciled"))
+      .unwrap();
+    let (_, shell) = ReadOnlySnapshot::load(&fixture.path()).unwrap();
+    assert_eq!(shell.outbox[0].last_error.as_deref(), Some(expected));
+    assert_eq!(shell.dispatches[0].dispatch.as_ref().unwrap().as_str(), "ctx_old");
+  }
+}
+
+#[test]
 fn a_verified_empty_attempt_preserves_the_previous_owner_and_both_history_rows() {
   let mut fixture = Fixture::new();
   fixture.store.bind_orca_run("run_before").expect("bind");

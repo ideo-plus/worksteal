@@ -211,6 +211,16 @@ fn recover_old_launch(case: RecoveryCase) {
       std::fs::rename(tree.join("draft"), dir.join("saved-draft")).unwrap();
     }
   }
+  if case == RecoveryCase::NotStarted {
+    let incomplete =
+      r#"{"ok":true,"result":{"runId":"run_previous","count":0,"tasks":[],"page":{"nextCursor":"next"}}}"#;
+    std::fs::write(dir.join("old-tasks"), incomplete).unwrap();
+    let held = acknowledge(&[]);
+    assert_eq!(code(&held), 3, "unread continuation; stdout={}", stdout(&held));
+    assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
+    std::fs::write(dir.join("old-tasks"), r#"{"ok":true,"result":{"runId":"run_previous","count":0,"tasks":[]}}"#)
+      .unwrap();
+  }
   let recovered = acknowledge(&[]);
   assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
   if case == RecoveryCase::GateReceipt {

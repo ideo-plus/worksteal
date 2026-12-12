@@ -263,7 +263,7 @@ type LaunchColumns = (String, String, String, i64, String, String, i64, String, 
 fn open_launches(connection: &Connection) -> Result<Vec<(LaunchOrder, AcknowledgedLaunch)>, StoreError> {
   let mut statement = connection.prepare(&format!(
     "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt, payload_json,
-       (last_error_code IS 'OrcaRunExited' OR EXISTS (
+       (COALESCE(last_error_code IN ('OrcaRunExited','OrcaRunExitedDirect'),0) OR EXISTS (
           SELECT 1 FROM audit_events a WHERE a.repo_id=o.repo_id AND a.task_key=o.task_key AND a.epoch=o.epoch
             AND a.event_type='OrcaRunAcknowledged' AND json_extract(a.summary, '$.record_start_pending')=1
        )) FROM outbox_entries o WHERE {STARTED_LAUNCHES} ORDER BY commit_seq, effect_index"
@@ -324,9 +324,19 @@ fn reconcile_open_launches(
     let resolution =
       if launch.record_start_pending { verified_gate_receipt(&prior)? } else { reconcile(runs.0, &order, &prior)? };
     let key = order.launch.idempotency_key.clone();
+    let had_dispatch = prior.dispatch.is_some();
     apply_reconciliation(batch, &mut launch, order, prior, resolution, runs)?;
     if launch.record_start_pending {
-      tx.execute("UPDATE outbox_entries SET last_error_code='OrcaRunExited' WHERE idempotency_key=?1", [key.as_str()])?;
+      tx.execute(
+        "UPDATE outbox_entries SET last_error_code=
+           CASE WHEN ?4 AND last_error_code IN (?2,?3) THEN ?3 ELSE 'OrcaRunExited' END WHERE idempotency_key=?1",
+        rusqlite::params![
+          key.as_str(),
+          crate::OutboxRecord::DIRECT_GATE,
+          crate::OutboxRecord::EXITED_DIRECT,
+          had_dispatch
+        ],
+      )?;
     }
     acknowledged.push(launch);
   }
