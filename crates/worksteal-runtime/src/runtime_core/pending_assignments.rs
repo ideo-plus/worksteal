@@ -33,10 +33,20 @@ impl InspectionSlot {
   }
 }
 
+/// 再検査した引き継ぎ候補。この候補専用の再許可にだけ結び付ける。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecheckedHandover {
+  pub(crate) at: TimestampSecs,
+  pub(crate) worker: WorkerId,
+  pub(crate) prior: DispatchRecord,
+  pub(crate) result: Result<WorktreeInspection, PortError>,
+}
+
 /// 問い合わせ中のゲート。通し番号で、遅れて届いた古い問い合わせの判定を区別する。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateInquiry {
   pub(crate) seq: u64,
+  pub(crate) handover: Option<RecheckedHandover>,
   pub(crate) at: TimestampSecs,
 }
 
@@ -49,27 +59,22 @@ pub(crate) struct PendingAssignments {
 }
 
 impl PendingAssignments {
-  fn gate(&self, repo: &RepoId) -> Option<GateInquiry> {
-    self.gates.get(repo).copied()
-  }
-
   /// どこかのプールでゲートを問い合わせ中か（ゲートの間隔は全体なので、問い合わせは全体で 1 本にする）。
   pub(crate) fn any_gate(&self) -> bool {
     !self.gates.is_empty()
   }
 
   /// 新しい問い合わせを登録し、その通し番号を返す。
-  pub(crate) fn request_gate(&mut self, repo: &RepoId, now: TimestampSecs) -> u64 {
+  pub(crate) fn request_gate(&mut self, repo: &RepoId, now: TimestampSecs, handover: Option<RecheckedHandover>) -> u64 {
     self.next_gate_seq = self.next_gate_seq.saturating_add(1);
-    self.gates.insert(repo.clone(), GateInquiry { seq: self.next_gate_seq, at: now });
+    self.gates.insert(repo.clone(), GateInquiry { seq: self.next_gate_seq, at: now, handover });
     self.next_gate_seq
   }
 
   /// 通し番号が一致する問い合わせだけを取り出す（古い問い合わせへの判定では今の問い合わせを消さない）。
   pub(crate) fn take_gate(&mut self, repo: &RepoId, seq: u64) -> Option<GateInquiry> {
-    let inquiry = self.gate(repo).filter(|inquiry| inquiry.seq == seq)?;
-    self.gates.remove(repo);
-    Some(inquiry)
+    self.gates.get(repo).filter(|inquiry| inquiry.seq == seq)?;
+    self.gates.remove(repo)
   }
 
   /// 条件を満たす問い合わせだけを残す。

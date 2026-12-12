@@ -498,3 +498,150 @@ fn a_later_sample_of_the_same_worker_slot_keeps_the_prior_exit() {
   assert_ne!(world.state(ALPHA, &first), TaskState::Escalated, "the prior exit sample still allows the handover");
   assert!(world.lease_epoch(ALPHA, &first).is_some_and(|epoch| epoch > second_epoch), "the task is reassigned");
 }
+
+const OTHER_GATE: &str = "acme/aardvark";
+
+fn ready_for_gated_recheck() -> (World, worksteal_runtime::TaskUlid, WorktreeInspection) {
+  let mut world = World::start(&[RepoSpec::claude(OTHER_GATE, 1), RepoSpec::claude(ALPHA, 1)], true);
+  let task = world.enqueue(ALPHA, &[70]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    epoch: world.lease_epoch(ALPHA, &task).unwrap(),
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  world.control(ControlInput::Pool(PoolControl::RecoverWorker { repo: repo(ALPHA), worker }));
+  world.advance(3600);
+  world.timer(TimerInput::CooldownSweep);
+  let inspection = WorktreeInspection {
+    state: WorktreeState::NoPrWithUnpushedLocalDiff,
+    unpushed_safe: true,
+    inspected_at: TimestampSecs::new(world.now),
+    pushed_branch: None,
+  };
+  world
+    .git
+    .set_inspection(WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap(), inspection.clone());
+  world.timer(TimerInput::ScheduleRound);
+  (world, task, inspection)
+}
+
+fn allowed(seq: u64) -> RuntimeInput {
+  RuntimeInput::Gate(GateInput::StartGateChecked { repo: repo(ALPHA), seq, verdict: StartGateVerdict::Allowed })
+}
+
+fn pending_gated_recheck() -> (World, worksteal_runtime::TaskUlid, RuntimeInput, u64) {
+  let (mut world, task, inspection) = ready_for_gated_recheck();
+  let round = handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound));
+  let seq = gate_seq(&round).unwrap();
+  let pending = handle(&mut world, allowed(seq));
+  assert!(matches!(pending.requests.as_slice(), [worksteal_runtime::PortRequest::InspectWorktree { .. }]));
+  let result =
+    RuntimeInput::Gate(GateInput::WorktreeInspected { repo: repo(ALPHA), task: task.clone(), result: Ok(inspection) });
+  (world, task, result, seq)
+}
+
+fn check_other_pool_before_gated_recheck(complete: bool) {
+  let (mut world, task, result, old) = pending_gated_recheck();
+  let other = world.enqueue(OTHER_GATE, &[71]);
+  if !complete {
+    world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "busy"));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(OTHER_GATE, &other).expect("other pool assigned");
+  let spawn = format!("spawn:{OTHER_GATE}:{other}:{}", epoch.get());
+  assert_eq!(world.outbox_status(&spawn), [if complete { "delivered" } else { "failed_retry" }]);
+  let before = world.next_epoch();
+  let next = handle(&mut world, result);
+  assert_eq!(world.next_epoch(), before, "inspection alone may not commit A");
+  if complete {
+    let fresh = gate_seq(&next).expect("new gate after B");
+    assert_ne!(old, fresh);
+    handle(&mut world, allowed(old));
+    assert_eq!(world.next_epoch(), before);
+    handle(&mut world, allowed(fresh));
+    handle(&mut world, allowed(fresh));
+    assert_eq!(world.lease_epoch(ALPHA, &task).unwrap().get(), before);
+    assert_eq!(world.next_epoch(), before + 1);
+  } else {
+    assert!(gate_seq(&next).is_none());
+    assert!(world.lease_epoch(ALPHA, &task).is_none());
+  }
+}
+
+#[test]
+fn gated_recheck_waits_for_the_other_pools_open_launch() {
+  check_other_pool_before_gated_recheck(false);
+}
+
+#[test]
+fn gated_recheck_needs_new_permission_after_the_other_pool_finishes() {
+  check_other_pool_before_gated_recheck(true);
+}
+
+#[test]
+fn gated_recheck_cannot_use_an_expired_permission() {
+  let (mut world, _, result, old) = pending_gated_recheck();
+  world.advance(11);
+  let before = world.next_epoch();
+  let next = handle(&mut world, result);
+  assert_eq!(world.next_epoch(), before, "old permission expired");
+  let fresh = gate_seq(&next).unwrap();
+  assert_ne!(old, fresh);
+  world.advance(11);
+  handle(&mut world, allowed(fresh));
+  assert_eq!(world.next_epoch(), before, "expired reauthorization");
+}
+
+#[test]
+fn gated_recheck_finishes_once_with_the_synchronous_driver() {
+  let (mut world, task, _) = ready_for_gated_recheck();
+  let from = world.orca.calls().len();
+  let before = world.next_epoch();
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(gate_and_start_calls(&world, from), (2, 1));
+  assert_eq!(world.lease_epoch(ALPHA, &task).unwrap().get(), before);
+}
+
+#[test]
+fn gated_recheck_discards_an_inspection_that_expires_during_reauthorization() {
+  let (mut world, _, result, _) = pending_gated_recheck();
+  let before = world.next_epoch();
+  world.advance(19);
+  let next = handle(&mut world, result);
+  let fresh = gate_seq(&next).expect("rechecked tree still fresh");
+  world.advance(2);
+  handle(&mut world, allowed(fresh));
+  assert_eq!(world.next_epoch(), before, "fresh permission cannot extend the inspection");
+}
+
+#[test]
+fn gated_recheck_permission_is_bound_to_the_reinspected_task() {
+  let (mut world, task, result, _) = pending_gated_recheck();
+  let before = world.next_epoch();
+  let next = handle(&mut world, result);
+  let fresh = gate_seq(&next).unwrap();
+  world.control(ControlInput::Task(TaskControl::Exclude { repo: repo(ALPHA), task }));
+  let replacement = world.enqueue(ALPHA, &[72]);
+  handle(&mut world, allowed(fresh));
+  assert_eq!(world.next_epoch(), before);
+  assert!(world.lease_epoch(ALPHA, &replacement).is_none());
+}
+
+#[test]
+fn gated_recheck_escalates_an_unsafe_tree_without_waiting_for_permission() {
+  let (mut world, task, _, _) = pending_gated_recheck();
+  let before = world.next_epoch();
+  let result = RuntimeInput::Gate(GateInput::WorktreeInspected {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    result: Err(PortError::new(PortErrorKind::Rejected, "unsafe checkout")),
+  });
+  let next = handle(&mut world, result);
+  assert!(gate_seq(&next).is_none());
+  assert_eq!(world.next_epoch(), before);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+}

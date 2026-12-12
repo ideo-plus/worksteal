@@ -9,7 +9,7 @@ use worksteal_domain::{
 
 use super::commit_flow::rejection_audit;
 use super::outbox_rendering::notice;
-use super::pending_assignments::InspectionSlot;
+use super::pending_assignments::{InspectionSlot, RecheckedHandover};
 use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::{handover_key, interrupt_key};
 use crate::{
@@ -76,7 +76,10 @@ impl<S: CommitSink> RuntimeCore<S> {
           Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task, worktree });
           return Assignment::Parked;
         }
-        self.decide_handover(step, &granted, prior, result, now, out)
+        match self.plan_handover(&granted, &prior, result.as_ref(), now, out) {
+          | Ok(assignment) => self.commit_assignment(step, Some((prior, assignment)), out),
+          | Err(outcome) => outcome,
+        }
       },
       | Some(slot @ (InspectionSlot::Requested { .. } | InspectionSlot::Confirming { .. })) => {
         self.pending.set_inspection(repo, &task, slot);
@@ -89,21 +92,30 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 再検査を要求した担当と世代がまだ割当候補のときだけ、最新結果を消費する。
   pub(super) fn confirm_handover(
     &mut self,
-    worker: WorkerId,
-    prior: DispatchRecord,
-    result: Result<WorktreeInspection, PortError>,
+    handover: RecheckedHandover,
+    needs_gate: bool,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) {
+    let prior = &handover.prior;
     let repo = &prior.repo;
     let task = &prior.task;
-    if self.dispatches.get(&(repo.clone(), task.clone())) != Some(&prior) {
+    if self.dispatches.get(&(repo.clone(), task.clone())) != Some(prior) {
       return;
     }
-    let command = GatewayCommand::Tick { repo: repo.clone(), command: TickCommand::ScheduleOne { worker } };
+    let command = GatewayCommand::Tick {
+      repo: repo.clone(),
+      command: TickCommand::ScheduleOne { worker: handover.worker.clone() },
+    };
     let Ok(step) = self.gateway.prepare(command, now) else { return };
     let Some(granted) = granted(&step).filter(|candidate| candidate.task == task.to_key()) else { return };
-    self.decide_handover(step, &granted, prior, result, now, out);
+    let Ok(assignment) = self.plan_handover(&granted, prior, handover.result.as_ref(), now, out) else { return };
+    if needs_gate {
+      let repo = repo.clone();
+      self.gated_round(&repo, now, Some(handover), out);
+    } else {
+      self.commit_assignment(step, Some((handover.prior, assignment)), out);
+    }
   }
 
   /// 拒否を監査行に残して `Failed` を返す（`ScheduleWorker` はこれを `Rejected` で応答する）。
@@ -148,30 +160,30 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// N13：`existing_worktree_handover_safe = inspection.unpushed_safe ∧ 旧ワーカーの exited` で判定する。
-  fn decide_handover(
+  fn plan_handover(
     &mut self,
-    step: PreparedStep,
     granted: &Granted,
-    prior: DispatchRecord,
-    result: Result<WorktreeInspection, PortError>,
+    prior: &DispatchRecord,
+    result: Result<&WorktreeInspection, &PortError>,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
-  ) -> Assignment {
+  ) -> Result<WorktreeAssignment, Assignment> {
     let repo = prior.repo.clone();
     let task = prior.task.clone();
     let Ok(inspection) = result else {
-      return self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out);
+      return Err(self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out));
     };
     let Some(policy) = self.settings(&repo).map(|settings| settings.worktree.unpushed_diff_policy) else {
-      return self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out);
+      return Err(self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out));
     };
-    let safe = inspection.unpushed_safe && self.prior_exited(&prior);
+    let safe = inspection.unpushed_safe && self.prior_exited(prior);
     let decision = decide_worktree_handover(inspection.state, policy, safe);
     let pr_base = |pr| self.pr_base(&repo, pr);
-    let Some(assignment) = handover_worktree(decision, &prior, granted, inspection.pushed_branch, pr_base) else {
-      return self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out);
+    let Some(assignment) = handover_worktree(decision, prior, granted, inspection.pushed_branch.clone(), pr_base)
+    else {
+      return Err(self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out));
     };
-    self.commit_assignment(step, Some((prior, assignment)), out)
+    Ok(assignment)
   }
 
   /// 旧ワーカーの、旧担当の世代で採った直近の Orca 状態が終了（`Completed`・`Errored`）なら真。
