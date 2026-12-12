@@ -155,15 +155,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// RR27-003：削除するプールの未配送の起動命令（`superseded` にする。中断と通知は届ける）。
   fn removed_launches(&self, step: &PreparedStep) -> Vec<OutboxRecord> {
     let removed: Vec<&RepoId> = step.removed().iter().map(|(_, repo)| repo).collect();
-    self
-      .outbox
-      .rows()
-      .iter()
-      .filter(|row| {
-        row.is_launch() && !row.start_unconfirmed && !self.launched_unrecorded(row) && removed.contains(&&row.repo)
-      })
-      .cloned()
-      .collect()
+    self.outbox.rows().iter().filter(|row| row.is_launch() && removed.contains(&&row.repo)).cloned().collect()
   }
 }
 
