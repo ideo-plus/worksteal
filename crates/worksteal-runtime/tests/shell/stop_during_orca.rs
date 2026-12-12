@@ -21,7 +21,9 @@ cd '@ROOT@' || exit 1
 case "$1:$2" in
   check:*) echo 'OK: 0/8'; exit 0 ;;
   orchestration:task-list) verb=list; seconds=59; result='{"runId":"run_clock","count":0,"tasks":[]}'; if [ -f marked ] && [ ! -f hidden ]; then result=$(cat listing); fi ;;
-  orchestration:worker-start) verb=start; seconds=59; result='{"dispatchId":"ctx_clock"}'; case "$*" in
+  orchestration:worker-start)
+    for arg do case "$arg" in --task-title=*) echo "${arg#--task-title=}" >> start-titles ;; esac; done
+    verb=start; seconds=59; result='{"dispatchId":"ctx_clock"}'; case "$*" in
     *' worksteal acme/beta '*) echo beta >> starts; result='{"dispatchId":"ctx_sibling"}' ;;
     *' worksteal acme/alpha '*) echo alpha >> starts; if [ -f lose ]; then touch marked; result='{}'; fi ;;
     *) exit 2 ;;

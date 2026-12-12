@@ -1,6 +1,6 @@
 //! 同時期限の配送と、先行する起動応答の取得元ごとの再起動時の保留範囲。
 use crate::stop_during_orca::{ALPHA, BETA, clocked_orca, seed_retry};
-use crate::support::{RepoSpec, World, env, repo};
+use crate::support::{RepoSpec, World, env, repo, restart_daemon};
 use serde_json::json;
 use std::fs;
 use worksteal_domain::TimestampSecs;
@@ -203,21 +203,6 @@ fn same_deadline(first: FirstStart) {
   restart_daemon(boot(), &driver, &mut ports, world.now + 1000);
   assert_completed();
   assert!(ReadOnlySnapshot::load(&db).unwrap().1.outbox.is_empty());
-}
-
-/// 本番のデーモンループが新しい核で Restarted と初回の巡回を処理し、閉じた受信口で停止する。
-fn restart_daemon(
-  core: worksteal_runtime::RuntimeCore<worksteal_runtime::SqliteStore>,
-  driver: &SyncDriver,
-  ports: &mut PortBundle<'_>,
-  now: u64,
-) {
-  use worksteal_runtime::{DaemonExit, DaemonRunner, FakeClock, LogLevel, LogSink};
-  let (sender, inbox) = std::sync::mpsc::sync_channel(1);
-  drop(sender);
-  let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut daemon = DaemonRunner::new(core, driver.clone(), inbox, log, false);
-  assert_eq!(daemon.run(Some(ports), &FakeClock::new(TimestampSecs::new(now))), DaemonExit::Stopped);
 }
 
 /// 正常応答の証拠があっても、同じタスクの次世代と別プールのゲート対象は保留する。

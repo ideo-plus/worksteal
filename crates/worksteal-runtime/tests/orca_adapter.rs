@@ -629,7 +629,7 @@ fn a_complete_worker_list_still_returns_its_dispatch_when_stop_arrives() {
   let mut stop = || !orca.calls_of("worker-list").is_empty();
   assert_eq!(
     orca.adapter().start_worker_until(&launch(1, target), &mut stop).unwrap(),
-    Some(StartReceipt::Located(dispatch("ctx_known")))
+    Some(StartReceipt::LocatedAtStop(dispatch("ctx_known")))
   );
   assert!(orca.calls_of("worker-start").is_empty());
 }

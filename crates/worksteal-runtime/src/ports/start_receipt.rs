@@ -8,13 +8,23 @@ pub enum StartReceipt {
   Direct(DispatchId),
   /// 一覧で確認した ID、または取得元を証明できない ID。
   Located(DispatchId),
+  /// 今回の起動を送る前に、停止要求と既存 dispatch を同じ照合で確認した。
+  LocatedAtStop(DispatchId),
 }
 
 impl StartReceipt {
+  /// 起動前の照合中に停止した場合だけ、未使用の試行予約を一つ戻す。
+  pub(crate) const fn used_attempts(&self, reserved: u32) -> u32 {
+    match self {
+      | Self::LocatedAtStop(_) => reserved.saturating_sub(1),
+      | Self::Direct(_) | Self::Located(_) => reserved,
+    }
+  }
+
   /// dispatch ID を取り出す。
   pub fn into_id(self) -> DispatchId {
     match self {
-      | Self::Direct(id) | Self::Located(id) => id,
+      | Self::Direct(id) | Self::Located(id) | Self::LocatedAtStop(id) => id,
     }
   }
 }

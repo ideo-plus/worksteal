@@ -304,9 +304,8 @@ fn lookup_start(
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
     },
-    | Ok(crate::WorkerLookup::Absent) => DeliveryOutcome::StartAbsent,
+    | Ok(crate::WorkerLookup::Absent) | Err(_) => DeliveryOutcome::StartStillUnconfirmed,
     | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::Interrupted,
-    | Err(_) => DeliveryOutcome::StartUnconfirmed(worktree),
   }
 }
 
@@ -320,7 +319,7 @@ fn finish_start(
   if record && let Err(error) = ports.orca.record_start(repo) {
     return DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error };
   }
-  DeliveryOutcome::Launched { dispatch: receipt.into_id(), worktree }
+  DeliveryOutcome::Launched { receipt, worktree }
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。

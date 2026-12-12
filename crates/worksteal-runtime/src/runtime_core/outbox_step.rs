@@ -120,14 +120,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     let OutboxStatus::InFlight { attempt } = row.status else { return };
     let mut batch = CommitBatch::default();
     match input.outcome {
-      | DeliveryOutcome::Launched { dispatch, worktree } => {
+      | DeliveryOutcome::Launched { receipt, worktree } => {
+        let attempt = receipt.used_attempts(attempt);
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
-        batch.dispatches.extend(started(&row, Some(dispatch), worktree, now));
+        batch.dispatches.extend(started(&row, Some(receipt.into_id()), worktree, now));
       },
       | DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error } => {
+        let attempt = receipt.used_attempts(attempt);
         let code = match &receipt {
           | crate::StartReceipt::Direct(_) => OutboxRecord::DIRECT_GATE,
-          | crate::StartReceipt::Located(_) => OutboxRecord::LOCATED_GATE,
+          | crate::StartReceipt::Located(_) | crate::StartReceipt::LocatedAtStop(_) => OutboxRecord::LOCATED_GATE,
         };
         let dispatch = receipt.into_id();
         batch.dispatches.extend(started(&row, Some(dispatch.clone()), worktree, now));
@@ -148,16 +150,9 @@ impl<S: CommitSink> RuntimeCore<S> {
         batch.dispatches.extend(started(&row, None, worktree, now));
         batch.transitions.push(defer(&row, attempt, now, Some(OutboxRecord::START_UNCONFIRMED.into())));
       },
-      | DeliveryOutcome::StartAbsent if attempt >= RetrySchedule::MAX_ATTEMPTS => {
+      | DeliveryOutcome::StartStillUnconfirmed => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
-      | DeliveryOutcome::StartAbsent => self.fail_delivery(
-        &row,
-        attempt,
-        &PortError::new(crate::PortErrorKind::Unavailable, "no matching worker in the complete run"),
-        now,
-        &mut batch,
-      ),
       | DeliveryOutcome::Failed(_) if self.launched_unrecorded(&row) => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
