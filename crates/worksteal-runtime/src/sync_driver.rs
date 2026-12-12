@@ -169,6 +169,7 @@ impl SyncDriver {
     let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
     let failure = match &outcome {
       | DeliveryOutcome::Failed(error)
+      | DeliveryOutcome::LocatedStopFailed { error, .. }
       | DeliveryOutcome::FailedBeforeStart(error)
       | DeliveryOutcome::HandoverUnsafe(error)
       | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
@@ -234,7 +235,9 @@ fn deliver_from(
 ) -> Option<(DeliveryOutcome, &'static str)> {
   let (result, port) = match payload {
     | OutboxPayload::Launch(order) => return launch(ports, order, stop),
-    | OutboxPayload::Interrupt(order) => (interrupt(ports, order, stop), "orca"),
+    | OutboxPayload::Interrupt(order) => {
+      return Some((interrupt(ports, order, stop).unwrap_or_else(DeliveryOutcome::Failed), "orca"));
+    },
     | OutboxPayload::Notice(message) => (send_notice(ports, message), "notifier"),
   };
   match result {
@@ -369,15 +372,18 @@ fn interrupt(
   ports: &mut PortBundle<'_>,
   order: &InterruptOrder,
   stop: &mut dyn FnMut() -> bool,
-) -> Result<(), PortError> {
+) -> Result<DeliveryOutcome, PortError> {
   match &order.dispatch {
-    | Some(dispatch) => ports.orca.stop_worker(dispatch),
+    | Some(dispatch) => ports.orca.stop_worker(dispatch).map(|()| DeliveryOutcome::Completed),
     | None => {
       let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
         .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
       match ports.orca.lookup_worker(&key, order.lookup_run.as_deref(), stop)? {
-        | crate::WorkerLookup::Found(dispatch) => ports.orca.stop_worker(&dispatch),
-        | crate::WorkerLookup::Absent => Ok(()),
+        | crate::WorkerLookup::Found(dispatch) => Ok(match ports.orca.stop_worker(&dispatch) {
+          | Ok(()) => DeliveryOutcome::Completed,
+          | Err(error) => DeliveryOutcome::LocatedStopFailed { dispatch, error },
+        }),
+        | crate::WorkerLookup::Absent => Ok(DeliveryOutcome::Completed),
         | crate::WorkerLookup::Interrupted => {
           Err(PortError::new(crate::PortErrorKind::Unavailable, "interrupt lookup interrupted"))
         },

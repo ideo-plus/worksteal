@@ -91,13 +91,7 @@ pub(super) fn latest_owner(
 }
 
 fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
-  let sql = format!(
-    "{OWNERS}
-     SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at, d.lookup_run
-       FROM owners d
-       WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
-       ORDER BY d.repo_id, d.task_key"
-  );
+  let sql = latest_dispatches_sql();
   let mut statement = connection.prepare(&sql)?;
   let rows = statement.query_map([], dispatch_columns)?;
   rows.collect::<Result<Vec<DispatchColumns>, _>>()?.into_iter().map(dispatch_record).collect()
@@ -160,4 +154,46 @@ fn read_webhooks(connection: &Connection) -> Result<Vec<(u64, TimestampSecs)>, S
       Ok((hash, TimestampSecs::new(from_sql_int(at, "webhook_dedup.received_at")?)))
     })
     .collect()
+}
+
+fn latest_dispatches_sql() -> String {
+  format!(
+    "{OWNERS}
+     SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at, d.lookup_run
+       FROM owners d
+       WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
+       ORDER BY d.repo_id, d.task_key"
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::latest_dispatches_sql;
+  use crate::storage::schema_ddl::{OWNER_INDEX, SCHEMA_DDL};
+  use rusqlite::Connection;
+
+  #[test]
+  fn owner_subqueries_use_the_repository_task_epoch_index() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA_DDL).unwrap();
+    let explain = || {
+      let sql = format!("EXPLAIN QUERY PLAN {}", latest_dispatches_sql());
+      db.prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    assert!(explain().iter().any(|detail| detail == "SCAN o"));
+    db.execute_batch(OWNER_INDEX).unwrap();
+    let indexed = explain();
+    assert!(
+      indexed.iter().any(
+        |detail| detail.contains("SEARCH o USING INDEX outbox_entries_owner (repo_id=? AND task_key=? AND epoch=?)")
+      ),
+      "{indexed:?}"
+    );
+    assert!(!indexed.iter().any(|detail| detail == "SCAN o"));
+  }
 }

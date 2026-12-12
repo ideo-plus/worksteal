@@ -31,6 +31,8 @@ pub enum DeliveryOutcome {
   FailedBeforeStart(PortError),
   /// 起動前に再検査した作業ツリーを安全に引き継げなかった。
   HandoverUnsafe(PortError),
+  /// 照合で特定した担当の停止・終了を確認できなかった。
+  LocatedStopFailed { dispatch: crate::DispatchId, error: PortError },
   /// 中断・通知を届けた。
   Completed,
   /// 配送に失敗した（再試行するかは `PortError::is_retryable` で決まる）。

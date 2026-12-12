@@ -302,3 +302,20 @@ fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
     assert_eq!(db.query_row("SELECT count(*) FROM worker_dispatches", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
   }
 }
+
+#[test]
+fn reopening_an_existing_database_indexes_owner_history_without_changing_the_owners() {
+  let fixture = Fixture::new();
+  insert_launch(&fixture, "a", "SpawnWorker", "delivered");
+  insert_launch(&fixture, "b", "ResumeWorker", "delivered");
+  let db = fixture.raw();
+  db.execute_batch("DROP INDEX outbox_entries_owner").unwrap();
+  let owners = ReadOnlySnapshot::load(&fixture.path()).unwrap().1.dispatches;
+  assert_eq!(owners.len(), 2);
+  let store = SqliteStore::open(&fixture.path(), 1000).unwrap();
+  assert_eq!(store.load_shell().unwrap().dispatches, owners);
+  let columns: String = db
+    .query_row("SELECT group_concat(name, ',') FROM pragma_index_info('outbox_entries_owner')", [], |r| r.get(0))
+    .unwrap();
+  assert_eq!(columns, "repo_id,task_key,epoch");
+}

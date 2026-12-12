@@ -63,6 +63,9 @@ impl OutboxRecord {
     if let Some(code) = &transition.last_error {
       next.last_error = Some(code.clone());
     }
+    if let (OutboxPayload::Interrupt(order), Some(dispatch)) = (&mut next.payload, &transition.located_dispatch) {
+      order.dispatch = Some(dispatch.clone());
+    }
     next.status = transition.status;
     next.attempts = transition.attempts;
     next
@@ -82,6 +85,7 @@ impl OutboxRecord {
 fn notice_task(message: &crate::LieutenantMessage) -> Option<TaskUlid> {
   match &message.body {
     | crate::LieutenantNotice::Escalated { task, .. }
+    | crate::LieutenantNotice::StopUnconfirmed { task, .. }
     | crate::LieutenantNotice::Handover { task, .. }
     | crate::LieutenantNotice::SnapshotUnavailable { task, .. } => Some(task.clone()),
     | crate::LieutenantNotice::DeliveryAbandoned { task, .. } => task.clone(),

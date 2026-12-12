@@ -11,6 +11,8 @@ use crate::{
   OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
 };
 
+const LOCATED_STOP_FAILED: &str = "LocatedStopFailed";
+
 // 過去の全試行が起動要求より前に終了したことを示す。配送中にクラッシュしたらこの証拠は失効する。
 const HANDOVER_NOT_SENT: &str = "HandoverStartNotSent";
 
@@ -184,10 +186,10 @@ impl<S: CommitSink> RuntimeCore<S> {
       | DeliveryOutcome::StartStillUnconfirmed => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
-      | DeliveryOutcome::Failed(_)
-        if self.launched_unrecorded(&row)
-          || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none()) =>
-      {
+      | DeliveryOutcome::LocatedStopFailed { dispatch, .. } => {
+        return self.retry_located_stop(&row, attempt, dispatch, now, out);
+      },
+      | DeliveryOutcome::Failed(_) if self.must_retry_delivery(&row) => {
         batch.transitions.push(defer(&row, attempt, now, None));
       },
       | DeliveryOutcome::HandoverUnsafe(error) => return self.reject_handover(&row, &error, now, out),
@@ -197,6 +199,42 @@ impl<S: CommitSink> RuntimeCore<S> {
       | DeliveryOutcome::FailedBeforeStart(error) | DeliveryOutcome::Failed(error) => {
         self.fail_delivery(&row, attempt, &error, failed_before_start, now, &mut batch);
       },
+    }
+    self.record_side(batch, now, out);
+  }
+
+  fn must_retry_delivery(&self, row: &OutboxRecord) -> bool {
+    row.last_error.as_deref() == Some(LOCATED_STOP_FAILED)
+      || self.launched_unrecorded(row)
+      || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none())
+  }
+  fn retry_located_stop(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    dispatch: DispatchId,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let mut batch = CommitBatch::default();
+    let mut retry = defer(row, attempt, now, Some(LOCATED_STOP_FAILED.into()));
+    retry.located_dispatch = Some(dispatch.clone());
+    batch.transitions.push(retry);
+    batch.audits.push(AuditRecord {
+      event_type: "LocatedStopFailed",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: row.epoch.map(|e| e.get()),
+      summary: json!({"dispatch":dispatch.as_str()}),
+    });
+    if let (Some(settings), Some(task)) = (self.settings(&row.repo), row.task.clone()) {
+      let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key)) else {
+        out.fatal = Some(super::FatalError::Inconsistent("invalid stop notification key".into()));
+        return;
+      };
+      let body = LieutenantNotice::StopUnconfirmed { task, dispatch };
+      let message = notice(&key, &row.repo, settings, body);
+      batch.outbox.push(OutboxRecord::pending(key, row.repo.clone(), OutboxPayload::Notice(message)));
     }
     self.record_side(batch, now, out);
   }
@@ -350,7 +388,7 @@ fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<Stri
 }
 
 fn transition(row: &OutboxRecord, status: OutboxStatus, attempts: u32, last_error: Option<String>) -> OutboxTransition {
-  OutboxTransition { key: row.key.clone(), status, attempts, last_error }
+  OutboxTransition { located_dispatch: None, key: row.key.clone(), status, attempts, last_error }
 }
 
 /// 一度でも配送に出した起動命令を `Superseded` にするときの監査行。応答を失った配送で Orca が起動していれば、

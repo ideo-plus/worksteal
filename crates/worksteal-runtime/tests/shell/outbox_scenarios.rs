@@ -311,7 +311,22 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
       assert_eq!(world.outbox_status(&interrupt), vec!["failed_retry"]);
     }
     world.boot();
+    let notices = |world: &World| {
+      world.notifier.delivered().iter().filter(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
+    };
+    assert_eq!(notices(&world), 0);
     world.orca.set_lookup_unavailable(false);
+    if started {
+      for _ in 0..2 {
+        world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, "stop refused"));
+        world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+        world.timer(TimerInput::OutboxDue);
+        assert_eq!(world.outbox_status(&interrupt), ["failed_retry"]);
+        assert_eq!(notices(&world), 1);
+        world.boot();
+        world.orca.set_lookup_unavailable(true);
+      }
+    }
     world.advance(RetrySchedule::MAX_BACKOFF_SECS);
     world.timer(TimerInput::OutboxDue);
     assert_eq!(world.outbox_status(&interrupt), vec!["delivered"]);
@@ -319,8 +334,17 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
     world.timer(TimerInput::OutboxDue);
     if let Some(dispatch) = dispatch {
       assert!(world.orca.is_stopped(&dispatch));
+      let message = world
+        .notifier
+        .delivered()
+        .iter()
+        .find(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed {dispatch: found, ..} if found == &dispatch))
+        .unwrap();
+      assert_eq!(message.repo, repo(ALPHA));
+      assert_eq!(message.target_bot, "lieutenant");
     }
     let stops = world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
-    assert_eq!(stops, usize::from(started));
+    assert_eq!(stops, if started { 3 } else { 0 });
+    assert_eq!(notices(&world), usize::from(started));
   }
 }
