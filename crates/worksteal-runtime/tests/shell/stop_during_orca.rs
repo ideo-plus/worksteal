@@ -8,8 +8,8 @@ use crate::support::{RepoSpec, World, env, repo};
 use serde_json::json;
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
-  AbsoluteProgram, ChildWorktreeLayout, OrcaCaller, OrcaCliAdapter, PortBundle, RepoDisplayNames, RuntimeEnvelope,
-  RuntimeInput, StartGateClient, SyncDriver, TimerInput, WorktreePath,
+  AbsoluteProgram, ChildWorktreeLayout, OrcaCaller, OrcaCliAdapter, PortBundle, RepoDisplayNames, RuntimeInput,
+  StartGateClient, SyncDriver, TimerInput, WorktreePath,
 };
 
 pub(super) const ALPHA: &str = "acme/alpha";
@@ -63,7 +63,8 @@ fn stop_at(second: u64, expected: &[&str]) {
   let report = driver.drive_until(
     world.core.as_mut().expect("core"),
     &mut ports,
-    RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now)),
+    RuntimeInput::Timer(TimerInput::ScheduleRound),
     &mut || read_clock() >= second,
   );
   assert!(report.fatal.is_none(), "{report:?}");
@@ -178,7 +179,7 @@ fn final_attempt(stage: StopDuring) {
   let driver = SyncDriver::new(world.config_path(), env());
   let config = world.config_path();
   let now = TimestampSecs::new(world.now);
-  let envelope = || RuntimeEnvelope { now, input: RuntimeInput::Restarted };
+  let clock = worksteal_runtime::FakeClock::new(now);
   let mut ports = PortBundle {
     github: &mut world.github,
     orca: &mut orca,
@@ -187,7 +188,7 @@ fn final_attempt(stage: StopDuring) {
     notifier: &mut world.notifier,
   };
   let mut core = StartupOutcome::boot(&config, &env(), healthy_budget()).unwrap();
-  let report = driver.drive_until(&mut core, &mut ports, envelope(), &mut || {
+  let report = driver.drive_until(&mut core, &mut ports, &clock, RuntimeInput::Restarted, &mut || {
     fs::read_to_string(root.join("clock")).unwrap().trim().parse::<u64>().unwrap()
       >= if stage == StopDuring::TaskList { 1 } else { 60 }
   });
@@ -216,7 +217,8 @@ fn final_attempt(stage: StopDuring) {
     let pending = driver.drive(
       &mut core,
       &mut ports,
-      RuntimeEnvelope { now: TimestampSecs::new(now.get() + 1), input: RuntimeInput::Restarted },
+      &worksteal_runtime::FakeClock::new(TimestampSecs::new(now.get() + 1)),
+      RuntimeInput::Restarted,
     );
     assert!(pending.fatal.is_none(), "{pending:?}");
     assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "list\nstart\nlist\n");
@@ -228,7 +230,8 @@ fn final_attempt(stage: StopDuring) {
   let report = driver.drive(
     &mut core,
     &mut ports,
-    RuntimeEnvelope { now: TimestampSecs::new(now.get() + 2), input: RuntimeInput::Restarted },
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(now.get() + 2)),
+    RuntimeInput::Restarted,
   );
   assert!(report.fatal.is_none(), "{report:?}");
   let calls = fs::read_to_string(root.join("calls")).unwrap();

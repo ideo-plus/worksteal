@@ -127,10 +127,10 @@ fn sc_014_handover_sent_before_crash_is_redelivered_with_the_same_key() {
     host: &mut world.host,
     notifier: &mut world.notifier,
   };
-  let input = driver.execute(&mut ports, launch, now);
+  let input = driver.execute(&mut ports, launch);
   let next = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input });
   let [send] = next.requests.try_into().expect("one handover");
-  let _uncommitted = driver.execute(&mut ports, send, now);
+  let _uncommitted = driver.execute(&mut ports, send);
   assert_eq!(world.outbox_status(&spawn), ["delivered"]);
   assert_eq!(world.outbox_status(&notice), ["in_flight"]);
   world.boot();

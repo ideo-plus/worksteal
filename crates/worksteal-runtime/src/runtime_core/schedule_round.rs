@@ -32,16 +32,22 @@ impl<S: CommitSink> RuntimeCore<S> {
       | GateInput::StartGateChecked { repo, seq, verdict } => {
         self.on_start_gate(&repo, seq, verdict, now, out);
       },
-      | GateInput::WorktreeInspected { repo, task, result } => {
-        match self.pending.take_inspection(&repo, &task, self.inspection_fresh_since(now)) {
-          | Some(InspectionSlot::Confirming { at, worker, prior }) => {
+      | GateInput::WorktreeInspected { repo, task, seq, worktree, result } => {
+        let fresh_since = self.inspection_fresh_since(now);
+        if !self.pending.matches_inspection(&repo, &task, seq, &worktree)
+          || result.as_ref().is_ok_and(|inspection| inspection.inspected_at.get() < fresh_since)
+        {
+          return;
+        }
+        match self.pending.take_inspection(&repo, &task, fresh_since) {
+          | Some(InspectionSlot::Confirming { at, worker, prior, .. }) => {
             let at = result.as_ref().map_or(at, |inspection| at.min(inspection.inspected_at));
             let handover = RecheckedHandover { at, worker, prior, result };
             self.confirm_handover(handover, self.is_gated(&repo), now, out);
           },
-          | Some(InspectionSlot::Requested { .. }) => {
+          | Some(InspectionSlot::Requested { prior, .. }) => {
             let at = result.as_ref().map_or(now, |inspection| inspection.inspected_at.min(now));
-            self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, result });
+            self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, result, prior });
           },
           | Some(done) => self.pending.set_inspection(&repo, &task, done),
           | None => {},

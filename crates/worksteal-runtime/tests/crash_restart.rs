@@ -348,7 +348,7 @@ impl Harness {
       notifier: &mut self.notifier,
     };
     let PortRequest::Deliver { key, payload } = &request else {
-      return Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now)));
+      return Some(driver.execute(&mut ports, request));
     };
     match crash {
       | Some(CrashPoint::AfterInFlightBeforeDelivery) => None,
@@ -362,7 +362,7 @@ impl Harness {
         }
         None
       },
-      | _ => Some(driver.execute(&mut ports, request, TimestampSecs::new(self.now))),
+      | _ => Some(driver.execute(&mut ports, request)),
     }
   }
 

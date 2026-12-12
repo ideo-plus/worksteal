@@ -6,8 +6,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use worksteal_domain::TimestampSecs;
-
 mod drive_report;
 mod port_failure;
 
@@ -15,9 +13,9 @@ pub use drive_report::DriveReport;
 pub use port_failure::PortFailure;
 
 use crate::{
-  CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,
-  LaunchOrder, LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest, RuntimeCore,
-  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, WorktreePath, read_config_bounded,
+  ClockPort, CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput,
+  InterruptOrder, LaunchOrder, LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest,
+  RuntimeCore, RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, WorktreePath, read_config_bounded,
 };
 
 /// 設定ファイルの場所を知っている同期ドライバ。
@@ -52,16 +50,17 @@ impl SyncDriver {
     }
   }
 
-  /// 入力を 1 つ処理し、出た要求を実行して結果を核へ戻すことを、要求がなくなるまで繰り返す（時刻は同じ）。
+  /// 入力を 1 つ処理し、出た要求を実行して結果を核へ戻すことを、要求がなくなるまで繰り返す（各結果には外部処理完了後の時刻を使う）。
   /// 上限に達した時点で処理していない入力（実行済みの要求の結果を含む）が残っていれば、捨てずに
   /// `FatalError::StepLimitExceeded` を返す（配送中の行は再起動の復旧で出し直す）。
   pub fn drive<S: CommitSink>(
     &self,
     core: &mut RuntimeCore<S>,
     ports: &mut PortBundle<'_>,
-    envelope: RuntimeEnvelope,
+    clock: &dyn ClockPort,
+    input: RuntimeInput,
   ) -> DriveReport {
-    self.drive_until(core, ports, envelope, &mut || false)
+    self.drive_until(core, ports, clock, input, &mut || false)
   }
 
   /// `drive` と同じ。ただし要求を 1 つ実行する前ごと（起動命令は段の間ごと）に `stop` を問う。真になった後は
@@ -71,18 +70,18 @@ impl SyncDriver {
     &self,
     core: &mut RuntimeCore<S>,
     ports: &mut PortBundle<'_>,
-    envelope: RuntimeEnvelope,
+    clock: &dyn ClockPort,
+    input: RuntimeInput,
     stop: &mut dyn FnMut() -> bool,
   ) -> DriveReport {
-    let now = envelope.now;
     let mut report = DriveReport { steps: 1, ..DriveReport::default() };
-    let outputs = core.handle(envelope);
+    let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
     report.replies = outputs.replies;
     if outputs.fatal.is_some() {
       report.fatal = outputs.fatal;
       return report;
     }
-    self.run_requests(core, ports, now, outputs.requests, stop, report)
+    self.run_requests(core, ports, clock, outputs.requests, stop, report)
   }
 
   /// 核がすでに出した要求（`RuntimeCore::handle` の `requests`）から駆動を続ける。制御要求の応答を先に返して
@@ -91,18 +90,18 @@ impl SyncDriver {
     &self,
     core: &mut RuntimeCore<S>,
     ports: &mut PortBundle<'_>,
-    now: TimestampSecs,
+    clock: &dyn ClockPort,
     requests: Vec<PortRequest>,
     stop: &mut dyn FnMut() -> bool,
   ) -> DriveReport {
-    self.run_requests(core, ports, now, requests, stop, DriveReport::default())
+    self.run_requests(core, ports, clock, requests, stop, DriveReport::default())
   }
 
   fn run_requests<S: CommitSink>(
     &self,
     core: &mut RuntimeCore<S>,
     ports: &mut PortBundle<'_>,
-    now: TimestampSecs,
+    clock: &dyn ClockPort,
     requests: Vec<PortRequest>,
     stop: &mut dyn FnMut() -> bool,
     mut report: DriveReport,
@@ -117,7 +116,7 @@ impl SyncDriver {
         report.fatal = Some(FatalError::StepLimitExceeded { pending: pending.len().saturating_add(1) });
         break;
       }
-      let (input, failure) = self.execute_traced(ports, request, now, stop);
+      let (input, failure) = self.execute_traced(ports, request, stop);
       report.failures.extend(failure);
       let Some(input) = input else {
         report.interrupted = true;
@@ -129,7 +128,7 @@ impl SyncDriver {
         report.interrupted = true;
       }
       // 次の外部操作を始める前に、この操作の結果を永続化する。
-      let outputs = core.handle(RuntimeEnvelope { now, input });
+      let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
       report.replies.extend(outputs.replies);
       report.fatal = outputs.fatal;
       if report.fatal.is_some() || report.interrupted {
@@ -141,12 +140,12 @@ impl SyncDriver {
   }
 
   /// 要求を 1 つ実行し、核へ戻す入力を返す。
-  pub fn execute(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
+  pub fn execute(&self, ports: &mut PortBundle<'_>, request: PortRequest) -> RuntimeInput {
     match request {
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
       },
-      | other => self.execute_other(ports, other, now),
+      | other => self.execute_other(ports, other),
     }
   }
 
@@ -156,7 +155,6 @@ impl SyncDriver {
     &self,
     ports: &mut PortBundle<'_>,
     request: PortRequest,
-    now: TimestampSecs,
     stop: &mut dyn FnMut() -> bool,
   ) -> (Option<RuntimeInput>, Option<PortFailure>) {
     let (key, payload) = match request {
@@ -165,7 +163,7 @@ impl SyncDriver {
         let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
         return (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), None);
       },
-      | other => return (Some(self.execute_other(ports, other, now)), None),
+      | other => return (Some(self.execute_other(ports, other)), None),
     };
     let started = Instant::now();
     let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
@@ -183,7 +181,7 @@ impl SyncDriver {
     (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), failure)
   }
 
-  fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
+  fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest) -> RuntimeInput {
     match request {
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
@@ -203,9 +201,9 @@ impl SyncDriver {
         let verdict = ports.orca.check_start_gate(&repo);
         RuntimeInput::Gate(GateInput::StartGateChecked { repo, seq, verdict })
       },
-      | PortRequest::InspectWorktree { repo, task, worktree } => {
+      | PortRequest::InspectWorktree { seq, repo, task, worktree } => {
         let result = ports.git.inspect_worktree(&worktree);
-        RuntimeInput::Gate(GateInput::WorktreeInspected { repo, task, result })
+        RuntimeInput::Gate(GateInput::WorktreeInspected { seq, repo, task, worktree, result })
       },
       | PortRequest::FetchTaskSnapshot { task, request } => match ports.github.fetch_task_snapshot(&request) {
         | Ok(snapshot) => {
@@ -213,10 +211,7 @@ impl SyncDriver {
         },
         | Err(error) => RuntimeInput::Observation(ObservationInput::FetchFailed { repo: request.repo, task, error }),
       },
-      | PortRequest::ReadConfig => {
-        let _ = now;
-        RuntimeInput::Config(self.read_config())
-      },
+      | PortRequest::ReadConfig => RuntimeInput::Config(self.read_config()),
     }
   }
 }

@@ -11,7 +11,7 @@ use serde_json::json;
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
   FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, OrcaCliAdapter,
-  PortBundle, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver, WorktreePath,
+  PortBundle, RuntimeInput, StartupOutcome, SyncDriver, WorktreePath,
 };
 
 const CHILD: &str = "WORKSTEAL_TEST_RESTART_AT";
@@ -264,7 +264,8 @@ fn stop_during_lookup(world: &mut World, stop_at: u64) {
   let report = driver.drive_until(
     &mut core,
     &mut ports,
-    RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Restarted },
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now)),
+    RuntimeInput::Restarted,
     &mut || fs::read_to_string(world.dir.path().join("clock")).unwrap().trim().parse::<u64>().unwrap() >= stop_at,
   );
   assert!(report.interrupted && report.fatal.is_none());

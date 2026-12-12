@@ -684,8 +684,8 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
   use support::{RepoSpec, World, env, repo};
   use worksteal_domain::{EscalationReason, OrcaWorkerStatus, TaskState, TimestampSecs};
   use worksteal_runtime::{
-    ControlInput, HeartbeatInput, LieutenantNotice, OrcaStatusSample, PoolControl, PortBundle, RuntimeEnvelope,
-    RuntimeInput, SyncDriver, TimerInput, WorktreeActivity,
+    ControlInput, HeartbeatInput, LieutenantNotice, OrcaStatusSample, PoolControl, PortBundle, RuntimeInput,
+    SyncDriver, TimerInput, WorktreeActivity,
   };
 
   #[derive(Clone, Copy)]
@@ -712,7 +712,8 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
         notifier: &mut world.notifier,
         host: &mut world.host,
       },
-      RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
+      &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now)),
+      RuntimeInput::Timer(TimerInput::ScheduleRound),
     );
     assert!(report.fatal.is_none(), "{report:?}");
   }

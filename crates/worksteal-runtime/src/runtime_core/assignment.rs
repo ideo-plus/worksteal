@@ -15,7 +15,7 @@ use crate::outbox::{handover_key, interrupt_key};
 use crate::{
   AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, InterruptOrder,
   LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand,
-  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection,
+  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 /// 1 本割当の結果。
@@ -64,17 +64,11 @@ impl<S: CommitSink> RuntimeCore<S> {
       return self.commit_assignment(step, None, out);
     };
     match self.pending.take_inspection(repo, &task, self.inspection_fresh_since(now)) {
-      | Some(InspectionSlot::Done { result, .. }) => {
+      | Some(InspectionSlot::Done { prior: inspected, result, .. }) if inspected == prior => {
         if result.as_ref().is_ok_and(WorktreeInspection::safe_existing_handover)
           && let Some(worktree) = prior.worktree.clone()
         {
-          self.pending.set_inspection(
-            repo,
-            &task,
-            InspectionSlot::Confirming { at: now, worker: worker.clone(), prior },
-          );
-          Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task, worktree });
-          return Assignment::Parked;
+          return self.park_inspection(&prior, Some(worker), worktree, now, out);
         }
         match self.plan_handover(&granted, &prior, result.as_ref(), now, out) {
           | Ok(assignment) => self.commit_assignment(step, Some((prior, assignment)), out),
@@ -85,7 +79,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
-      | None => self.request_inspection(repo, &task, &prior, now, out),
+      | None | Some(InspectionSlot::Done { .. }) => self.request_inspection(repo, &task, &prior, now, out),
     }
   }
 
@@ -152,9 +146,31 @@ impl<S: CommitSink> RuntimeCore<S> {
     if !self.record_side(CommitBatch { audits: vec![audit], ..CommitBatch::default() }, now, out) {
       return Assignment::Aborted;
     }
+    self.park_inspection(prior, None, worktree, now, out)
+  }
+
+  fn park_inspection(
+    &mut self,
+    prior: &DispatchRecord,
+    worker: Option<&WorkerId>,
+    worktree: WorktreePath,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Assignment {
     if S::EMITS_REQUESTS {
-      Self::request(out, PortRequest::InspectWorktree { repo: repo.clone(), task: task.clone(), worktree });
-      self.pending.set_inspection(repo, task, InspectionSlot::Requested { at: now });
+      let Some(seq) = self.pending.inspection_seq() else {
+        out.fatal = Some(FatalError::Inconsistent("inspection sequence exhausted".into()));
+        return Assignment::Aborted;
+      };
+      let slot = match worker {
+        | Some(worker) => InspectionSlot::Confirming { seq, at: now, worker: worker.clone(), prior: prior.clone() },
+        | None => InspectionSlot::Requested { seq, at: now, prior: prior.clone() },
+      };
+      self.pending.set_inspection(&prior.repo, &prior.task, slot);
+      Self::request(
+        out,
+        PortRequest::InspectWorktree { seq, repo: prior.repo.clone(), task: prior.task.clone(), worktree },
+      );
     }
     Assignment::Parked
   }

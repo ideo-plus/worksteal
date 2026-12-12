@@ -433,9 +433,9 @@ fn step_limit_with_pending_results_is_fatal() {
     host: &mut world.host,
     notifier: &mut world.notifier,
   };
-  let envelope =
-    RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) };
-  let report = driver.drive(world.core.as_mut().expect("core"), &mut ports, envelope);
+  let clock = worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now));
+  let input = RuntimeInput::Timer(TimerInput::ScheduleRound);
+  let report = driver.drive(world.core.as_mut().expect("core"), &mut ports, &clock, input);
   assert!(
     matches!(report.fatal, Some(FatalError::StepLimitExceeded { pending: 1 })),
     "the unprocessed launch result is reported: {:?}",

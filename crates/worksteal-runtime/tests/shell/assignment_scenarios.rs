@@ -201,7 +201,7 @@ fn worktree_inspection_precedes_reassignment() {
 
   let prior_worktree = WorktreePath::parse(&world.dir.path().join("worktrees").join("child-1")).expect("path");
   world.git.set_inspection(
-    prior_worktree,
+    prior_worktree.clone(),
     WorktreeInspection {
       state: WorktreeState::NoPrWithUnpushedLocalDiff,
       unpushed_safe: false,
@@ -213,6 +213,8 @@ fn worktree_inspection_precedes_reassignment() {
   world.drive(RuntimeInput::Gate(GateInput::WorktreeInspected {
     repo: repo(ALPHA),
     task: task.clone(),
+    worktree: prior_worktree,
+    seq: 0,
     result: Err(PortError::new(PortErrorKind::Unavailable, "unrequested")),
   }));
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "an unrequested inspection result is ignored");
@@ -502,7 +504,11 @@ fn a_later_sample_of_the_same_worker_slot_keeps_the_prior_exit() {
 const OTHER_GATE: &str = "acme/aardvark";
 
 fn ready_for_gated_recheck() -> (World, worksteal_runtime::TaskUlid, WorktreeInspection) {
-  let mut world = World::start(&[RepoSpec::claude(OTHER_GATE, 1), RepoSpec::claude(ALPHA, 1)], true);
+  ready_for_recheck(true)
+}
+
+fn ready_for_recheck(gated: bool) -> (World, worksteal_runtime::TaskUlid, WorktreeInspection) {
+  let mut world = World::start(&[RepoSpec::claude(OTHER_GATE, 1), RepoSpec::claude(ALPHA, 1)], gated);
   let task = world.enqueue(ALPHA, &[70]);
   world.timer(TimerInput::ScheduleRound);
   let worker = world.task_worker(ALPHA, &task);
@@ -534,13 +540,12 @@ fn allowed(seq: u64) -> RuntimeInput {
 }
 
 fn pending_gated_recheck() -> (World, worksteal_runtime::TaskUlid, RuntimeInput, u64) {
-  let (mut world, task, inspection) = ready_for_gated_recheck();
+  let (mut world, task, _) = ready_for_gated_recheck();
   let round = handle(&mut world, RuntimeInput::Timer(TimerInput::ScheduleRound));
   let seq = gate_seq(&round).unwrap();
   let pending = handle(&mut world, allowed(seq));
-  assert!(matches!(pending.requests.as_slice(), [worksteal_runtime::PortRequest::InspectWorktree { .. }]));
-  let result =
-    RuntimeInput::Gate(GateInput::WorktreeInspected { repo: repo(ALPHA), task: task.clone(), result: Ok(inspection) });
+  let [request] = pending.requests.try_into().expect("one reinspection");
+  let result = inspection_response(&mut world, request);
   (world, task, result, seq)
 }
 
@@ -633,15 +638,164 @@ fn gated_recheck_permission_is_bound_to_the_reinspected_task() {
 
 #[test]
 fn gated_recheck_escalates_an_unsafe_tree_without_waiting_for_permission() {
-  let (mut world, task, _, _) = pending_gated_recheck();
+  let (mut world, task, mut input, _) = pending_gated_recheck();
   let before = world.next_epoch();
-  let result = RuntimeInput::Gate(GateInput::WorktreeInspected {
-    repo: repo(ALPHA),
-    task: task.clone(),
-    result: Err(PortError::new(PortErrorKind::Rejected, "unsafe checkout")),
-  });
-  let next = handle(&mut world, result);
+  let RuntimeInput::Gate(GateInput::WorktreeInspected { result, .. }) = &mut input else {
+    panic!("expected a worktree inspection response")
+  };
+  *result = Err(PortError::new(PortErrorKind::Rejected, "unsafe checkout"));
+  let next = handle(&mut world, input);
   assert!(gate_seq(&next).is_none());
   assert_eq!(world.next_epoch(), before);
   assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+}
+
+fn inspection_request(world: &mut World) -> worksteal_runtime::PortRequest {
+  let mut round = handle(world, RuntimeInput::Timer(TimerInput::ScheduleRound));
+  if let Some(seq) = gate_seq(&round) {
+    round = handle(world, allowed(seq));
+  }
+  assert_eq!(round.requests.len(), 1);
+  round.requests.pop().unwrap()
+}
+
+fn inspection_response(world: &mut World, request: worksteal_runtime::PortRequest) -> RuntimeInput {
+  let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
+  let mut ports = worksteal_runtime::PortBundle {
+    github: &mut world.github,
+    git: &mut world.git,
+    orca: &mut world.orca,
+    notifier: &mut world.notifier,
+    host: &mut world.host,
+  };
+  driver.execute(&mut ports, request)
+}
+
+fn replaced_confirmation(gated: bool) {
+  let (mut world, task, mut inspection) = ready_for_recheck(gated);
+  let request = inspection_request(&mut world);
+  let path = WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
+  inspection.state = WorktreeState::NoPrClean;
+  world.git.set_inspection(path.clone(), inspection.clone());
+  let delayed = inspection_response(&mut world, request);
+  world.advance(21);
+  inspection.state = WorktreeState::NoPrWithUnpushedLocalDiff;
+  inspection.inspected_at = TimestampSecs::new(world.now);
+  world.git.set_inspection(path.clone(), inspection);
+  let first_request = inspection_request(&mut world);
+  let first_result = inspection_response(&mut world, first_request);
+  handle(&mut world, first_result.clone());
+  let request = inspection_request(&mut world);
+  let current = inspection_response(&mut world, request);
+  let before = world.next_epoch();
+  let ignored = handle(&mut world, delayed);
+  assert_eq!(world.next_epoch(), before, "delayed Clean consumed the replacement confirmation");
+  assert!(ignored.requests.is_empty(), "delayed Clean started a new gate inquiry");
+  assert!(handle(&mut world, first_result).requests.is_empty(), "duplicate of the fresh initial response");
+  assert_eq!(world.next_epoch(), before);
+  let mut other_tree = current.clone();
+  let RuntimeInput::Gate(GateInput::WorktreeInspected { worktree, .. }) = &mut other_tree else {
+    panic!("expected a worktree inspection response")
+  };
+  *worktree = WorktreePath::parse(&world.dir.path().join("other-tree")).unwrap();
+  assert!(handle(&mut world, other_tree).requests.is_empty());
+  let mut other_task = current.clone();
+  let RuntimeInput::Gate(GateInput::WorktreeInspected { task: target, .. }) = &mut other_task else {
+    panic!("expected a worktree inspection response")
+  };
+  *target = worksteal_runtime::TaskUlid::parse("00000000000000000000000000").unwrap();
+  assert!(handle(&mut world, other_task).requests.is_empty());
+  let mut stale = current.clone();
+  let RuntimeInput::Gate(GateInput::WorktreeInspected { result: Ok(inspection), .. }) = &mut stale else {
+    panic!("expected a worktree inspection response")
+  };
+  inspection.inspected_at = TimestampSecs::new(world.now - 21);
+  assert!(handle(&mut world, stale).requests.is_empty());
+  assert_eq!(world.next_epoch(), before);
+  let next = handle(&mut world, current.clone());
+  assert!(handle(&mut world, current).requests.is_empty());
+  if gated {
+    handle(&mut world, allowed(gate_seq(&next).expect("fresh gate")));
+  }
+  assert_eq!(world.lease_epoch(ALPHA, &task).unwrap().get(), before);
+  assert_eq!(world.next_epoch(), before + 1);
+  let (_, shell) = worksteal_runtime::ReadOnlySnapshot::load(&world.db_path()).unwrap();
+  let assignments: Vec<_> = shell
+    .outbox
+    .iter()
+    .filter_map(|row| match &row.payload {
+      | worksteal_runtime::OutboxPayload::Launch(order) => Some(&order.launch.worktree),
+      | _ => None,
+    })
+    .collect();
+  assert_eq!(assignments, [&worksteal_runtime::WorktreeAssignment::Existing(path)]);
+}
+
+#[test]
+fn inspection_reply_open_round_ignores_replaced_confirmation() {
+  replaced_confirmation(false);
+}
+
+#[test]
+fn inspection_reply_gated_round_ignores_replaced_confirmation() {
+  replaced_confirmation(true);
+}
+
+struct GateClock(std::cell::RefCell<worksteal_runtime::FakeClock>);
+
+impl worksteal_runtime::ClockPort for GateClock {
+  fn now_secs(&self) -> TimestampSecs {
+    self.0.borrow().now_secs()
+  }
+  fn now_millis(&self) -> u64 {
+    self.0.borrow().now_millis()
+  }
+}
+
+fn timed_reauthorization(seconds: u64, assignments: u64) {
+  use worksteal_runtime::{ClockPort, FakeClock, PortBundle, SyncDriver};
+  let (mut world, _, result, _) = pending_gated_recheck();
+  let requests = handle(&mut world, result).requests;
+  assert!(matches!(requests.as_slice(), [worksteal_runtime::PortRequest::CheckStartGate { .. }]));
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let now = TimestampSecs::new(world.now);
+  let clock = GateClock(std::cell::RefCell::new(FakeClock::new(now)));
+  let before = world.next_epoch();
+  let rows = world.outbox();
+  let notices = world.notifier.delivered().len();
+  let starts = started_keys(&world).len();
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    git: &mut world.git,
+    orca: &mut world.orca,
+    notifier: &mut world.notifier,
+    host: &mut world.host,
+  };
+  let mut calls = 0;
+  let report = driver.resume_until(world.core.as_mut().unwrap(), &mut ports, &clock, requests, &mut || {
+    calls += 1;
+    if calls == 2 {
+      // The stop probe runs once before the gate and once after it returns.
+      clock.0.borrow_mut().advance_secs(seconds);
+    }
+    false
+  });
+  assert!(report.fatal.is_none());
+  assert_eq!(clock.now_secs().get(), now.get() + seconds);
+  assert_eq!(world.next_epoch() - before, assignments);
+  assert_eq!(started_keys(&world).len() - starts, assignments as usize);
+  if assignments == 0 {
+    assert_eq!(world.outbox(), rows, "no interrupt, notice, or launch was enqueued");
+    assert_eq!(world.notifier.delivered().len(), notices);
+  }
+}
+
+#[test]
+fn inspection_reply_gate_after_one_second_assigns_once() {
+  timed_reauthorization(1, 1);
+}
+
+#[test]
+fn inspection_reply_gate_after_twenty_five_seconds_has_no_side_effects() {
+  timed_reauthorization(25, 0);
 }

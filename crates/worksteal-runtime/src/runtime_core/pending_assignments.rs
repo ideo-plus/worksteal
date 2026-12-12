@@ -4,20 +4,23 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::TimestampSecs;
 
-use crate::{DispatchRecord, PortError, RepoId, TaskUlid, WorkerId, WorktreeInspection};
+use crate::{DispatchRecord, PortError, RepoId, TaskUlid, WorkerId, WorktreeInspection, WorktreePath};
 
 /// 作業ツリー検査の状態。どちらも核の時刻を持ち、`2 * tick_interval_sec` を過ぎたら捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InspectionSlot {
   /// 検査を要求した。
   Requested {
+    seq: u64,
+    prior: DispatchRecord,
     /// 要求した時刻。
     at: TimestampSecs,
   },
   /// 割当直前の再検査を要求した。
-  Confirming { at: TimestampSecs, worker: WorkerId, prior: DispatchRecord },
+  Confirming { seq: u64, at: TimestampSecs, worker: WorkerId, prior: DispatchRecord },
   /// 結果が来た（次にそのタスクを割り当てるときに消費する）。
   Done {
+    prior: DispatchRecord,
     /// 検査した時刻（`inspected_at`。検査失敗は受け取った時刻）。
     at: TimestampSecs,
     /// 検査結果。
@@ -28,7 +31,7 @@ pub(crate) enum InspectionSlot {
 impl InspectionSlot {
   const fn at(&self) -> TimestampSecs {
     match self {
-      | Self::Requested { at } | Self::Confirming { at, .. } | Self::Done { at, .. } => *at,
+      | Self::Requested { at, .. } | Self::Confirming { at, .. } | Self::Done { at, .. } => *at,
     }
   }
 }
@@ -55,6 +58,7 @@ pub(crate) struct GateInquiry {
 pub(crate) struct PendingAssignments {
   gates: BTreeMap<RepoId, GateInquiry>,
   next_gate_seq: u64,
+  next_inspection_seq: u64,
   inspections: BTreeMap<(RepoId, TaskUlid), InspectionSlot>,
 }
 
@@ -85,6 +89,21 @@ impl PendingAssignments {
   /// 期限内の検査の状態を取り出す。期限切れは捨てて `None` を返す（呼び出し側が検査し直す）。
   pub(crate) fn take_inspection(&mut self, repo: &RepoId, task: &TaskUlid, fresh_since: u64) -> Option<InspectionSlot> {
     self.inspections.remove(&(repo.clone(), task.clone())).filter(|slot| slot.at().get() >= fresh_since)
+  }
+
+  pub(crate) fn inspection_seq(&mut self) -> Option<u64> {
+    self.next_inspection_seq = self.next_inspection_seq.checked_add(1)?;
+    Some(self.next_inspection_seq)
+  }
+
+  pub(crate) fn matches_inspection(&self, repo: &RepoId, task: &TaskUlid, seq: u64, worktree: &WorktreePath) -> bool {
+    match self.inspections.get(&(repo.clone(), task.clone())) {
+      | Some(
+        InspectionSlot::Requested { seq: expected, prior, .. }
+        | InspectionSlot::Confirming { seq: expected, prior, .. },
+      ) => *expected == seq && prior.worktree.as_ref() == Some(worktree),
+      | _ => false,
+    }
   }
 
   pub(crate) fn set_inspection(&mut self, repo: &RepoId, task: &TaskUlid, slot: InspectionSlot) {

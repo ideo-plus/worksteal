@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use worksteal_domain::{FencingEpoch, GlobalHostBudget, IssueNumber, Permille, PriorityTier, TimestampSecs};
 use worksteal_runtime::{
   ControlInput, ControlReply, EnvSnapshot, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca,
-  HostBudgetSample, PortBundle, PortError, RepoId, RuntimeEnvelope, RuntimeInput, StartupOutcome, SyncDriver,
-  TaskControl, TaskUlid, TimerInput, WorktreePath,
+  HostBudgetSample, PortBundle, PortError, RepoId, RuntimeInput, StartupOutcome, SyncDriver, TaskControl, TaskUlid,
+  TimerInput, WorktreePath,
 };
 
 /// ビルド済みの `worksteal`（pre-push 防護が呼ぶものと同じ実行ファイル）。
@@ -293,7 +293,7 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
   let mut drive = |input: RuntimeInput| {
     let mut ports =
       PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
-    driver.drive(&mut core, &mut ports, RuntimeEnvelope { now: TimestampSecs::new(1_800_000_000), input })
+    driver.drive(&mut core, &mut ports, &worksteal_runtime::FakeClock::new(TimestampSecs::new(1_800_000_000)), input)
   };
   drive(RuntimeInput::Restarted);
   let repo = RepoId::parse(REPO).expect("repo");
