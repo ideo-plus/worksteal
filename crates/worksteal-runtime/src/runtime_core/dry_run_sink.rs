@@ -57,6 +57,14 @@ impl CommitSink for DryRunSink {
     Ok(())
   }
 
+  fn latest_owner(
+    &self,
+    _repo: &crate::RepoId,
+    _task: &crate::TaskUlid,
+  ) -> Result<Option<crate::DispatchRecord>, StoreError> {
+    Ok(None)
+  }
+
   fn launch_confirmed(
     &self,
     _repo: &crate::RepoId,

@@ -26,6 +26,27 @@ fn handover_after_successful_launch() {
 }
 
 fn check_handover_after_retry(expected: &str) {
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
+  if expected == "superseded" {
+    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
+  } else if expected == "dead_letter" {
+    world.orca.fail_next_start(PortError::new(PortErrorKind::Rejected, "refused"));
+  }
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&spawn), [expected]);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  let started = expected == "delivered";
+  assert_eq!(world.recorded_dispatch(ALPHA, &task, epoch).is_some(), started);
+  let notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
+  assert_eq!(notices, usize::from(started));
+  assert_eq!(world.outbox_status(&notice), [if started { "delivered" } else { "superseded" }]);
+}
+
+fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::FencingEpoch, String, String) {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
   let task = world.enqueue(ALPHA, &[9]);
   world.timer(TimerInput::ScheduleRound);
@@ -59,23 +80,70 @@ fn check_handover_after_retry(expected: &str) {
   assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
   world.boot();
   assert_eq!(world.outbox_status(&notice), ["pending"]);
-  if expected == "superseded" {
-    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
-    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
-  } else if expected == "dead_letter" {
-    world.orca.fail_next_start(PortError::new(PortErrorKind::Rejected, "refused"));
-  }
+  (world, task, epoch, spawn, notice)
+}
+
+#[test]
+fn a_handover_rejected_after_an_in_flight_crash_keeps_the_uncertain_owner() {
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
   world.advance(RetrySchedule::MAX_BACKOFF_SECS);
-  world.timer(TimerInput::OutboxDue);
-  assert_eq!(world.outbox_status(&spawn), [expected]);
+  let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
+    now: worksteal_domain::TimestampSecs::new(world.now),
+    input: RuntimeInput::Timer(TimerInput::OutboxDue),
+  });
+  assert_eq!(step.requests.len(), 1);
+  assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: false,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
   world.boot();
-  world.timer(TimerInput::OutboxDue);
-  let started = expected == "delivered";
-  assert_eq!(world.recorded_dispatch(ALPHA, &task, epoch).is_some(), started);
-  let notices =
-    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
-  assert_eq!(notices, usize::from(started));
-  assert_eq!(world.outbox_status(&notice), [if started { "delivered" } else { "superseded" }]);
+  assert_eq!(world.outbox_status(&spawn), ["superseded"]);
+  assert_eq!(world.outbox_status(&notice), ["superseded"]);
+  world.boot();
+  assert_eq!(world.core().view().dispatches().find(|r| r.task == task).unwrap().epoch, epoch);
+}
+
+#[test]
+fn sc_014_handover_sent_before_crash_is_redelivered_with_the_same_key() {
+  use worksteal_runtime::{PortBundle, RuntimeEnvelope, SyncDriver};
+  let (mut world, _, _, spawn, notice) = pending_handover();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  let now = worksteal_domain::TimestampSecs::new(world.now);
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let step =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: RuntimeInput::Timer(TimerInput::OutboxDue) });
+  let [launch] = step.requests.try_into().expect("one launch");
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let input = driver.execute(&mut ports, launch, now);
+  let next = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input });
+  let [send] = next.requests.try_into().expect("one handover");
+  let _uncommitted = driver.execute(&mut ports, send, now);
+  assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+  assert_eq!(world.outbox_status(&notice), ["in_flight"]);
+  world.boot();
+  world.boot();
+  let keys: Vec<_> = world
+    .notifier
+    .delivered()
+    .iter()
+    .filter(|m| matches!(m.body, LieutenantNotice::Handover { .. }))
+    .map(|m| m.idempotency_key.as_str())
+    .collect();
+  assert_eq!(keys, [notice.as_str(), notice.as_str()]);
+  assert_eq!(world.outbox_status(&notice), ["delivered"]);
 }
 
 /// 確定と配送の間に禁止操作で `Escalated` になったタスクの起動命令は `Superseded` になり、届かない。

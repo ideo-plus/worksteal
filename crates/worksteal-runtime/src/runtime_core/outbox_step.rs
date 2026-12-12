@@ -11,6 +11,9 @@ use crate::{
   OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
 };
 
+// 過去の全試行が起動要求より前に終了したことを示す。配送中にクラッシュしたらこの証拠は失効する。
+const HANDOVER_NOT_SENT: &str = "HandoverStartNotSent";
+
 impl<S: CommitSink> RuntimeCore<S> {
   /// 期限の来た行を配送へ出す。起動命令は有効リースの世代と照合し、違えば `Superseded` にする。
   /// 起動済みで起動の記録だけが残った命令は、リースと関係なく記録だけを出し直す（起動はし直さない）。
@@ -145,6 +148,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(row) = self.outbox.get(&input.key).cloned() else { return };
     let OutboxStatus::InFlight { attempt } = row.status else { return };
     let mut batch = CommitBatch::default();
+    let failed_before_start = matches!(input.outcome, DeliveryOutcome::FailedBeforeStart(_));
     match input.outcome {
       | DeliveryOutcome::Launched { receipt, worktree } => {
         let attempt = receipt.used_attempts(attempt);
@@ -189,7 +193,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       | DeliveryOutcome::Completed => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
       },
-      | DeliveryOutcome::Failed(error) => self.fail_delivery(&row, attempt, &error, now, &mut batch),
+      | DeliveryOutcome::FailedBeforeStart(error) | DeliveryOutcome::Failed(error) => {
+        self.fail_delivery(&row, attempt, &error, failed_before_start, now, &mut batch);
+      },
     }
     self.record_side(batch, now, out);
   }
@@ -197,7 +203,15 @@ impl<S: CommitSink> RuntimeCore<S> {
   fn reject_handover(&mut self, row: &OutboxRecord, error: &PortError, now: TimestampSecs, out: &mut RuntimeOutputs) {
     let mut batch = CommitBatch::default();
     let OutboxPayload::Launch(order) = &row.payload else { return };
-    batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, Some(error.detail().into())));
+    let code = if handover_not_sent(row) { "HandoverRejectedBeforeStart" } else { "HandoverRejected" };
+    batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, Some(code.into())));
+    batch.audits.push(AuditRecord {
+      event_type: "WorktreeHandoverRejected",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: Some(order.launch.epoch.get()),
+      summary: json!({ "reason": error.detail() }),
+    });
     if let Ok(key) = crate::outbox::handover_key(&row.repo, &order.launch.task, order.launch.epoch)
       && let Some(notice) = self.outbox.get(&key)
     {
@@ -212,9 +226,21 @@ impl<S: CommitSink> RuntimeCore<S> {
         },
       );
       self.apply_command_with(command, batch, now, out);
-      return;
+    } else {
+      self.record_side(batch, now, out);
     }
-    self.record_side(batch, now, out);
+    if out.fatal.is_none() {
+      let slot = (row.repo.clone(), order.launch.task.clone());
+      match self.sink.latest_owner(&row.repo, &order.launch.task) {
+        | Ok(Some(owner)) => {
+          self.dispatches.insert(slot, owner);
+        },
+        | Ok(None) => {
+          self.dispatches.remove(&slot);
+        },
+        | Err(error) => out.fatal = Some(super::FatalError::Store(error)),
+      }
+    }
   }
 
   /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
@@ -223,11 +249,17 @@ impl<S: CommitSink> RuntimeCore<S> {
     row: &OutboxRecord,
     attempt: u32,
     error: &PortError,
+    failed_before_start: bool,
     now: TimestampSecs,
     batch: &mut CommitBatch,
   ) {
     let status = RetrySchedule::after_failure(attempt, error, now);
-    batch.transitions.push(transition(row, status, attempt, Some(format!("{:?}", error.kind()))));
+    let code = if failed_before_start && handover_not_sent(row) {
+      HANDOVER_NOT_SENT.into()
+    } else {
+      format!("{:?}", error.kind())
+    };
+    batch.transitions.push(transition(row, status, attempt, Some(code)));
     if status == OutboxStatus::DeadLetter {
       self.counters.outbox_dead_letters = self.counters.outbox_dead_letters.saturating_add(1);
       batch.outbox.extend(self.dead_letter_notice(row, error.detail()));
@@ -242,7 +274,8 @@ impl<S: CommitSink> RuntimeCore<S> {
       .iter()
       .filter_map(|row| match row.status {
         | OutboxStatus::InFlight { attempt } => {
-          Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
+          let code = (row.last_error.as_deref() == Some(HANDOVER_NOT_SENT)).then(|| "HandoverInFlightAtRestart".into());
+          Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, code))
         },
         | OutboxStatus::FailedRetry { attempt, .. } if row.start_unconfirmed() => {
           Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
@@ -302,6 +335,10 @@ fn started(
     worktree: Some(worktree),
     started_at: now,
   })
+}
+
+fn handover_not_sent(row: &OutboxRecord) -> bool {
+  row.attempts == 1 || row.last_error.as_deref() == Some(HANDOVER_NOT_SENT)
 }
 
 fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<String>) -> OutboxTransition {

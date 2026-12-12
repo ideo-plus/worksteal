@@ -96,6 +96,14 @@ impl CommitSink for CrashingSink {
     self.inner.prune(webhook_before, audit_before).map(|_| ())
   }
 
+  fn latest_owner(
+    &self,
+    repo: &worksteal_runtime::RepoId,
+    task: &worksteal_runtime::TaskUlid,
+  ) -> Result<Option<worksteal_runtime::DispatchRecord>, StoreError> {
+    self.inner.latest_owner(repo, task)
+  }
+
   fn launch_confirmed(
     &self,
     repo: &worksteal_runtime::RepoId,

@@ -60,19 +60,42 @@ fn outbox_record(
 
 type DispatchColumns = (String, String, i64, String, Option<String>, Option<String>, i64);
 
-fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
-  let mut statement = connection.prepare(
-    "WITH owners AS (
+// 配送予約だけの世代は、未起動が確定した場合に限り担当候補から外す。
+const OWNERS: &str = "WITH owners AS (
        SELECT d.* FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
          SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
-           AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted'
+           AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
+           AND ((o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+             OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart'))
        )
-     )
+     )";
+
+pub(super) fn latest_owner(
+  connection: &Connection,
+  repo: &RepoId,
+  task: &TaskUlid,
+) -> Result<Option<DispatchRecord>, StoreError> {
+  use rusqlite::OptionalExtension;
+  let sql = format!(
+    "{OWNERS} SELECT repo_id, worker_id, epoch, task_key, dispatch_id, worktree_path, started_at
+    FROM owners WHERE repo_id = ?1 AND task_key = ?2 ORDER BY epoch DESC LIMIT 1"
+  );
+  connection
+    .query_row(&sql, [repo.as_str(), task.as_str()], dispatch_columns)
+    .optional()?
+    .map(dispatch_record)
+    .transpose()
+}
+
+fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
+  let sql = format!(
+    "{OWNERS}
      SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at
        FROM owners d
        WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
-       ORDER BY d.repo_id, d.task_key",
-  )?;
+       ORDER BY d.repo_id, d.task_key"
+  );
+  let mut statement = connection.prepare(&sql)?;
   let rows = statement.query_map([], dispatch_columns)?;
   rows.collect::<Result<Vec<DispatchColumns>, _>>()?.into_iter().map(dispatch_record).collect()
 }

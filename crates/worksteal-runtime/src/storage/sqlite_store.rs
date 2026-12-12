@@ -57,6 +57,10 @@ impl SqliteStore {
     Ok(Self { connection, binding: StoreBinding::fresh() })
   }
 
+  pub(crate) fn read_latest_owner(&self, repo: &RepoId, task: &TaskUlid) -> Result<Option<DispatchRecord>, StoreError> {
+    shell_reader::latest_owner(&self.connection, repo, task)
+  }
+
   /// 過去の世代も含め、対象の起動で dispatch を記録したか調べる。
   pub(crate) fn launch_confirmed(
     &self,

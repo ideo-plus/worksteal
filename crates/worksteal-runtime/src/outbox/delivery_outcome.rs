@@ -27,6 +27,8 @@ pub enum DeliveryOutcome {
   StartUnconfirmed(WorktreePath),
   /// 送信済みの起動を一覧でまだ確認できない。同じキーで照合を続ける。
   StartStillUnconfirmed,
+  /// 起動要求を送る前の照合または Git の準備で失敗した。
+  FailedBeforeStart(PortError),
   /// 起動前に再検査した作業ツリーを安全に引き継げなかった。
   HandoverUnsafe(PortError),
   /// 中断・通知を届けた。

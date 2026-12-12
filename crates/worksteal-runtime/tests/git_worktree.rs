@@ -688,34 +688,95 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
     RuntimeInput, SyncDriver, TimerInput, WorktreeActivity,
   };
 
+  #[derive(Clone, Copy)]
+  enum Recovery {
+    Unlock,
+    Clean,
+    Push,
+    StillLocked,
+  }
   enum Change {
     Lock,
     Redirect,
-    LockBeforeRetry,
+    BeforeRetry(Recovery),
     None,
   }
-  for change in [Change::Lock, Change::Redirect, Change::LockBeforeRetry, Change::None] {
+  fn round(world: &mut World, sandbox: &mut Sandbox) {
+    let driver = SyncDriver::new(world.config_path(), env());
+    let report = driver.drive(
+      world.core.as_mut().unwrap(),
+      &mut PortBundle {
+        git: &mut sandbox.adapter,
+        orca: &mut world.orca,
+        github: &mut world.github,
+        notifier: &mut world.notifier,
+        host: &mut world.host,
+      },
+      RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
+    );
+    assert!(report.fatal.is_none(), "{report:?}");
+  }
+  fn check_recovery(
+    world: &mut World,
+    sandbox: &mut Sandbox,
+    child: &Path,
+    prior: &worksteal_runtime::DispatchRecord,
+    recovery: Recovery,
+  ) {
+    let next_epoch = world.next_epoch();
+    world.boot();
+    let owner = world.core().view().dispatches().find(|r| r.task == prior.task).unwrap();
+    assert_eq!((owner.epoch, owner.worktree.as_ref()), (prior.epoch, Some(&wt(child))));
+    assert!(owner.dispatch.is_some());
+    let lock = sandbox.git_path(child, "index.lock");
+    if matches!(recovery, Recovery::Unlock) {
+      fs::remove_file(lock).unwrap();
+    }
+    world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+      repo: repo("o/r"),
+      worker: prior.worker.clone(),
+      epoch: prior.epoch,
+      status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+      activity: WorktreeActivity::default(),
+    }));
+    world.control(ControlInput::Task(worksteal_runtime::TaskControl::RecoverEscalated {
+      repo: repo("o/r"),
+      task: prior.task.clone(),
+    }));
+    round(world, sandbox);
+    round(world, sandbox);
+    let notices =
+      world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
+    if matches!(recovery, Recovery::StillLocked) {
+      assert_eq!(world.state("o/r", &prior.task), TaskState::Escalated);
+      assert_eq!((world.orca.distinct_starts(), notices), (1, 0));
+    } else {
+      let owner = world.core().view().dispatches().find(|r| r.task == prior.task).unwrap();
+      let tree = owner.worktree.as_ref().unwrap().as_path();
+      assert_eq!(owner.epoch.get(), next_epoch);
+      assert_eq!((world.orca.distinct_starts(), notices), (2, 1));
+      assert_eq!(tree == child, matches!(recovery, Recovery::Unlock));
+      assert_eq!(tree.join("local.txt").exists(), !matches!(recovery, Recovery::Clean));
+      assert_eq!(tree.join("untracked").exists(), matches!(recovery, Recovery::Unlock));
+    }
+  }
+
+  for change in [
+    Change::Lock,
+    Change::Redirect,
+    Change::BeforeRetry(Recovery::Unlock),
+    Change::BeforeRetry(Recovery::Clean),
+    Change::BeforeRetry(Recovery::Push),
+    Change::BeforeRetry(Recovery::StillLocked),
+    Change::None,
+  ] {
     let mut sandbox = Sandbox::new();
     let mut world = World::start(&[RepoSpec::new("o/r", 1)], false);
     let item = world.enqueue("o/r", &[83]);
-    let round = |world: &mut World, sandbox: &mut Sandbox| {
-      let driver = SyncDriver::new(world.config_path(), env());
-      let report = driver.drive(
-        world.core.as_mut().unwrap(),
-        &mut PortBundle {
-          git: &mut sandbox.adapter,
-          orca: &mut world.orca,
-          github: &mut world.github,
-          notifier: &mut world.notifier,
-          host: &mut world.host,
-        },
-        RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) },
-      );
-      assert!(report.fatal.is_none(), "{report:?}");
-    };
     round(&mut world, &mut sandbox);
     let worker = world.task_worker("o/r", &item);
     let epoch = world.lease_epoch("o/r", &item).unwrap();
+    let prior = world.core().view().dispatches().find(|r| r.task == item).unwrap().clone();
     let child = fs::read_dir(sandbox.root.join("ws")).unwrap().next().unwrap().unwrap().path();
     sandbox.commit(&child, "local.txt");
     fs::write(child.join("README.md"), "modified").unwrap();
@@ -747,10 +808,21 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
         );
         std::os::unix::fs::symlink(other, &child).unwrap();
       },
-      | Change::LockBeforeRetry => {
-        world.orca.fail_next_start(worksteal_runtime::PortError::new(PortErrorKind::Unavailable, "defer launch"));
+      | Change::BeforeRetry(recovery) => {
+        world.orca.set_lookup_unavailable(true);
         round(&mut world, &mut sandbox);
-        fs::write(sandbox.git_path(&child, "index.lock"), "held").unwrap();
+        world.orca.set_lookup_unavailable(false);
+        if matches!(recovery, Recovery::Clean | Recovery::Push) {
+          sandbox.git(&child, &["restore", "README.md"]);
+          fs::remove_file(child.join("untracked")).unwrap();
+          if matches!(recovery, Recovery::Clean) {
+            sandbox.git(&child, &["reset", "--hard", "origin/main"]);
+          } else {
+            sandbox.git(&child, &["push", "-u", "origin", "HEAD"]);
+          }
+        } else {
+          fs::write(sandbox.git_path(&child, "index.lock"), "held").unwrap();
+        }
         world.advance(3600);
       },
       | Change::None => {},
@@ -764,7 +836,7 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
       .count();
     if !matches!(change, Change::None) {
       assert_eq!(world.state("o/r", &item), TaskState::Escalated);
-      assert_eq!(world.next_epoch(), before + u64::from(matches!(change, Change::LockBeforeRetry)));
+      assert_eq!(world.next_epoch(), before + u64::from(matches!(change, Change::BeforeRetry(_))));
       assert_eq!(world.orca.distinct_starts(), 1);
       assert_eq!(handovers, 0);
       assert!(world.notifier.delivered().iter().any(|notice| matches!(
@@ -776,8 +848,14 @@ fn sc_017_018_confirm_the_worktree_before_committing_the_handover() {
       assert_eq!(world.orca.distinct_starts(), 2);
       assert_eq!(handovers, 1);
     }
-    assert_eq!(sandbox.git(&preserved, &["rev-parse", "HEAD"]), head);
-    assert_eq!(fs::read(preserved.join("README.md")).unwrap(), b"modified");
-    assert_eq!(fs::read(preserved.join("untracked")).unwrap(), b"unsaved");
+    if !matches!(change, Change::BeforeRetry(Recovery::Clean | Recovery::Push)) {
+      assert_eq!(sandbox.git(&preserved, &["rev-parse", "HEAD"]), head);
+      assert_eq!(fs::read(preserved.join("README.md")).unwrap(), b"modified");
+      assert_eq!(fs::read(preserved.join("untracked")).unwrap(), b"unsaved");
+    }
+    if let Change::BeforeRetry(recovery) = change {
+      assert_eq!(world.core().view().dispatches().find(|r| r.task == item).unwrap().epoch, epoch);
+      check_recovery(&mut world, &mut sandbox, &child, &prior, recovery);
+    }
   }
 }
