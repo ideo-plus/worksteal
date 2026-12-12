@@ -39,23 +39,25 @@ impl<S: CommitSink> RuntimeCore<S> {
         {
           return;
         }
-        // 現行要求の検査失敗は、応答が期限を過ぎても引き継ぎ不能として扱う。
-        match self
-          .pending
-          .take_inspection(&repo, &task)
-          .filter(|slot| result.is_err() || slot.at().get() >= fresh_since)
-        {
-          | Some(InspectionSlot::Confirming { at, worker, prior, .. }) => {
-            let at = result.as_ref().map_or(at, |inspection| at.min(inspection.inspected_at));
-            let handover = RecheckedHandover { at, worker, prior, result };
+        let Some(slot) = self.pending.take_inspection(&repo, &task) else { return };
+        let Ok(inspection) = result else {
+          self.fail_inspection(slot.prior(), now, out);
+          return;
+        };
+        if slot.at().get() < fresh_since {
+          return;
+        }
+        match slot {
+          | InspectionSlot::Confirming { at, worker, prior, .. } => {
+            let at = at.min(inspection.inspected_at);
+            let handover = RecheckedHandover { at, worker, prior, inspection };
             self.confirm_handover(handover, self.is_gated(&repo), now, out);
           },
-          | Some(InspectionSlot::Requested { prior, .. }) => {
-            let at = result.as_ref().map_or(now, |inspection| inspection.inspected_at.min(now));
-            self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, result, prior });
+          | InspectionSlot::Requested { prior, .. } => {
+            let at = inspection.inspected_at.min(now);
+            self.pending.set_inspection(&repo, &task, InspectionSlot::Done { at, inspection, prior });
           },
-          | Some(done) => self.pending.set_inspection(&repo, &task, done),
-          | None => {},
+          | InspectionSlot::Done { .. } => {},
         }
       },
     }

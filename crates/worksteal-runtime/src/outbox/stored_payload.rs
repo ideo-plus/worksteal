@@ -16,8 +16,17 @@ const COLUMN: &str = "outbox_entries.payload_json";
 #[serde(tag = "type")]
 enum Stored {
   Launch(StoredLaunch),
-  Interrupt { worker_id: String, task_ulid: String, stale_epoch: u64, dispatch_id: Option<String> },
-  Notice { target_bot: String, notice: StoredNotice },
+  Interrupt {
+    worker_id: String,
+    task_ulid: String,
+    stale_epoch: u64,
+    dispatch_id: Option<String>,
+    lookup_run: Option<String>,
+  },
+  Notice {
+    target_bot: String,
+    notice: StoredNotice,
+  },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,11 +83,12 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
   let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
   match stored {
     | Stored::Launch(launch) => decode_launch(key, repo, launch),
-    | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id } => {
+    | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
         repo: repo.clone(),
         worker: worker(&worker_id)?,
+        lookup_run,
         dispatch,
         task: ulid(&task_ulid)?,
         stale_epoch: fencing(stale_epoch)?,
@@ -135,6 +145,7 @@ fn stored(payload: &OutboxPayload) -> Stored {
       worker_id: order.worker.as_str().to_string(),
       task_ulid: order.task.as_str().to_string(),
       stale_epoch: order.stale_epoch.get(),
+      lookup_run: order.lookup_run.clone(),
       dispatch_id: order.dispatch.as_ref().map(|d| d.as_str().to_string()),
     },
     | OutboxPayload::Notice(message) => {
@@ -401,8 +412,14 @@ mod tests {
       roundtrip(OutboxPayload::Launch(LaunchOrder { launch, record_start: resume == 1 }), &key, &repo);
     }
     for dispatch in [None, Some(DispatchId::parse("ctx_1").expect("dispatch"))] {
-      let order =
-        InterruptOrder { repo: repo.clone(), worker: worker.clone(), dispatch, task: task.clone(), stale_epoch: epoch };
+      let order = InterruptOrder {
+        lookup_run: Some("run_old".into()),
+        repo: repo.clone(),
+        worker: worker.clone(),
+        dispatch,
+        task: task.clone(),
+        stale_epoch: epoch,
+      };
       roundtrip(OutboxPayload::Interrupt(order), &key, &repo);
     }
     let violation = ConfigViolation::new(ConfigErrorCode::ShrinkBelowBusy, FieldPath::root().key("a").index(0), "m");

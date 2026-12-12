@@ -107,6 +107,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
     if let OutboxPayload::Launch(order) = &row.payload {
       batch.dispatches.push(DispatchRecord {
+        lookup_run: None,
         repo: row.repo.clone(),
         worker: order.launch.worker.clone(),
         epoch: order.launch.epoch,
@@ -327,6 +328,7 @@ fn started(
 ) -> Option<DispatchRecord> {
   let OutboxPayload::Launch(order) = &row.payload else { return None };
   Some(DispatchRecord {
+    lookup_run: None,
     repo: row.repo.clone(),
     worker: order.launch.worker.clone(),
     epoch: order.launch.epoch,

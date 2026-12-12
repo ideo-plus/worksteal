@@ -824,6 +824,7 @@ fn expired_inspection_error_escalates_only_the_matching_confirmation() {
   world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "current request"));
   let error = inspection_response(&mut world, current);
   let before = world.next_epoch();
+  world.control(ControlInput::Pool(PoolControl::Pause { repo: repo(ALPHA) }));
   world.advance(21);
   handle(&mut world, old_error);
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
@@ -833,7 +834,7 @@ fn expired_inspection_error_escalates_only_the_matching_confirmation() {
 }
 
 #[test]
-fn expired_inspection_error_is_consumed_on_the_next_initial_assignment() {
+fn initial_inspection_error_escalates_before_a_delayed_assignment() {
   let (mut world, task, _) = ready_for_recheck(false);
   world.advance(21);
   let initial = inspection_request(&mut world);
@@ -842,6 +843,8 @@ fn expired_inspection_error_is_consumed_on_the_next_initial_assignment() {
   world.advance(21);
   let before = world.next_epoch();
   handle(&mut world, error);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  world.advance(21);
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
   assert_eq!(world.next_epoch(), before);

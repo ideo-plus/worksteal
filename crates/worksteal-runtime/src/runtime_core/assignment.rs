@@ -14,8 +14,8 @@ use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::{handover_key, interrupt_key};
 use crate::{
   AuditRecord, ChildWorktreePlan, CommitBatch, DispatchRecord, GatewayCommand, GatewayError, InterruptOrder,
-  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PortError, PreparedStep, RepoId, TaskCommand,
-  TaskUlid, TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
+  LieutenantNotice, OrcaStatusSample, OutboxPayload, OutboxRecord, PreparedStep, RepoId, TaskCommand, TaskUlid,
+  TickCommand, WorkerId, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 /// 1 本割当の結果。
@@ -65,13 +65,13 @@ impl<S: CommitSink> RuntimeCore<S> {
     };
     let fresh_since = self.inspection_fresh_since(now);
     match self.pending.take_inspection(repo, &task).filter(|slot| slot.at().get() >= fresh_since) {
-      | Some(InspectionSlot::Done { prior: inspected, result, .. }) if inspected == prior => {
-        if result.as_ref().is_ok_and(WorktreeInspection::safe_existing_handover)
+      | Some(InspectionSlot::Done { prior: inspected, inspection, .. }) if inspected == prior => {
+        if inspection.safe_existing_handover()
           && let Some(worktree) = prior.worktree.clone()
         {
           return self.park_inspection(&prior, Some(worker), worktree, now, out);
         }
-        match self.plan_handover(&granted, &prior, result.as_ref(), now, out) {
+        match self.plan_handover(&granted, &prior, &inspection, now, out) {
           | Ok(assignment) => self.commit_assignment(step, Some((prior, assignment)), out),
           | Err(outcome) => outcome,
         }
@@ -81,6 +81,18 @@ impl<S: CommitSink> RuntimeCore<S> {
         Assignment::Parked
       },
       | None | Some(InspectionSlot::Done { .. }) => self.request_inspection(repo, &task, &prior, now, out),
+    }
+  }
+
+  /// 検査不能なら、同じ旧担当のまま次の割当を待っているタスクを直ちに昇格する。
+  pub(super) fn fail_inspection(&mut self, prior: &DispatchRecord, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let key = prior.task.to_key();
+    if self.dispatches.get(&(prior.repo.clone(), prior.task.clone())) == Some(prior)
+      && self.pool(&prior.repo).is_some_and(|pool| {
+        pool.tasks.iter().any(|task| task.key == key && task.state == worksteal_domain::TaskState::Queued)
+      })
+    {
+      self.escalate_unsafe(&prior.repo, &prior.task, "worktree inspection failed", now, out);
     }
   }
 
@@ -104,7 +116,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     };
     let Ok(step) = self.gateway.prepare(command, now) else { return };
     let Some(granted) = granted(&step).filter(|candidate| candidate.task == task.to_key()) else { return };
-    let Ok(assignment) = self.plan_handover(&granted, prior, handover.result.as_ref(), now, out) else { return };
+    let Ok(assignment) = self.plan_handover(&granted, prior, &handover.inspection, now, out) else { return };
     if needs_gate {
       let repo = repo.clone();
       self.gated_round(&repo, now, Some(handover), out);
@@ -181,15 +193,12 @@ impl<S: CommitSink> RuntimeCore<S> {
     &mut self,
     granted: &Granted,
     prior: &DispatchRecord,
-    result: Result<&WorktreeInspection, &PortError>,
+    inspection: &WorktreeInspection,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) -> Result<WorktreeAssignment, Assignment> {
     let repo = prior.repo.clone();
     let task = prior.task.clone();
-    let Ok(inspection) = result else {
-      return Err(self.escalate_unsafe(&repo, &task, "worktree inspection failed", now, out));
-    };
     let Some(policy) = self.settings(&repo).map(|settings| settings.worktree.unpushed_diff_policy) else {
       return Err(self.reject(&repo, Some(&task), GatewayError::UnknownRepo(repo.clone()), now, out));
     };
@@ -239,6 +248,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let new = granted(step).ok_or("assignment has no launch effect")?;
     let settings = self.settings(&prior.repo).ok_or("repository is not configured")?;
     let interrupt = InterruptOrder {
+      lookup_run: prior.lookup_run.clone(),
       repo: prior.repo.clone(),
       worker: prior.worker.clone(),
       dispatch: prior.dispatch.clone(),

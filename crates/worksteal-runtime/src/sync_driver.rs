@@ -280,7 +280,7 @@ fn handover(
 ) -> Option<(DeliveryOutcome, &'static str)> {
   let launch = &order.launch;
   // 起動後・記録前に落ちた場合、動作中の新担当自身を危険な旧担当と取り違えない。
-  match ports.orca.lookup_worker(&launch.idempotency_key, stop) {
+  match ports.orca.lookup_worker(&launch.idempotency_key, None, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       let receipt = crate::StartReceipt::found_before_start(dispatch, stop());
       return Some((finish_start(ports, &launch.repo, order.record_start, receipt, path.clone()), "orca"));
@@ -342,7 +342,7 @@ fn lookup_start(
   record: bool,
   stop: &mut dyn FnMut() -> bool,
 ) -> DeliveryOutcome {
-  match ports.orca.lookup_worker(key, stop) {
+  match ports.orca.lookup_worker(key, None, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
     },
@@ -364,7 +364,7 @@ fn finish_start(
   DeliveryOutcome::Launched { receipt, worktree }
 }
 
-/// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。
+/// dispatch が未記録なら旧担当の Run と起動キーを照合してから停止する。
 fn interrupt(
   ports: &mut PortBundle<'_>,
   order: &InterruptOrder,
@@ -375,7 +375,7 @@ fn interrupt(
     | None => {
       let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
         .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
-      match ports.orca.lookup_worker(&key, stop)? {
+      match ports.orca.lookup_worker(&key, order.lookup_run.as_deref(), stop)? {
         | crate::WorkerLookup::Found(dispatch) => ports.orca.stop_worker(&dispatch),
         | crate::WorkerLookup::Absent => Ok(()),
         | crate::WorkerLookup::Interrupted => {

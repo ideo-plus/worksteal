@@ -151,6 +151,7 @@ impl OrcaPort for FakeOrca {
   fn lookup_worker(
     &mut self,
     key: &IdempotencyKey,
+    _run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<crate::WorkerLookup, PortError> {
     if stop() {

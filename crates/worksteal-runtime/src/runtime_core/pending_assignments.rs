@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::TimestampSecs;
 
-use crate::{DispatchRecord, PortError, RepoId, TaskUlid, WorkerId, WorktreeInspection, WorktreePath};
+use crate::{DispatchRecord, RepoId, TaskUlid, WorkerId, WorktreeInspection, WorktreePath};
 
 /// 作業ツリー検査の状態。どちらも核の時刻を持ち、`2 * tick_interval_sec` を過ぎたら捨てる。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,14 +21,20 @@ pub(crate) enum InspectionSlot {
   /// 結果が来た（次にそのタスクを割り当てるときに消費する）。
   Done {
     prior: DispatchRecord,
-    /// 検査した時刻（`inspected_at`。検査失敗は受け取った時刻）。
+    /// 検査した時刻（`inspected_at`）。
     at: TimestampSecs,
     /// 検査結果。
-    result: Result<WorktreeInspection, PortError>,
+    inspection: WorktreeInspection,
   },
 }
 
 impl InspectionSlot {
+  pub(super) const fn prior(&self) -> &DispatchRecord {
+    match self {
+      | Self::Requested { prior, .. } | Self::Confirming { prior, .. } | Self::Done { prior, .. } => prior,
+    }
+  }
+
   pub(super) const fn at(&self) -> TimestampSecs {
     match self {
       | Self::Requested { at, .. } | Self::Confirming { at, .. } | Self::Done { at, .. } => *at,
@@ -42,7 +48,7 @@ pub(crate) struct RecheckedHandover {
   pub(crate) at: TimestampSecs,
   pub(crate) worker: WorkerId,
   pub(crate) prior: DispatchRecord,
-  pub(crate) result: Result<WorktreeInspection, PortError>,
+  pub(crate) inspection: WorktreeInspection,
 }
 
 /// 問い合わせ中のゲート。通し番号で、遅れて届いた古い問い合わせの判定を区別する。

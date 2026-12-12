@@ -162,7 +162,7 @@ impl SqliteStore {
     let meta = read_meta(&tx)?;
     let binding = OrcaRunBinding::decide(meta.orca_run_id.as_deref(), current, meta.open_launches);
     if binding == OrcaRunBinding::Recorded {
-      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+      record_run(&tx, meta.orca_run_id.as_deref(), current)?;
     }
     tx.commit()?;
     Ok(binding)
@@ -191,7 +191,7 @@ impl SqliteStore {
       batch_writer::write_side_batch(&tx, &batch, at)?;
     }
     if binding != OrcaRunBinding::Unchanged {
-      tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+      record_run(&tx, meta.orca_run_id.as_deref(), current)?;
     }
     tx.commit()?;
     Ok((binding, acknowledged))
@@ -258,6 +258,28 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 /// 新しい Run で配送しても二重起動にならず、数えない（REV47-001）。
 const STARTED_LAUNCHES: &str =
   "effect_type IN ('SpawnWorker', 'ResumeWorker') AND status IN ('in_flight', 'failed_retry')";
+
+/// Run の変更と同じトランザクションで、未解決の停止が次回も元の Run を照合するようにする。
+fn record_run(tx: &rusqlite::Transaction<'_>, previous: Option<&str>, current: &str) -> Result<(), StoreError> {
+  tx.execute(
+    "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.lookup_run',?1)
+     WHERE effect_type IN ('SpawnWorker','ResumeWorker') AND json_extract(payload_json,'$.lookup_run') IS NULL
+       AND EXISTS (SELECT 1 FROM worker_dispatches d WHERE d.repo_id=outbox_entries.repo_id
+         AND d.task_key=outbox_entries.task_key AND d.epoch=outbox_entries.epoch AND d.dispatch_id IS NULL)",
+    [previous],
+  )?;
+  let pending = tx.execute(
+    "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.lookup_run',?1)
+     WHERE effect_type='InterruptWorker' AND status IN ('pending','in_flight','failed_retry')
+       AND json_extract(payload_json,'$.dispatch_id') IS NULL AND json_extract(payload_json,'$.lookup_run') IS NULL",
+    [previous],
+  )?;
+  if pending > 0 && previous.is_none() {
+    return Err(StoreError::RecoveryHeld("cannot resolve interrupt without the original Orca run".into()));
+  }
+  tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
+  Ok(())
+}
 
 /// 前の Run の配送を照合した監査行の種類。
 const ORCA_RUN_ACKNOWLEDGED: &str = "OrcaRunAcknowledged";

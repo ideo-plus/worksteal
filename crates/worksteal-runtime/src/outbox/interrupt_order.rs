@@ -13,6 +13,8 @@ pub struct InterruptOrder {
   pub worker: WorkerId,
   /// 旧担当の dispatch（起動を確認できていなければ `None`）。
   pub dispatch: Option<DispatchId>,
+  /// 旧担当を冪等印で照合する Run。Run を切り替えるときに固定する。
+  pub lookup_run: Option<String>,
   /// 対象タスク。
   pub task: TaskUlid,
   /// 失効した世代。
