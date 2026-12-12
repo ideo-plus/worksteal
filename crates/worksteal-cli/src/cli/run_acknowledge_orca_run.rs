@@ -128,32 +128,29 @@ fn reconcile_worktree(
   launch: &worksteal_runtime::WorkerLaunch,
   prior: Option<&WorktreePath>,
 ) -> Result<Option<WorktreePath>, &'static str> {
+  let settings = config
+    .repositories()
+    .iter()
+    .find(|r| r.repo == launch.repo.as_str() && r.orca_repo_id == launch.orca_repo_id)
+    .ok_or("restore the original repository configuration")?;
+  let root = Path::new(&config.daemon().work_dir).join("worktrees").join(&settings.orca_repo_id);
+  let clone = WorktreePath::parse(Path::new(&settings.local_clone_path)).map_err(|_| "invalid clone path")?;
+  let layout = ChildWorktreeLayout::new(
+    clone,
+    WorktreePath::parse(&root).map_err(|_| "invalid child root")?,
+    &settings.worktree.child_worktree_prefix,
+  )
+  .map_err(|_| "invalid worktree layout")?;
+  let git = AbsoluteProgram::resolve("git", &context.search_path).map_err(|_| "git is unavailable")?;
+  let env = child_env(context);
   match (prior, &launch.worktree) {
     | (Some(path), _) | (None, WorktreeAssignment::Existing(path)) => {
-      if !std::fs::symlink_metadata(path.as_path()).is_ok_and(|meta| meta.is_dir()) {
-        return Err("restore the previous worktree before retrying");
-      }
+      layout.verify_recovery_tree(path, &git, &env).map_err(|_| "restore the registered worktree before retrying")?;
       Ok(Some(path.clone()))
     },
-    | (None, WorktreeAssignment::NewChild(plan)) => {
-      let settings = config
-        .repositories()
-        .iter()
-        .find(|r| r.repo == launch.repo.as_str() && r.orca_repo_id == launch.orca_repo_id)
-        .ok_or("restore the original repository configuration")?;
-      let root = Path::new(&config.daemon().work_dir).join("worktrees").join(&settings.orca_repo_id);
-      let clone = WorktreePath::parse(Path::new(&settings.local_clone_path)).map_err(|_| "invalid clone path")?;
-      let layout = ChildWorktreeLayout::new(
-        clone,
-        WorktreePath::parse(&root).map_err(|_| "invalid child root")?,
-        &settings.worktree.child_worktree_prefix,
-      )
-      .map_err(|_| "invalid worktree layout")?;
-      let git = AbsoluteProgram::resolve("git", &context.search_path).map_err(|_| "git is unavailable")?;
-      layout
-        .reconcile_child(plan, &git, &child_env(context))
-        .map_err(|_| "verify the registered worktree, local branch and directory before retrying")
-    },
+    | (None, WorktreeAssignment::NewChild(plan)) => layout
+      .reconcile_child(plan, &git, &env)
+      .map_err(|_| "verify the registered worktree, local branch and directory before retrying"),
   }
 }
 

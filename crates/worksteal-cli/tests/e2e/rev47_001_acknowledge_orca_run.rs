@@ -127,6 +127,14 @@ fn recover_old_launch(was_started: bool) {
         "refs/remotes/origin/main",
       ],
     );
+    let saved_tree = dir.join("saved-old-tree");
+    std::fs::rename(tree, &saved_tree).expect("preserve the old tree");
+    run_git(&dir, &["init", "-q", tree.to_str().expect("path")]);
+    let foreign = acknowledge(&[]);
+    assert_eq!(code(&foreign), 3, "another repository occupies the registered directory");
+    assert_eq!(ReadOnlySnapshot::inspect(&db).expect("held"), stored);
+    std::fs::rename(tree, dir.join("other-repo")).expect("preserve the other repository");
+    std::fs::rename(saved_tree, tree).expect("restore the registered tree");
   }
   let recovered = acknowledge(&[]);
   assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
