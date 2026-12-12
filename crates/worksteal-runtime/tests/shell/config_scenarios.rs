@@ -161,6 +161,15 @@ impl CommitSink for FailingSink {
     self.inner.prune(webhook_before, audit_before).map(|_| ())
   }
 
+  fn launch_confirmed(
+    &self,
+    repo: &worksteal_runtime::RepoId,
+    task: &worksteal_runtime::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError> {
+    self.inner.launch_confirmed(repo, task, epoch)
+  }
+
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
     self.inner.outbox_counts()
   }

@@ -57,6 +57,20 @@ impl SqliteStore {
     Ok(Self { connection, binding: StoreBinding::fresh() })
   }
 
+  /// 過去の世代も含め、対象の起動で dispatch を記録したか調べる。
+  pub(crate) fn launch_confirmed(
+    &self,
+    repo: &crate::RepoId,
+    task: &crate::TaskUlid,
+    epoch: worksteal_domain::FencingEpoch,
+  ) -> Result<bool, StoreError> {
+    Ok(self.connection.query_row(
+      "SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE repo_id = ?1 AND task_key = ?2 AND epoch = ?3 AND dispatch_id IS NOT NULL)",
+      rusqlite::params![repo.as_str(), task.as_str(), to_sql_int(epoch.get(), "epoch")?],
+      |row| row.get(0),
+    )?)
+  }
+
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
   pub fn connection_pragmas(&self) -> Result<[(&'static str, i64); 3], StoreError> {
     let mut out = [("synchronous", 0), ("foreign_keys", 0), ("trusted_schema", 0)];

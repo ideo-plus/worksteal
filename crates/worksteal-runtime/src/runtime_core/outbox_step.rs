@@ -28,6 +28,14 @@ impl<S: CommitSink> RuntimeCore<S> {
       if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
         continue;
       }
+      match self.handover_ready(row, &mut batch) {
+        | Ok(true) => {},
+        | Ok(false) => continue,
+        | Err(error) => {
+          out.fatal = Some(super::FatalError::Store(error));
+          return;
+        },
+      }
       if let Some(request) = self.plan_delivery(row.clone(), now, &mut batch) {
         launch_in_flight |= row.is_launch();
         requests.push(request);
@@ -38,6 +46,24 @@ impl<S: CommitSink> RuntimeCore<S> {
         Self::request(out, request);
       }
     }
+  }
+
+  fn handover_ready(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Result<bool, crate::StoreError> {
+    let OutboxPayload::Notice(message) = &row.payload else { return Ok(true) };
+    let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body else { return Ok(true) };
+    if self.sink.launch_confirmed(&row.repo, task, *new_epoch)? {
+      return Ok(true);
+    }
+    let pending = self.outbox.rows().iter().any(|launch| {
+      launch.is_launch()
+        && launch.repo == row.repo
+        && launch.task.as_ref() == Some(task)
+        && launch.epoch == Some(*new_epoch)
+    });
+    if !pending {
+      batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, None));
+    }
+    Ok(false)
   }
 
   fn needs_receipt(&self, row: &OutboxRecord) -> bool {
@@ -57,16 +83,6 @@ impl<S: CommitSink> RuntimeCore<S> {
 
   /// 1 行の配送を計画する。配送しない行（`Superseded` にした起動命令）は `None`。
   fn plan_delivery(&self, row: OutboxRecord, now: TimestampSecs, batch: &mut CommitBatch) -> Option<PortRequest> {
-    if let OutboxPayload::Notice(message) = &row.payload
-      && let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body
-      && self.outbox.rows().iter().any(|launch| {
-        matches!(&launch.payload, OutboxPayload::Launch(order)
-        if matches!(order.launch.worktree, crate::WorktreeAssignment::Existing(_)) && launch.repo == row.repo &&
-           &order.launch.task == task && order.launch.epoch == *new_epoch)
-      })
-    {
-      return None;
-    }
     if self.launched_unrecorded(&row) {
       let attempt = row.attempts;
       batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));

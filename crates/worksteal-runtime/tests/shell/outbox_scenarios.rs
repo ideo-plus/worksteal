@@ -10,6 +10,74 @@ use crate::support::{RepoSpec, World, repo};
 
 const ALPHA: &str = "acme/alpha";
 
+#[test]
+fn handover_after_dead_letter() {
+  check_handover_after_retry("dead_letter");
+}
+
+#[test]
+fn handover_after_superseded_launch() {
+  check_handover_after_retry("superseded");
+}
+
+#[test]
+fn handover_after_successful_launch() {
+  check_handover_after_retry("delivered");
+}
+
+fn check_handover_after_retry(expected: &str) {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[9]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    epoch: world.lease_epoch(ALPHA, &task).expect("first lease"),
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  world.control(ControlInput::Pool(worksteal_runtime::PoolControl::RecoverWorker { repo: repo(ALPHA), worker }));
+  world.advance(3600);
+  world.timer(TimerInput::CooldownSweep);
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).expect("path");
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "busy"));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("reassigned");
+  let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+  let notice = format!("handover:{ALPHA}:{task}:{}", epoch.get());
+  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+  world.boot();
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+  if expected == "superseded" {
+    let action = RequestedAction::Restricted(RestrictedAction::ForcePush);
+    world.control(ControlInput::Task(TaskControl::RequestRestricted { repo: repo(ALPHA), task: task.clone(), action }));
+  } else if expected == "dead_letter" {
+    world.orca.fail_next_start(PortError::new(PortErrorKind::Rejected, "refused"));
+  }
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&spawn), [expected]);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  let started = expected == "delivered";
+  assert_eq!(world.recorded_dispatch(ALPHA, &task, epoch).is_some(), started);
+  let notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
+  assert_eq!(notices, usize::from(started));
+  assert_eq!(world.outbox_status(&notice), [if started { "delivered" } else { "superseded" }]);
+}
+
 /// 確定と配送の間に禁止操作で `Escalated` になったタスクの起動命令は `Superseded` になり、届かない。
 #[test]
 fn superseded_launch_never_delivered() {
