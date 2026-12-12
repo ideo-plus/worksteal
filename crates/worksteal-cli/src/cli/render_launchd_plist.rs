@@ -1,23 +1,22 @@
 //! launchd の plist（設計書 §4.6、`plutil -lint` で実測した雛形）。値はすべて XML エスケープする。
 //!
-//! `ExitTimeOut` は 90 秒にする。`SIGTERM` を受けたデーモンは停止の計画（25 秒）で次の段・配送・起動命令を
-//! 始めないが、OS 上で実行中の外部コマンド 1 回は孤立ワーカーを作らないよう止めずに終わりを待つ（RR46-003、
-//! 単一同期サブプロセス境界）。90 秒は、副作用のある `orca`・`git` の 1 呼び出しの最悪値（60 秒）＋停止の計画
-//! 25 秒＋余裕 5 秒で決めた（REV47-008）。読み取りだけの `gh`（`polling.timeout_sec`、上限 300 秒）の 1 呼び出し
-//! 中に止めると 90 秒を超えて launchd が `SIGKILL` を送りうるが、`gh` は孤立ワーカーを作らない。
+//! 停止猶予はランタイムの `ShutdownPlan` と共有する。
 //! 秘密（`webhook.secret_env`・`polling.token_env` の値）は書かない。`HOME` などの利用者の環境も写さない
 //! （launchd が利用者のドメインのジョブに与える）。`PATH` は `--path` で必ず受ける（REV47-012）。
 
 /// launchd のラベル。
 pub(crate) const LABEL: &str = "jp.ideo-plus.worksteal";
 
-/// 停止の上限（秒）：停止の計画 25 秒＋副作用のある外部コマンド（`orca`・`git`）1 回の上限 60 秒＋余裕 5 秒。
-pub(crate) const EXIT_TIMEOUT_SECS: u32 = 90;
+pub(super) fn invalid_xml_char(ch: char) -> bool {
+  ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}')
+}
 
 /// plist の本文。`binary`・`config`・`work_dir`・`path` は呼び手が検証した値。
 pub fn render_launchd_plist(binary: &str, config: &str, work_dir: &str, path: &str) -> String {
+  let timeout = worksteal_runtime::ShutdownPlan::LAUNCHD_EXIT_TIMEOUT_SECS;
   let (binary, config, path) = (escape(binary), escape(config), escape(path));
-  let work_dir = escape(work_dir.trim_end_matches('/'));
+  let prefix = escape(work_dir.trim_end_matches('/'));
+  let work_dir = if prefix.is_empty() { "/" } else { &prefix };
   format!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
@@ -29,11 +28,11 @@ pub fn render_launchd_plist(binary: &str, config: &str, work_dir: &str, path: &s
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>ExitTimeOut</key><integer>{EXIT_TIMEOUT_SECS}</integer>
+  <key>ExitTimeOut</key><integer>{timeout}</integer>
   <key>ProcessType</key><string>Background</string>
   <key>WorkingDirectory</key><string>{work_dir}</string>
-  <key>StandardOutPath</key><string>{work_dir}/logs/stdout.log</string>
-  <key>StandardErrorPath</key><string>{work_dir}/logs/stderr.log</string>
+  <key>StandardOutPath</key><string>{prefix}/logs/stdout.log</string>
+  <key>StandardErrorPath</key><string>{prefix}/logs/stderr.log</string>
   <key>Umask</key><integer>63</integer>
   <key>EnvironmentVariables</key>
   <dict>
@@ -72,6 +71,13 @@ mod tests {
   }
 
   #[test]
+  fn slash_is_a_working_directory_and_a_single_log_path_separator() {
+    let plist = render_launchd_plist("/bin/worksteal", "/c.yaml", "/", "/bin");
+    assert!(plist.contains("<key>WorkingDirectory</key><string>/</string>"));
+    assert!(plist.contains("<key>StandardOutPath</key><string>/logs/stdout.log</string>"));
+  }
+
+  #[test]
   fn values_land_escaped_in_their_places() {
     let plist = render_launchd_plist("/opt/w<s>/worksteal", "/etc/ws&co.yaml", "/var/ws/", "/usr/bin:/bin");
     assert!(plist.contains("<string>/opt/w&lt;s&gt;/worksteal</string><string>daemon</string>"));
@@ -79,7 +85,7 @@ mod tests {
     assert!(plist.contains("<key>WorkingDirectory</key><string>/var/ws</string>"));
     assert!(plist.contains("<key>StandardErrorPath</key><string>/var/ws/logs/stderr.log</string>"));
     assert!(plist.contains("<key>Umask</key><integer>63</integer>"));
-    assert!(plist.contains("<key>ExitTimeOut</key><integer>90</integer>"));
+    assert!(plist.contains("<key>ExitTimeOut</key><integer>330</integer>"));
     assert!(!plist.contains("HOME"));
   }
 }

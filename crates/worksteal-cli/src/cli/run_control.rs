@@ -27,10 +27,7 @@ pub(crate) fn run_control(
       let _ = writeln!(err, "worksteal: the epoch was not verified");
       CliExit::Rejected
     },
-    | Ok(Ok(result)) => {
-      let _ = writeln!(out, "{result}");
-      CliExit::Success
-    },
+    | Ok(Ok(result)) => CliExit::Success.after_write(writeln!(out, "{result}")),
     | Ok(Err(_)) => CliExit::Environment,
     | Err(exit) => exit,
   }

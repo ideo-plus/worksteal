@@ -7,8 +7,8 @@ use super::LogRecord;
 use crate::LogLevel;
 
 /// 出力レベル以下の重要度の記録だけを書く。書き込みの失敗は無視する（ログで止まらない）。
-pub struct LogSink {
-  out: Box<dyn Write + Send>,
+pub struct LogSink<W = Box<dyn Write + Send>> {
+  out: W,
   level: LogLevel,
 }
 
@@ -21,6 +21,17 @@ impl LogSink {
   /// 標準エラーへ書く口。
   pub fn stderr(level: LogLevel) -> Self {
     Self::new(Box::new(std::io::stderr()), level)
+  }
+}
+
+impl<W: Write> LogSink<W> {
+  /// 指定された出力先に構造化ログを書く。
+  pub fn from_writer(out: W, level: LogLevel) -> Self {
+    Self { out, level }
+  }
+
+  pub(crate) fn reborrow(&mut self) -> LogSink<&mut W> {
+    LogSink::from_writer(&mut self.out, self.level)
   }
 
   /// 出力レベルを変える（`daemon.log_level` のホット再読込）。
@@ -47,7 +58,7 @@ const fn rank(level: LogLevel) -> u8 {
   }
 }
 
-impl fmt::Debug for LogSink {
+impl<W> fmt::Debug for LogSink<W> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("LogSink").field("level", &self.level).finish_non_exhaustive()
   }

@@ -32,7 +32,7 @@
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`。CLI の `--dry-run` と論理和を取り、どちらかが真なら dry-run で起動する（`orca.caller_handle` などの本番の前提を求めない） | 非真偽値 | `REQ-WS-002` |
 | `daemon.tick_interval_sec` | integer | 任意 | `10` | `1..=300` | `0` 以下、`301` 以上、非整数 | `REQ-WS-001` |
 
-注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。停止を見た後の最終確定の段では `hold_dispatch` を立て、その確定で期限の来た行は `pending` のまま残す（RRR46-002）。停止の直前の段で `dispatch_due` がすでに `InFlight` にした未実行の行だけは `InFlight` のまま残り、再起動の復旧（`FailedRetry`）で出し直す（試行を 1 回使う。REV47-009）。**単一同期サブプロセス境界（RR46-003）**：OS 上ですでに実行中の外部コマンド 1 回は途中で止めない（`orca` は最大 60 秒、`gh` は `polling.timeout_sec`、`git` は 30 秒）。途中で SIGKILL して孤立ワーカーを作らないための設計上の境界である。`worksteal launchd-plist` が出す plist の `ExitTimeOut 90` は、副作用のある `orca`・`git` の 1 呼び出しの最悪値（60 秒）＋停止の計画 25 秒＋余裕 5 秒で決めた。launchd は副作用のある 1 呼び出しを SIGKILL で断ち切らない。読み取りだけの `gh`（`polling.timeout_sec`、上限 300 秒）の 1 呼び出し中に止めると 90 秒を超えて SIGKILL されうるが、`gh` は孤立ワーカーを作らない（REV47-008）。読み取りだけの外部コマンド（`worker-show`・`gh`）にも協調的な取り消しは入れない（1 呼び出しの期限で必ず終わるため）。
+注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。停止を見た後の最終確定の段では `hold_dispatch` を立て、その確定で期限の来た行は `pending` のまま残す（RRR46-002）。停止の直前の段で `dispatch_due` がすでに `InFlight` にした未実行の行だけは `InFlight` のまま残り、再起動の復旧（`FailedRetry`）で出し直す（試行を 1 回使う。REV47-009）。Orca の冪等印を調べる `task-list` の後、`worker-start` を呼ぶ直前にも停止を確認する。複数ページの照合は次のページを取る前に打ち切れる。起動済みの操作については、起動応答（最大 60 秒）とゲート記録（30 秒）を続けて処理し、次の外部操作の前に SQLite へ結果を確定する。生成 plist の `ExitTimeOut` は 330 秒。停止確認を挟まない書き込み段の最長は Git 防護の設置（8 呼び出し × 30 秒）で、これに SQLite のロック待ち上限 60 秒、停止計画 25 秒、余裕 5 秒を加える。この計算は配送の副作用とその確定を対象とする。GitHub の読取ページングやディスク自体の応答停止までに必ず正常終了する時間を表すものではない。
 
 注：`pause` 状態は SQLite WAL（`scheduler_meta.global_paused` および `repo_state.paused`）を単一正本とし、別ファイルによる二重管理は行わない（`REQ-WS-003`, `REQ-WS-033`）。
 
@@ -51,7 +51,7 @@
 
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `storage.sqlite_path` | string | 必須 | なし | 非空パス（親ディレクトリ作成可能） | 空文字、`:memory:` の本番指定 | `REQ-WS-033` |
+| `storage.sqlite_path` | string | 必須 | なし | 非空パス（相対パスの基準は `daemon.work_dir`、親ディレクトリ作成可能） | 空文字、`:memory:` の本番指定 | `REQ-WS-033` |
 | `storage.wal_mode` | boolean | 任意 | `true` | `true` のみ許可（`false` は起動拒否） | `false`（クラッシュ耐性要件違反） | `REQ-WS-033` |
 | `storage.busy_timeout_ms` | integer | 任意 | `5000` | `100..=60000` | `99` 以下、`60001` 以上 | `REQ-WS-033` |
 | `storage.retention_days` | integer | 任意 | `30` | `1..=365` | `0` 以下、`366` 以上 | `REQ-WS-033` |
@@ -170,12 +170,22 @@
 - `orca_run_changed` で止まった後の回復手順（REV47-001）：
   1. サービスを止める：`launchctl bootout gui/<uid>/jp.ideo-plus.worksteal`（launchd の `KeepAlive` の下では終了コード `3` の再起動が `ThrottleInterval 30` ごとに続くので、先に止める）。
   2. `worksteal acknowledge-orca-run --config <path> [--json]` を走らせる。本番の排他ロック（`<work_dir>/worksteal.lock`）を取れないとき（デーモンが稼働中）は DB に触れずに `3`。`orca run-current` で今の Run を引けないとき・DB が無いときも DB に触れずに `3`、設定の違反（`orca.caller_handle` の欠落を含む）は `2`。秘密の環境変数は読まない。
-  3. 1 つの書き込みトランザクションで、配送を始めた未完了の起動命令を `dead_letter`（`last_error_code = OrcaRunAcknowledged`）に移し、1 行ごとに `audit_events` へ `event_type = OrcaRunAcknowledged` の監査行（`effect_type`・移す前の状態・配送回数・前後の Run の識別子）を書き、`scheduler_meta.orca_run_id` を今の Run にする。標準出力には件数と対象（`repo`・`task_id`・`epoch`・`effect_type`・移す前の状態・配送回数）だけを書く（パス・外部コマンドの出力・秘密は書かない）。
+  3. 最後に適用した設定を使い、旧 Run の全タスクから配送の冪等印（`ws-idem:`）を照合する。保留時には対象の repo・タスク・epoch・印を表示する。印があれば同じタスクの dispatch を探し、`worker-show --full` の `projection.liveness.verdict` が `exited` か確かめる。既知の dispatch と矛盾する場合、一覧を読み切れない場合、生存中・終了不明の場合は終了コード `3` で保留する。対象の Run・タスク・dispatch を特定してから、必要に応じて運用者が `orca orchestration worker-stop --dispatch <dispatch>` で停止し、`orca orchestration worker-show --dispatch <dispatch> --full --json` で終了を確認して同じコマンドを再実行する。旧 Run の記録やアクセスを失った場合は対応するバックアップ・アクセスを復旧するまでサービスを停止しておく。終了報告や通信エラーだけではプロセス終了を確認できない。
+     全件を照合できたときだけ、Run の更新、配送行の処理、1 件ごとの監査を同じ SQLite トランザクションで確定する。未起動なら `OrcaRunNotStarted`、終了確認済みなら `OrcaRunExited` として古い起動命令を打ち切る。既存の作業ツリーは引き継ぎ検査へ残す。旧担当も作業ツリーも無いと確認した配送は履歴を保存し、次回割当で旧担当として扱わない。起動済みでゲート記録が要る場合は dispatch を保存し、起動行を開いたままにする。再開後は `record_start` のみを再試行する。
   4. 何度走らせても同じ状態に収まる。Run が一致していれば何も書かずに `0`（対象 0 件）。Run が一致したまま残る `failed_retry` は同じ Run の再試行なので移さない。
-  5. サービスを再開する：`launchctl bootstrap gui/<uid> <plist>`。移した起動命令のタスクは `Assigned` のまま、リースを持ったまま残る（ワーカーは起動していない）。この版では自動では解放されない（RR47-002）。
-     - ハートビートの無活動期限（`heartbeat.inactivity_timeout_sec` 既定 900 秒＋`grace_period_sec` 既定 120 秒、約 17 分）による `Faulted` 化は、この経路では起きない。核がハートビートを評価するのは、起動を記録した担当（dispatch の識別子がある担当）の標本を採れたときだけで、起動しなかった担当は標本の対象にならない（`daemon_runner.rs` の `sample_targets`）。
-     - `recover-task` は `Escalated` のタスクだけを受け付ける。`Assigned` のタスクには使えず、ドメインの拒否で終了コード `1` になる。
-     - 出口は運用者の手動の介入になる。手順 2 の出力にある `repo`・`task_id`・`epoch` を使い、`worksteal report-status --repo <repo> --task <task_id> --epoch <epoch> --request-action <action>` でタスクを `Escalated` にする（リースを外して担当中将へ通知する）。その後 `worksteal recover-task --repo <repo> --task <task_id>` で `Queued` に戻すと、次の割り当てで新しい Run に起動し直す。`Assigned` → `report-status --request-action` → `Escalated` → `recover-task` → 終了コード `0` の流れは、本番のデーモンの E2E（`operator_commands.rs`）で確かめている。`acknowledge-orca-run` の直後の DB から始めた一続きの E2E はない。
+     標準出力を失った場合は、同じ DB の監査行から対象を読み戻せる。DB のパスが相対なら `daemon.work_dir` を基準にする。次の読み取り専用クエリの Run ID・タスク・世代を照合する。
+
+     ```sql
+     SELECT json_extract(summary, '$.orca_run_id') AS acknowledged_run,
+            repo_id, task_key, epoch, json_extract(summary, '$.effect_type') AS effect_type,
+            json_extract(summary, '$.from') AS previous_status, json_extract(summary, '$.attempts') AS attempts
+       FROM audit_events
+      WHERE event_type = 'OrcaRunAcknowledged'
+      ORDER BY id DESC;
+     ```
+     `sqlite3 -readonly <DBの絶対パス>` で実行する。監査行は `storage.retention_days` の保存期間内に参照する。
+
+  5. 成功を確認して `launchctl bootstrap gui/<uid> <plist>` で再開する。出力または監査行で対象の `repo`・`task_id`・`epoch` を確認する。タスクが `Assigned` の場合、対象プールを `pause` し、`worksteal report-status --repo <repo> --task <task_id> --epoch <epoch> --request-action force-push` で保護された操作の要求を報告する。これは Git の操作を実行せず、リースを外して `Escalated` にする。`worksteal recover-task --repo <repo> --task <task_id>` で `Queued` を確認してからプールを `resume` する。旧担当の終了を再起動時に観測してすでに `Cooldown` に入った場合は、期限まで待って `Queued` に戻す。次回割当は新しい epoch で起動を 1 回行い、dispatch と作業ツリーを保存する。既存作業ツリーの検査が通らない場合は差分を保全して原因を解決する。
 
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
@@ -236,7 +246,7 @@
 - 制御ソケットの場所は `--socket <path>` → 環境変数 `WORKSTEAL_SOCKET` → `--config <path>` の `daemon.work_dir` の順で決める（`--config` は `daemon.work_dir` だけを読み、全体は検証しない。読めなければ `2`、どれも無ければ `64`）。pre-push 防護は `--socket` を埋め込む。
 - `worksteal validate-config --config <path> [--json] [--production]`：§3.1 と同じ検証パイプラインを通し、全違反を `<コード> <パス>: <理由>`（`--json` は `{"valid":false,"violations":[…]}`）で出して `2`。`--production` は本番モードの前提（`orca.caller_handle` など）も確かめる。検証は 2 段階で、1 段目（基本の検証）の違反は全件出すが、1 段目に違反があると 2 段目（本番の前提）は評価しない（REV47-007）。`doctor` も同じ 2 段階である。DB・ソケット・外部コマンドには触れない。
 - `worksteal doctor --config <path> [--json]`：設定の検証、外部コマンド（`gh`・`orca`・`git`・`lsof`・`sysctl`・`heavy-queue`・`plutil`）の絶対パス解決、`orca run-current`、`orca orchestration worker-start --help` の `--from <handle>`・`--worktree path:<path>`（実機確認 U-1・U-3）、`orca repo list` の `orca_repo_id`、`orca bot list` の `lieutenant_bot`（`orca-mail` なら `escalation.target_bot` も）、`lsof` 1 回の終了コードと所要時間（U-5、5 秒超は `warn`）、ソケットのパス長、`work_dir` の 0700、DB のスキーマ指紋（読み取り専用）、`orca_run_id` の照合（REV46-006）、macOS では `launchctl list jp.ideo-plus.worksteal` を点検する（設計 §4.1 の `launchctl print gui/<uid>/…` から逸脱した。uid を引く `unsafe` や依存を避けるためで、結果は `warn` にしか使わない）。結果は項目ごとの `ok`・`warn`・`fail` で、実行環境の `fail` があれば `3`、設定の違反だけなら `2`。外部コマンドの出力・パス・環境変数の値は書かない。
-- `worksteal launchd-plist --config <path> --binary <abs path> --path <PATH>`：設計の雛形どおりの plist（`Label` `jp.ideo-plus.worksteal`、`KeepAlive.SuccessfulExit = false`、`ThrottleInterval 30`、`ExitTimeOut 90`、`Umask 63`、`PATH` と `LANG` だけの環境変数）を XML エスケープして標準出力へ書く。`--path` は必須で、欠落・空は `64`（既定の系統のパスでは `orca`・`gh` を解決できず本番のデーモンが起動しないため。REV47-012）。`--config`・`--binary`・`--path` が制御文字（改行・NUL・U+0001〜U+001F など）を含めば `64`、`daemon.work_dir` が含めば `2`（XML 1.0 として不正な plist を書かない。REV47-003）。`webhook.secret_env`・`polling.token_env` の値も `HOME` も書かない（秘密の渡し方は未決 N10）。
+- `worksteal launchd-plist --config <path> --binary <abs path> --path <PATH>`：設計の雛形どおりの plist（`Label` `jp.ideo-plus.worksteal`、`KeepAlive.SuccessfulExit = false`、`ThrottleInterval 30`、`ExitTimeOut 330`、`Umask 63`、`PATH` と `LANG` だけの環境変数）を XML エスケープして標準出力へ書く。生成時に `daemon.work_dir` とその下の `logs` を 0700 で準備する。生成コマンドの成功を確認してから plist を `launchctl bootstrap` に渡す。`--path` は必須で、欠落・空は `64`（既定の系統のパスでは `orca`・`gh` を解決できず本番のデーモンが起動しないため。REV47-012）。`--config`・`--binary`・`--path` が制御文字（改行・NUL・U+0001〜U+001F など）を含めば `64`、`daemon.work_dir` が含めば `2`（XML 1.0 として不正な plist を書かない。REV47-003）。`webhook.secret_env`・`polling.token_env` の値も `HOME` も書かない（秘密の渡し方は未決 N10）。
 - `worksteal acknowledge-orca-run --config <path> [--json]`：`orca_run_changed` で止まった後のオフラインの回復（§3.1 の手順、REV47-001）。成功は `0`（対象 0 件も `0`）、設定の違反は `2`、デーモンが稼働中・`orca run-current` の失敗・DB の異常は `3`、未知・重複のオプション・余った位置引数・`--config` の欠落は `64`。
 - サブコマンドは 18 個（`daemon`・ソケット経由の 13 個〔`enqueue`・`exclude`・`unexclude`・`reprioritize`・`complete-task`・`recover-task`・`pause`・`resume`・`reload`・`status`・`verify-epoch`・`report-complete`・`report-status`〕・`validate-config`・`doctor`・`launchd-plist`・`acknowledge-orca-run`）。
 - 制御ソケットに届かないときのエラー文は `worksteal: daemon unreachable` で、ソケットのパスは出さない（設計 §4.3 の `(socket=<path>)` からの意図した逸脱。利用者のホームディレクトリ〔`/Users/…`〕を出力に出さないことを優先した。REV47-014）。

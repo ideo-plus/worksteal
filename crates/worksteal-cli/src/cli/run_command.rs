@@ -33,11 +33,10 @@ pub fn run<I: IntoIterator<Item = OsString>>(
 
 fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, err: &mut dyn Write) -> CliExit {
   match command {
-    | CliCommand::Help => {
-      let _ = out.write_all(USAGE.as_bytes());
-      CliExit::Success
+    | CliCommand::Help => CliExit::Success.after_write(out.write_all(USAGE.as_bytes())),
+    | CliCommand::Daemon { config, dry_run } => {
+      CliExit::from_code(DaemonProcess::new(&config, dry_run).run_with_writer(err))
     },
-    | CliCommand::Daemon { config, dry_run } => CliExit::from_code(DaemonProcess::new(&config, dry_run).run()),
     | CliCommand::Control { target, command } => run_control(&target, command, context, out, err),
     | CliCommand::Status { target, repo, json, offline } => {
       run_status(&target, repo, (json, offline), context, (out, err))
@@ -48,5 +47,31 @@ fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, e
     | CliCommand::Doctor { config, json } => run_doctor(&config, json, context, out),
     | CliCommand::LaunchdPlist { config, binary, path } => run_launchd_plist(&config, &binary, &path, out, err),
     | CliCommand::AcknowledgeOrcaRun { config, json } => run_acknowledge_orca_run(&config, json, context, (out, err)),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  struct Closed;
+  impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+      Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  #[test]
+  fn help_reports_a_closed_output_and_daemon_diagnostics_use_the_supplied_writer() {
+    let context = CliContext::from_process();
+    let mut err = Vec::new();
+    assert_eq!(run([OsString::from("--help")], &context, &mut Closed, &mut err), 3);
+    let args = ["daemon", "--config", "/dev/null"].map(OsString::from);
+    assert_eq!(run(args, &context, &mut Vec::new(), &mut err), 2);
+    let log = String::from_utf8(err).expect("structured diagnostics");
+    assert!(log.contains("daemon_starting") && log.contains("startup_failed"), "{log}");
   }
 }

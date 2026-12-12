@@ -48,12 +48,15 @@ fn assert_well_formed(xml: &str) {
 #[test]
 fn the_plist_is_well_formed_escaped_and_free_of_secrets() {
   let dir = Scratch::new();
-  let plist = plist_for(&dir, "/var/ws&co");
+  let plist = plist_for(&dir, &dir.join("ws&co").display().to_string());
+  for name in ["stdout.log", "stderr.log"] {
+    std::fs::File::create(dir.join("ws&co/logs").join(name)).expect("launchd opens logs before it starts the daemon");
+  }
   assert_well_formed(&plist);
-  assert!(plist.contains("<string>/var/ws&amp;co</string>"));
+  assert!(plist.contains("/ws&amp;co</string>"));
   assert!(plist.contains("c&amp;&lt;x&gt;.yaml</string>"));
   assert!(plist.contains("<key>Umask</key><integer>63</integer>"));
-  assert!(plist.contains("<key>ExitTimeOut</key><integer>90</integer>"));
+  assert!(plist.contains("<key>ExitTimeOut</key><integer>330</integer>"));
   assert!(plist.contains("<key>Label</key><string>jp.ideo-plus.worksteal</string>"));
   assert!(plist.contains(&format!("<key>PATH</key><string>{PLIST_PATH}</string>")));
   assert!(!plist.contains("WS_SECRET") && !plist.contains("HOME") && !plist.contains("/Users/"));
@@ -69,14 +72,14 @@ fn the_plist_is_well_formed_escaped_and_free_of_secrets() {
 fn a_missing_path_or_control_characters_are_refused() {
   let dir = Scratch::new();
   let config = dir.join("ok.yaml");
-  std::fs::write(&config, "daemon:\n  work_dir: /var/ws\n").expect("config");
+  std::fs::write(&config, format!("daemon:\n  work_dir: {}\n", dir.join("w").display())).expect("config");
   let config = config.display().to_string();
   let plist = |args: &[&str]| run(&dir, &[&["launchd-plist"][..], args].concat());
   let positive = plist(&["--config", &config, "--binary", BINARY, "--path", PLIST_PATH]);
   assert_eq!(code(&positive), 0, "the positive control passes");
   assert_eq!(code(&plist(&["--config", &config, "--binary", BINARY])), 64, "--path is required");
   assert_eq!(code(&plist(&["--config", &config, "--binary", BINARY, "--path", ""])), 64, "an empty --path");
-  for bad in ["/usr/bin\n<key>X</key>", "/usr/bin\u{1}", "/usr/bin\r", "/usr/bin\t"] {
+  for bad in ["/usr/bin\n<key>X</key>", "/usr/bin\u{1}", "/usr/bin\r", "/usr/bin\t", "/bin\u{fffe}", "/bin\u{ffff}"] {
     let output = plist(&["--config", &config, "--binary", BINARY, "--path", bad]);
     assert_eq!(code(&output), 64, "--path {bad:?}");
     assert!(stdout(&output).is_empty(), "no plist is written for {bad:?}");
@@ -98,11 +101,14 @@ fn a_missing_path_or_control_characters_are_refused() {
 fn plutil_accepts_the_plist_on_macos() {
   let dir = Scratch::new();
   let path = dir.join("jp.ideo-plus.worksteal.plist");
-  std::fs::write(&path, plist_for(&dir, "/var/ws&co")).expect("plist");
+  std::fs::write(&path, plist_for(&dir, &dir.join("ws&co").display().to_string())).expect("plist");
   let lint = Command::new("/usr/bin/plutil").arg("-lint").arg(&path).output().expect("plutil");
   assert_eq!(lint.status.code(), Some(0), "{}", String::from_utf8_lossy(&lint.stdout));
-  std::fs::write(&path, plist_for(&dir, "/var/ws").replace("<integer>63</integer>", "<integer>sixty</integer>"))
-    .expect("broken");
+  std::fs::write(
+    &path,
+    plist_for(&dir, &dir.join("w").display().to_string()).replace("<integer>63</integer>", "<integer>sixty</integer>"),
+  )
+  .expect("broken");
   let negative = Command::new("/usr/bin/plutil").arg("-lint").arg(&path).output().expect("plutil");
   assert_ne!(negative.status.code(), Some(0), "plutil rejects a broken plist (negative control)");
 }

@@ -114,3 +114,44 @@ fn verify_epoch_exits_1_unless_the_answer_says_verified_true() {
   assert_eq!(code(&verified), 0, "the positive control: {}", stderr(&verified));
   server.join().expect("server");
 }
+
+#[test]
+fn doctor_rejects_a_symlink_to_a_private_work_dir() {
+  use std::os::unix::fs::PermissionsExt;
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  let private = dir.join("private");
+  std::fs::create_dir(&private).expect("private");
+  std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).expect("mode");
+  std::os::unix::fs::symlink(private, dir.join("w")).expect("symlink");
+  let (bin, _) = fake_commands(&dir);
+  let result = worksteal(&dir, Some(&bin), &[])
+    .args(["doctor", "--config", config.to_str().expect("config")])
+    .output()
+    .expect("doctor");
+  assert_eq!(code(&result), 3);
+  assert!(stdout(&result).contains("fail work_dir:"), "{}", stdout(&result));
+}
+
+#[test]
+fn invalid_address_diagnostics_keep_the_field_and_omit_the_rejected_value() {
+  let dir = Scratch::new();
+  let config = write_config(
+    &dir,
+    &ConfigSpec {
+      production: false,
+      extra: "webhook:\n  enabled: false\n  bind_addr: VALUE_SENTINEL\n",
+      repo_extra: "",
+    },
+  );
+  for json in [false, true] {
+    let mut args = vec!["validate-config", "--config", config.to_str().expect("config")];
+    if json {
+      args.push("--json");
+    }
+    let result = run(&dir, &args);
+    assert_eq!(code(&result), 2);
+    let diagnostic = format!("{}{}", stdout(&result), stderr(&result));
+    assert!(diagnostic.contains("webhook.bind_addr") && !diagnostic.contains("VALUE_SENTINEL"), "{diagnostic}");
+  }
+}

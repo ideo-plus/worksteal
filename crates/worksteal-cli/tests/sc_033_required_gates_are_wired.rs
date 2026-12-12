@@ -5,6 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const MUTANT_RUN: &str = r#"output=$(npx quint run --max-samples=200 --invariant="$inv" "$file" 2>&1)"#;
+
 fn root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -54,7 +56,7 @@ fn sc_033_ci_runs_every_required_gate_and_the_gate_job_needs_them_all() {
       "run: python3 -B -m unittest discover -s scripts/tests -t scripts",
       "npx quint typecheck",
       "npx quint test",
-      "quint mutant violation check",
+      MUTANT_RUN,
       "python3 scripts/gen_mbt_corpus.py",
       "run: cargo test --workspace --locked",
       "--manifest-path tools/syn-check/Cargo.toml -- --format json crates",
@@ -79,4 +81,12 @@ fn sc_033_mbt_and_pbt_suites_exist_where_cargo_test_runs_them() {
     .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
     .any(|entry| fs::read_to_string(entry.path()).is_ok_and(|text| text.contains("proptest!")));
   assert!(proptest, "property-based tests run under cargo test");
+}
+
+#[test]
+fn sc_033_a_mutant_label_without_the_invocation_does_not_cover_the_gate() {
+  let ci = read(".github/workflows/ci.yml");
+  let without_run = ci.replace(MUTANT_RUN, "");
+  assert!(without_run.contains("::group::quint mutant"));
+  assert!(!wired(&without_run, MUTANT_RUN));
 }

@@ -12,8 +12,7 @@ Quint test names may cover several scenarios: `sc008And009…Test` covers 008 an
 `sc012To014…Test` covers 012 through 014.
 
 Rust test functions are the `fn` right after `#[test]` (other attributes may sit in
-between) and every `fn` inside a `proptest!` block. Line comments are skipped; this
-is a line-oriented lexer, so a mistake can only add a mapping, never hide one.
+between) and every `fn` inside a `proptest!` block. Comments and literals are masked before matching declarations.
 """
 
 from __future__ import annotations
@@ -59,10 +58,46 @@ def quint_numbers(first: str, links: str) -> list[int]:
     return numbers
 
 
+# Consume a whole literal so comment delimiters or declarations in its body never
+# become tokens. A Rust lifetime does not match the single-character literal.
+LEXEME = re.compile(
+    r'//[^\n]*|/\*|(?:br|cr|r)(?P<hash>\#{0,255})"|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'",
+    re.DOTALL,
+)
+BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+
+
+def code_lines(source: str):
+    """Mask comments and literals, preserving line numbers and token boundaries."""
+    chunks = []
+    pos = 0
+    while token := LEXEME.search(source, pos):
+        chunks.append(source[pos:token.start()])
+        end = token.end()
+        if token.group() == "/*":
+            depth = 1
+            for delimiter in BLOCK_DELIMITER.finditer(source, end):
+                depth += 1 if delimiter.group() == "/*" else -1
+                if depth == 0:
+                    end = delimiter.end()
+                    break
+            else:
+                end = len(source)
+        elif token.group("hash") is not None:
+            closer = '"' + token.group("hash")
+            closing = source.find(closer, end)
+            end = len(source) if closing < 0 else closing + len(closer)
+        chunks.append(re.sub(r"[^\n]+", " ", source[token.start():end]))
+        pos = end
+    chunks.append(source[pos:])
+    return "".join(chunks).splitlines()
+
+
 def collect_quint(quint_dir: Path, root: Path, mapping: TestMapping) -> None:
     for path in sorted(quint_dir.rglob("*.qnt")):
         rel = rel_str(path, root)
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for lineno, line in enumerate(code_lines(path.read_text(encoding="utf-8")), 1):
             match = QUINT_RUN_RE.match(line)
             if not match:
                 continue
@@ -75,10 +110,8 @@ def rust_test_functions(text: str) -> list[tuple[int, str, int]]:
     found: list[tuple[int, str, int]] = []
     pending_test = False
     proptest_depth = 0
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(code_lines(text), 1):
         stripped = line.strip()
-        if stripped.startswith("//"):
-            continue
         if proptest_depth == 0 and PROPTEST_RE.match(line):
             proptest_depth = max(
                 line.count("{") + line.count("(") - line.count("}") - line.count(")"), 1

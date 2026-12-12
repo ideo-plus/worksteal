@@ -16,6 +16,11 @@ pub enum CliExit {
 }
 
 impl CliExit {
+  /// 表示の書き込みに失敗した場合は実行環境エラーを返す。
+  pub(crate) fn after_write(self, result: std::io::Result<()>) -> Self {
+    result.map_or(Self::Environment, |()| self)
+  }
+
   /// プロセスの終了コード。
   pub const fn code(self) -> u8 {
     match self {

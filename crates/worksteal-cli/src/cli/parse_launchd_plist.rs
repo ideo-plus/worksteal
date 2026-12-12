@@ -23,8 +23,8 @@ pub(crate) fn parse_launchd_plist(parser: &mut Parser) -> Result<CliCommand, Usa
   }
   let controlled = [config.as_os_str(), binary.as_os_str()]
     .into_iter()
-    .any(|value| value.to_string_lossy().chars().any(char::is_control))
-    || path.chars().any(char::is_control);
+    .any(|value| value.to_string_lossy().chars().any(super::render_launchd_plist::invalid_xml_char))
+    || path.chars().any(super::render_launchd_plist::invalid_xml_char);
   if controlled {
     return Err(UsageError::new("--config, --binary and --path must not contain control characters"));
   }

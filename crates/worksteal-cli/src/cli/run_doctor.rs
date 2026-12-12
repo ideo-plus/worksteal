@@ -27,8 +27,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 点検して `out` へ書く。1 つでも実行環境の `fail` があれば 3、設定の違反だけなら 2、それ以外は 0。
 pub(crate) fn run_doctor(config: &Path, json: bool, context: &CliContext<'_>, out: &mut dyn Write) -> CliExit {
   let checks = inspect(config, context);
-  let _ = out.write_all(render(&checks, json).as_bytes());
-  verdict(&checks)
+  verdict(&checks).after_write(out.write_all(render(&checks, json).as_bytes()))
 }
 
 fn verdict(checks: &[DoctorCheck]) -> CliExit {
@@ -233,7 +232,7 @@ fn local_checks(config: &ValidatedConfig, current_run: Option<&str>, checks: &mu
       DoctorCheck::new("socket_path", CheckLevel::Fail, format!("{len} bytes (limit {})", SocketPath::MAX_BYTES))
     },
   });
-  checks.push(match std::fs::metadata(work_dir) {
+  checks.push(match std::fs::symlink_metadata(work_dir) {
     | Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
       DoctorCheck::new("work_dir", CheckLevel::Warn, "not created yet")
     },
@@ -242,7 +241,7 @@ fn local_checks(config: &ValidatedConfig, current_run: Option<&str>, checks: &mu
     },
     | _ => DoctorCheck::new("work_dir", CheckLevel::Fail, "must be a directory with mode 0700"),
   });
-  let meta = database_check(Path::new(&config.storage().sqlite_path), checks);
+  let meta = database_check(&config.database_path(), checks);
   if let (Some(meta), Some(run)) = (meta, current_run) {
     checks.push(binding_check(&meta, run));
   }

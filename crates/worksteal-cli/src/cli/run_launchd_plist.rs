@@ -23,11 +23,19 @@ pub(crate) fn run_launchd_plist(
   let work_dir = read_config_bounded(config)
     .ok()
     .and_then(|bytes| DaemonSettings::work_dir_from_yaml(&bytes))
-    .filter(|dir| PathBuf::from(dir).is_absolute() && !dir.chars().any(char::is_control));
+    .filter(|dir| PathBuf::from(dir).is_absolute() && !dir.chars().any(super::render_launchd_plist::invalid_xml_char));
   let Some(work_dir) = work_dir else {
     let _ = writeln!(err, "worksteal: daemon.work_dir must be an absolute path without control characters in --config");
     return CliExit::ConfigError;
   };
-  let _ = out.write_all(render_launchd_plist(binary_text, config_text, &work_dir, path).as_bytes());
+  let dir = Path::new(&work_dir);
+  if worksteal_runtime::ControlSocketServer::prepare_dir(dir)
+    .and_then(|()| worksteal_runtime::ControlSocketServer::prepare_dir(&dir.join("logs")))
+    .is_err()
+  {
+    let _ = writeln!(err, "worksteal: cannot prepare the private launchd log directory");
+    return CliExit::Environment;
+  }
   CliExit::Success
+    .after_write(out.write_all(render_launchd_plist(binary_text, config_text, &work_dir, path).as_bytes()))
 }

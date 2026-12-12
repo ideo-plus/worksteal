@@ -21,7 +21,6 @@ use crate::support::{
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-const HOME_DIR: &str = "/tmp/wse-git-home";
 
 fn fenced(socket: &str) -> [Vec<String>; 3] {
   let common = ["--socket", socket, "--repo", REPO, "--task", TASK, "--epoch", "7"].map(str::to_string);
@@ -139,9 +138,7 @@ fn usage_errors_exit_64_and_the_socket_is_found_from_the_environment_or_the_conf
 }
 
 /// 試験の `git`。利用者の全体設定（`core.hooksPath` など）を読まないよう、`HOME` を空のディレクトリにする。
-fn git(dir: &Path, args: &[&str]) -> Output {
-  let home = Path::new(HOME_DIR);
-  let _ = std::fs::create_dir_all(home);
+fn git(home: &Path, dir: &Path, args: &[&str]) -> Output {
   Command::new("git")
     .current_dir(dir)
     .args(args)
@@ -157,8 +154,8 @@ fn git(dir: &Path, args: &[&str]) -> Output {
     .expect("git")
 }
 
-fn git_ok(dir: &Path, args: &[&str]) {
-  let output = git(dir, args);
+fn git_ok(home: &Path, dir: &Path, args: &[&str]) {
+  let output = git(home, dir, args);
   assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -172,32 +169,34 @@ enum GuardTarget<'a> {
 /// 実バイナリの `verify-epoch` を pre-push 防護から呼ぶ。防護は `install_push_guard` が書いた `--socket` だけで
 /// デーモンを見つける（試験は `WORKSTEAL_SOCKET` を渡さない）。現行の世代は通り、旧い世代は止まる。
 fn assert_push_guard(dir: &Scratch, seeded: &[(TaskUlid, FencingEpoch)], target: &GuardTarget<'_>) {
+  let home = dir.join("git-home");
+  std::fs::create_dir(&home).expect("private Git home");
   let root = std::fs::canonicalize(dir.path()).expect("canonical");
   let (task, current) = seeded.last().cloned().expect("two leased tasks");
   assert!(current.get() >= 2, "the second lease has a newer epoch than the first");
   let stale = FencingEpoch::new(current.get() - 1).expect("older epoch");
-  git_ok(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-  git_ok(&root, &["init", "-q", "-b", "main", "seed"]);
+  git_ok(&home, &root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+  git_ok(&home, &root, &["init", "-q", "-b", "main", "seed"]);
   std::fs::write(root.join("seed/README.md"), "seed\n").expect("write");
-  git_ok(&root.join("seed"), &["add", "."]);
-  git_ok(&root.join("seed"), &["commit", "-q", "-m", "seed"]);
-  git_ok(&root.join("seed"), &["push", "-q", "../remote.git", "main"]);
-  git_ok(&root, &["clone", "-q", "remote.git", "clone"]);
+  git_ok(&home, &root.join("seed"), &["add", "."]);
+  git_ok(&home, &root.join("seed"), &["commit", "-q", "-m", "seed"]);
+  git_ok(&home, &root.join("seed"), &["push", "-q", "../remote.git", "main"]);
+  git_ok(&home, &root, &["clone", "-q", "remote.git", "clone"]);
   let trees = root.join("trees");
   std::fs::create_dir_all(&trees).expect("trees");
   for (n, branch) in [(1, "current"), (2, "stale")] {
     let path = trees.join(format!("child-{n}"));
-    git_ok(&root.join("clone"), &["worktree", "add", "-q", "-b", branch, &path.display().to_string()]);
+    git_ok(&home, &root.join("clone"), &["worktree", "add", "-q", "-b", branch, &path.display().to_string()]);
     std::fs::write(path.join(format!("{branch}.txt")), "x\n").expect("write");
-    git_ok(&path, &["add", "."]);
-    git_ok(&path, &["commit", "-q", "-m", branch]);
+    git_ok(&home, &path, &["add", "."]);
+    git_ok(&home, &path, &["commit", "-q", "-m", branch]);
   }
 
   let search = std::env::var_os("PATH").expect("PATH");
   let env = vec![
     (EnvVarName::parse("PATH").expect("name"), search.to_string_lossy().into_owned()),
     (EnvVarName::parse("GIT_CONFIG_NOSYSTEM").expect("name"), "1".to_string()),
-    (EnvVarName::parse("HOME").expect("name"), HOME_DIR.to_string()),
+    (EnvVarName::parse("HOME").expect("name"), home.display().to_string()),
   ];
   let program = |name: &str| AbsoluteProgram::resolve(name, &search).expect("on PATH");
   let layout = ChildWorktreeLayout::new(
@@ -226,12 +225,12 @@ fn assert_push_guard(dir: &Scratch, seeded: &[(TaskUlid, FencingEpoch)], target:
   adapter.install_push_guard(&tree(1), &task, current).expect("guard with the current epoch");
   adapter.install_push_guard(&tree(2), &task, stale).expect("guard with an older epoch");
 
-  let pushed = git(&trees.join("child-1"), &["push", "origin", "HEAD:refs/heads/current"]);
+  let pushed = git(&home, &trees.join("child-1"), &["push", "origin", "HEAD:refs/heads/current"]);
   assert!(pushed.status.success(), "the current epoch passes: {}", String::from_utf8_lossy(&pushed.stderr));
-  let refused = git(&trees.join("child-2"), &["push", "origin", "HEAD:refs/heads/stale"]);
+  let refused = git(&home, &trees.join("child-2"), &["push", "origin", "HEAD:refs/heads/stale"]);
   assert!(!refused.status.success(), "the older epoch is refused");
   assert!(String::from_utf8_lossy(&refused.stderr).contains("rejected: StaleEpoch"));
-  let refs = git(&root.join("remote.git"), &["branch", "--list"]);
+  let refs = git(&home, &root.join("remote.git"), &["branch", "--list"]);
   let refs = String::from_utf8_lossy(&refs.stdout);
   assert!(refs.contains("current") && !refs.contains("stale"), "{refs}");
 }

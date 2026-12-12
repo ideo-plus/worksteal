@@ -1,7 +1,7 @@
 //! 起動経路の結果（SC-023・REV28-007）。設定の検証に通るまで DB にもポートにも触れない。
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use worksteal_domain::GlobalHostBudget;
 
@@ -111,7 +111,7 @@ impl StartupOutcome {
 
   /// 検証済みの設定の DB を開く（スキーマ指紋の確認まで。失敗は終了コード 3）。
   pub fn open_database(config: &ValidatedConfig) -> Result<SqliteStore, Self> {
-    let db_path = PathBuf::from(&config.storage().sqlite_path);
+    let db_path = config.database_path();
     SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))
   }
 

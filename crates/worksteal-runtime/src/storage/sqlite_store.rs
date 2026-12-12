@@ -16,7 +16,10 @@ use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
   shell_reader, state_reader, step_writer,
 };
-use crate::{IdempotencyKey, OutboxStatus, OutboxTransition, PreparedStep, RepoId, TaskUlid};
+use crate::{
+  DispatchRecord, IdempotencyKey, LaunchOrder, LaunchReconciliation, OutboxPayload, OutboxStatus, OutboxTransition,
+  PreparedStep, RepoId, TaskUlid,
+};
 
 /// 単一ライターの SQLite ストア。書き込み接続はイベントループのスレッドだけが持つ。
 #[derive(Debug)]
@@ -95,9 +98,8 @@ impl SqliteStore {
   /// `config_hash` はドメインのステップと一緒にしか書かない（ここでは無視する）。
   pub fn record_side(&mut self, batch: &CommitBatch, at: TimestampSecs) -> Result<Vec<IdempotencyKey>, StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (commit_seq, first_index) = batch_writer::side_position(&tx)?;
     let side = CommitBatch { config_hash: None, ..batch.clone() };
-    let skipped = batch_writer::write_batch(&tx, &side, commit_seq, first_index, to_sql_int(at.get(), "created_at")?)?;
+    let skipped = batch_writer::write_side_batch(&tx, &side, at)?;
     tx.commit()?;
     Ok(skipped)
   }
@@ -149,14 +151,17 @@ impl SqliteStore {
   }
 
   /// オフラインの回復（`worksteal acknowledge-orca-run`、REV47-001）。デーモンを止めた状態で、今の Run を受け入れる。
-  /// 1 つの書き込みトランザクションで照合し、`Refused`（Run が違い、配送を始めた起動命令が残る）なら、その起動命令を
-  /// `dead_letter` に移して 1 行ずつ監査行を書き、今の Run を記録する。`Recorded` は今の Run を記録するだけ、
-  /// `Unchanged` は何も書かない（同じ Run の再試行は殺さない。何度走らせても同じ状態に収まる）。
-  /// 照合の結果と、移した起動命令を返す。
+  /// Run が違えば配送ごとに旧担当の照合を求める。全件確定後、打ち切る行・保留するゲート記録・監査・
+  /// 新しい Run を同じトランザクションで保存する。照合失敗は全件をロールバックし、同じ Run の再実行は書かない。
   pub fn acknowledge_orca_run(
     &mut self,
     current: &str,
     at: TimestampSecs,
+    mut reconcile: impl FnMut(
+      (Option<&str>, &str),
+      &LaunchOrder,
+      &DispatchRecord,
+    ) -> Result<LaunchReconciliation, StoreError>,
   ) -> Result<(OrcaRunBinding, Vec<AcknowledgedLaunch>), StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let meta = read_meta(&tx)?;
@@ -164,18 +169,21 @@ impl SqliteStore {
     let mut acknowledged = Vec::new();
     if binding == OrcaRunBinding::Refused {
       let mut batch = CommitBatch::default();
-      for (key, launch) in open_launches(&tx)? {
-        batch.audits.push(acknowledgement_audit(&launch, meta.orca_run_id.as_deref(), current)?);
-        batch.transitions.push(OutboxTransition {
-          key,
-          status: OutboxStatus::DeadLetter,
-          attempts: launch.attempts,
-          last_error: Some(ORCA_RUN_ACKNOWLEDGED.to_string()),
-        });
+      let hash: String = tx.query_row("SELECT config_hash FROM scheduler_meta WHERE id=1", [], |row| row.get(0))?;
+      for (order, mut launch) in open_launches(&tx)? {
+        let prior = shell_reader::previous_delivery(&tx, &order.launch)?;
+        let resolution = reconcile((meta.orca_run_id.as_deref(), &hash), &order, &prior)?;
+        apply_reconciliation(
+          &mut batch,
+          &mut launch,
+          order,
+          prior,
+          resolution,
+          (meta.orca_run_id.as_deref(), current),
+        )?;
         acknowledged.push(launch);
       }
-      let (commit_seq, first_index) = batch_writer::side_position(&tx)?;
-      batch_writer::write_batch(&tx, &batch, commit_seq, first_index, to_sql_int(at.get(), "occurred_at")?)?;
+      batch_writer::write_side_batch(&tx, &batch, at)?;
     }
     if binding != OrcaRunBinding::Unchanged {
       tx.execute("UPDATE scheduler_meta SET orca_run_id = ?1 WHERE id = 1", [current])?;
@@ -246,41 +254,95 @@ fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
 const STARTED_LAUNCHES: &str =
   "effect_type IN ('SpawnWorker', 'ResumeWorker') AND status IN ('in_flight', 'failed_retry')";
 
-/// `acknowledge-orca-run` が `dead_letter` に移した行の `last_error_code` と監査行の `event_type`。
+/// 前の Run の配送を照合した監査行の種類。
 const ORCA_RUN_ACKNOWLEDGED: &str = "OrcaRunAcknowledged";
 
 /// 記録済みの Run と、配送を始めた未完了の起動命令（`SpawnWorker`・`ResumeWorker` の `in_flight`・`failed_retry`）の数。
 pub(super) fn read_meta(connection: &Connection) -> Result<StoredMeta, StoreError> {
-  let orca_run_id =
-    connection.query_row("SELECT orca_run_id FROM scheduler_meta WHERE id = 1", [], |row| row.get(0))?;
-  let open: i64 =
-    connection
-      .query_row(&format!("SELECT count(*) FROM outbox_entries WHERE {STARTED_LAUNCHES}"), [], |row| row.get(0))?;
+  let (orca_run_id, open): (_, i64) = connection.query_row(
+    &format!(
+      "SELECT orca_run_id, (SELECT count(*) FROM outbox_entries WHERE {STARTED_LAUNCHES})
+              FROM scheduler_meta WHERE id = 1"
+    ),
+    [],
+    |row| Ok((row.get(0)?, row.get(1)?)),
+  )?;
   Ok(StoredMeta { orca_run_id, open_launches: u64::try_from(open).unwrap_or(0) })
 }
 
-type LaunchColumns = (String, Option<String>, Option<String>, Option<i64>, String, String, i64);
+type LaunchColumns = (String, String, String, i64, String, String, i64, String);
 
 /// 配送を始めた未完了の起動命令を、確定の順に読む。
-fn open_launches(connection: &Connection) -> Result<Vec<(IdempotencyKey, AcknowledgedLaunch)>, StoreError> {
+fn open_launches(connection: &Connection) -> Result<Vec<(LaunchOrder, AcknowledgedLaunch)>, StoreError> {
   let mut statement = connection.prepare(&format!(
-    "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt FROM outbox_entries
+    "SELECT idempotency_key, repo_id, task_key, epoch, effect_type, status, attempt, payload_json FROM outbox_entries
        WHERE {STARTED_LAUNCHES} ORDER BY commit_seq, effect_index"
   ))?;
   let rows = statement.query_map([], |row| {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
   })?;
   rows.collect::<Result<Vec<LaunchColumns>, _>>()?.into_iter().map(acknowledged_launch).collect()
 }
 
 fn acknowledged_launch(
-  (key, repo, task, epoch, effect_type, status, attempt): LaunchColumns,
-) -> Result<(IdempotencyKey, AcknowledgedLaunch), StoreError> {
+  (key, repo, task, epoch, effect_type, status, attempt, payload): LaunchColumns,
+) -> Result<(LaunchOrder, AcknowledgedLaunch), StoreError> {
   let key = IdempotencyKey::parse(&key).map_err(|_| corrupt("outbox_entries.idempotency_key", &key))?;
-  let epoch = epoch.map(|epoch| from_sql_int(epoch, "outbox_entries.epoch")).transpose()?;
+  let repo = RepoId::parse(&repo).map_err(|_| corrupt("outbox_entries.repo_id", repo))?;
+  let epoch = from_sql_int(epoch, "outbox_entries.epoch")?;
+  let OutboxPayload::Launch(order) = crate::outbox::decode_payload(&key, &repo, &payload)? else {
+    return Err(StoreError::SchemaMismatch);
+  };
+  if epoch != order.launch.epoch.get()
+    || task != order.launch.task.as_str()
+    || (effect_type == "ResumeWorker") != order.launch.resume
+  {
+    return Err(StoreError::RecoveryHeld("open launch metadata does not match the payload".into()));
+  }
   let attempts = u32::try_from(attempt).map_err(|_| corrupt("outbox_entries.attempt", attempt))?;
-  let launch = AcknowledgedLaunch { repo, task, epoch, effect_type, previous_status: status, attempts };
-  Ok((key, launch))
+  let launch = AcknowledgedLaunch {
+    repo: Some(repo.as_str().to_owned()),
+    task: Some(task),
+    epoch: Some(epoch),
+    effect_type,
+    previous_status: status,
+    attempts,
+    record_start_pending: false,
+  };
+  Ok((order, launch))
+}
+
+fn apply_reconciliation(
+  batch: &mut CommitBatch,
+  launch: &mut AcknowledgedLaunch,
+  order: LaunchOrder,
+  prior: DispatchRecord,
+  resolution: LaunchReconciliation,
+  runs: (Option<&str>, &str),
+) -> Result<(), StoreError> {
+  let (dispatch, worktree, reason) = match resolution {
+    | LaunchReconciliation::NotStarted(tree) if prior.dispatch.is_none() => (None, tree, "OrcaRunNotStarted"),
+    | LaunchReconciliation::Exited { dispatch, worktree } if prior.dispatch.as_ref().is_none_or(|d| d == &dispatch) => {
+      (Some(dispatch), Some(worktree), "OrcaRunExited")
+    },
+    | _ => return Err(StoreError::RecoveryHeld("previous dispatch does not match Orca".into())),
+  };
+  if prior.worktree.is_some() && prior.worktree != worktree {
+    return Err(StoreError::RecoveryHeld("previous worktree does not match the delivery".into()));
+  }
+  let record_only = dispatch.is_some() && order.record_start;
+  batch.dispatches.push(DispatchRecord { dispatch, worktree, ..prior });
+  batch.audits.push(acknowledgement_audit(launch, runs.0, runs.1, reason, record_only)?);
+  if !record_only {
+    batch.transitions.push(OutboxTransition {
+      key: order.launch.idempotency_key,
+      status: OutboxStatus::DeadLetter,
+      attempts: launch.attempts,
+      last_error: Some(reason.into()),
+    });
+  }
+  launch.record_start_pending = record_only;
+  Ok(())
 }
 
 /// 移した起動命令 1 行の監査行（Run の識別子と状態だけ。ペイロード・パスは書かない）。
@@ -288,6 +350,8 @@ fn acknowledgement_audit(
   launch: &AcknowledgedLaunch,
   previous_run: Option<&str>,
   current_run: &str,
+  resolution: &str,
+  record_only: bool,
 ) -> Result<AuditRecord, StoreError> {
   let repo = launch.repo.as_deref().map(|r| RepoId::parse(r).map_err(|_| corrupt("outbox_entries.repo_id", r)));
   let task = launch.task.as_deref().map(|t| TaskUlid::parse(t).map_err(|_| corrupt("outbox_entries.task_key", t)));
@@ -299,7 +363,9 @@ fn acknowledgement_audit(
     summary: json!({
       "effect_type": launch.effect_type,
       "from": launch.previous_status,
-      "to": OutboxStatus::DeadLetter.column(),
+      "to": if record_only { &launch.previous_status } else { OutboxStatus::DeadLetter.column() },
+      "resolution": resolution,
+      "record_start_pending": record_only,
       "attempts": launch.attempts,
       "previous_orca_run_id": previous_run,
       "orca_run_id": current_run,

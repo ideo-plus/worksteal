@@ -39,6 +39,6 @@ pub(crate) fn run_status(
       | Err(exit) => return exit,
     }
   };
-  let _ = if json { writeln!(out, "{summary}") } else { out.write_all(status_text(&summary).as_bytes()) };
-  CliExit::Success
+  let written = if json { writeln!(out, "{summary}") } else { out.write_all(status_text(&summary).as_bytes()) };
+  CliExit::Success.after_write(written)
 }

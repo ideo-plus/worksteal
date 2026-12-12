@@ -81,10 +81,7 @@ impl OrcaCaller {
 
   /// 以後の呼び出しに使う Run ID を設定する（1〜64 文字の ASCII 英数・`_`・`-`、先頭は英数字）。
   pub fn with_run(mut self, run_id: &str) -> Result<Self, PortError> {
-    let valid = run_id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-      && run_id.len() <= MAX_RUN_ID_LEN
-      && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !valid {
+    if !Self::valid_run_id(run_id) {
       return Err(PortError::new(
         PortErrorKind::Rejected,
         "orca run id must be 1..=64 ASCII alphanumerics, `_` or `-`",
@@ -92,6 +89,12 @@ impl OrcaCaller {
     }
     self.run_id = Some(run_id.to_string());
     Ok(self)
+  }
+
+  fn valid_run_id(run_id: &str) -> bool {
+    run_id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+      && run_id.len() <= MAX_RUN_ID_LEN
+      && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
   }
 
   /// 1 回の呼び出しの期限を変える。
@@ -119,7 +122,11 @@ impl OrcaCaller {
   /// `run-current` の `runId`（ハンドルに今の Run がなければ `None`）。
   pub fn current_run_id(&self) -> Result<Option<String>, PortError> {
     let result = self.orchestration(OrcaVerb::RunCurrent, Vec::new(), None)?;
-    Ok(result.get("runId").and_then(Value::as_str).map(str::to_string))
+    let Some(run_id) = result.get("runId").and_then(Value::as_str) else { return Ok(None) };
+    if !Self::valid_run_id(run_id) {
+      return Err(error(PortErrorKind::Malformed, "run-current", "invalid run id"));
+    }
+    Ok(Some(run_id.to_string()))
   }
 
   /// `orca repo list --json` の `result` を返す。

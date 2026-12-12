@@ -20,16 +20,17 @@ pub(crate) fn run_validate_config(
   match validate(path, context, production) {
     | Ok(config) => {
       let hash = config.config_hash().to_hex();
-      let _ = if json {
+      let written = if json {
         writeln!(out, "{{\"valid\":true,\"config_hash\":{}}}", quote(&hash))
       } else {
         writeln!(out, "valid config_hash={hash}")
       };
-      CliExit::Success
+      CliExit::Success.after_write(written)
     },
     | Err(violations) => {
-      let _ = if json { writeln!(out, "{}", violations_json(&violations)) } else { write_lines(err, &violations) };
-      CliExit::ConfigError
+      let written =
+        if json { writeln!(out, "{}", violations_json(&violations)) } else { write_lines(err, &violations) };
+      CliExit::ConfigError.after_write(written)
     },
   }
 }

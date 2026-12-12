@@ -56,8 +56,10 @@ fn hex(input: &[u8]) -> String {
   input.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn free_port() -> u16 {
-  TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port()
+fn free_ports() -> (u16, u16) {
+  let bind = || TcpListener::bind("127.0.0.1:0").expect("bind");
+  let (webhook, metrics) = (bind(), bind());
+  (webhook.local_addr().expect("webhook").port(), metrics.local_addr().expect("metrics").port())
 }
 
 fn http(port: u16, request: &str, body: &[u8]) -> String {
@@ -127,7 +129,7 @@ impl Captured {
 fn sc_034_secrets_never_reach_outputs_logs_metrics_responses_storage_or_child_arguments() {
   let (secret, token, unrelated) = (sentinel(), sentinel(), sentinel());
   let dir = Scratch::new();
-  let (webhook_port, metrics_port) = (free_port(), free_port());
+  let (webhook_port, metrics_port) = free_ports();
   let extra = format!(
     "webhook:\n  port: {webhook_port}\n  secret_env: {SECRET_ENV}\npolling:\n  auth_source: token_env\n  \
      token_env: {TOKEN_ENV}\nmetrics:\n  port: {metrics_port}\n"

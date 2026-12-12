@@ -1,8 +1,8 @@
 //! `acknowledge-orca-run`：`orca_run_changed`（REV46-006）で止まった後のオフラインの回復（REV47-001）。
 //!
 //! 本番の排他ロック（`worksteal.lock`）を取れたとき（デーモンが止まっているとき）だけ、`orca run-current` の
-//! 今の Run を DB に受け入れる。前の Run で配送を始めた起動命令（`in_flight`・`failed_retry`）は `dead_letter` に
-//! 移して監査行を書く。ロックを取れない・今の Run を引けない・DB が無いときは、DB に触れずに 3 で終える。
+//! 今の Run を DB に受け入れる。前の Run の未完了の起動命令は旧担当の不在・終了を照合し、
+//! 現存する作業ツリーと未完了のゲート記録を引き継ぐ。ロックを取れない・今の Run を引けない・DB が無いときは、DB に触れずに 3 で終える。
 //! 出力は件数と対象の起動命令の識別子だけで、パス・外部コマンドの出力・秘密は書かない。
 
 use std::fmt::Write as _;
@@ -10,8 +10,9 @@ use std::io::Write;
 use std::path::Path;
 
 use worksteal_runtime::{
-  AbsoluteProgram, AcknowledgedLaunch, ClockPort, InstanceLock, OrcaCaller, OrcaRunBinding, SecretsNotRead, SocketPath,
-  SqliteStore, StartupOutcome, SystemClock, ValidatedConfig,
+  AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, ClockPort, DispatchRecord, InstanceLock, LaunchOrder,
+  LaunchReconciliation, OrcaCaller, OrcaCliAdapter, OrcaRunBinding, SecretsNotRead, SocketPath, SqliteStore,
+  StartupOutcome, StoreError, SystemClock, ValidatedConfig, WorktreeAssignment, WorktreePath,
 };
 
 use super::json_text::quote;
@@ -27,8 +28,7 @@ pub(crate) fn run_acknowledge_orca_run(
 ) -> CliExit {
   match acknowledge(path, context) {
     | Ok((binding, launches)) => {
-      let _ = out.write_all(render(binding, &launches, json).as_bytes());
-      CliExit::Success
+      CliExit::Success.after_write(out.write_all(render(binding, &launches, json).as_bytes()))
     },
     | Err((exit, message)) => {
       let _ = err.write_all(message.as_bytes());
@@ -42,6 +42,9 @@ type Failure = (CliExit, String);
 fn acknowledge(path: &Path, context: &CliContext<'_>) -> Result<(OrcaRunBinding, Vec<AcknowledgedLaunch>), Failure> {
   let config = StartupOutcome::validate_config(path, &SecretsNotRead)
     .map_err(|outcome| (CliExit::from_code(outcome.exit_code()), outcome.stderr().to_string()))?;
+  if !Path::new(&config.daemon().work_dir).is_absolute() {
+    return Err(failure(CliExit::ConfigError, "daemon.work_dir must be absolute"));
+  }
   let socket = SocketPath::for_work_dir(&config.daemon().work_dir)
     .map_err(|_| failure(CliExit::ConfigError, "daemon.work_dir is too long for the control socket"))?;
   let _lock = InstanceLock::acquire(&socket).map_err(|error| {
@@ -51,20 +54,32 @@ fn acknowledge(path: &Path, context: &CliContext<'_>) -> Result<(OrcaRunBinding,
       failure(CliExit::Environment, "work_dir cannot be locked")
     }
   })?;
-  let current = current_run(&config, context)?;
-  let db = Path::new(&config.storage().sqlite_path);
+  let caller = caller(&config, context)?;
+  let current = caller
+    .current_run_id()
+    .map_err(|_| failure(CliExit::Environment, "orca run-current failed for orca.caller_handle"))?
+    .ok_or_else(|| failure(CliExit::Environment, "orca.caller_handle has no current run"))?;
+  let db = config.database_path();
   if !db.exists() {
     return Err(failure(CliExit::Environment, "the database does not exist"));
   }
-  let mut store = SqliteStore::open(db, config.storage().busy_timeout_ms)
+  let mut store = SqliteStore::open(&db, config.storage().busy_timeout_ms)
     .map_err(|_| failure(CliExit::Environment, "the database cannot be opened"))?;
   store
-    .acknowledge_orca_run(&current, SystemClock.now_secs())
-    .map_err(|_| failure(CliExit::Environment, "the database cannot be updated"))
+    .acknowledge_orca_run(&current, SystemClock.now_secs(), |(previous, hash), order, prior| {
+      if hash != config.config_hash().to_hex() {
+        return Err(StoreError::RecoveryHeld("recovery held: restore the configuration recorded by the daemon".into()));
+      }
+      reconcile(&caller, previous, (&config, context), order, prior)
+    })
+    .map_err(|err| match err {
+      | StoreError::RecoveryHeld(reason) => failure(CliExit::Environment, &reason),
+      | _ => failure(CliExit::Environment, "the database cannot be updated"),
+    })
 }
 
 /// 呼び出し元ハンドルで `orca run-current` を呼び、今の Run を返す。
-fn current_run(config: &ValidatedConfig, context: &CliContext<'_>) -> Result<String, Failure> {
+fn caller(config: &ValidatedConfig, context: &CliContext<'_>) -> Result<OrcaCaller, Failure> {
   let handle = config
     .orca()
     .caller_handle
@@ -72,12 +87,73 @@ fn current_run(config: &ValidatedConfig, context: &CliContext<'_>) -> Result<Str
     .ok_or_else(|| failure(CliExit::ConfigError, "orca.caller_handle is not set"))?;
   let orca = AbsoluteProgram::resolve("orca", context.search_path.as_os_str())
     .map_err(|_| failure(CliExit::Environment, "orca is not on PATH"))?;
-  let caller = OrcaCaller::new(orca, handle, child_env(context))
-    .map_err(|_| failure(CliExit::ConfigError, "orca.caller_handle is invalid"))?;
-  match caller.current_run_id() {
-    | Ok(Some(run)) => Ok(run),
-    | Ok(None) => Err(failure(CliExit::Environment, "orca.caller_handle has no current run")),
-    | Err(_) => Err(failure(CliExit::Environment, "orca run-current failed for orca.caller_handle")),
+  OrcaCaller::new(orca, handle, child_env(context))
+    .map_err(|_| failure(CliExit::ConfigError, "orca.caller_handle is invalid"))
+}
+
+fn reconcile(
+  caller: &OrcaCaller,
+  previous: Option<&str>,
+  (config, context): (&ValidatedConfig, &CliContext<'_>),
+  order: &LaunchOrder,
+  prior: &DispatchRecord,
+) -> Result<LaunchReconciliation, StoreError> {
+  let launch = &order.launch;
+  let marker = OrcaCliAdapter::idempotency_marker(&launch.idempotency_key);
+  let held = |why: &str| {
+    StoreError::RecoveryHeld(format!(
+      "recovery held: {why}; repo={} task_id={} epoch={} marker={marker}",
+      launch.repo,
+      launch.task,
+      launch.epoch.get()
+    ))
+  };
+  let old = caller
+    .clone()
+    .with_run(previous.ok_or_else(|| held("previous run is unknown"))?)
+    .map_err(|_| held("invalid previous run"))?;
+  let dispatch = OrcaCliAdapter::reconcile_worker(&old, &launch.idempotency_key, prior.dispatch.as_ref())
+    .map_err(|_| held("verify the previous run's task, dispatch and process exit before retrying"))?;
+  let path = reconcile_worktree(config, context, launch, prior.worktree.as_ref()).map_err(held)?;
+  match (dispatch, path) {
+    | (None, path) => Ok(LaunchReconciliation::NotStarted(path)),
+    | (Some(dispatch), Some(worktree)) => Ok(LaunchReconciliation::Exited { dispatch, worktree }),
+    | (Some(_), None) => Err(held("restore the previous worktree before retrying")),
+  }
+}
+
+fn reconcile_worktree(
+  config: &ValidatedConfig,
+  context: &CliContext<'_>,
+  launch: &worksteal_runtime::WorkerLaunch,
+  prior: Option<&WorktreePath>,
+) -> Result<Option<WorktreePath>, &'static str> {
+  match (prior, &launch.worktree) {
+    | (Some(path), _) | (None, WorktreeAssignment::Existing(path)) => {
+      if !std::fs::symlink_metadata(path.as_path()).is_ok_and(|meta| meta.is_dir()) {
+        return Err("restore the previous worktree before retrying");
+      }
+      Ok(Some(path.clone()))
+    },
+    | (None, WorktreeAssignment::NewChild(plan)) => {
+      let settings = config
+        .repositories()
+        .iter()
+        .find(|r| r.repo == launch.repo.as_str() && r.orca_repo_id == launch.orca_repo_id)
+        .ok_or("restore the original repository configuration")?;
+      let root = Path::new(&config.daemon().work_dir).join("worktrees").join(&settings.orca_repo_id);
+      let clone = WorktreePath::parse(Path::new(&settings.local_clone_path)).map_err(|_| "invalid clone path")?;
+      let layout = ChildWorktreeLayout::new(
+        clone,
+        WorktreePath::parse(&root).map_err(|_| "invalid child root")?,
+        &settings.worktree.child_worktree_prefix,
+      )
+      .map_err(|_| "invalid worktree layout")?;
+      let git = AbsoluteProgram::resolve("git", &context.search_path).map_err(|_| "git is unavailable")?;
+      layout
+        .reconcile_child(plan, &git, &child_env(context))
+        .map_err(|_| "verify the registered worktree, local branch and directory before retrying")
+    },
   }
 }
 
@@ -95,32 +171,34 @@ const fn outcome(binding: OrcaRunBinding) -> &'static str {
 
 fn render(binding: OrcaRunBinding, launches: &[AcknowledgedLaunch], json: bool) -> String {
   let mut out = String::new();
+  let retired = launches.iter().filter(|row| !row.record_start_pending).count();
   let text = |value: Option<&str>| value.unwrap_or("-").to_string();
   let epoch = |launch: &AcknowledgedLaunch| launch.epoch.map_or_else(|| "-".to_string(), |e| e.to_string());
   if json {
-    let _ =
-      write!(out, "{{\"orca_run\":{},\"dead_lettered\":{},\"launches\":[", quote(outcome(binding)), launches.len());
+    let _ = write!(out, "{{\"orca_run\":{},\"dead_lettered\":{},\"launches\":[", quote(outcome(binding)), retired);
     for (i, launch) in launches.iter().enumerate() {
       let optional = |value: Option<&str>| value.map_or_else(|| "null".to_string(), quote);
       let _ = write!(
         out,
-        "{}{{\"repo\":{},\"task_id\":{},\"epoch\":{},\"effect_type\":{},\"previous_status\":{},\"attempts\":{}}}",
+        "{}{{\"repo\":{},\"task_id\":{},\"epoch\":{},\"effect_type\":{},\"previous_status\":{},\"attempts\":{}{}}}",
         if i > 0 { "," } else { "" },
         optional(launch.repo.as_deref()),
         optional(launch.task.as_deref()),
         launch.epoch.map_or_else(|| "null".to_string(), |e| e.to_string()),
         quote(&launch.effect_type),
         quote(&launch.previous_status),
-        launch.attempts
+        launch.attempts,
+        if launch.record_start_pending { ",\"record_start_pending\":true" } else { "" },
       );
     }
     out.push_str("]}\n");
   } else {
-    let _ = writeln!(out, "orca_run={} dead_lettered={}", outcome(binding), launches.len());
+    let _ = writeln!(out, "orca_run={} dead_lettered={}", outcome(binding), retired);
     for launch in launches {
       let _ = writeln!(
         out,
-        "dead_letter repo={} task_id={} epoch={} effect_type={} previous_status={} attempts={}",
+        "{} repo={} task_id={} epoch={} effect_type={} previous_status={} attempts={}",
+        if launch.record_start_pending { "record_start_pending" } else { "dead_letter" },
         text(launch.repo.as_deref()),
         text(launch.task.as_deref()),
         epoch(launch),
@@ -147,6 +225,7 @@ mod tests {
       effect_type: "SpawnWorker".into(),
       previous_status: "failed_retry".into(),
       attempts: 1,
+      record_start_pending: false,
     }
   }
 

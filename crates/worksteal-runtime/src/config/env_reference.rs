@@ -26,7 +26,7 @@ pub(crate) fn read_env_reference(
     return None;
   };
   if required && !ctx.env().is_set(&name) {
-    ctx.reject(ConfigErrorCode::EnvVarUnset, path, format!("environment variable `{name}` is not set"));
+    ctx.reject(ConfigErrorCode::EnvVarUnset, path, "referenced environment variable is not set");
     return None;
   }
   Some(Some(name))

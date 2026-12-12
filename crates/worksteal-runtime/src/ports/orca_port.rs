@@ -25,6 +25,15 @@ pub trait OrcaPort {
   /// 応答を失ったときだけ探す設計（3de §3.2）より強く、起動後・記録前のクラッシュも同じ照合で覆う。
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError>;
 
+  /// 停止要求を観測しながら起動する。未開始で中断した場合だけ `Ok(None)` を返す。
+  fn start_worker_until(
+    &mut self,
+    launch: &WorkerLaunch,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<DispatchId>, PortError> {
+    if stop() { Ok(None) } else { self.start_worker(launch).map(Some) }
+  }
+
   /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError>;
 

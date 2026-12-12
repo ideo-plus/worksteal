@@ -106,11 +106,15 @@ pub fn fake_command(bin: &Path, log: &Path, name: &str, body: &str) {
 /// 何もしない `gh`・`git`・`heavy-queue`・`lsof`・`sysctl`（`lsof`・`sysctl` は macOS の固定の場所が優先なので、
 /// 偽物が使われるのはそこに無い環境だけ）。
 pub fn fake_commands(dir: &Scratch) -> (PathBuf, PathBuf) {
+  fake_commands_with_orca(dir, "")
+}
+
+pub fn fake_commands_with_orca(dir: &Scratch, cases: &str) -> (PathBuf, PathBuf) {
   let (bin, log) = (dir.join("bin"), dir.join("log"));
   fs::create_dir_all(&bin).expect("bin");
   fs::create_dir_all(&log).expect("log");
   let orca = format!(
-    "case \"$*\" in\n\
+    "case \"$*\" in\n{cases}\n\
      *run-current*) printf '{{\"id\":\"r\",\"ok\":true,\"result\":{{\"runId\":\"{RUN_ID}\"}}}}\\n' ;;\n\
      *'repo list'*) printf '{{\"id\":\"r\",\"ok\":true,\"result\":{{\"repos\":[{{\"id\":\"{ORCA_REPO_ID}\",\"displayName\":\"alpha\"}}]}}}}\\n' ;;\n\
      *'bot list'*) printf '{{\"id\":\"r\",\"ok\":true,\"result\":{{\"bots\":[{{\"name\":\"lieutenant\"}}]}}}}\\n' ;;\n\
@@ -273,13 +277,14 @@ pub fn seed_with_failed_launch(config: &Path, issue: u64, failure: PortError) ->
 fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskUlid, FencingEpoch)> {
   let env = EnvSnapshot::default();
   let mut core = StartupOutcome::boot(config, &env, healthy_budget()).expect("boot");
-  let root = WorktreePath::parse(Path::new("/tmp/wse-fake-trees")).expect("root");
+  let root = WorktreePath::parse(&config.parent().expect("test directory").join("seed-trees")).expect("root");
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("permille"),
     active_lean_builds: 0,
     active_apalache_runs: 0,
   };
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
+  let failed_launch = failure.is_some();
   if let Some(failure) = failure {
     orca.fail_next_start(failure);
   }
@@ -306,6 +311,9 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
     tasks.push(task.clone());
     drive(RuntimeInput::Timer(TimerInput::ScheduleRound));
   }
+  if failed_launch {
+    drive(RuntimeInput::Control(ControlInput::Pool(worksteal_runtime::PoolControl::Pause { repo })));
+  }
   drop(drive);
   let view = core.view();
   tasks
@@ -319,7 +327,7 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
     .collect()
 }
 
-fn healthy_budget() -> GlobalHostBudget {
+pub fn healthy_budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),

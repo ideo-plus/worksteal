@@ -107,38 +107,37 @@ impl SyncDriver {
     stop: &mut dyn FnMut() -> bool,
     mut report: DriveReport,
   ) -> DriveReport {
-    let mut queue = VecDeque::new();
-    let mut pending = requests;
-    loop {
-      for request in pending {
-        if report.interrupted || stop() {
-          report.interrupted = true;
-          break;
-        }
-        let (input, failure) = self.execute_traced(ports, request, now, stop);
-        report.failures.extend(failure);
-        match input {
-          | Some(input) => queue.push_back(input),
-          | None => report.interrupted = true,
-        }
+    let mut pending = VecDeque::from(requests);
+    while let Some(request) = pending.pop_front() {
+      if stop() {
+        report.interrupted = true;
+        break;
       }
-      let Some(input) = queue.pop_front() else { return report };
       if report.steps >= self.step_limit {
-        report.fatal = Some(FatalError::StepLimitExceeded { pending: queue.len().saturating_add(1) });
-        return report;
+        report.fatal = Some(FatalError::StepLimitExceeded { pending: pending.len().saturating_add(1) });
+        break;
       }
+      let (input, failure) = self.execute_traced(ports, request, now, stop);
+      report.failures.extend(failure);
+      let Some(input) = input else {
+        report.interrupted = true;
+        break;
+      };
       report.steps += 1;
-      if report.interrupted || stop() {
+      if stop() {
         core.hold_dispatch();
+        report.interrupted = true;
       }
+      // 次の外部操作を始める前に、この操作の結果を永続化する。
       let outputs = core.handle(RuntimeEnvelope { now, input });
       report.replies.extend(outputs.replies);
-      if outputs.fatal.is_some() {
-        report.fatal = outputs.fatal;
-        return report;
+      report.fatal = outputs.fatal;
+      if report.fatal.is_some() || report.interrupted {
+        break;
       }
-      pending = outputs.requests;
+      pending.extend(outputs.requests);
     }
+    report
   }
 
   /// 要求を 1 つ実行し、核へ戻す入力を返す。
@@ -274,8 +273,9 @@ fn launch(
     return None;
   }
   let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
-  let dispatch = match ports.orca.start_worker(&started) {
-    | Ok(dispatch) => dispatch,
+  let dispatch = match ports.orca.start_worker_until(&started, stop) {
+    | Ok(Some(dispatch)) => dispatch,
+    | Ok(None) => return None,
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
   };
   if order.record_start

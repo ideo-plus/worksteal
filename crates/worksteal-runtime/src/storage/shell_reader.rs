@@ -3,7 +3,7 @@
 use rusqlite::Connection;
 use worksteal_domain::{FencingEpoch, TimestampSecs};
 
-use super::column_codec::{corrupt, from_sql_int, opt_time_from_sql};
+use super::column_codec::{corrupt, from_sql_int, opt_time_from_sql, to_sql_int};
 use super::{DispatchRecord, ShellRecords, StoreError};
 use crate::outbox::decode_payload;
 use crate::{DispatchId, IdempotencyKey, OutboxRecord, OutboxStatus, RepoId, TaskUlid, WorkerId, WorktreePath};
@@ -58,15 +58,45 @@ type DispatchColumns = (String, String, i64, String, Option<String>, Option<Stri
 
 fn read_latest_dispatches(connection: &Connection) -> Result<Vec<DispatchRecord>, StoreError> {
   let mut statement = connection.prepare(
-    "SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at
-       FROM worker_dispatches d
-       WHERE d.epoch = (SELECT MAX(epoch) FROM worker_dispatches l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
+    "WITH owners AS (
+       SELECT d.* FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
+         SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
+           AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted'
+       )
+     )
+     SELECT d.repo_id, d.worker_id, d.epoch, d.task_key, d.dispatch_id, d.worktree_path, d.started_at
+       FROM owners d
+       WHERE d.epoch = (SELECT MAX(epoch) FROM owners l WHERE l.repo_id = d.repo_id AND l.task_key = d.task_key)
        ORDER BY d.repo_id, d.task_key",
   )?;
-  let rows = statement.query_map([], |row| {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
-  })?;
+  let rows = statement.query_map([], dispatch_columns)?;
   rows.collect::<Result<Vec<DispatchColumns>, _>>()?.into_iter().map(dispatch_record).collect()
+}
+
+fn dispatch_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchColumns> {
+  Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+}
+
+pub(super) fn previous_delivery(
+  connection: &Connection,
+  launch: &crate::WorkerLaunch,
+) -> Result<DispatchRecord, StoreError> {
+  use rusqlite::OptionalExtension;
+  let fields = connection
+    .query_row(
+      "SELECT repo_id, worker_id, epoch, task_key, dispatch_id, worktree_path, started_at
+       FROM worker_dispatches WHERE repo_id = ?1 AND worker_id = ?2 AND epoch = ?3 AND task_key = ?4",
+      rusqlite::params![
+        launch.repo.as_str(),
+        launch.worker.as_str(),
+        to_sql_int(launch.epoch.get(), "epoch")?,
+        launch.task.as_str()
+      ],
+      dispatch_columns,
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::RecoveryHeld("dispatch history does not match the open launch".into()))?;
+  dispatch_record(fields)
 }
 
 fn dispatch_record(
