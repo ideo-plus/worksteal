@@ -162,4 +162,31 @@ mod tests {
     assert_eq!(zero.err(), Some(std::io::ErrorKind::InvalidInput));
     assert!(ControlFrame::write_line(&mut writer, "{}", Duration::from_secs(1)).is_ok());
   }
+
+  /// 期限の設定の失敗は、相手が閉じた後の `EINVAL` でなければそのまま返す（期限なしで続けない）。
+  #[test]
+  fn a_timeout_failure_other_than_the_closed_peer_einval_is_returned() {
+    let refused = super::set_timeout(Duration::from_secs(1), |_| Err(std::io::Error::other("setsockopt failed")));
+    assert_eq!(refused.map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::Other));
+  }
+
+  /// 期限切れでも割り込みでもない読み取りの失敗は、期限まで待たずにそのまま返す。接続していないソケット
+  /// （待ち受けのソケットを `UnixStream` として読む）で起こす。
+  #[test]
+  fn a_read_error_other_than_a_timeout_is_returned_as_is() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let dir = tempfile::Builder::new().prefix("wsf").tempdir_in("/tmp").expect("tempdir");
+    let unconnected =
+      |name: &str| UnixStream::from(OwnedFd::from(UnixListener::bind(dir.path().join(name)).expect("bind")));
+    let expected = unconnected("a").read(&mut [0u8; 1]).expect_err("an unconnected socket cannot be read").kind();
+    assert_ne!(expected, std::io::ErrorKind::TimedOut);
+    let started = Instant::now();
+    let error = ControlFrame::read_line(&mut unconnected("b"), Duration::from_secs(3)).expect_err("read fails");
+    assert_eq!(error.kind(), expected);
+    assert!(started.elapsed() < Duration::from_secs(2), "returned before the deadline");
+  }
 }

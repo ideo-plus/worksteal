@@ -22,3 +22,7 @@ tempfile = "3.27.0"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "control_frame_eintr"
+harness = false
