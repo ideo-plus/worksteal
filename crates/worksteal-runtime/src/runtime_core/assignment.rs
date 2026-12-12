@@ -8,7 +8,7 @@ use worksteal_domain::{
 };
 
 use super::commit_flow::rejection_audit;
-use super::outbox_rendering::notice;
+use super::outbox_rendering::{RenderHints, notice};
 use super::pending_assignments::{InspectionSlot, RecheckedHandover};
 use super::{CommitSink, FatalError, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::outbox::{handover_key, interrupt_key};
@@ -92,7 +92,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         pool.tasks.iter().any(|task| task.key == key && task.state == worksteal_domain::TaskState::Queued)
       })
     {
-      self.escalate_unsafe(&prior.repo, &prior.task, "worktree inspection failed", now, out);
+      self.escalate_unsafe(prior, "worktree inspection failed", now, out);
     }
   }
 
@@ -147,7 +147,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     out: &mut RuntimeOutputs,
   ) -> Assignment {
     let Some(worktree) = prior.worktree.clone() else {
-      return self.escalate_unsafe(repo, task, "prior worktree is unknown", now, out);
+      return self.escalate_unsafe(prior, "prior worktree is unknown", now, out);
     };
     let audit = AuditRecord {
       event_type: "WorktreeInspectionRequested",
@@ -207,7 +207,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let pr_base = |pr| self.pr_base(&repo, pr);
     let Some(assignment) = handover_worktree(decision, prior, granted, inspection.pushed_branch.clone(), pr_base)
     else {
-      return Err(self.escalate_unsafe(&repo, &task, "unpushed diff cannot be handed over safely", now, out));
+      return Err(self.escalate_unsafe(prior, "unpushed diff cannot be handed over safely", now, out));
     };
     Ok(assignment)
   }
@@ -229,8 +229,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     out: &mut RuntimeOutputs,
   ) -> Assignment {
     let Some(new) = granted(&step) else { return Assignment::Aborted };
-    let worktree = handover.as_ref().map(|(_, assignment)| (new.task, assignment.clone()));
-    let Some(mut rows) = self.render_effects(&step, worktree, out) else { return Assignment::Aborted };
+    let launch = handover.as_ref().map(|(_, assignment)| (new.task, assignment.clone()));
+    let hints = RenderHints { launch, ..RenderHints::default() };
+    let Some(mut rows) = self.render_effects(&step, hints, out) else { return Assignment::Aborted };
     if let Some((prior, _)) = &handover {
       match self.handover_rows(&step, prior) {
         | Ok(extra) => rows.extend(extra),
@@ -272,14 +273,15 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// 引き継げないタスクを `escalate_task(UnpushedDiffUnsafe)` で `Escalated` にする（世代は進めない）。
+  /// 通知には旧担当の作業ツリーを載せる（描画時の `dispatches` は新しい担当の行に置き換わりうるので、ここで渡す）。
   fn escalate_unsafe(
     &mut self,
-    repo: &RepoId,
-    task: &TaskUlid,
+    prior: &DispatchRecord,
     reason: &str,
     now: TimestampSecs,
     out: &mut RuntimeOutputs,
   ) -> Assignment {
+    let (repo, task) = (&prior.repo, &prior.task);
     let command = GatewayCommand::task(
       repo.clone(),
       TaskCommand::Escalate { task: task.to_key(), cause: ExternalEscalationCause::UnpushedDiffUnsafe },
@@ -292,7 +294,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       summary: json!({ "reason": reason }),
     };
     let batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
-    match self.apply_command_with(command, batch, now, out) {
+    match self.apply_command_with(command, batch, prior.worktree.clone(), now, out) {
       | Some(_) => Assignment::Escalated,
       | None => Assignment::Aborted,
     }

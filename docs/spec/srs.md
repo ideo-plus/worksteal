@@ -295,7 +295,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q8
 - **受け入れシナリオ**：`SC-017`, `SC-018`
-- **要求文**：もし PR 未作成の停止タスクに未 push のローカル差分（未コミット変更、未 push コミット、untracked ファイル、detached HEAD 上の変更、`git stash`、またはリモートとの diverged／upstream 未設定のいずれか）が残存している場合、システムは設定された `worktree.unpushed_diff_policy` に従い、安全引き継ぎの必要十分条件（旧ワーカーおよび作業ツリー内プロセスの終了確認済み、`.git/index.lock` 不在、rebase/merge/cherry-pick/bisect 非進行中、かつ detached HEAD でないこと）をすべて満たす場合のみ既存 worktree を引き継ぎ、1 つでも未充足・検査不能または `escalate_only` 設定であれば未保存差分ありのサマリを添えて `Escalated` へ遷移させ、差分を黙殺または消失させてはならない。なお PR 未作成かつ未 push 差分が一切ないクリーン状態（`NoPrClean`）では、既定ベースブランチから新規 child worktree を作成して開始しなければならない。
+- **要求文**：もし PR 未作成の停止タスクに未 push のローカル差分（未コミット変更、未 push コミット、untracked ファイル、detached HEAD 上の変更、`git stash`、またはリモートとの diverged／upstream 未設定のいずれか）が残存している場合、システムは設定された `worktree.unpushed_diff_policy` に従い、安全引き継ぎの必要十分条件（旧ワーカーおよび作業ツリー内プロセスの終了確認済み、`.git/index.lock` 不在、rebase/merge/cherry-pick/bisect 非進行中、かつ detached HEAD でないこと）をすべて満たす場合のみ既存 worktree を引き継ぎ、1 つでも未充足・検査不能または `escalate_only` 設定であれば未保存差分ありのサマリを添えて `Escalated` へ遷移させ、差分を黙殺または消失させてはならない。このときの担当中将への通知は、原因サマリと元の worktree の絶対パスを、通知の生成時に確定した宛先（`escalation.target_bot`）と経路の `orca-mail` 本文にだけ含めなければならず、パスが不明なら推測で埋めずに不明と明示しなければならない。もし再送を含む配送の時点で、そのリポジトリの宛先または経路が生成時と異なる、またはリポジトリが設定から削除されている場合、システムはその通知を別の宛先・経路へ振り替えず、送達済みとも扱わずに保留し、試行回数を消費してはならない。パスは標準出力・標準エラー・ログ・メトリクス・診断出力・件名・コマンド引数・配送断念の通知に出力してはならない。なお PR 未作成かつ未 push 差分が一切ないクリーン状態（`NoPrClean`）では、既定ベースブランチから新規 child worktree を作成して開始しなければならない。
 
 ### 4.9 ポイズンピル対策と権限境界（Q9）
 

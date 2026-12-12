@@ -1,27 +1,36 @@
 //! 確定するステップの効果を、配送内容を持った Outbox 行にする。
 
-use worksteal_domain::{DomainEffect, FencingEpoch, PrNumber, TaskKey, WorkerKey};
+use worksteal_domain::{DomainEffect, EscalationReason, FencingEpoch, PrNumber, TaskKey, WorkerKey};
 
 use super::{CommitSink, FatalError, RuntimeCore, RuntimeOutputs};
 use crate::outbox::effect_key;
 use crate::{
   ChildWorktreePlan, InterruptOrder, KeyInternTable, LaunchOrder, LieutenantMessage, LieutenantNotice, ModelName,
   OutboxPayload, OutboxRecord, PreparedStep, RepoId, RepositorySettings, TaskUlid, WorkerId, WorkerLaunch,
-  WorktreeAssignment, WorktreeBase,
+  WorktreeAssignment, WorktreeBase, WorktreeDisclosure, WorktreePath,
 };
 
 /// 起動命令の作業ツリーを呼び出し側が決めた場合の指定（D3 の判定結果）。
 pub(super) type WorktreeOverride = Option<(TaskKey, WorktreeAssignment)>;
+
+/// 呼び出し側だけが知る描画の材料。
+#[derive(Default)]
+pub(super) struct RenderHints {
+  /// 起動命令の作業ツリー。
+  pub launch: WorktreeOverride,
+  /// 引き継げない未 push 差分の元の作業ツリー（`UnpushedDiffUnsafe` の通知に載せる。不明なら `None`）。
+  pub unsafe_tree: Option<WorktreePath>,
+}
 
 impl<S: CommitSink> RuntimeCore<S> {
   /// ステップの効果を確定順の Outbox 行にする。組めなければ `fatal`（設定と状態の食い違い）。
   pub(super) fn render_effects(
     &self,
     step: &PreparedStep,
-    worktree: WorktreeOverride,
+    hints: RenderHints,
     out: &mut RuntimeOutputs,
   ) -> Option<Vec<OutboxRecord>> {
-    match self.try_render(step, worktree) {
+    match self.try_render(step, &hints) {
       | Ok(rows) => Some(rows),
       | Err(detail) => {
         out.fatal = Some(FatalError::Inconsistent(detail));
@@ -30,7 +39,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
-  fn try_render(&self, step: &PreparedStep, worktree: WorktreeOverride) -> Result<Vec<OutboxRecord>, String> {
+  fn try_render(&self, step: &PreparedStep, hints: &RenderHints) -> Result<Vec<OutboxRecord>, String> {
     let Some(repo_key) = step.outcome_repo() else {
       return Ok(Vec::new());
     };
@@ -43,7 +52,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mut rows = Vec::new();
     for (index, effect) in step.effects().iter().enumerate() {
       let key = effect_key(effect, &repo, commit_seq, index).map_err(|e| e.to_string())?;
-      let payload = self.effect_payload(effect, step, &repo, settings, &key, &worktree)?;
+      let payload = self.effect_payload(effect, step, &repo, settings, &key, hints)?;
       rows.push(OutboxRecord::pending(key, repo.clone(), payload));
     }
     Ok(rows)
@@ -56,17 +65,17 @@ impl<S: CommitSink> RuntimeCore<S> {
     repo: &RepoId,
     settings: &RepositorySettings,
     key: &crate::IdempotencyKey,
-    worktree: &WorktreeOverride,
+    hints: &RenderHints,
   ) -> Result<OutboxPayload, String> {
     let interns = step.interns();
     match effect {
       | DomainEffect::SpawnWorker { worker_key, task_key, epoch } => {
         let launch = Launch { worker: worker_id(interns, *worker_key)?, task: *task_key, epoch: *epoch, resume: false };
-        self.launch_payload(launch, step, repo, settings, key, worktree)
+        self.launch_payload(launch, step, repo, settings, key, &hints.launch)
       },
       | DomainEffect::ResumeWorker { worker_key, task_key, epoch } => {
         let launch = Launch { worker: worker_id(interns, *worker_key)?, task: *task_key, epoch: *epoch, resume: true };
-        self.launch_payload(launch, step, repo, settings, key, worktree)
+        self.launch_payload(launch, step, repo, settings, key, &hints.launch)
       },
       | DomainEffect::InterruptWorker { worker_key, task_key, stale_epoch } => {
         let task = TaskUlid::from_key(*task_key);
@@ -82,11 +91,17 @@ impl<S: CommitSink> RuntimeCore<S> {
         }))
       },
       | DomainEffect::NotifyLieutenant { task_key, pr_number, reason, unclosed_issues } => {
+        let worktree = hints
+          .unsafe_tree
+          .clone()
+          .filter(|_| *reason == EscalationReason::UnpushedDiffUnsafe)
+          .map(|path| WorktreeDisclosure { path, channel: settings.escalation.channel });
         let body = LieutenantNotice::Escalated {
           task: TaskUlid::from_key(*task_key),
           reason: *reason,
           pr: *pr_number,
           unclosed_issues: unclosed_issues.clone(),
+          worktree,
         };
         Ok(OutboxPayload::Notice(notice(key, repo, settings, body)))
       },

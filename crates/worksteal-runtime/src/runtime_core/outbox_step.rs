@@ -30,6 +30,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
         continue;
       }
+      if self.route_changed(row) {
+        continue;
+      }
       match self.handover_ready(row, &mut batch) {
         | Ok(true) => {},
         | Ok(false) => continue,
@@ -66,6 +69,16 @@ impl<S: CommitSink> RuntimeCore<S> {
       batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, None));
     }
     Ok(false)
+  }
+
+  /// 元の作業ツリーを開示する通知で、そのリポジトリの現行の宛先・経路が生成時と違う（リポジトリが無いを含む）か。
+  /// 違う間は送らず、試行も消費しない（別の宛先・経路へ振り替えず、送達済みにもしない）。
+  fn route_changed(&self, row: &OutboxRecord) -> bool {
+    let OutboxPayload::Notice(message) = &row.payload else { return false };
+    let Some(disclosure) = message.body.disclosure() else { return false };
+    !self.settings(&row.repo).is_some_and(|settings| {
+      settings.escalation.target_bot == message.target_bot && settings.escalation.channel == disclosure.channel
+    })
   }
 
   fn needs_receipt(&self, row: &OutboxRecord) -> bool {
@@ -261,7 +274,11 @@ impl<S: CommitSink> RuntimeCore<S> {
           cause: worksteal_domain::ExternalEscalationCause::UnpushedDiffUnsafe,
         },
       );
-      self.apply_command_with(command, batch, now, out);
+      let prior = match &order.launch.worktree {
+        | crate::WorktreeAssignment::Existing(path) => Some(path.clone()),
+        | crate::WorktreeAssignment::NewChild(_) => None,
+      };
+      self.apply_command_with(command, batch, prior, now, out);
     } else {
       self.record_side(batch, now, out);
     }

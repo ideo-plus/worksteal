@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::io::Write;
 
 use serde_json::{Value, json};
+use worksteal_domain::EscalationReason;
 
 use super::orca::{OrcaCaller, OrcaVerb};
 use crate::{
@@ -23,6 +24,10 @@ const MAX_BOT_NAME_CHARS: usize = 64;
 ///
 /// どちらも `idempotency_key` を載せ（メールでは本文の 1 行目）、受け手が重複を除けるようにする。本文には識別子・番号・理由の種類・
 /// 設定違反のコードと位置だけを書き、差分・Issue の本文・設定違反のメッセージ・失敗の内容（`detail`）・秘密は書かない。
+///
+/// 引き継げない未 push 差分の通知（SC-018）だけは、`orca-mail` の本文に元の作業ツリーを `worktree_path: <JSON 文字列>` の
+/// 1 行で書く（不明なら `null`）。`stdout` の JSON・件名・引数には書かない。開示を持つ通知は生成時の経路でだけ送り、
+/// 登録された経路が違う・登録がないときは送らずに失敗する（既定の `orca-mail` へ振り替えない）。
 pub struct LieutenantNotifier {
   caller: Option<OrcaCaller>,
   sink: Box<dyn Write>,
@@ -76,6 +81,10 @@ impl LieutenantNotifier {
       };
       body.push_str(&format!("{key}: {text}\n"));
     }
+    if let LieutenantNotice::Escalated { reason: EscalationReason::UnpushedDiffUnsafe, worktree, .. } = &message.body {
+      let path = worktree.as_ref().map_or(Value::Null, |disclosure| json!(disclosure.path.to_stored()));
+      body.push_str(&format!("worktree_path: {path}\n"));
+    }
     body
   }
 
@@ -115,7 +124,15 @@ impl fmt::Debug for LieutenantNotifier {
 
 impl LieutenantNotifierPort for LieutenantNotifier {
   fn deliver(&mut self, message: &LieutenantMessage) -> Result<(), PortError> {
-    match self.channels.get(&message.repo).copied().unwrap_or(EscalationChannel::OrcaMail) {
+    let registered = self.channels.get(&message.repo).copied();
+    let channel = match message.body.disclosure() {
+      | Some(disclosure) if registered != Some(disclosure.channel) => {
+        return Err(PortError::new(PortErrorKind::Unavailable, "lieutenant notice: the fixed route is not registered"));
+      },
+      | Some(disclosure) => disclosure.channel,
+      | None => registered.unwrap_or(EscalationChannel::OrcaMail),
+    };
+    match channel {
       | EscalationChannel::Stdout => self.deliver_stdout(message),
       | EscalationChannel::OrcaMail => self.deliver_orca(message),
     }
@@ -132,7 +149,7 @@ fn is_safe_bot_name(name: &str) -> bool {
 
 fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {
   match notice {
-    | LieutenantNotice::Escalated { task, reason, pr, unclosed_issues } => vec![
+    | LieutenantNotice::Escalated { task, reason, pr, unclosed_issues, worktree: _ } => vec![
       ("kind", json!("escalated")),
       ("task", json!(task.as_str())),
       ("reason", json!(format!("{reason:?}"))),
@@ -211,6 +228,7 @@ mod tests {
       reason: EscalationReason::UnpushedDiffUnsafe,
       pr: Some(PrNumber::new(12).expect("pr")),
       unclosed_issues: vec![IssueNumber::new(5).expect("issue")],
+      worktree: None,
     }
   }
 

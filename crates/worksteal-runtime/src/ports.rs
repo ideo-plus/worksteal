@@ -33,6 +33,7 @@ mod worker_lookup;
 mod worktree_activity;
 mod worktree_assignment;
 mod worktree_base;
+mod worktree_disclosure;
 mod worktree_inspection;
 mod worktree_path;
 
@@ -69,5 +70,6 @@ pub use worker_lookup::WorkerLookup;
 pub use worktree_activity::WorktreeActivity;
 pub use worktree_assignment::WorktreeAssignment;
 pub use worktree_base::WorktreeBase;
+pub use worktree_disclosure::WorktreeDisclosure;
 pub use worktree_inspection::WorktreeInspection;
 pub use worktree_path::WorktreePath;

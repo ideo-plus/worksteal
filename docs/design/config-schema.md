@@ -142,8 +142,10 @@
 | `repositories[].priority.severity_labels` | string[] | 任意 | `["severity:critical", "severity:high"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-011`, `REQ-WS-036` |
 | `repositories[].priority.exclude_labels` | string[] | 任意 | `["worksteal:exclude", "blocked:human"]` | 非空文字列の配列 | 空要素混入 | `REQ-WS-009` |
 | `repositories[].escalation.target_bot` | string | 任意 | `lieutenant_bot` と同値 | 非空の通知先ボット識別子 | 空文字 | `REQ-WS-024`, `REQ-WS-026`, `REQ-WS-037` |
-| `repositories[].escalation.channel` | string | 任意 | `"orca-mail"` | `"orca-mail"` \| `"stdout"` | 列挙外文字列 | `REQ-WS-026` |
+| `repositories[].escalation.channel` | string | 任意 | `"orca-mail"` | `"orca-mail"` \| `"stdout"` | 列挙外文字列 | `REQ-WS-023`, `REQ-WS-026` |
 | `repositories[].escalation.include_diff_summary` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-023`, `REQ-WS-026` |
+
+- `escalation.channel` が `stdout` のリポジトリでは、引き継げない未 push 差分の通知（SC-018）に元の作業ツリーのパスを載せない。パスは通知の生成時の `escalation.target_bot` 宛ての `orca-mail` 本文にだけ載る。生成後に `escalation.target_bot`・`escalation.channel` を変えた、またはリポジトリを削除した場合、その通知は送らずに保留し、元の値に戻すと 1 回だけ送る（別の宛先・経路へは振り替えない）。
 
 ### 2.8 `orca`（Orca ワーカー起動）
 

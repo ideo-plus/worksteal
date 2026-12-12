@@ -7,6 +7,7 @@ mod dry_run_scenarios;
 mod observation_scenarios;
 mod outbox_scenarios;
 mod review_r2_scenarios;
+mod sc018_notice_scenarios;
 mod simultaneous_launches;
 mod stage3e_scenarios;
 mod start_reconciliation;
