@@ -119,6 +119,10 @@ impl SyncDriver {
       }
       let (input, failure) = self.execute_traced(ports, request, now, stop);
       report.failures.extend(failure);
+      let Some(input) = input else {
+        report.interrupted = true;
+        break;
+      };
       report.steps += 1;
       if stop() {
         core.hold_dispatch();
@@ -147,24 +151,24 @@ impl SyncDriver {
   }
 
   /// `execute` に、配送の失敗の記録（操作口・種類・タスク・世代・所要時間）を添える。起動命令の段の間で
-  /// 起動前に中断した場合も結果を核へ返し、予約済みの試行を戻す。
+  /// Git 準備中の停止は既存の InFlight 回復に任せ、Orca の照合中断は核へ返して試行予約を戻す。
   fn execute_traced(
     &self,
     ports: &mut PortBundle<'_>,
     request: PortRequest,
     now: TimestampSecs,
     stop: &mut dyn FnMut() -> bool,
-  ) -> (RuntimeInput, Option<PortFailure>) {
+  ) -> (Option<RuntimeInput>, Option<PortFailure>) {
     let (key, payload) = match request {
       | PortRequest::Deliver { key, payload } => (key, payload),
       | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
         let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
-        return (RuntimeInput::Delivery(DeliveryInput { key, outcome }), None);
+        return (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), None);
       },
-      | other => return (self.execute_other(ports, other, now), None),
+      | other => return (Some(self.execute_other(ports, other, now)), None),
     };
     let started = Instant::now();
-    let (outcome, port) = deliver_from(ports, &payload, stop).unwrap_or((DeliveryOutcome::Interrupted, "orca"));
+    let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
     let failure = match &outcome {
       | DeliveryOutcome::Failed(error) | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
         let (task, epoch) = payload_target(&payload);
@@ -173,7 +177,7 @@ impl SyncDriver {
       },
       | _ => None,
     };
-    (RuntimeInput::Delivery(DeliveryInput { key, outcome }), failure)
+    (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), failure)
   }
 
   fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest, now: TimestampSecs) -> RuntimeInput {
@@ -279,7 +283,7 @@ fn launch(
   let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
   let dispatch = match ports.orca.start_worker_until(&started, stop) {
     | Ok(Some(dispatch)) => dispatch,
-    | Ok(None) => return None,
+    | Ok(None) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
       return Some((DeliveryOutcome::StartUnconfirmed(worktree), "orca"));
     },
