@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: ja
+reviews:
+  path_instructions:
+    - path: "docs/spec/srs.md"
+      instructions: |
+        変更した REQ-WS の発火条件と期待結果を、対応する SC の Given・When・Then と照合する。
+    - path: "features/*.feature"
+      instructions: |
+        SC のタグが該当する SRS 要求を指し、Then の結果を実装の公開動作から観測できるか確認する。
+    - path: "crates/*/src/**/*.rs"
+      instructions: |
+        振る舞いの変更を対応する REQ-WS と SC に照らし、食い違う入力と期待結果を示す。
+        worksteal-domain の状態遷移は純粋に保ち、時刻の取得・SQLite・外部プロセスの実行は Shell 側に置く。
+    - path: "verification/quint/**/*.qnt"
+      instructions: |
+        モデルの根拠を SRS と Gherkin に限定する。各 action の到達例と、不変条件を破るミュータントの反例を確認する。
+        検査結果には有限定数と探索深さを対応させ、範囲外の性質を証明済みとしていないか確認する。
+    - path: "{crates/worksteal-runtime/tests/mbt/**/*.rs,verification/quint/traces/**/*.json,scripts/gen_mbt_corpus.py}"
+      instructions: |
+        ITF の各ステップを RuntimeCore と SyncDriver に通し、実装の状態を投影して期待状態と照合する。
+        拒否された入力の応答と状態も検査し、対応付けできないステップは Undecidable として根拠を残す。
+    - path: "verification/lean-veil/**/*"
+      instructions: |
+        結果に対象の Quint モデルと不変条件を明記する。有界の全状態検査、SMT に依存する証明、Lean カーネルで検証した証明を区別する。
+    - path: "verification/lean-aeneas/**/*"
+      instructions: |
+        証明の対象を Charon/Aeneas で抽出した worksteal-domain と tools/syn-check/judge に限定する。
+        再抽出差分、ビルド警告、sorry・admit、未解釈公理への依存を verify.sh と AxiomAudit.lean で検出できるか確認する。
+    - path: "crates/worksteal-runtime/{src/storage/**/*.rs,src/runtime_core/commit_flow.rs,tests/storage/**/*.rs}"
+      instructions: |
+        状態遷移と対応する Outbox 行を同じ SQLite トランザクションで確定する。失敗時に一部の行やメモリ上の遷移だけが残る経路を確認する。
+    - path: "crates/worksteal-runtime/{src/startup_outcome.rs,src/core_gateway/hydrate.rs,src/runtime_core/pool_reconciliation.rs,src/runtime_core/outbox_step.rs,tests/crash_restart.rs}"
+      instructions: |
+        起動時は永続化した next_epoch を復元し、不整合があれば割当前に停止する。
+        配送と結果記録の間で落ちた場合の InFlight 行を追い、再配送時に有効なリースの世代を照合してからワーカーを起動するか確認する。
+    - path: "crates/worksteal-runtime/{src/daemon/**/*.rs,tests/daemon/shutdown_scenarios.rs,tests/daemon_signals.rs}"
+      instructions: |
+        起動時は設定を検証してからロックを取得し、本番 DB の復元に成功してから受信口を開く。
+        停止シグナルで新規受付と後続の配送を止め、実行済みの結果を確定する。後始末の待ち時間はシグナル受信時から数える。
