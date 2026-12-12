@@ -16,7 +16,8 @@ use worksteal_runtime::{
 };
 
 use crate::support::{
-  BIN, ConfigSpec, Daemon, REPO, Scratch, code, fake_commands, run, seed_leased_tasks, stderr, worksteal, write_config,
+  BIN, ConfigSpec, Daemon, REPO, Scratch, accept_within, code, fake_commands, run, seed_leased_tasks, stderr,
+  worksteal, write_config,
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -64,8 +65,8 @@ fn a_silent_server_refuses_all_three_with_exit_code_3() {
   let listener = UnixListener::bind(&socket).expect("bind");
   let server = thread::spawn(move || {
     let mut held = Vec::new();
-    for stream in listener.incoming().take(3) {
-      held.push(stream.expect("accept"));
+    for _ in 0..3 {
+      held.push(accept_within(&listener, Duration::from_secs(30)));
     }
     thread::sleep(Duration::from_secs(20));
     drop(held);
@@ -85,11 +86,9 @@ fn a_version_2_server_is_refused_with_exit_code_3() {
   let socket = dir.join("v2.sock");
   let listener = UnixListener::bind(&socket).expect("bind");
   let server = thread::spawn(move || {
-    let answers: Vec<_> = listener
-      .incoming()
-      .take(3)
-      .map(|stream| {
-        let mut stream = stream.expect("accept");
+    let answers: Vec<_> = (0..3)
+      .map(|_| {
+        let mut stream = accept_within(&listener, Duration::from_secs(30));
         thread::spawn(move || {
           let mut line = String::new();
           let _ = BufReader::new(&stream).read_line(&mut line);

@@ -67,6 +67,8 @@ fn acknowledging_the_changed_run_recovers_the_stopped_daemon_and_is_idempotent()
   let daemon = Daemon::start(&dir, worksteal(&dir, Some(&bin), &[]), false);
   let status = cli(&["status", "--socket", &daemon.socket_arg(), "--json"]);
   assert_eq!(code(&status), 0, "{}", stderr(&status));
+  let live = acknowledge(&[]);
+  assert_eq!(code(&live), 3, "the running daemon refuses an offline acknowledgement: {}", stderr(&live));
   assert_eq!(daemon.stop(), 0);
 }
 

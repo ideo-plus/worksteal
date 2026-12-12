@@ -5,11 +5,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::support::{
-  ConfigSpec, Daemon, REPO, Scratch, code, fake_command, fake_commands, run, seed_leased_tasks, stderr, stdout,
-  worksteal, write_config,
+  ConfigSpec, Daemon, REPO, Scratch, accept_within, code, fake_command, fake_commands, run, seed_leased_tasks, stderr,
+  stdout, worksteal, write_config,
 };
 
 #[test]
@@ -75,25 +75,13 @@ fn restricted_requests_recovery_and_exclusion_reach_the_core_of_a_production_dae
   assert_eq!(daemon.stop(), 0);
 }
 
-/// `v:1` で `ok:true` を返す偽サーバ。`result` を `results` の順に 1 接続ずつ返し、件数を返し終えたら抜ける。
-/// 接続の待ち（30 秒）と読み取り（10 秒）には期限を置き、クライアントが来なくても試験を塞がない。
+/// `v:1` で `ok:true` を返す偽サーバ。`result` を `results` の順に 1 接続ずつ返し、件数を返し終えたら抜ける
+/// （接続の待ちは 30 秒、読み取りは 10 秒の期限）。
 fn serve(socket: &std::path::Path, results: &'static [&'static str]) -> thread::JoinHandle<()> {
   let listener = UnixListener::bind(socket).expect("bind");
-  listener.set_nonblocking(true).expect("nonblocking");
   thread::spawn(move || {
     for result in results {
-      let deadline = Instant::now() + Duration::from_secs(30);
-      let mut stream = loop {
-        match listener.accept() {
-          | Ok((stream, _)) => break stream,
-          | Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-            thread::sleep(Duration::from_millis(20));
-          },
-          | Err(error) => panic!("no client connected in time: {error}"),
-        }
-      };
-      stream.set_nonblocking(false).expect("blocking");
-      stream.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+      let mut stream = accept_within(&listener, Duration::from_secs(30));
       let mut line = String::new();
       let _ = BufReader::new(&stream).read_line(&mut line);
       let id = line.split("\"id\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap_or("").to_string();

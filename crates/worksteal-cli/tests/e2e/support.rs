@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -210,6 +211,25 @@ fn terminate(child: &mut Child) -> i32 {
   let _ = child.kill();
   let _ = child.wait();
   -1
+}
+
+/// 偽サーバの 1 接続を `within` 以内に受ける（来なければ失敗して試験を塞がない）。受けた接続は読み取りに 10 秒の
+/// 期限を置く。
+pub fn accept_within(listener: &UnixListener, within: Duration) -> UnixStream {
+  listener.set_nonblocking(true).expect("nonblocking");
+  let deadline = Instant::now() + within;
+  let stream = loop {
+    match listener.accept() {
+      | Ok((stream, _)) => break stream,
+      | Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+        thread::sleep(Duration::from_millis(20));
+      },
+      | Err(error) => panic!("no client connected in time: {error}"),
+    }
+  };
+  stream.set_nonblocking(false).expect("blocking");
+  stream.set_read_timeout(Some(Duration::from_secs(10))).expect("read timeout");
+  stream
 }
 
 pub fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {

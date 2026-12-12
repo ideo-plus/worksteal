@@ -172,7 +172,7 @@
   2. `worksteal acknowledge-orca-run --config <path> [--json]` を走らせる。本番の排他ロック（`<work_dir>/worksteal.lock`）を取れないとき（デーモンが稼働中）は DB に触れずに `3`。`orca run-current` で今の Run を引けないとき・DB が無いときも DB に触れずに `3`、設定の違反（`orca.caller_handle` の欠落を含む）は `2`。秘密の環境変数は読まない。
   3. 1 つの書き込みトランザクションで、配送を始めた未完了の起動命令を `dead_letter`（`last_error_code = OrcaRunAcknowledged`）に移し、1 行ごとに `audit_events` へ `event_type = OrcaRunAcknowledged` の監査行（`effect_type`・移す前の状態・配送回数・前後の Run の識別子）を書き、`scheduler_meta.orca_run_id` を今の Run にする。標準出力には件数と対象（`repo`・`task_id`・`epoch`・`effect_type`・移す前の状態・配送回数）だけを書く（パス・外部コマンドの出力・秘密は書かない）。
   4. 何度走らせても同じ状態に収まる。Run が一致していれば何も書かずに `0`（対象 0 件）。Run が一致したまま残る `failed_retry` は同じ Run の再試行なので移さない。
-  5. サービスを再開する：`launchctl bootstrap gui/<uid> <plist>`。移した起動命令のタスクは、リースの期限切れなど通常の経路で回復する。
+  5. サービスを再開する：`launchctl bootstrap gui/<uid> <plist>`。移した起動命令のタスクは `Assigned` のまま残る（ワーカーは起動していない）。その後の回復は核の既存の経路（リースの期限切れ・`recover-task` など）に任せる。この経路での回復は、この版では試験で確かめていない。
 
 ### 3.2 再読込時（`worksteal reload` / `SIGHUP`）
 - 稼働中の再読込は新設定ファイル全体を読み込み、起動時と完全に同一の検証パイプラインに通す（`REQ-WS-032`）。
