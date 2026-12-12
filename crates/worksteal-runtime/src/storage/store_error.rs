@@ -58,8 +58,15 @@ pub enum StoreError {
   },
   /// `PreparedStep` を準備したゲートウェイが、このストアから復元したものではない。
   ForeignStep,
-  /// Outbox のペイロードを JSON にできなかった。
-  Payload(serde_json::Error),
+  /// Outbox のペイロードを JSON にできなかった。保存値を写す `serde_json` の文は持たず、種類と位置だけを残す。
+  Payload {
+    /// 失敗の種類（`Data` は型・値の食い違い）。
+    category: serde_json::error::Category,
+    /// 行。
+    line: usize,
+    /// 列。
+    column: usize,
+  },
 }
 
 impl StoreError {
@@ -95,8 +102,17 @@ impl fmt::Display for StoreError {
       | Self::UnknownKey { key } => write!(f, "no external id is interned for {key}"),
       | Self::StaleStep { expected } => write!(f, "prepared step is based on commit {expected}, which is not current"),
       | Self::ForeignStep => f.write_str("prepared step belongs to a gateway hydrated from another store"),
-      | Self::Payload(e) => write!(f, "outbox payload: {e}"),
+      | Self::Payload { category, line, column } => {
+        write!(f, "outbox payload: {category:?} error at line {line} column {column}")
+      },
     }
+  }
+}
+
+impl StoreError {
+  /// `serde_json` の失敗を、保存値を含まない形にする。
+  pub(crate) fn payload(error: &serde_json::Error) -> Self {
+    Self::Payload { category: error.classify(), line: error.line(), column: error.column() }
   }
 }
 
@@ -105,7 +121,6 @@ impl std::error::Error for StoreError {
     match self {
       | Self::Sqlite(e) => Some(e),
       | Self::Io(e) => Some(e),
-      | Self::Payload(e) => Some(e),
       | _ => None,
     }
   }

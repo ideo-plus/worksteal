@@ -145,7 +145,7 @@
 | `repositories[].escalation.channel` | string | 任意 | `"orca-mail"` | `"orca-mail"` \| `"stdout"` | 列挙外文字列 | `REQ-WS-023`, `REQ-WS-026` |
 | `repositories[].escalation.include_diff_summary` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-023`, `REQ-WS-026` |
 
-- `escalation.channel` が `stdout` のリポジトリでは、引き継げない未 push 差分の通知（SC-018）に元の作業ツリーのパスを載せない。パスは通知の生成時の `escalation.target_bot` 宛ての `orca-mail` 本文にだけ載る。生成後に `escalation.target_bot`・`escalation.channel` を変えた、またはリポジトリを削除した場合、その通知は送らずに保留し、元の値に戻すと 1 回だけ送る（別の宛先・経路へは振り替えない）。Orca が宛先を拒否した（`ok:false`）場合も、試行を消費せずに 300 秒ごとに送り直し、受け付けられた時点で 1 回だけ届く。
+- `escalation.channel` が `stdout` のリポジトリでは、引き継げない未 push 差分の通知（SC-018）に元の作業ツリーのパスを載せない。パスは通知の生成時の `escalation.target_bot` 宛ての `orca-mail` 本文にだけ載る。生成後に `escalation.target_bot`・`escalation.channel` を変えた、またはリポジトリを削除した場合、その通知は送らずに保留し、元の値に戻すと 1 回だけ送る（別の宛先・経路へは振り替えない）。Orca が宛先を拒否した（`ok:false`）・応答の形が壊れていた（`ok` を欠くなど）場合は試行を消費せずに、一時的な失敗が上限（10 回）に達した場合も打ち切らずに、300 秒ごとに送り直し、受け付けられた時点で 1 回だけ届く。既定の宛先（`lieutenant_bot`）が送信できない名前なら、違反は `repositories[].lieutenant_bot` を指す。
 
 ### 2.8 `orca`（Orca ワーカー起動）
 

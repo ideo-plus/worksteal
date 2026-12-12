@@ -8,7 +8,7 @@ use super::{CommitSink, DeliveryInput, PortRequest, RuntimeCore, RuntimeOutputs}
 use crate::outbox::dead_letter_key;
 use crate::{
   AuditRecord, CommitBatch, DeliveryOutcome, DispatchId, DispatchRecord, LieutenantNotice, OutboxPayload, OutboxRecord,
-  OutboxStatus, OutboxTransition, PortError, PortErrorKind, RetrySchedule, WorktreePath,
+  OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
 };
 
 const LOCATED_STOP_FAILED: &str = "LocatedStopFailed";
@@ -300,7 +300,9 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
-  /// 開示付き通知の `Rejected`（宛先不明を否定できない）だけは、打ち切らずに試行を戻して保留する。
+  /// 開示付き通知は打ち切らない：再試行の予定は従来どおり（バックオフで試行を消費する）だが、`DeadLetter` に
+  /// なる失敗（`Rejected`・`Malformed` など宛先不明を否定できない失敗、または上限に達した一時エラー）は、
+  /// 試行を戻して保留する。
   fn fail_delivery(
     &mut self,
     row: &OutboxRecord,
@@ -309,11 +311,11 @@ impl<S: CommitSink> RuntimeCore<S> {
     now: TimestampSecs,
     batch: &mut CommitBatch,
   ) {
-    if error.kind() == PortErrorKind::Rejected && row.discloses_worktree() {
+    let status = RetrySchedule::after_failure(attempt, error, now);
+    if status == OutboxStatus::DeadLetter && row.discloses_worktree() {
       batch.transitions.push(hold_disclosure(row, attempt, now));
       return;
     }
-    let status = RetrySchedule::after_failure(attempt, error, now);
     let code = format!("{:?}", error.kind());
     batch.transitions.push(transition(row, status, attempt, Some(code)));
     if status == OutboxStatus::DeadLetter {
@@ -393,8 +395,8 @@ fn started(
   })
 }
 
-/// 宛先不明を否定できない拒否（`Rejected`）を受けた開示付き通知：試行を戻し、`MAX_BACKOFF_SECS` 後に送り直す。
-/// 打ち切り（`DeadLetter`）にも送達済みにもしない。
+/// 打ち切りになる失敗を受けた開示付き通知：試行を戻し、`MAX_BACKOFF_SECS` 後に同じ行（同じキー・宛先・経路）を
+/// 送り直す。打ち切り（`DeadLetter`）にも送達済みにもしない。
 fn hold_disclosure(row: &OutboxRecord, attempt: u32, now: TimestampSecs) -> OutboxTransition {
   let held = attempt.saturating_sub(1);
   let next_at = TimestampSecs::new(now.get().saturating_add(RetrySchedule::MAX_BACKOFF_SECS));

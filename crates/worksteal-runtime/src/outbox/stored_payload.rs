@@ -112,12 +112,12 @@ struct StoredViolation {
 
 /// 配送内容を JSON にする。
 pub(crate) fn encode_payload(payload: &OutboxPayload) -> Result<String, StoreError> {
-  serde_json::to_string(&stored(payload)).map_err(StoreError::Payload)
+  serde_json::to_string(&stored(payload)).map_err(|e| StoreError::payload(&e))
 }
 
 /// 行の `repo_id` と JSON から配送内容を戻す。値域外は破損として拒否する。
 pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) -> Result<OutboxPayload, StoreError> {
-  let stored: Stored = serde_json::from_str(json).map_err(StoreError::Payload)?;
+  let stored: Stored = serde_json::from_str(json).map_err(|e| StoreError::payload(&e))?;
   match stored {
     | Stored::Launch(launch) => decode_launch(key, repo, launch),
     | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {

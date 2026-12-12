@@ -6,6 +6,10 @@ use super::{ConfigErrorCode, EscalationChannel};
 
 const KEYS: &[&str] = &["target_bot", "channel", "include_diff_summary"];
 const MAX_BOT_NAME_CHARS: usize = 64;
+const ADDRESSABLE: &str =
+  "must be 1..=64 characters, must not start with `-`, and must not contain whitespace or control characters";
+const DEFAULTED_ADDRESSABLE: &str = "is the default escalation.target_bot, so it must be 1..=64 characters, must not \
+                                     start with `-`, and must not contain whitespace or control characters";
 
 /// `Escalated` 時の担当中将への通知設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,11 +36,12 @@ impl EscalationSettings {
       && (explicit || lieutenant.is_some())
       && !Self::is_addressable_bot(name)
     {
-      ctx.reject(
-        ConfigErrorCode::InvalidFormat,
-        section.path("target_bot"),
-        "must be 1..=64 characters, must not start with `-`, and must not contain whitespace or control characters",
-      );
+      let (path, message) = if explicit {
+        (section.path("target_bot"), ADDRESSABLE)
+      } else {
+        (repo.path("lieutenant_bot"), DEFAULTED_ADDRESSABLE)
+      };
+      ctx.reject(ConfigErrorCode::InvalidFormat, path, message);
       return None;
     }
     let channel = section.choice(ctx, "channel", EscalationChannel::OrcaMail, EscalationChannel::CHOICES);

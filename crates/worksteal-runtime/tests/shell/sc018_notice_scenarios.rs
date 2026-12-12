@@ -965,6 +965,6 @@ fn sc_018_a_defaulted_invalid_target_points_at_lieutenant_bot() {
     })
     .collect();
   let [violations] = rejected.as_slice() else { panic!("rejected once: {:?}", report.replies) };
-  assert!(violations.contains("repositories[0].lieutenant_bot"), "{violations}");
-  assert!(!violations.contains("escalation.target_bot"), "{violations}");
+  assert!(violations.contains("FieldPath(\"repositories[0].lieutenant_bot\")"), "{violations}");
+  assert!(!violations.contains("FieldPath(\"repositories[0].escalation.target_bot\")"), "{violations}");
 }
