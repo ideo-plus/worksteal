@@ -17,7 +17,26 @@ fn unsafe_prior() -> (World, worksteal_runtime::TaskUlid, WorktreePath) {
 
 /// `root` を子作業ツリーの置き場にして旧担当を作る（`None` は一時ディレクトリの `worktrees`）。
 fn prior_under(root: Option<WorktreePath>, safe: bool) -> (World, worksteal_runtime::TaskUlid, WorktreePath) {
-  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  prior_with(&[RepoSpec::new(ALPHA, 1)], "", root, Some(safe))
+}
+
+/// 設定に `extra`（`lieutenant_bot` の直後の行）を足して旧担当を作る。`inspection` が `None` なら検査結果を置かない
+/// （偽の Git が検査に失敗する）。
+fn prior_with(
+  repos: &[RepoSpec],
+  extra: &str,
+  root: Option<WorktreePath>,
+  inspection: Option<bool>,
+) -> (World, worksteal_runtime::TaskUlid, WorktreePath) {
+  let mut world = World::start(repos, false);
+  if !extra.is_empty() {
+    let yaml = crate::support::config_yaml(&world.db_path(), repos, false).replacen(
+      "    lieutenant_bot: lieutenant\n",
+      &format!("    lieutenant_bot: lieutenant\n{extra}"),
+      1,
+    );
+    reload(&mut world, &yaml);
+  }
   let root = root.unwrap_or_else(|| WorktreePath::parse(&world.dir.path().join("worktrees")).expect("root"));
   world.git = worksteal_runtime::FakeGitWorktree::new(root.clone());
   let task = world.enqueue(ALPHA, &[83]);
@@ -35,15 +54,17 @@ fn prior_under(root: Option<WorktreePath>, safe: bool) -> (World, worksteal_runt
   world.advance(3_600);
   world.timer(TimerInput::CooldownSweep);
   let prior = root.child("child-1").expect("path");
-  world.git.set_inspection(
-    prior.clone(),
-    WorktreeInspection {
-      state: WorktreeState::NoPrWithUnpushedLocalDiff,
-      unpushed_safe: safe,
-      inspected_at: TimestampSecs::new(world.now),
-      pushed_branch: None,
-    },
-  );
+  if let Some(safe) = inspection {
+    world.git.set_inspection(
+      prior.clone(),
+      WorktreeInspection {
+        state: WorktreeState::NoPrWithUnpushedLocalDiff,
+        unpushed_safe: safe,
+        inspected_at: TimestampSecs::new(world.now),
+        pushed_branch: None,
+      },
+    );
+  }
   (world, task, prior)
 }
 
@@ -431,4 +452,289 @@ fn sc_018_the_path_never_reaches_logs_metrics_or_status() {
     }
   }
   assert!(unsafe_notices(&world).is_empty(), "held while the target differs");
+}
+
+fn port_error(kind: worksteal_runtime::PortErrorKind) -> worksteal_runtime::PortError {
+  worksteal_runtime::PortError::new(kind, "scripted")
+}
+
+/// `notify:` の行の `(status, attempt)`。
+fn notice_row(world: &World) -> (String, i64) {
+  let rows: Vec<_> = world.outbox().into_iter().filter(|(key, ..)| key.starts_with("notify:")).collect();
+  let [(_, _, status, attempt)] = rows.as_slice() else { panic!("one notice row: {rows:?}") };
+  (status.clone(), *attempt)
+}
+
+fn try_reload(world: &mut World, yaml: &str) -> bool {
+  world.rewrite_config(yaml);
+  let report = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+  assert!(report.fatal.is_none(), "{report:?}");
+  !report.replies.iter().any(|r| matches!(r, worksteal_runtime::ControlReply::ReloadRejected(_)))
+}
+
+/// 送信側が宛先にできない名前は、設定の段階で拒否する（`lieutenant_bot` を既定にした場合も同じ）。
+#[test]
+fn sc_018_config_rejects_target_bots_the_sender_cannot_address() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let long = "a".repeat(65);
+  let invalid = ["\"worksteal 中将\"", "\"-bot\"", "\"tab\\tbot\"", long.as_str()];
+  for name in invalid {
+    let yaml = config_with(&world, Some(&format!("      target_bot: {name}\n")), &[RepoSpec::new(ALPHA, 1)]);
+    assert!(!try_reload(&mut world, &yaml), "target_bot {name} is rejected");
+    let yaml = config_with(&world, None, &[RepoSpec::new(ALPHA, 1)]).replacen(
+      "    lieutenant_bot: lieutenant\n",
+      &format!("    lieutenant_bot: {name}\n"),
+      1,
+    );
+    assert!(!try_reload(&mut world, &yaml), "the default from lieutenant_bot {name} is rejected");
+  }
+  let valid = config_with(&world, Some("      target_bot: \"worksteal中将\"\n"), &[RepoSpec::new(ALPHA, 1)]);
+  assert!(try_reload(&mut world, &valid));
+  assert_eq!(world.core().view().config().repositories()[0].escalation.target_bot, "worksteal中将");
+}
+
+/// 宛先不明を否定できない `Rejected`（偽の Orca の `ok:false` を含む）は、試行を消費せず間隔を空けて保留し、
+/// 上限の回数を超えても打ち切らない。宛先が受け付けた時点で 1 回だけ届く。
+#[test]
+fn sc_018_a_rejected_send_holds_without_spending_attempts() {
+  use worksteal_runtime::PortErrorKind::Rejected;
+  let (mut world, _task, prior) = unsafe_prior();
+  for _ in 0..12 {
+    world.notifier.fail_next(port_error(Rejected));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.notifier.attempts(), 1);
+  assert_eq!(notice_row(&world), ("failed_retry".to_string(), 0), "held without spending an attempt");
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.notifier.attempts(), 1, "no immediate retry");
+  for round in 2..=12 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+    assert_eq!(world.notifier.attempts(), round);
+    assert_eq!(notice_row(&world), ("failed_retry".to_string(), 0), "round {round}");
+  }
+  assert!(unsafe_notices(&world).is_empty());
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  for _ in 0..3 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  let sent = unsafe_notices(&world);
+  let [notice] = sent.as_slice() else { panic!("delivered once: {sent:?}") };
+  assert_eq!(notice.target_bot, "lieutenant");
+  assert_eq!(notice.body.disclosure().map(|d| &d.path), Some(&prior));
+  assert_eq!(notice_row(&world).0, "delivered");
+}
+
+/// `Rejected` で保留した通知は、再起動・設定の変更と復旧・別のリポジトリの配送の進行を経ても試行を消費せず、
+/// 同じ有効な宛先が受け付けたときに 1 回だけ届く。
+#[test]
+fn sc_018_a_rejected_hold_survives_restarts_reloads_and_other_deliveries() {
+  use worksteal_runtime::PortErrorKind::Rejected;
+  const BETA: &str = "acme/beta";
+  let repos = [RepoSpec::new(ALPHA, 1), RepoSpec::new(BETA, 1)];
+  let (mut world, _task, _prior) = prior_with(&repos, "", None, Some(false));
+  for _ in 0..3 {
+    world.notifier.fail_next(port_error(Rejected));
+  }
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  world.boot();
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (2, ("failed_retry".to_string(), 0)));
+  let original = crate::support::config_yaml(&world.db_path(), &repos, false);
+  let changed = original.replacen(
+    "    lieutenant_bot: lieutenant\n",
+    "    lieutenant_bot: lieutenant\n    escalation:\n      target_bot: other-bot\n",
+    1,
+  );
+  reload(&mut world, &changed);
+  let starts = world.orca.distinct_starts();
+  let beta = world.enqueue(BETA, &[90]);
+  for _ in 0..3 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert_eq!(world.state(BETA, &beta), TaskState::Assigned, "other deliveries progress");
+  assert_eq!(world.orca.distinct_starts(), starts + 1);
+  assert_eq!(world.notifier.attempts(), 2, "nothing is sent while the target differs");
+  reload(&mut world, &original);
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (3, ("failed_retry".to_string(), 0)));
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  world.advance(300);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(unsafe_notices(&world).len(), 1);
+  assert_eq!(notice_row(&world).0, "delivered");
+}
+
+/// 保存済みの宛先が送信できない名前なら、送らず・補正せず・試行を消費せずに保留し続ける。
+#[test]
+fn sc_018_a_stored_invalid_target_is_held_and_never_corrected() {
+  let (mut world, _task, _prior) = unsafe_prior();
+  world.notifier.fail_next(port_error(worksteal_runtime::PortErrorKind::Unavailable));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1));
+  world
+    .raw()
+    .execute(
+      "UPDATE outbox_entries SET payload_json = json_set(payload_json, '$.target_bot', 'worksteal 中将') \
+       WHERE idempotency_key LIKE 'notify:%'",
+      [],
+    )
+    .expect("store an invalid target");
+  world.boot();
+  let invalid = config_with(&world, Some("      target_bot: \"worksteal 中将\"\n"), &[RepoSpec::new(ALPHA, 1)]);
+  try_reload(&mut world, &invalid);
+  for _ in 0..12 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert_eq!(world.notifier.attempts(), 1, "never sent to the invalid name");
+  assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1));
+  let original = config_with(&world, None, &[RepoSpec::new(ALPHA, 1)]);
+  reload(&mut world, &original);
+  for _ in 0..3 {
+    world.advance(300);
+    world.timer(TimerInput::ScheduleRound);
+  }
+  assert!(world.notifier.delivered().is_empty(), "the invalid name is not corrected to another bot");
+  assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1));
+}
+
+/// 開示を持たない通知（パス不明）の `Rejected` と、開示付き通知の一時エラーは、従来どおり扱う。
+#[test]
+fn sc_018_unrelated_rejections_and_transient_errors_keep_their_behavior() {
+  let (mut world, _task, _prior) = unsafe_prior();
+  world.raw().execute("UPDATE worker_dispatches SET worktree_path = NULL", []).expect("forget the tree");
+  world.boot();
+  world.notifier.fail_next(port_error(worksteal_runtime::PortErrorKind::Rejected));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(notice_row(&world), ("dead_letter".to_string(), 1), "a notice without a path is abandoned as before");
+
+  let (mut world, _task, _prior) = unsafe_prior();
+  world.notifier.fail_next(port_error(worksteal_runtime::PortErrorKind::Unavailable));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1), "a transient error spends an attempt");
+}
+
+fn escalated_line(world: &mut World) -> String {
+  for _ in 0..3 {
+    world.timer(TimerInput::ScheduleRound);
+  }
+  let notices = unsafe_notices(world);
+  let [notice] = notices.as_slice() else { panic!("one escalation: {notices:?}") };
+  path_line(notice)
+}
+
+/// 検査そのものが失敗しても、旧担当の作業ツリーを載せる。
+#[test]
+fn sc_018_an_inspection_failure_names_the_prior_tree() {
+  let (mut world, task, prior) = prior_with(&[RepoSpec::new(ALPHA, 1)], "", None, None);
+  let line = escalated_line(&mut world);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  assert_eq!(line, serde_json::to_string(&prior.to_stored()).expect("json"));
+}
+
+/// `escalate_only` では、安全な検査結果でも昇格し、旧担当の作業ツリーを載せる。
+#[test]
+fn sc_018_escalate_only_names_the_prior_tree() {
+  let extra = "    worktree:\n      unpushed_diff_policy: escalate_only\n";
+  let (mut world, task, prior) = prior_with(&[RepoSpec::new(ALPHA, 1)], extra, None, Some(true));
+  let line = escalated_line(&mut world);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+  assert_eq!(line, serde_json::to_string(&prior.to_stored()).expect("json"));
+}
+
+/// 昇格の前からログを捕まえ、昇格・一時エラー・`Rejected` の保留・宛先変更の保留のどの時点でもパスを書かない。
+#[test]
+fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
+  use std::sync::mpsc::sync_channel;
+  use std::time::Duration;
+  use worksteal_runtime::PortErrorKind::{Rejected, Unavailable};
+  use worksteal_runtime::{
+    ControlCommand, ControlRequest, ControlTicket, DaemonRunner, FakeClock, LogLevel, LogSink, LoopMessage, PortBundle,
+  };
+  let marker = "/tmp/sc018 canary\nrepo: x";
+  let root = WorktreePath::parse(std::path::Path::new(marker)).expect("root");
+  let (mut world, task, _prior) = prior_under(Some(root), false);
+  world.notifier.fail_next(port_error(Unavailable));
+  world.notifier.fail_next(port_error(Rejected));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "the capture starts before the escalation");
+  let fast = |yaml: String| yaml.replacen("daemon:\n", "daemon:\n  tick_interval_sec: 1\n", 1);
+  world.rewrite_config(&fast(config_with(&world, None, &[RepoSpec::new(ALPHA, 1)])));
+  world.boot();
+  let dispatch = world.core().view().dispatches().find(|d| d.task == task).and_then(|d| d.dispatch.clone());
+  world.orca.set_status(dispatch.expect("prior dispatch"), OrcaStatusSample::Known(OrcaWorkerStatus::Errored));
+  let captured = Captured::default();
+  let mut surfaces = Vec::new();
+  let mut runs = 0;
+  let mut retargeted = false;
+  while !retargeted {
+    if world.notifier.attempts() >= 2 {
+      world.rewrite_config(&fast(config_with(
+        &world,
+        Some("      target_bot: other-bot\n"),
+        &[RepoSpec::new(ALPHA, 1)],
+      )));
+      retargeted = true;
+    }
+    if runs > 0 {
+      world.boot();
+      world.advance(3_600);
+    }
+    runs += 1;
+    if runs > 8 {
+      panic!("the escalation and both failures happen within a few daemon runs");
+    }
+    let (sender, inbox) = sync_channel(4);
+    let (status_reply, status) = sync_channel(1);
+    let (metrics_reply, metrics) = sync_channel(1);
+    let request = ControlRequest { id: "s".into(), command: ControlCommand::Status { repo: None } };
+    let ticket = ControlTicket::new(Duration::from_secs(30));
+    sender.send(LoopMessage::Control { request, reply: status_reply, ticket }).expect("queued");
+    sender.send(LoopMessage::Metrics { reply: metrics_reply }).expect("queued");
+    let closer = std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_millis(2_500));
+      drop(sender);
+    });
+    let log = LogSink::new(Box::new(captured.clone()), LogLevel::Debug);
+    let core = world.core.take().expect("core");
+    let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
+    let mut daemon = DaemonRunner::new(core, driver, inbox, log, false);
+    let mut ports = PortBundle {
+      github: &mut world.github,
+      git: &mut world.git,
+      orca: &mut world.orca,
+      notifier: &mut world.notifier,
+      host: &mut world.host,
+    };
+    daemon.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(world.now)));
+    closer.join().expect("closer");
+    surfaces.push(format!("{:?}", status.recv_timeout(Duration::from_secs(30)).expect("status")));
+    surfaces.push(metrics.recv_timeout(Duration::from_secs(30)).expect("metrics"));
+  }
+  world.boot();
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "escalated inside the captured runs");
+  assert_eq!(world.notifier.attempts(), 2, "a transient failure and a rejection were both logged runs");
+  assert!(unsafe_notices(&world).is_empty());
+  let log = String::from_utf8_lossy(&captured.0.lock().expect("lock")).to_string();
+  let failures =
+    log.lines().filter(|line| line.contains("\"event\":\"port_failed\"") && line.contains("\"port\":\"notifier\""));
+  assert_eq!(failures.count(), 2, "both notifier failures were logged: {log}");
+  surfaces.push(log);
+  for surface in &surfaces {
+    for needle in ["sc018 canary", "sc018\\u0020canary", "child-1"] {
+      assert!(!surface.contains(needle), "leaks {needle:?}: {surface}");
+    }
+  }
 }

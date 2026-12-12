@@ -566,6 +566,51 @@ fn sc_018_a_disclosed_notice_is_never_rerouted() {
   assert!(sink.0.borrow().is_empty());
 }
 
+fn config_accepts_target(name: &str) -> bool {
+  let yaml = format!(
+    "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: /var/lib/worksteal/s.db\n\
+     webhook:\n  secret_env: WORKSTEAL_WEBHOOK_SECRET\nrepositories:\n  - repo: o/r\n    \
+     orca_repo_id: 00000000-0000-4000-8000-000000000000\n    local_clone_path: /srv/repos/r0\n    \
+     lieutenant_bot: lieutenant\n    max_workers: 1\n    allowed_agents: [antigravity]\n    \
+     allowed_models: [gemini-4-neon-medium]\n    forbidden_models: [\"*high*\"]\n    escalation:\n      \
+     target_bot: {}\n",
+    serde_json::to_string(name).expect("yaml string")
+  );
+  let env = worksteal_runtime::EnvSnapshot::from_names(["WORKSTEAL_WEBHOOK_SECRET"]);
+  worksteal_runtime::ValidatedConfig::from_yaml(yaml.as_bytes(), &env).is_ok()
+}
+
+/// SC-018：設定が受け付ける宛先の名前と、送信側が送れる名前を一致させる（受理した宛先が配送で拒否されない）。
+#[test]
+fn sc_018_config_and_sender_agree_on_target_bot_names() {
+  let long = "a".repeat(65);
+  let names =
+    ["worksteal中将", "Orca-Bot_1", "worksteal 中将", "-bot", "tab\tbot", "line\nbot", "\u{7f}bot", long.as_str()];
+  for name in names {
+    let orca = FakeOrca::new();
+    orca.reply("send", &ok(&json!({"messageId": "msg_1"})));
+    let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(std::io::sink()))
+      .with_channel(repo(), EscalationChannel::OrcaMail);
+    let message =
+      LieutenantMessage { target_bot: name.to_string(), ..disclosed(EscalationChannel::OrcaMail, "/tmp/ws-83") };
+    let sent = notifier.deliver(&message).is_ok();
+    assert_eq!(config_accepts_target(name), sent, "{name:?}: config and sender disagree");
+  }
+}
+
+/// SC-018：偽の Orca の `ok:false` は `Rejected` になり、失敗の内容にパスを写さない。
+#[test]
+fn sc_018_orca_ok_false_is_rejected_without_the_path() {
+  let orca = FakeOrca::new();
+  orca.reply("send", &refused("bot_not_found"));
+  let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(std::io::sink()))
+    .with_channel(repo(), EscalationChannel::OrcaMail);
+  let error = notifier.deliver(&disclosed(EscalationChannel::OrcaMail, "/tmp/ws 83")).expect_err("refused");
+  assert_eq!(error.kind(), PortErrorKind::Rejected);
+  assert!(!error.detail().contains("ws 83"), "{}", error.detail());
+  assert_eq!(orca.calls_of("send").len(), 1);
+}
+
 /// 題名を読めない task は印の有無を判別できないので、起動せずに `Unavailable` を返す。
 #[test]
 fn a_task_without_a_readable_title_is_undecidable() {
