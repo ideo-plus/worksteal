@@ -10,7 +10,7 @@ use serde_json::json;
 use worksteal_domain::TimestampSecs;
 
 use super::column_codec::{corrupt, from_sql_int, to_sql_int};
-use super::schema_ddl::{APPLICATION_ID, OWNER_INDEX, SCHEMA_DDL, USER_VERSION};
+use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
 use super::{AcknowledgedLaunch, AuditRecord, OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT, StoredMeta};
 use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
@@ -45,14 +45,15 @@ impl SqliteStore {
     let objects: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
     let fresh = match (application_id, user_version) {
       | (0, 0) if objects == 0 => true,
-      | (APPLICATION_ID, USER_VERSION) => false,
+      | (APPLICATION_ID, USER_VERSION) => {
+        verify_schema(&connection)?;
+        false
+      },
       | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
     };
     configure(&connection, busy_timeout_ms)?;
     if fresh {
       initialize(&mut connection)?;
-    } else {
-      ensure_owner_index(&mut connection)?;
     }
     Ok(Self { connection, binding: StoreBinding::fresh() })
   }
@@ -244,7 +245,6 @@ fn configure(connection: &Connection, busy_timeout_ms: u32) -> Result<(), StoreE
 fn initialize(connection: &mut Connection) -> Result<(), StoreError> {
   let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
   tx.execute_batch(SCHEMA_DDL)?;
-  tx.execute_batch(OWNER_INDEX)?;
   tx.pragma_update(None, "application_id", APPLICATION_ID)?;
   tx.pragma_update(None, "user_version", USER_VERSION)?;
   tx.execute(
@@ -453,24 +453,10 @@ fn acknowledgement_audit(
   })
 }
 
-fn ensure_owner_index(connection: &mut Connection) -> Result<(), StoreError> {
-  let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-  verify_schema(&tx)?;
-  tx.execute_batch(OWNER_INDEX)?;
-  tx.commit()?;
-  Ok(())
-}
-
 /// `sqlite_schema` の定義を、`SCHEMA_DDL` から作った空の DB の定義と比べる。
 pub(super) fn verify_schema(connection: &Connection) -> Result<(), StoreError> {
   let expected = Connection::open_in_memory()?;
   expected.execute_batch(SCHEMA_DDL)?;
-  // 旧 DB を読み取り専用で開く場合も、存在するすべての定義を照合する。
-  if connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='outbox_entries_owner')", [], |r| {
-    r.get::<_, bool>(0)
-  })? {
-    expected.execute_batch(OWNER_INDEX)?;
-  }
   if schema_fingerprint(connection)? == schema_fingerprint(&expected)? {
     Ok(())
   } else {

@@ -169,7 +169,7 @@ fn latest_dispatches_sql() -> String {
 #[cfg(test)]
 mod tests {
   use super::latest_dispatches_sql;
-  use crate::storage::schema_ddl::{OWNER_INDEX, SCHEMA_DDL};
+  use crate::storage::schema_ddl::SCHEMA_DDL;
   use rusqlite::Connection;
 
   #[test]
@@ -185,8 +185,6 @@ mod tests {
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
     };
-    assert!(explain().iter().any(|detail| detail == "SCAN o"));
-    db.execute_batch(OWNER_INDEX).unwrap();
     let indexed = explain();
     assert!(
       indexed.iter().any(
@@ -195,5 +193,7 @@ mod tests {
       "{indexed:?}"
     );
     assert!(!indexed.iter().any(|detail| detail == "SCAN o"));
+    db.execute_batch("DROP INDEX outbox_entries_owner").unwrap();
+    assert!(explain().iter().any(|detail| detail == "SCAN o"));
   }
 }

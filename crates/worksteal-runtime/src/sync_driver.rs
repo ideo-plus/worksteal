@@ -170,7 +170,7 @@ impl SyncDriver {
     let failure = match &outcome {
       | DeliveryOutcome::Failed(error)
       | DeliveryOutcome::LocatedStopFailed { error, .. }
-      | DeliveryOutcome::FailedBeforeStart(error)
+      | DeliveryOutcome::HandoverLookupFailed(error)
       | DeliveryOutcome::HandoverUnsafe(error)
       | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
         let (task, epoch) = payload_target(&payload);
@@ -289,7 +289,7 @@ fn handover(
       return Some((finish_start(ports, &launch.repo, order.record_start, receipt, path.clone()), "orca"));
     },
     | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
-    | Err(error) => return Some((DeliveryOutcome::FailedBeforeStart(error), "orca")),
+    | Err(error) => return Some((DeliveryOutcome::HandoverLookupFailed(error), "orca")),
     | Ok(crate::WorkerLookup::Absent) => {},
   }
   match ports.git.inspect_worktree(path) {
@@ -316,11 +316,7 @@ fn start_in_worktree(
     return None;
   }
   if let Err(error) = ports.git.install_push_guard(&worktree, &launch.task, launch.epoch) {
-    let outcome = match launch.worktree {
-      | WorktreeAssignment::Existing(_) => DeliveryOutcome::FailedBeforeStart(error),
-      | WorktreeAssignment::NewChild(_) => DeliveryOutcome::Failed(error),
-    };
-    return Some((outcome, "git"));
+    return Some((DeliveryOutcome::Failed(error), "git"));
   }
   if stop() {
     return None;

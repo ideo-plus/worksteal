@@ -48,6 +48,7 @@ fn check_handover_after_retry(expected: &str) {
 
 fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::FencingEpoch, String, String) {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  worksteal_runtime::SqliteStore::open(&world.db_path(), 1000).unwrap().bind_orca_run("original").unwrap();
   let task = world.enqueue(ALPHA, &[9]);
   world.timer(TimerInput::ScheduleRound);
   let worker = world.task_worker(ALPHA, &task);
@@ -84,7 +85,7 @@ fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::
 }
 
 #[test]
-fn a_handover_rejected_after_an_in_flight_crash_keeps_the_uncertain_owner() {
+fn an_absent_handover_after_an_in_flight_crash_recovers_the_previous_tree() {
   let (mut world, task, epoch, spawn, notice) = pending_handover();
   world.advance(RetrySchedule::MAX_BACKOFF_SECS);
   let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
@@ -95,7 +96,7 @@ fn a_handover_rejected_after_an_in_flight_crash_keeps_the_uncertain_owner() {
   assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
   let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
   world.git.set_inspection(
-    path,
+    path.clone(),
     worksteal_runtime::WorktreeInspection {
       state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
       unpushed_safe: false,
@@ -103,11 +104,82 @@ fn a_handover_rejected_after_an_in_flight_crash_keeps_the_uncertain_owner() {
       pushed_branch: None,
     },
   );
+  let mut store = worksteal_runtime::SqliteStore::open(&world.db_path(), 1000).unwrap();
+  assert_eq!(store.bind_orca_run("different").unwrap(), worksteal_runtime::OrcaRunBinding::Refused);
+  world.orca.set_lookup_unavailable(true);
+  world.boot();
+  for _ in 0..=RetrySchedule::MAX_ATTEMPTS {
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+    assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+    assert_eq!(world.orca.distinct_starts(), 1);
+  }
+  world.orca.set_lookup_unavailable(false);
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
   world.boot();
   assert_eq!(world.outbox_status(&spawn), ["superseded"]);
   assert_eq!(world.outbox_status(&notice), ["superseded"]);
   world.boot();
-  assert_eq!(world.core().view().dispatches().find(|r| r.task == task).unwrap().epoch, epoch);
+  let owner = world.core().view().dispatches().find(|r| r.task == task).unwrap().clone();
+  assert!(owner.epoch < epoch);
+  assert_eq!(owner.worktree.as_ref(), Some(&path));
+  let history: i64 = world
+    .raw()
+    .query_row("SELECT count(*) FROM worker_dispatches WHERE task_key=?1", [task.as_str()], |r| r.get(0))
+    .unwrap();
+  assert_eq!(history, 2);
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: owner.worker,
+    epoch: owner.epoch,
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert!(world.lease_epoch(ALPHA, &task).is_some_and(|new| new > epoch));
+  assert_eq!(world.orca.distinct_starts(), 2);
+}
+
+#[test]
+fn a_started_handover_after_an_in_flight_crash_keeps_the_new_owner() {
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
+    now: worksteal_domain::TimestampSecs::new(world.now),
+    input: RuntimeInput::Timer(TimerInput::OutboxDue),
+  });
+  let [request] = step.requests.try_into().expect("one launch");
+  let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
+  let _lost = driver.execute(
+    &mut worksteal_runtime::PortBundle {
+      github: &mut world.github,
+      orca: &mut world.orca,
+      git: &mut world.git,
+      host: &mut world.host,
+      notifier: &mut world.notifier,
+    },
+    request,
+  );
+  assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  assert_eq!(world.orca.distinct_starts(), 2);
+  world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "Git operation in progress"));
+  world.boot();
+  assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+  assert_eq!(world.outbox_status(&notice), ["delivered"]);
+  world.boot();
+  assert!(world.recorded_dispatch(ALPHA, &task, epoch).is_some());
+  assert_eq!(world.orca.distinct_starts(), 2);
 }
 
 #[test]

@@ -182,6 +182,7 @@ CREATE TABLE outbox_entries (
   created_at      INTEGER NOT NULL,
   UNIQUE (commit_seq, effect_index)
 ) STRICT;
+CREATE INDEX outbox_entries_owner ON outbox_entries(repo_id, task_key, epoch);
 CREATE INDEX outbox_entries_open ON outbox_entries(status, commit_seq, effect_index)
   WHERE status IN ('pending', 'in_flight', 'failed_retry');
 
@@ -202,7 +203,3 @@ CREATE TABLE audit_events (
   summary     TEXT    NOT NULL
 ) STRICT;
 ";
-
-/// 担当履歴の照合索引。既存の同版 DB にも書き込み接続の初回に追加する。
-pub(super) const OWNER_INDEX: &str =
-  "CREATE INDEX IF NOT EXISTS outbox_entries_owner ON outbox_entries(repo_id, task_key, epoch)";

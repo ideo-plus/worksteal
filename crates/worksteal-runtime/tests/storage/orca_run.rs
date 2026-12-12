@@ -304,18 +304,28 @@ fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
 }
 
 #[test]
-fn reopening_an_existing_database_indexes_owner_history_without_changing_the_owners() {
+fn missing_owner_index_is_refused_without_modifying_the_database() {
   let fixture = Fixture::new();
   insert_launch(&fixture, "a", "SpawnWorker", "delivered");
   insert_launch(&fixture, "b", "ResumeWorker", "delivered");
+  let path = fixture.path();
   let db = fixture.raw();
-  db.execute_batch("DROP INDEX outbox_entries_owner").unwrap();
-  let owners = ReadOnlySnapshot::load(&fixture.path()).unwrap().1.dispatches;
-  assert_eq!(owners.len(), 2);
-  let store = SqliteStore::open(&fixture.path(), 1000).unwrap();
-  assert_eq!(store.load_shell().unwrap().dispatches, owners);
-  let columns: String = db
-    .query_row("SELECT group_concat(name, ',') FROM pragma_index_info('outbox_entries_owner')", [], |r| r.get(0))
-    .unwrap();
-  assert_eq!(columns, "repo_id,task_key,epoch");
+  insert_launch(&fixture, "c", "NotifyLieutenant", "pending");
+  db.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.notice.kind','StopUnconfirmed','$.notice.dispatch_id','ctx_old') WHERE idempotency_key='c'", []).unwrap();
+  db.execute("INSERT INTO outbox_entries (idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,next_at,created_at)
+    SELECT 'interrupt',0,3,repo_id,task_key,epoch,'InterruptWorker',json_object('type','Interrupt','worker_id','w-1','task_ulid',task_key,'stale_epoch',epoch,'dispatch_id','ctx_old','lookup_run','run_old'),'failed_retry',1,10,0 FROM outbox_entries WHERE idempotency_key='b'", []).unwrap();
+  let shell = fixture.store.load_shell().unwrap();
+  assert_eq!(shell.dispatches.len(), 2);
+  assert_eq!(shell.outbox.len(), 2);
+  assert_eq!(SqliteStore::open(&path, 1000).unwrap().load_shell().unwrap(), shell);
+  drop(db);
+  drop(fixture.store);
+  let db = rusqlite::Connection::open(&path).unwrap();
+  db.execute_batch("DROP INDEX outbox_entries_owner; PRAGMA journal_mode=DELETE").unwrap();
+  drop(db);
+  let before = std::fs::read(&path).unwrap();
+  assert!(matches!(ReadOnlySnapshot::inspect(&path), Err(StoreError::SchemaMismatch)));
+  assert!(matches!(ReadOnlySnapshot::load(&path), Err(StoreError::SchemaMismatch)));
+  assert!(matches!(SqliteStore::open(&path, 1000), Err(StoreError::SchemaMismatch)));
+  assert_eq!(std::fs::read(&path).unwrap(), before);
 }
