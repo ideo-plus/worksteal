@@ -13,6 +13,11 @@ pub enum StartReceipt {
 }
 
 impl StartReceipt {
+  /// 今回の worker-start を送る前に既存の担当が見つかった場合の受領結果。
+  pub(crate) fn found_before_start(id: DispatchId, stopping: bool) -> Self {
+    if stopping { Self::LocatedAtStop(id) } else { Self::Located(id) }
+  }
+
   /// 起動前の照合中に停止した場合だけ、未使用の試行予約を一つ戻す。
   pub(crate) const fn used_attempts(&self, reserved: u32) -> u32 {
     match self {

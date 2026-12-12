@@ -326,8 +326,7 @@ impl OrcaPort for OrcaCliAdapter {
     let marker = Self::idempotency_marker(&launch.idempotency_key);
     let args = self.launch_args(launch, &marker)?;
     match self.lookup_worker(&launch.idempotency_key, stop)? {
-      | WorkerLookup::Found(dispatch) if stop() => return Ok(Some(StartReceipt::LocatedAtStop(dispatch))),
-      | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::Located(dispatch))),
+      | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::found_before_start(dispatch, stop()))),
       | WorkerLookup::Interrupted => return Ok(None),
       | WorkerLookup::Absent => {},
     }
