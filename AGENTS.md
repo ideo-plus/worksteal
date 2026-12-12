@@ -50,12 +50,11 @@
   4. `sorry` / `admit` = 0
   5. 依存公理は標準 3 公理（`propext`, `Classical.choice`, `Quot.sound`）のみ
 
-## 5. Review Thread Resolution（RTR）運用
+## 5. レビュースレッドの解決
 
-- PR の必須チェックとして [.github/workflows/review-thread-resolution.yml](.github/workflows/review-thread-resolution.yml) が未解決・非陳腐化レビュースレッド 0 件を検査する（`merge_group` にも対応）。
-- 指摘対応の順序は **直す → 検査 → push → スレッドへ根拠・修正内容を返信して解決 → RTR チェックを再評価** とする。
-- スレッドの解決操作だけでは GitHub Actions の再評価イベントが発火しない。PR 上の失敗した必須チェックを最新 head SHA で更新するには失敗した `pull_request` 実行を `gh run rerun <run_id>` で再実行し、独立した手動検証が必要な場合は `gh workflow run review-thread-resolution.yml -f pr_number=<PR番号>` を実行する。
-- ボットのコメントを削除して関門を回避しない。
+- `main` のブランチ保護で GitHub 標準の「Require conversation resolution before merging」を有効にしており、未解決のレビュースレッドが残る PR はマージできない。
+- 指摘対応の順序は **直す → 検査 → push → スレッドへ根拠・修正内容を返信して解決** とする。
+- ボットのコメントを削除して会話解決の要件を回避しない。
 
 ## 6. 秘密情報非露出と Fail-First
 
