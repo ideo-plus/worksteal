@@ -7,6 +7,8 @@ pub enum PortErrorKind {
   Unavailable,
   /// 429・クォータ。再試行する（バックオフを長めに取る）。
   RateLimited,
+  /// worker-start を送信したが、起動の有無を確定できない。照合だけを再試行する。
+  StartUnconfirmed,
   /// 応答の形が想定外（JSON の欠損・未知の値）。再試行しない。
   Malformed,
   /// 相手が明示的に拒否した（存在しない dispatch・権限なし）。再試行しない。

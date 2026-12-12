@@ -73,6 +73,11 @@ impl ValidatedConfig {
     &self.storage
   }
 
+  /// 相対の SQLite パスは launchd と同じ作業ディレクトリを基準に解決する。
+  pub fn database_path(&self) -> std::path::PathBuf {
+    std::path::Path::new(&self.daemon.work_dir).join(&self.storage.sqlite_path)
+  }
+
   /// `webhook` 節を返す。
   pub const fn webhook(&self) -> &WebhookSettings {
     &self.webhook
@@ -117,7 +122,7 @@ fn check_endpoints(ctx: &mut ValidationContext<'_>) {
   if let (Some(webhook), Some(metrics)) = (webhook_port, metrics_port)
     && webhook == metrics
   {
-    let message = format!("metrics.port {metrics} collides with webhook.port");
+    let message = "metrics.port collides with webhook.port";
     ctx.reject(ConfigErrorCode::PortConflict, field("metrics", "port"), message);
   }
   let disabled = |ctx: &ValidationContext<'_>, section: &str| ctx.recorded(&field(section, "enabled")) == Some("false");

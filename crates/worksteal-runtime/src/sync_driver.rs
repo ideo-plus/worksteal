@@ -17,7 +17,7 @@ pub use port_failure::PortFailure;
 use crate::{
   CommitSink, ConfigInput, DeliveryInput, DeliveryOutcome, EnvSnapshot, FatalError, GateInput, InterruptOrder,
   LaunchOrder, LieutenantMessage, ObservationInput, OutboxPayload, PortBundle, PortError, PortRequest, RuntimeCore,
-  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, read_config_bounded,
+  RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, WorktreePath, read_config_bounded,
 };
 
 /// 設定ファイルの場所を知っている同期ドライバ。
@@ -107,35 +107,37 @@ impl SyncDriver {
     stop: &mut dyn FnMut() -> bool,
     mut report: DriveReport,
   ) -> DriveReport {
-    let mut queue = VecDeque::new();
-    let mut pending = requests;
-    loop {
-      for request in pending {
-        if report.interrupted || stop() {
-          report.interrupted = true;
-          break;
-        }
-        let (input, failure) = self.execute_traced(ports, request, now, stop);
-        report.failures.extend(failure);
-        match input {
-          | Some(input) => queue.push_back(input),
-          | None => report.interrupted = true,
-        }
+    let mut pending = VecDeque::from(requests);
+    while let Some(request) = pending.pop_front() {
+      if stop() {
+        report.interrupted = true;
+        break;
       }
-      let Some(input) = queue.pop_front() else { return report };
       if report.steps >= self.step_limit {
-        report.fatal = Some(FatalError::StepLimitExceeded { pending: queue.len().saturating_add(1) });
-        return report;
+        report.fatal = Some(FatalError::StepLimitExceeded { pending: pending.len().saturating_add(1) });
+        break;
       }
+      let (input, failure) = self.execute_traced(ports, request, now, stop);
+      report.failures.extend(failure);
+      let Some(input) = input else {
+        report.interrupted = true;
+        break;
+      };
       report.steps += 1;
+      if stop() {
+        core.hold_dispatch();
+        report.interrupted = true;
+      }
+      // 次の外部操作を始める前に、この操作の結果を永続化する。
       let outputs = core.handle(RuntimeEnvelope { now, input });
       report.replies.extend(outputs.replies);
-      if outputs.fatal.is_some() {
-        report.fatal = outputs.fatal;
-        return report;
+      report.fatal = outputs.fatal;
+      if report.fatal.is_some() || report.interrupted {
+        break;
       }
-      pending = outputs.requests;
+      pending.extend(outputs.requests);
     }
+    report
   }
 
   /// 要求を 1 つ実行し、核へ戻す入力を返す。
@@ -149,7 +151,7 @@ impl SyncDriver {
   }
 
   /// `execute` に、配送の失敗の記録（操作口・種類・タスク・世代・所要時間）を添える。起動命令の段の間で
-  /// 停止を受けて打ち切ったら `None`（核へは何も戻さない）。
+  /// Git 準備中の停止は既存の InFlight 回復に任せ、Orca の照合中断は核へ返して試行予約を戻す。
   fn execute_traced(
     &self,
     ports: &mut PortBundle<'_>,
@@ -159,6 +161,10 @@ impl SyncDriver {
   ) -> (Option<RuntimeInput>, Option<PortFailure>) {
     let (key, payload) = match request {
       | PortRequest::Deliver { key, payload } => (key, payload),
+      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
+        return (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), None);
+      },
       | other => return (Some(self.execute_other(ports, other, now)), None),
     };
     let started = Instant::now();
@@ -178,6 +184,10 @@ impl SyncDriver {
     match request {
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
+      },
+      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, &mut || false);
+        RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
       | PortRequest::RecordStart { key, repo } => {
         let outcome = match ports.orca.record_start(&repo) {
@@ -271,16 +281,45 @@ fn launch(
     return None;
   }
   let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
-  let dispatch = match ports.orca.start_worker(&started) {
-    | Ok(dispatch) => dispatch,
+  let receipt = match ports.orca.start_worker_until(&started, stop) {
+    | Ok(Some(receipt)) => receipt,
+    | Ok(None) => return Some((DeliveryOutcome::Interrupted, "orca")),
+    | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
+      return Some((DeliveryOutcome::StartUnconfirmed(worktree), "orca"));
+    },
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
   };
-  if order.record_start
-    && let Err(error) = ports.orca.record_start(&launch.repo)
-  {
-    return Some((DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error }, "orca"));
+  Some((finish_start(ports, &launch.repo, order.record_start, receipt, worktree), "orca"))
+}
+
+fn lookup_start(
+  ports: &mut PortBundle<'_>,
+  key: &crate::IdempotencyKey,
+  repo: &crate::RepoId,
+  worktree: WorktreePath,
+  record: bool,
+  stop: &mut dyn FnMut() -> bool,
+) -> DeliveryOutcome {
+  match ports.orca.lookup_worker(key, stop) {
+    | Ok(crate::WorkerLookup::Found(dispatch)) => {
+      finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
+    },
+    | Ok(crate::WorkerLookup::Absent) | Err(_) => DeliveryOutcome::StartStillUnconfirmed,
+    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::Interrupted,
   }
-  Some((DeliveryOutcome::Launched { dispatch, worktree }, "orca"))
+}
+
+fn finish_start(
+  ports: &mut PortBundle<'_>,
+  repo: &crate::RepoId,
+  record: bool,
+  receipt: crate::StartReceipt,
+  worktree: WorktreePath,
+) -> DeliveryOutcome {
+  if record && let Err(error) = ports.orca.record_start(repo) {
+    return DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error };
+  }
+  DeliveryOutcome::Launched { receipt, worktree }
 }
 
 /// 起動を確認できていない旧担当には止める相手がいない（成功として扱う）。

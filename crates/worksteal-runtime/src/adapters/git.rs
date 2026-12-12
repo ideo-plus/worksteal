@@ -7,6 +7,7 @@ mod git_worktree_adapter;
 mod operation_markers;
 mod porcelain_summary;
 mod push_guard_script;
+mod recovery_worktree;
 mod remote_divergence;
 mod stash_attribution;
 mod unpushed_category;

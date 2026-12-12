@@ -415,3 +415,53 @@ fn step_limit_with_pending_results_is_fatal() {
   world.boot();
   assert_eq!(world.outbox_status(&launch), vec!["delivered"], "restart recovery delivers the row again");
 }
+
+#[test]
+fn a_run_change_preserves_record_start_before_another_repository_passes_the_gate() {
+  use worksteal_runtime::{LaunchReconciliation, SqliteStore};
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1), RepoSpec::claude(BETA, 1)], true);
+  SqliteStore::open(&world.db_path(), 1000).expect("store").bind_orca_run("old_run").expect("bind");
+  let task = world.enqueue(ALPHA, &[1]);
+  world.orca.fail_next_record(PortError::new(PortErrorKind::Unavailable, "ledger busy"));
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased").get();
+  world.control(ControlInput::Report(ReportControl::ReportComplete {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    epoch,
+    closed_issues: vec![],
+  }));
+  world.control(ControlInput::Pool(PoolControl::Pause { repo: repo(ALPHA) }));
+  world.enqueue(BETA, &[2]);
+  world.core = None;
+  {
+    let mut store = SqliteStore::open(&world.db_path(), 1000).expect("offline store");
+    let hash = store.load_shell().unwrap().config_hash;
+    let (_, rows) = store
+      .acknowledge_orca_run(("new_run", &hash), TimestampSecs::new(world.now), |old, _, prior| {
+        assert_eq!(old, Some("old_run"));
+        Ok(LaunchReconciliation::Exited {
+          dispatch: prior.dispatch.clone().expect("confirmed old worker"),
+          worktree: prior.worktree.clone().expect("known tree"),
+        })
+      })
+      .expect("acknowledged");
+    assert!(rows[0].record_start_pending);
+    let (_, rows) = store
+      .acknowledge_orca_run(("third_run", &hash), TimestampSecs::new(world.now), |_, _, _| {
+        Err(worksteal_runtime::StoreError::RecoveryHeld("the intermediate run has no worker".into()))
+      })
+      .expect("already verified exit, only gate record remains");
+    assert!(rows[0].record_start_pending);
+  }
+  world.boot();
+  let before = world.orca.calls().len();
+  world.timer(TimerInput::ScheduleRound);
+  assert!(!world.orca.calls()[before..].iter().any(|c| matches!(c, OrcaCall::Gate(_) | OrcaCall::Start(_))));
+  world.advance(60);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.orca.distinct_starts(), 1);
+  assert_eq!(world.outbox_status(&format!("spawn:{ALPHA}:{task}:{epoch}")), vec!["delivered"]);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.orca.distinct_starts(), 2);
+}

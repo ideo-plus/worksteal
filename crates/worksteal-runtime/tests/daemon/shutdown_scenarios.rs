@@ -122,7 +122,7 @@ fn enqueue(issue: u64) -> LoopMessage {
 }
 
 /// RR46-003：起動命令 2 件の 1 件目で防護を置いた直後に期限切れの停止を受けると、1 件目の `start_worker` も
-/// 2 件目の配送も始めない（行は `InFlight` のまま残り、再起動の復旧で出し直す）。
+/// 2 件目の配送も始めない。準備を始めた 1 件目だけが `InFlight` で、2 件目の試行は予約しない。
 #[test]
 fn rr46_003_an_expired_shutdown_starts_no_further_launch_step() {
   let daemon = Daemon::new();
@@ -144,8 +144,9 @@ fn rr46_003_an_expired_shutdown_starts_no_further_launch_step() {
   assert!(runner.shutdown_plan().is_some_and(|plan| plan.remaining() == Duration::ZERO), "the plan had expired");
   assert_eq!(orca.distinct_starts(), 0, "no worker is started after the expired shutdown");
   let view = runner.core().view();
-  let in_flight = view.outbox().iter().filter(|row| row.status.column() == "in_flight").count();
-  assert_eq!(in_flight, 2, "both launch rows stay in flight for the restart recovery");
+  let launches: Vec<_> =
+    view.outbox().iter().filter(|row| row.is_launch()).map(|row| (row.status.column(), row.attempts)).collect();
+  assert_eq!(launches, [("in_flight", 1), ("pending", 0)], "only the launch that entered Git reserved an attempt");
 }
 
 /// PRRT_kwDOWNkIuc7C_ykP：クライアントのスレッドが停止を送る前に panic しても、ハーネスはループを止めて後始末を

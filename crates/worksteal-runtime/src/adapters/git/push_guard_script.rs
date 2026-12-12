@@ -28,29 +28,34 @@ while read local_ref local_sha remote_ref remote_sha; do
 done
 "#;
 
-/// 防護スクリプトを作る。`worksteal_bin` は UTF-8 の絶対パスで、`'`・改行・NUL を含まないことを確かめる。
+/// 防護スクリプトを作る。`worksteal_bin` と `socket` は UTF-8 の絶対パスで、`'`・改行・NUL を含まないことを
+/// 確かめる。`socket` は本番のデーモンの制御ソケットで、フックは設定ファイルも環境変数も読まずにそこへ問い合わせる
+/// （`--socket` がないと `verify-epoch` は使い方の誤り 64 になり、すべての push が止まる）。
 /// `RepoId`・`TaskUlid`・`FencingEpoch` は型が字面を保証する（`'` を含まない）。値は 1 回で埋め込むので、
 /// パスに `{EPOCH}` のような字面があっても書き換わらない。
 pub fn render_push_guard(
   worksteal_bin: &Path,
+  socket: &Path,
   repo: &RepoId,
   task: &TaskUlid,
   epoch: FencingEpoch,
 ) -> Result<String, PortError> {
-  let bin =
-    worksteal_bin.to_str().filter(|text| worksteal_bin.is_absolute() && !text.contains(['\'', '\n', '\r', '\0']));
-  let Some(bin) = bin else {
+  let (Some(bin), Some(socket)) = (quotable(worksteal_bin), quotable(socket)) else {
     return Err(PortError::new(
       PortErrorKind::Rejected,
-      "worksteal binary must be an absolute UTF-8 path without quotes",
+      "worksteal binary and control socket must be absolute UTF-8 paths without quotes",
     ));
   };
   Ok(format!(
-    "{HOOK_BODY}exec '{bin}' verify-epoch --repo '{repo}' --task '{task}' --epoch '{epoch}'\n",
+    "{HOOK_BODY}exec '{bin}' verify-epoch --socket '{socket}' --repo '{repo}' --task '{task}' --epoch '{epoch}'\n",
     repo = repo.as_str(),
     task = task.as_str(),
     epoch = epoch.get()
   ))
+}
+
+fn quotable(path: &Path) -> Option<&str> {
+  path.to_str().filter(|text| path.is_absolute() && !text.contains(['\'', '\n', '\r', '\0']))
 }
 
 #[cfg(test)]
@@ -65,7 +70,13 @@ mod tests {
   fn render(bin: &str) -> Result<String, crate::PortError> {
     let repo = RepoId::parse("o/r").expect("repo");
     let task = TaskUlid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("ulid");
-    render_push_guard(Path::new(bin), &repo, &task, FencingEpoch::new(7).expect("epoch"))
+    render_push_guard(
+      Path::new(bin),
+      Path::new("/var/ws/worksteal.sock"),
+      &repo,
+      &task,
+      FencingEpoch::new(7).expect("epoch"),
+    )
   }
 
   #[test]
@@ -73,7 +84,7 @@ mod tests {
     let script = render("/opt/ws/bin/worksteal").expect("script");
     assert!(script.starts_with("#!/bin/sh\n"));
     assert!(script.ends_with(
-      "exec '/opt/ws/bin/worksteal' verify-epoch --repo 'o/r' --task '01ARZ3NDEKTSV4RRFFQ69G5FAV' --epoch '7'\n"
+      "exec '/opt/ws/bin/worksteal' verify-epoch --socket '/var/ws/worksteal.sock' --repo 'o/r' --task '01ARZ3NDEKTSV4RRFFQ69G5FAV' --epoch '7'\n"
     ));
     assert!(!script.contains('{'));
   }
@@ -81,7 +92,7 @@ mod tests {
   #[test]
   fn placeholder_like_text_in_the_binary_path_is_kept_verbatim() {
     let script = render("/opt/{EPOCH}/{REPO}/worksteal").expect("script");
-    assert!(script.contains("exec '/opt/{EPOCH}/{REPO}/worksteal' verify-epoch --repo 'o/r'"), "{script}");
+    assert!(script.contains("exec '/opt/{EPOCH}/{REPO}/worksteal' verify-epoch --socket"), "{script}");
   }
 
   #[test]

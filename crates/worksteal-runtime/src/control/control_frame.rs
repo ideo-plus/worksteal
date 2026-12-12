@@ -29,7 +29,7 @@ impl ControlFrame {
       if remaining.is_zero() {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
       }
-      stream.set_read_timeout(Some(remaining))?;
+      set_timeout(remaining, |timeout| stream.set_read_timeout(timeout))?;
       let read = match stream.read(&mut chunk) {
         | Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
         | Ok(read) => read,
@@ -53,11 +53,113 @@ impl ControlFrame {
 
   /// 1 行（改行を足す）を期限内に書く。
   pub fn write_line(stream: &mut UnixStream, line: &str, within: Duration) -> io::Result<()> {
-    stream.set_write_timeout(Some(within))?;
+    set_timeout(within, |timeout| stream.set_write_timeout(timeout))?;
     let mut bytes = Vec::with_capacity(line.len().saturating_add(1));
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
     stream.flush()
+  }
+}
+
+/// 期限を設定する。0 の期限は std が期限なしと区別できないので、設定する前に `InvalidInput` で断る（期限なしで
+/// 黙って塞がらないため。REV47-010）。
+///
+/// macOS は、相手がすでに閉じたソケットへの期限の設定（`setsockopt`）を `EINVAL` で断る。そのときは読み書きが
+/// 塞がらない（残りの応答を読むか、すぐに EOF・EPIPE になる）ので、期限なしで続ける。デーモンが応答を書いて閉じた
+/// 後にクライアントが読み始める並びで、正しい応答を「破損」と誤って拒否しないため。ほかの OS・ほかの原因の
+/// 失敗はそのまま返す。
+fn set_timeout(within: Duration, apply: impl FnOnce(Option<Duration>) -> io::Result<()>) -> io::Result<()> {
+  if within.is_zero() {
+    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+  }
+  match apply(Some(within)) {
+    | Err(error) if refused_after_peer_closed(&error) => Ok(()),
+    | other => other,
+  }
+}
+
+/// macOS の `EINVAL`（22）だけを、相手が閉じた後の期限の設定の失敗とみなす。
+#[cfg(target_os = "macos")]
+fn refused_after_peer_closed(error: &io::Error) -> bool {
+  error.raw_os_error() == Some(22)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn refused_after_peer_closed(_error: &io::Error) -> bool {
+  false
+}
+
+#[cfg(test)]
+mod tests {
+  use std::io::Write;
+  use std::os::unix::net::UnixStream;
+  use std::thread;
+  use std::time::Duration;
+
+  use super::ControlFrame;
+
+  /// `parts` を順に書く（間を少し空けるので、受け手の読み取りの区切りがずれる）。
+  fn read_after_sending(parts: Vec<Vec<u8>>) -> std::io::Result<Vec<u8>> {
+    let (mut writer, mut reader) = UnixStream::pair().expect("pair");
+    let sender = thread::spawn(move || {
+      for part in parts {
+        let _ = writer.write_all(&part);
+        thread::sleep(Duration::from_millis(50));
+      }
+    });
+    let line = ControlFrame::read_line(&mut reader, Duration::from_secs(5));
+    drop(reader);
+    sender.join().expect("sender");
+    line
+  }
+
+  #[test]
+  fn a_line_up_to_64_kib_including_the_newline_is_read_and_a_longer_one_is_refused() {
+    assert_eq!(ControlFrame::MAX_BYTES, 65_536);
+    let line = |len: usize| {
+      let mut bytes = vec![b'a'; len];
+      bytes.push(b'\n');
+      bytes
+    };
+    assert_eq!(read_after_sending(vec![line(ControlFrame::MAX_BYTES - 1)]).expect("fits").len(), 65_535);
+    // 1 バイトを先に送ると、最後の読み取りの塊が改行を含み、そこで行が 65 536 バイトになる（`<` の境界）。
+    let mut rest = line(ControlFrame::MAX_BYTES);
+    let first = rest.drain(..1).collect();
+    let over = read_after_sending(vec![first, rest]).map_err(|e| e.kind());
+    assert_eq!(over.err(), Some(std::io::ErrorKind::InvalidData));
+    let flood = read_after_sending(vec![vec![b'a'; ControlFrame::MAX_BYTES + 10]]).map_err(|e| e.kind());
+    assert_eq!(flood.err(), Some(std::io::ErrorKind::InvalidData), "no newline within the limit");
+  }
+
+  #[test]
+  fn a_short_line_is_returned_without_its_newline_and_eof_before_it_is_reported() {
+    assert_eq!(read_after_sending(vec![b"{}\nrest".to_vec()]).expect("line"), b"{}");
+    let eof = read_after_sending(vec![b"{}".to_vec()]).map_err(|e| e.kind());
+    assert_eq!(eof.err(), Some(std::io::ErrorKind::UnexpectedEof));
+  }
+
+  /// デーモンが応答を書いて閉じた後にクライアントが読み始める並び（macOS は期限の設定を `EINVAL` で断る）でも、
+  /// 応答の行を読む。
+  #[test]
+  fn a_reply_from_a_peer_that_already_closed_is_still_read() {
+    let (mut writer, mut reader) = UnixStream::pair().expect("pair");
+    writer.write_all(b"{\"v\":1}\n").expect("reply");
+    drop(writer);
+    let line = ControlFrame::read_line(&mut reader, Duration::from_secs(5)).expect("the buffered reply");
+    assert_eq!(line, b"{\"v\":1}");
+    let (writer, mut closed) = UnixStream::pair().expect("pair");
+    drop(writer);
+    let eof = ControlFrame::read_line(&mut closed, Duration::from_secs(5)).map_err(|e| e.kind());
+    assert_eq!(eof.err(), Some(std::io::ErrorKind::UnexpectedEof));
+  }
+
+  /// 0 の期限は期限なしにならず、書き込みの前に `InvalidInput` で断る（REV47-010）。
+  #[test]
+  fn a_zero_deadline_is_refused_instead_of_blocking_forever() {
+    let (mut writer, _reader) = UnixStream::pair().expect("pair");
+    let zero = ControlFrame::write_line(&mut writer, "{}", Duration::ZERO).map_err(|e| e.kind());
+    assert_eq!(zero.err(), Some(std::io::ErrorKind::InvalidInput));
+    assert!(ControlFrame::write_line(&mut writer, "{}", Duration::from_secs(1)).is_ok());
   }
 }

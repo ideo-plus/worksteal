@@ -35,6 +35,12 @@ impl AbsoluteProgram {
       .map_or(Err(ProgramError::NotFound), |found| Self::new(&found))
   }
 
+  /// 固定の場所（macOS の `/usr/sbin/lsof` など）に実行可能ファイルがあればそれを、なければ検索パスから `name` を
+  /// 引く。`new` は存在を確かめないので、固定の場所の有無はここで実際のファイルを見て決める（RR47-001）。
+  pub fn fixed_or_resolve(fixed: &Path, name: &str, search_path: &OsStr) -> Result<Self, ProgramError> {
+    if is_executable_file(fixed) { Self::new(fixed) } else { Self::resolve(name, search_path) }
+  }
+
   /// パスを借用する。
   pub fn as_path(&self) -> &Path {
     &self.0
@@ -67,5 +73,16 @@ mod tests {
     assert_eq!(AbsoluteProgram::resolve("sh", OsStr::new("bin")), Err(ProgramError::NotFound));
     assert_eq!(AbsoluteProgram::resolve("no-such-program-xyz", OsStr::new("/bin")), Err(ProgramError::NotFound));
     assert_eq!(AbsoluteProgram::resolve("bin/sh", OsStr::new("/")), Err(ProgramError::NotBareName));
+  }
+
+  #[test]
+  fn fixed_or_resolve_falls_back_to_the_search_path_when_the_fixed_file_is_missing() {
+    let missing = Path::new("/nonexistent-worksteal-dir/sh");
+    let found = AbsoluteProgram::fixed_or_resolve(missing, "sh", OsStr::new("/bin")).expect("sh on the search path");
+    assert_eq!(found.as_path(), Path::new("/bin/sh"));
+    let fixed = AbsoluteProgram::fixed_or_resolve(Path::new("/bin/sh"), "sh", OsStr::new("")).expect("fixed sh");
+    assert_eq!(fixed.as_path(), Path::new("/bin/sh"));
+    let none = AbsoluteProgram::fixed_or_resolve(missing, "no-such-program-xyz", OsStr::new("/bin"));
+    assert_eq!(none, Err(ProgramError::NotFound));
   }
 }

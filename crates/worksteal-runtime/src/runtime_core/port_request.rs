@@ -12,6 +12,17 @@ pub enum PortRequest {
     /// 配送内容（起動命令が大きいので箱に入れる）。
     payload: Box<OutboxPayload>,
   },
+  /// 応答を失った起動の印を照合する。この要求はワーカーを新規に起動しない。
+  ReconcileStart {
+    /// 元の起動命令のキー。
+    key: IdempotencyKey,
+    /// ゲート記録に使う対象。
+    repo: RepoId,
+    /// 起動要求で実際に使った作業ツリー。
+    worktree: WorktreePath,
+    /// 起動を確認できた場合にゲート記録を行うか。
+    record_start: bool,
+  },
   /// 起動済みのゲート対象の起動命令の、起動の記録（`record_start`）だけを出し直す。結果は `key` の配送の結果
   /// （`Completed` か `Failed`）として戻す。
   RecordStart {

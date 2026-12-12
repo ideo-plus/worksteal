@@ -27,12 +27,25 @@ pub struct LogRecord {
   pub duration_ms: Option<u64>,
   /// 設定の違反のフィールドのパス（`repositories[0].local_clone_path` など）。
   pub path: Option<String>,
+  /// 運用者が取る固定の回復手順（`orca_run_changed` の `acknowledge-orca-run` など。値は入れない）。
+  pub remedy: Option<&'static str>,
 }
 
 impl LogRecord {
   /// 欄の空いた記録。
   pub const fn new(ts_ms: u64, event: LogEvent) -> Self {
-    Self { ts_ms, event, repo: None, task: None, epoch: None, code: None, port: None, duration_ms: None, path: None }
+    Self {
+      ts_ms,
+      event,
+      repo: None,
+      task: None,
+      epoch: None,
+      code: None,
+      port: None,
+      duration_ms: None,
+      path: None,
+      remedy: None,
+    }
   }
 
   /// 符号を付ける。
@@ -49,6 +62,13 @@ impl LogRecord {
     self
   }
 
+  /// 固定の回復手順を付ける。
+  #[must_use]
+  pub const fn with_remedy(mut self, remedy: &'static str) -> Self {
+    self.remedy = Some(remedy);
+    self
+  }
+
   /// 設定のフィールドのパスを付ける。
   #[must_use]
   pub fn with_path(mut self, path: String) -> Self {
@@ -62,7 +82,7 @@ impl LogRecord {
     line.insert("ts".into(), json!(self.ts_ms));
     line.insert("level".into(), json!(level_name(self.event.level())));
     line.insert("event".into(), json!(self.event.name()));
-    let optional: [(&str, Option<Value>); 7] = [
+    let optional: [(&str, Option<Value>); 8] = [
       ("repo", self.repo.as_ref().map(|r| json!(r.as_str()))),
       ("task", self.task.as_ref().map(|t| json!(t.as_str()))),
       ("epoch", self.epoch.map(|e| json!(e))),
@@ -70,6 +90,7 @@ impl LogRecord {
       ("port", self.port.map(|p| json!(p))),
       ("duration_ms", self.duration_ms.map(|d| json!(d))),
       ("path", self.path.as_ref().map(|p| json!(p))),
+      ("remedy", self.remedy.map(|r| json!(r))),
     ];
     for (key, value) in optional {
       if let Some(value) = value {

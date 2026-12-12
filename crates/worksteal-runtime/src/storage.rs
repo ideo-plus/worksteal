@@ -1,5 +1,6 @@
 //! SQLite（WAL）による永続化。1 ステップ＝1 トランザクションで、状態・Outbox・監査を原子的に書く。
 
+mod acknowledged_launch;
 mod audit_record;
 mod audit_row;
 mod batch_writer;
@@ -9,7 +10,9 @@ mod commit_receipt;
 mod dispatch_record;
 mod hydration_input;
 mod idempotency_key;
+mod launch_reconciliation;
 mod lease_record;
+mod orca_run_binding;
 mod persisted_step;
 mod pool_record;
 mod pruned_rows;
@@ -23,8 +26,10 @@ mod state_reader;
 mod step_writer;
 mod store_binding;
 mod store_error;
+mod stored_meta;
 mod task_record;
 
+pub use acknowledged_launch::AcknowledgedLaunch;
 pub use audit_record::AuditRecord;
 pub(crate) use audit_row::reason_code;
 pub use commit_batch::CommitBatch;
@@ -32,7 +37,9 @@ pub use commit_receipt::CommitReceipt;
 pub use dispatch_record::DispatchRecord;
 pub use hydration_input::HydrationInput;
 pub use idempotency_key::IdempotencyKey;
+pub use launch_reconciliation::LaunchReconciliation;
 pub use lease_record::LeaseRecord;
+pub use orca_run_binding::OrcaRunBinding;
 pub use persisted_step::PersistedStep;
 pub use pool_record::PoolRecord;
 pub use pruned_rows::PrunedRows;
@@ -43,4 +50,5 @@ pub use slot_record::SlotRecord;
 pub use sqlite_store::SqliteStore;
 pub(crate) use store_binding::StoreBinding;
 pub use store_error::StoreError;
+pub use stored_meta::StoredMeta;
 pub use task_record::TaskRecord;

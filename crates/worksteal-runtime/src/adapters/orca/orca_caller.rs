@@ -81,10 +81,7 @@ impl OrcaCaller {
 
   /// 以後の呼び出しに使う Run ID を設定する（1〜64 文字の ASCII 英数・`_`・`-`、先頭は英数字）。
   pub fn with_run(mut self, run_id: &str) -> Result<Self, PortError> {
-    let valid = run_id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-      && run_id.len() <= MAX_RUN_ID_LEN
-      && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !valid {
+    if !Self::valid_run_id(run_id) {
       return Err(PortError::new(
         PortErrorKind::Rejected,
         "orca run id must be 1..=64 ASCII alphanumerics, `_` or `-`",
@@ -92,6 +89,12 @@ impl OrcaCaller {
     }
     self.run_id = Some(run_id.to_string());
     Ok(self)
+  }
+
+  fn valid_run_id(run_id: &str) -> bool {
+    run_id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+      && run_id.len() <= MAX_RUN_ID_LEN
+      && run_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
   }
 
   /// 1 回の呼び出しの期限を変える。
@@ -119,13 +122,43 @@ impl OrcaCaller {
   /// `run-current` の `runId`（ハンドルに今の Run がなければ `None`）。
   pub fn current_run_id(&self) -> Result<Option<String>, PortError> {
     let result = self.orchestration(OrcaVerb::RunCurrent, Vec::new(), None)?;
-    Ok(result.get("runId").and_then(Value::as_str).map(str::to_string))
+    let Some(run_id) = result.get("runId").and_then(Value::as_str) else { return Ok(None) };
+    if !Self::valid_run_id(run_id) {
+      return Err(error(PortErrorKind::Malformed, "run-current", "invalid run id"));
+    }
+    Ok(Some(run_id.to_string()))
   }
 
   /// `orca repo list --json` の `result` を返す。
   pub fn repo_list(&self) -> Result<Value, PortError> {
     let args = ["repo", "list", "--json"].into_iter().map(OsString::from).collect();
     self.invoke(args, None, "repo list")
+  }
+
+  /// `orca bot list --json` の名前の一覧（`doctor` が `lieutenant_bot`・`escalation.target_bot` の存在を確かめる）。
+  pub fn bot_names(&self) -> Result<Vec<String>, PortError> {
+    let args = ["bot", "list", "--json"].into_iter().map(OsString::from).collect();
+    let result = self.invoke(args, None, "bot list")?;
+    let bots = result
+      .get("bots")
+      .and_then(Value::as_array)
+      .ok_or_else(|| error(PortErrorKind::Malformed, "bot list", "missing `bots`"))?;
+    Ok(bots.iter().filter_map(|bot| bot.get("name").and_then(Value::as_str)).map(str::to_string).collect())
+  }
+
+  /// `doctor` の実機確認 U-1・U-3：この `orca` の `worker-start` が `--from <handle>` と `--worktree path:<path>` を
+  /// 受け付けるか（`--help` の文面だけを見る。出力はどこにも書かない）。
+  pub fn worker_start_supports_from_and_path(&self) -> Result<bool, PortError> {
+    let argv = ["orchestration", "worker-start", "--help"].into_iter().map(OsString::from).collect();
+    let spec = plain_spec(&self.program, argv, &self.env, self.timeout, None);
+    let output = ExitedOutput::from_outcome(BoundedProcessRunner::run(&spec), LABEL)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(
+      output.code == 0
+        && !output.truncated
+        && option_mentions(&text, "--from", "<handle>")
+        && option_mentions(&text, "--worktree", "path:<path>"),
+    )
   }
 
   /// `orca orchestration <verb> [--from] [--run] <args> --json` を実行し、`ok == true` かつ終了コード 0 のときだけ `result` を返す。
@@ -181,6 +214,26 @@ fn error_code(envelope: &Value) -> String {
 
 fn error(kind: PortErrorKind, what: &str, detail: &str) -> PortError {
   PortError::new(kind, &format!("{LABEL} {what}: {detail}"))
+}
+
+/// 説明は同じ行の次のオプションで終わる。別の引数の例に含まれる値を受理しない。
+fn option_mentions(help: &str, flag: &str, value: &str) -> bool {
+  help.lines().any(|line| {
+    let mut active = false;
+    for word in line.split_whitespace() {
+      let word = word.trim_matches(['[', ']', ',']);
+      if word.starts_with("--") {
+        let (name, arg) = word.split_once('=').unwrap_or((word, ""));
+        active = name == flag;
+        if active && arg == value {
+          return true;
+        }
+      } else if active && word.split('|').any(|v| v == value) {
+        return true;
+      }
+    }
+    false
+  })
 }
 
 #[cfg(test)]

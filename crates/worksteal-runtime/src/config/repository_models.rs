@@ -59,7 +59,7 @@ fn read_forbidden_models(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'
   for (i, pattern) in patterns.iter().enumerate() {
     match ModelGlob::parse(pattern) {
       | Ok(glob) => globs.push(glob),
-      | Err(reason) => ctx.reject(ConfigErrorCode::InvalidGlob, path.index(i), format!("`{pattern}`: {reason}")),
+      | Err(_) => ctx.reject(ConfigErrorCode::InvalidGlob, path.index(i), "invalid model glob"),
     }
   }
   let all_valid = globs.len() == patterns.len();
@@ -75,9 +75,9 @@ fn models_permitted(
   let path = repo.path("allowed_models");
   let mut permitted = true;
   for (j, model) in allowed.iter().enumerate() {
-    if let Some(glob) = forbidden.iter().find(|glob| glob.matches(model)) {
+    if forbidden.iter().any(|glob| glob.matches(model)) {
       permitted = false;
-      let message = format!("model `{model}` matches forbidden pattern `{glob}`");
+      let message = "model matches a forbidden pattern";
       ctx.reject(ConfigErrorCode::ForbiddenModel, path.index(j), message);
     }
   }

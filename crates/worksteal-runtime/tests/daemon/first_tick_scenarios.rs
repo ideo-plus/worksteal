@@ -51,6 +51,13 @@ impl OrcaPort for TracedOrca {
     self.0.start_worker(launch)
   }
 
+  fn lookup_worker(
+    &mut self,
+    key: &worksteal_runtime::IdempotencyKey,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
+    self.0.lookup_worker(key, stop)
+  }
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.0.worker_status(dispatch)
   }

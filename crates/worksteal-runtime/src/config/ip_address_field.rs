@@ -16,12 +16,12 @@ pub(crate) fn read_ip_address(
 ) -> Option<IpAddr> {
   let raw = section.text(ctx, key, Some("127.0.0.1"), false)?;
   let Ok(addr) = raw.parse::<IpAddr>() else {
-    ctx.reject(ConfigErrorCode::InvalidFormat, section.path(key), format!("`{raw}` is not a valid IP address"));
+    ctx.reject(ConfigErrorCode::InvalidFormat, section.path(key), "expected an IP address");
     return None;
   };
   ctx.normalize(&section.path(key), format!("{:?}", addr.to_string()));
   if loopback_only && !addr.is_loopback() {
-    ctx.reject(ConfigErrorCode::ForbiddenValue, section.path(key), format!("`{raw}` is not a loopback address"));
+    ctx.reject(ConfigErrorCode::ForbiddenValue, section.path(key), "expected a loopback address");
     return None;
   }
   Some(addr)

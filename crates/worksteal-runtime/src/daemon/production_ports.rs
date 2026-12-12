@@ -73,6 +73,11 @@ impl ProductionPorts {
     Self::build(config, origin, Carried::default())
   }
 
+  /// `orca run-current` で確かめた Run（起動時に DB の記録と照合する。REV46-006）。
+  pub fn orca_run_id(&self) -> &str {
+    self.origin.caller.run_id().unwrap_or_default()
+  }
+
   /// 引き継いだ `origin`・観測の状態と設定から組む（起動と再読込の共通部分。Orca の Run は確かめ直さない）。
   fn build(config: &ValidatedConfig, origin: Origin, carried: Carried) -> Result<Self, &'static str> {
     let Origin { caller, socket, search, home } = origin.clone();
@@ -156,9 +161,7 @@ fn shared_agent(config: &ValidatedConfig) -> Result<&str, &'static str> {
 
 /// `lsof`・`sysctl`（macOS の固定の場所、なければ検索パス）と、防護スクリプトが呼ぶ自分自身の実行ファイル。
 fn fixed_programs(search: &OsStr) -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
-  let locate = |fixed: &str, name: &str| {
-    AbsoluteProgram::new(Path::new(fixed)).or_else(|_| AbsoluteProgram::resolve(name, search))
-  };
+  let locate = |fixed: &str, name: &str| AbsoluteProgram::fixed_or_resolve(Path::new(fixed), name, search);
   let lsof = locate(HostBudgetMonitor::LSOF_PATH, "lsof").map_err(|_| "lsof is unavailable")?;
   let sysctl = locate(HostBudgetMonitor::SYSCTL_PATH, "sysctl").map_err(|_| "sysctl is unavailable")?;
   let worksteal = std::env::current_exe().map_err(|_| "the worksteal binary path is unknown")?;

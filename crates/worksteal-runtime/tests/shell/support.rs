@@ -284,3 +284,18 @@ impl World {
     std::fs::write(self.config_path(), yaml).expect("rewrite config");
   }
 }
+
+/// 本番のデーモンループが新しい核で Restarted と初回の巡回を処理し、閉じた受信口で停止する。
+pub fn restart_daemon(
+  core: worksteal_runtime::RuntimeCore<worksteal_runtime::SqliteStore>,
+  driver: &SyncDriver,
+  ports: &mut PortBundle<'_>,
+  now: u64,
+) {
+  use worksteal_runtime::{DaemonExit, DaemonRunner, FakeClock, LogLevel, LogSink};
+  let (sender, inbox) = std::sync::mpsc::sync_channel(1);
+  drop(sender);
+  let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
+  let mut daemon = DaemonRunner::new(core, driver.clone(), inbox, log, false);
+  assert_eq!(daemon.run(Some(ports), &FakeClock::new(TimestampSecs::new(now))), DaemonExit::Stopped);
+}

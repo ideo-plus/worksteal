@@ -59,7 +59,7 @@ fn check_unique(
     if let Some(first) = first_seen.get(id) {
       unique = false;
       let path = super::FieldPath::root().key("repositories").index(i).key(key);
-      ctx.reject(code, path, format!("`{id}` duplicates repositories[{first}].{key}"));
+      ctx.reject(code, path, format!("duplicates repositories[{first}].{key}"));
     } else {
       first_seen.insert(id, i);
     }

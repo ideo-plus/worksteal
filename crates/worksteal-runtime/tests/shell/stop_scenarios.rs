@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
-  DispatchId, OrcaPort, OrcaStatusSample, PortBundle, PortError, RepoId, RuntimeEnvelope, RuntimeInput,
+  DispatchId, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, RepoId, RuntimeEnvelope, RuntimeInput,
   StartGateVerdict, SyncDriver, TimerInput, WorkerLaunch,
 };
 
@@ -33,6 +33,13 @@ impl OrcaPort for CountingOrca<'_> {
     self.inner.start_worker(launch)
   }
 
+  fn lookup_worker(
+    &mut self,
+    key: &worksteal_runtime::IdempotencyKey,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
+    self.inner.lookup_worker(key, stop)
+  }
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.inner.worker_status(dispatch)
   }
@@ -43,7 +50,7 @@ impl OrcaPort for CountingOrca<'_> {
 }
 
 /// 起動命令 2 件のうち 1 件目の起動中に停止を受けると、1 件目の dispatch は核に記録されて行は完了し、
-/// 2 件目は起動しない（行は `InFlight` のまま残り、再起動の復旧で出し直す）。
+/// 2 件目は試行を予約せず、再起動後の配送で初めて起動する。
 #[test]
 fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
@@ -73,6 +80,45 @@ fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
   assert_eq!(recorded, 1, "the delivered launch is recorded in the core");
   let launches: Vec<_> = world.outbox().into_iter().filter(|row| row.1 == "SpawnWorker").collect();
   assert_eq!(launches.len(), 2, "{launches:?}");
-  assert_eq!(launches.iter().filter(|row| row.2 == "delivered").count(), 1, "{launches:?}");
-  assert_eq!(launches.iter().filter(|row| row.2 == "in_flight").count(), 1, "{launches:?}");
+  assert_eq!((launches[0].2.as_str(), launches[0].3), ("delivered", 1));
+  assert_eq!((launches[1].2.as_str(), launches[1].3), ("pending", 0));
+  world.boot();
+  assert_eq!(world.orca.distinct_starts(), 2);
+  let completed: Vec<_> =
+    world.outbox().into_iter().filter(|row| row.1 == "SpawnWorker").map(|row| (row.2, row.3)).collect();
+  assert_eq!(completed, [("delivered".into(), 1), ("delivered".into(), 1)]);
+}
+
+/// RRR46-002：停止を受けた後の最終確定（実行済みの配送の結果を核へ通す段）では、結果から生まれた行（ここでは
+/// 起動の失敗を担当中将へ知らせる行）を `InFlight` にしない。実行されない配送で試行を空費せず、`pending`・
+/// 試行 0 のまま残して再起動の復旧に任せる。
+#[test]
+fn rrr46_002_the_final_settlement_after_a_stop_does_not_spend_attempts() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.enqueue(ALPHA, &[7]);
+  world.orca.fail_next_start(PortError::new(PortErrorKind::Rejected, "refused"));
+  let started = Rc::new(Cell::new(0));
+  let driver = SyncDriver::new(world.config_path(), env());
+  let report = {
+    let mut orca = CountingOrca { inner: &mut world.orca, started: Rc::clone(&started) };
+    let mut ports = PortBundle {
+      github: &mut world.github,
+      orca: &mut orca,
+      git: &mut world.git,
+      host: &mut world.host,
+      notifier: &mut world.notifier,
+    };
+    let core = world.core.as_mut().expect("core");
+    let envelope =
+      RuntimeEnvelope { now: TimestampSecs::new(world.now), input: RuntimeInput::Timer(TimerInput::ScheduleRound) };
+    driver.drive_until(core, &mut ports, envelope, &mut || started.get() > 0)
+  };
+  assert!(report.fatal.is_none(), "{:?}", report.fatal);
+  assert_eq!(started.get(), 1);
+  let rows = world.outbox();
+  let launch: Vec<_> = rows.iter().filter(|row| row.1 == "SpawnWorker").collect();
+  assert_eq!(launch.iter().map(|row| row.2.as_str()).collect::<Vec<_>>(), vec!["dead_letter"], "{rows:?}");
+  let notices: Vec<_> = rows.iter().filter(|row| row.1 == "NotifyLieutenant").collect();
+  assert_eq!(notices.len(), 1, "the abandoned launch is reported: {rows:?}");
+  assert_eq!((notices[0].2.as_str(), notices[0].3), ("pending", 0), "the notice keeps all its attempts: {rows:?}");
 }

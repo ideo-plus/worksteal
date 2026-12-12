@@ -1,4 +1,4 @@
-//! 停止の手順の期限（配送中の効果と受信口の停止を待つのは最大 25 秒。launchd の `ExitTimeOut` 30 秒より短い）。
+//! シグナルを受けた時点からの停止計画と、launchd が SIGKILL を送るまでの猶予。
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,11 @@ pub struct ShutdownPlan {
 impl ShutdownPlan {
   /// 待つ上限。
   pub const GRACE: Duration = Duration::from_secs(25);
+
+  /// launchd の猶予。停止確認を挟まない最長の書き込み段は Git 防護の 8 呼び出し（各 30 秒）。
+  /// Orca の起動 60 秒とゲート記録 30 秒もこの枠内。続けて SQLite 書き込みのロック待ち
+  /// 最大 60 秒と、受信口の終了・OS の処理の余裕を見込む。
+  pub const LAUNCHD_EXIT_TIMEOUT_SECS: u64 = 8 * 30 + 60 + Self::GRACE.as_secs() + 5;
 
   /// 今から `GRACE` の期限。
   pub fn start() -> Self {

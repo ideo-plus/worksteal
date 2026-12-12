@@ -136,10 +136,21 @@ impl OrcaPort for FakeOrca {
       | Some(StartScript::Fail(error)) => Err(error),
       | Some(StartScript::AcceptThenLose) => {
         self.issue(&launch.idempotency_key)?;
-        Err(PortError::new(PortErrorKind::Unavailable, "worker-start response lost"))
+        Err(PortError::new(PortErrorKind::StartUnconfirmed, "worker-start response lost"))
       },
       | None => self.issue(&launch.idempotency_key),
     }
+  }
+
+  fn lookup_worker(
+    &mut self,
+    key: &IdempotencyKey,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<crate::WorkerLookup, PortError> {
+    if stop() {
+      return Ok(crate::WorkerLookup::Interrupted);
+    }
+    Ok(self.issued.get(key).cloned().map_or(crate::WorkerLookup::Absent, crate::WorkerLookup::Found))
   }
 
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {

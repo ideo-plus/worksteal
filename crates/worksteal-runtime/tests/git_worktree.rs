@@ -361,7 +361,8 @@ fn push_guard_stays_in_its_worktree_and_gates_every_push() {
   sandbox.git(&guarded, &["push", "origin", &target]);
   let pushed = sandbox.remote_ref(&branch).expect("pushed");
   let args = fs::read_to_string(sandbox.root.join("verify-args")).expect("verify args");
-  assert_eq!(args.trim(), format!("verify-epoch --repo o/r --task {TASK} --epoch 7"));
+  let socket = sandbox.root.join("work").join("worksteal.sock");
+  assert_eq!(args.trim(), format!("verify-epoch --socket {} --repo o/r --task {TASK} --epoch 7", socket.display()));
 
   sandbox.git(&guarded, &["reset", "--hard", "HEAD~1"]);
   sandbox.commit(&guarded, "rewritten.txt");

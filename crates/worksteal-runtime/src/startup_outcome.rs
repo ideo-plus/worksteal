@@ -1,7 +1,7 @@
 //! 起動経路の結果（SC-023・REV28-007）。設定の検証に通るまで DB にもポートにも触れない。
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use worksteal_domain::GlobalHostBudget;
 
@@ -19,6 +19,13 @@ pub struct StartupOutcome {
   violations: Vec<ConfigViolation>,
   database_created: bool,
 }
+
+/// 起動の照合で Orca の Run が替わり、配送を始めた起動命令が残っていた（REV46-006）。
+pub(crate) const ORCA_RUN_CHANGED: &str = "orca_run_changed";
+
+/// `orca_run_changed` の回復手順（REV47-001）。固定の文で、パスも値も入れない。
+const ORCA_RUN_CHANGED_REMEDY: &str = "stop the service (launchctl bootout), run worksteal acknowledge-orca-run \
+                                       --config <path>, then start it again (launchctl bootstrap)";
 
 impl StartupOutcome {
   /// 設定の違反で止めた（終了コード 2、違反ごとに `<コード> <パス>: <理由>` の 1 行）。DB は作らない。
@@ -52,7 +59,11 @@ impl StartupOutcome {
   pub fn log_records(&self, ts_ms: u64) -> Vec<LogRecord> {
     let failed = LogRecord::new(ts_ms, LogEvent::StartupFailed);
     if self.violations.is_empty() {
-      return vec![failed.with_code(self.code)];
+      let failed = failed.with_code(self.code);
+      return vec![match self.code {
+        | ORCA_RUN_CHANGED => failed.with_remedy(ORCA_RUN_CHANGED_REMEDY),
+        | _ => failed,
+      }];
     }
     self
       .violations
@@ -94,8 +105,22 @@ impl StartupOutcome {
 
   /// 検証済みの設定で DB を開き、スキーマ指紋の確認・hydrate・`WellFormed` を経て核を組む（失敗は終了コード 3）。
   pub fn open(config: ValidatedConfig, host_budget: GlobalHostBudget) -> Result<RuntimeCore<SqliteStore>, Self> {
-    let db_path = PathBuf::from(&config.storage().sqlite_path);
-    let store = SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))?;
+    let store = Self::open_database(&config)?;
+    Self::hydrate(config, store, host_budget)
+  }
+
+  /// 検証済みの設定の DB を開く（スキーマ指紋の確認まで。失敗は終了コード 3）。
+  pub fn open_database(config: &ValidatedConfig) -> Result<SqliteStore, Self> {
+    let db_path = config.database_path();
+    SqliteStore::open(&db_path, config.storage().busy_timeout_ms).map_err(|e| store_failed(&e))
+  }
+
+  /// 開いた DB から状態を復元し、`WellFormed` を確かめて核を組む（失敗は終了コード 3）。
+  pub fn hydrate(
+    config: ValidatedConfig,
+    store: SqliteStore,
+    host_budget: GlobalHostBudget,
+  ) -> Result<RuntimeCore<SqliteStore>, Self> {
     let input = store.load().map_err(|e| store_failed(&e))?;
     let shell = store.load_shell().map_err(|e| store_failed(&e))?;
     let gateway = CoreGateway::hydrate(input, host_budget).map_err(|e| hydrate_failed(&e))?;

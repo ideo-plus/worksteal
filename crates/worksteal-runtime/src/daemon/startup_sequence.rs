@@ -1,7 +1,7 @@
 //! 起動の順序（設計書 §4.5）：設定 → `InstanceLock` → SQLite → 受信口の bind。各段の失敗は終了コードを持つ。
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
 
 use worksteal_domain::{GlobalHostBudget, Permille};
@@ -9,8 +9,8 @@ use worksteal_domain::{GlobalHostBudget, Permille};
 use super::{InstanceLock, ListenerSet, LoopMessage, ShutdownPlan, SystemClock};
 use crate::{
   ConfigErrorCode, ConfigViolation, ControlSocketServer, DryRunSink, EnvLookup, FieldPath, LocalWebhookServer,
-  MetricsHttpServer, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore, StartupOutcome,
-  ValidatedConfig, build_dry_run,
+  MetricsHttpServer, OrcaRunBinding, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore,
+  StartupOutcome, ValidatedConfig, build_dry_run,
 };
 
 /// bind の途中で失敗したときに、起動済みの受信口の終了を待つ上限。
@@ -103,13 +103,38 @@ impl StartupSequence {
 
   /// 3：SQLite（スキーマ指紋・hydrate・`WellFormed`）。ホスト資源は最初の標本までは割当を止める上限値を置く。
   pub fn open_store(config: ValidatedConfig) -> Result<RuntimeCore<SqliteStore>, StartupOutcome> {
+    let store = StartupOutcome::open_database(&config)?;
+    Self::hydrate(config, store)
+  }
+
+  /// 3a：本番の起動で、開いた DB を hydrate する前に Orca の Run を照合する（REV46-006）。
+  pub fn hydrate(config: ValidatedConfig, store: SqliteStore) -> Result<RuntimeCore<SqliteStore>, StartupOutcome> {
     let budget = blocking_budget(&config);
-    StartupOutcome::open(config, budget)
+    StartupOutcome::hydrate(config, store, budget)
+  }
+
+  /// 3b：記録済みの Orca の Run と `orca run-current` の Run を照合する。Run が違い、配送を始めた未完了の起動命令
+  /// （`in_flight`・`failed_retry`）が残っていれば、二重起動を避けて終了コード 3 で止める（REV46-006）。なければ
+  /// 今の Run を記録する。止めた後の回復は `worksteal acknowledge-orca-run`（REV47-001）。
+  pub fn bind_orca_run(store: &mut SqliteStore, current_run: &str) -> Result<OrcaRunBinding, StartupOutcome> {
+    let binding = store.bind_orca_run(current_run).map_err(|_| {
+      StartupOutcome::runtime_failure("orca_run_unrecorded", "the orca run cannot be recorded in the database", true)
+    })?;
+    if binding.admits() {
+      Ok(binding)
+    } else {
+      Err(StartupOutcome::runtime_failure(
+        crate::startup_outcome::ORCA_RUN_CHANGED,
+        "the orca run changed while started worker launches are still open; stop the service (launchctl bootout), \
+         run `worksteal acknowledge-orca-run --config <path>`, then start it again (launchctl bootstrap)",
+        true,
+      ))
+    }
   }
 
   /// 3'：`--dry-run` は DB を読み取り専用で読み、書き込み口を持たない核を組む。
   pub fn open_dry_run(config: ValidatedConfig) -> Result<RuntimeCore<DryRunSink>, StartupOutcome> {
-    let db = PathBuf::from(&config.storage().sqlite_path);
+    let db = config.database_path();
     let (input, shell) = ReadOnlySnapshot::load(&db)
       .map_err(|_| StartupOutcome::runtime_failure("database_unreadable", "the database cannot be read", false))?;
     build_dry_run(input, shell, config)

@@ -45,9 +45,13 @@ impl ChildWorktreeLayout {
 
   /// 子作業ツリーの名前（ブランチ名を兼ねる）。
   pub fn child_name(&self, task: &TaskUlid, epoch: FencingEpoch) -> String {
+    format!("{}{}", self.prefix, Self::task_suffix(task, epoch))
+  }
+
+  pub(super) fn task_suffix(task: &TaskUlid, epoch: FencingEpoch) -> String {
     let ulid = task.as_str();
     let tail = ulid.get(ulid.len().saturating_sub(ULID_TAIL)..).unwrap_or(ulid).to_ascii_lowercase();
-    format!("{}-{tail}-e{}", self.prefix, epoch.get())
+    format!("-{tail}-e{}", epoch.get())
   }
 
   /// 子作業ツリーのパス。

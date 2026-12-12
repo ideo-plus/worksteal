@@ -7,6 +7,16 @@ use super::{AuditRecord, CommitBatch, DispatchRecord, StoreError};
 use crate::outbox::encode_payload;
 use crate::{IdempotencyKey, OutboxRecord, OutboxTransition, WorktreePath};
 
+/// ドメインのステップを進めず、現 commit_seq の空き位置から書く。
+pub(super) fn write_side_batch(
+  tx: &Transaction<'_>,
+  batch: &CommitBatch,
+  at: worksteal_domain::TimestampSecs,
+) -> Result<Vec<IdempotencyKey>, StoreError> {
+  let (commit_seq, first_index) = side_position(tx)?;
+  write_batch(tx, batch, commit_seq, first_index, to_sql_int(at.get(), "created_at")?)
+}
+
 /// 行の束を書き、既存のキーと重なって挿入しなかった Outbox 行のキーを返す。
 ///
 /// 新しい Outbox 行は `(commit_seq, first_index + i)` の位置に置く。

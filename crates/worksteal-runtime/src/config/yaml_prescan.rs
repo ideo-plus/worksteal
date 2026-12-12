@@ -43,7 +43,8 @@ pub(crate) fn prescan(input: &[u8]) -> Result<(YamlNode, Vec<ConfigViolation>), 
     .map_err(|e| fatal(ConfigErrorCode::Syntax, FieldPath::root(), format!("input is not valid UTF-8: {e}")))?;
   let mut builder = TreeBuilder { stack: Vec::new(), root: None, documents: 0, nodes: 0, duplicates: Vec::new() };
   for item in Parser::new_from_str(text) {
-    let (event, span) = item.map_err(|e| fatal(ConfigErrorCode::Syntax, builder.current_path(), e.to_string()))?;
+    let (event, span) =
+      item.map_err(|_| fatal(ConfigErrorCode::Syntax, builder.current_path(), "invalid YAML syntax".to_string()))?;
     builder.accept(event, span).map_err(|violation| ConfigReport::new(vec![violation]))?;
   }
   builder.finish()
@@ -92,9 +93,8 @@ impl TreeBuilder {
     if anchor != 0 {
       return Err(self.violation(ConfigErrorCode::AliasForbidden, span, "YAML anchors are forbidden"));
     }
-    if let Some(tag) = tag {
-      let message = format!("YAML tag `{}{}` is forbidden", tag.handle, tag.suffix);
-      return Err(self.violation(ConfigErrorCode::TagForbidden, span, &message));
+    if tag.is_some() {
+      return Err(self.violation(ConfigErrorCode::TagForbidden, span, "YAML tags are forbidden"));
     }
     self.nodes += 1;
     if self.nodes > MAX_NODES {

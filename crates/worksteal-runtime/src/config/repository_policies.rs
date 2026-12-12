@@ -48,7 +48,7 @@ pub(crate) fn read_retry(ctx: &mut ValidationContext<'_>, repo: &MappingReader<'
   for (i, pair) in backoff.windows(2).enumerate() {
     if pair[1] < pair[0] {
       consistent = false;
-      let message = format!("backoff_secs must be non-decreasing ({} < {})", pair[1], pair[0]);
+      let message = "backoff_secs must be non-decreasing";
       ctx.reject(ConfigErrorCode::Inconsistent, path.index(i + 1), message);
     }
   }

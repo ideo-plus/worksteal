@@ -22,9 +22,31 @@ pub struct OutboxRecord {
   pub status: OutboxStatus,
   /// これまでの配送回数。
   pub attempts: u32,
+  /// SQLite の配送行に残した最新の結果。試行予約だけでは書き換えない。
+  pub last_error: Option<String>,
 }
 
 impl OutboxRecord {
+  pub(crate) const START_UNCONFIRMED: &'static str = "OrcaStartUnconfirmed";
+
+  pub(crate) const DIRECT_GATE: &'static str = "GateRecordPendingDirect";
+  pub(crate) const LOCATED_GATE: &'static str = "GateRecordPendingLocated";
+  pub(crate) const EXITED_DIRECT: &'static str = "OrcaRunExitedDirect";
+
+  /// 起動の応答が不明で印の照合を待っている。
+  pub fn start_unconfirmed(&self) -> bool {
+    self.last_error.as_deref() == Some(Self::START_UNCONFIRMED)
+  }
+
+  pub(crate) fn direct_gate(&self) -> bool {
+    matches!(self.last_error.as_deref(), Some(Self::DIRECT_GATE | Self::EXITED_DIRECT))
+  }
+
+  pub(crate) fn gate_pending(&self) -> bool {
+    self.direct_gate()
+      || matches!(self.last_error.as_deref(), Some(Self::LOCATED_GATE | "GateRecordStartFailed" | "OrcaRunExited"))
+  }
+
   /// 確定直後（`Pending`・配送 0 回）の行を作る。
   pub fn pending(key: IdempotencyKey, repo: RepoId, payload: OutboxPayload) -> Self {
     let (task, epoch) = match &payload {
@@ -32,12 +54,15 @@ impl OutboxRecord {
       | OutboxPayload::Interrupt(order) => (Some(order.task.clone()), Some(order.stale_epoch)),
       | OutboxPayload::Notice(message) => (notice_task(message), None),
     };
-    Self { key, repo, task, epoch, payload, status: OutboxStatus::Pending, attempts: 0 }
+    Self { key, repo, task, epoch, payload, status: OutboxStatus::Pending, attempts: 0, last_error: None }
   }
 
   /// 遷移を適用した写しを返す。
   pub fn advanced(&self, transition: &OutboxTransition) -> Self {
     let mut next = self.clone();
+    if let Some(code) = &transition.last_error {
+      next.last_error = Some(code.clone());
+    }
     next.status = transition.status;
     next.attempts = transition.attempts;
     next

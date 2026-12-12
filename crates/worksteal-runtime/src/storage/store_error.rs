@@ -5,6 +5,8 @@ use core::fmt;
 /// 永続化層の失敗。`exit_code` が 3 のものは起動時に Fail-First で停止する。
 #[derive(Debug)]
 pub enum StoreError {
+  /// 旧ワーカーの不在または終了を確かめられなかったため、回復を保留した。
+  RecoveryHeld(String),
   /// SQLite が返したエラー（制約・トリガ違反を含む）。
   Sqlite(rusqlite::Error),
   /// DB ファイルの親ディレクトリを作れなかった。
@@ -77,6 +79,7 @@ impl StoreError {
 impl fmt::Display for StoreError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      | Self::RecoveryHeld(reason) => f.write_str(reason),
       | Self::Sqlite(e) => write!(f, "sqlite: {e}"),
       | Self::Io(e) => write!(f, "io: {e}"),
       | Self::WalUnavailable { mode } => write!(f, "journal_mode=WAL is unavailable (got `{mode}`)"),

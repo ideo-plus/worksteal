@@ -11,7 +11,7 @@ use worksteal_runtime::{
   AbsoluteProgram, ChildWorktreeLayout, ChildWorktreePlan, DispatchId, EnvVarName, EscalationChannel, GateDenial,
   IdempotencyKey, LieutenantMessage, LieutenantNotice, LieutenantNotifier, LieutenantNotifierPort, ModelName,
   OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortErrorKind, RepoDisplayNames, RepoId, StartGateClient,
-  StartGateVerdict, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreePath,
+  StartGateVerdict, StartReceipt, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase, WorktreePath,
 };
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -343,8 +343,8 @@ fn a_lost_start_response_is_recovered_from_the_listing() {
   };
   let mut adapter = orca.adapter();
   assert_eq!(
-    adapter.start_worker(&launch(6, WorktreeAssignment::NewChild(plan))).expect("recovered"),
-    dispatch("ctx_new")
+    adapter.start_worker_until(&launch(6, WorktreeAssignment::NewChild(plan)), &mut || false).expect("recovered"),
+    Some(StartReceipt::Located(dispatch("ctx_new")))
   );
   let start = orca.calls_of("worker-start").first().cloned().expect("start");
   assert!(start.contains(&format!("--worktree=path:{}", orca.root.join("ws/ws-steal-q69g5fav-e6").display())));
@@ -567,4 +567,69 @@ fn the_report_socket_is_single_quoted_for_posix_shells() {
     .expect("sh");
   let third = String::from_utf8(output.stdout).expect("utf8");
   assert_eq!(third.trim_end(), "/srv/x/Application Support/it's/worksteal.sock");
+}
+
+#[test]
+fn stop_seen_after_task_list_prevents_worker_start() {
+  let orca = FakeOrca::new();
+  orca.reply("task-list", &tasks(&[]));
+  orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_unexpected"})));
+  let target = WorktreeAssignment::Existing(wt(&orca.root.join("ws/child")));
+  let mut adapter = orca.adapter();
+  let mut stop = || !orca.calls_of("task-list").is_empty();
+  assert_eq!(adapter.start_worker_until(&launch(1, target), &mut stop).expect("checked"), None);
+  assert_eq!(orca.calls_of("task-list").len(), 1);
+  assert!(orca.calls_of("worker-start").is_empty());
+}
+
+#[test]
+fn recovery_requires_the_marked_dispatch_to_have_exited() {
+  let orca = FakeOrca::new();
+  let marker = marker(1);
+  orca.reply("task-list", &tasks(&[("t1", &marker)]));
+  orca.reply("worker-list", &workers(&[("ctx_prior", "t1")], None));
+  for verdict in ["live", "unknown"] {
+    orca.reply("worker-show", &ok(&json!({"projection":{"liveness":{"verdict":verdict},"outcome":"succeeded"}})));
+    assert!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), None).is_err());
+  }
+  orca.reply("worker-show", &ok(&json!({"projection":{"liveness":{"verdict":"exited"}}})));
+  let known = dispatch("ctx_prior");
+  assert_eq!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), Some(&known)).expect("exit"), Some(known));
+  assert!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), Some(&dispatch("ctx_other"))).is_err());
+  orca.reply("task-list", &ok(&json!({"runId":RUN,"count":0,"tasks":[],"page":{"hasMore":true}})));
+  assert!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), None).is_err());
+  assert!(orca.calls_of("worker-start").is_empty());
+}
+
+#[test]
+fn an_unread_task_list_cursor_prevents_start_and_offline_acknowledgement() {
+  let orca = FakeOrca::new();
+  let mut adapter = orca.adapter();
+  let target = WorktreeAssignment::Existing(wt(&orca.root.join("ws/child")));
+  for meta in [
+    json!({"nextCursor":"next"}),
+    json!({"page":{"nextCursor":"next"}}),
+    json!({"page":{"hasMore":false,"nextCursor":"next"}}),
+  ] {
+    let mut listed = json!({"runId":RUN,"count":0,"tasks":[]});
+    listed.as_object_mut().unwrap().extend(meta.as_object().unwrap().clone());
+    orca.reply("task-list", &ok(&listed));
+    assert_eq!(adapter.start_worker(&launch(1, target.clone())).unwrap_err().kind(), PortErrorKind::Unavailable);
+    assert!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), None).is_err());
+  }
+  assert!(orca.calls_of("worker-start").is_empty());
+}
+
+#[test]
+fn a_complete_worker_list_still_returns_its_dispatch_when_stop_arrives() {
+  let orca = FakeOrca::new();
+  orca.reply("task-list", &tasks(&[("old", &marker(1))]));
+  orca.reply("worker-list", &workers(&[("ctx_known", "old")], None));
+  let target = WorktreeAssignment::Existing(wt(&orca.root.join("ws/child")));
+  let mut stop = || !orca.calls_of("worker-list").is_empty();
+  assert_eq!(
+    orca.adapter().start_worker_until(&launch(1, target), &mut stop).unwrap(),
+    Some(StartReceipt::LocatedAtStop(dispatch("ctx_known")))
+  );
+  assert!(orca.calls_of("worker-start").is_empty());
 }

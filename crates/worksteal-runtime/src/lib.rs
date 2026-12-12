@@ -49,7 +49,8 @@ pub use core_gateway::{
 };
 pub use daemon::{
   ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
-  LoopMessage, ProductionPorts, ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence, SystemClock,
+  LoopMessage, OfflineStatus, ProductionPorts, SecretsNotRead, ShutdownPlan, ShutdownSignal, SignalThread,
+  StartupSequence, SystemClock, status_text,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -70,8 +71,8 @@ pub use ports::{
   ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
   HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort,
   OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot,
-  ReportedViolation, StartGateVerdict, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch,
-  WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
+  ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent,
+  WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
 pub use runtime_bootstrap::RuntimeBootstrap;
@@ -84,7 +85,8 @@ pub use secret::SecretValue;
 pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
-  AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey, LeaseRecord, PersistedStep,
-  PoolRecord, ReadOnlySnapshot, ShellRecords, SlotRecord, SqliteStore, StoreError, TaskRecord,
+  AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey,
+  LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, ReadOnlySnapshot, ShellRecords,
+  SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord,
 };
 pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

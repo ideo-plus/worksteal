@@ -21,9 +21,17 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     let mut batch = CommitBatch::default();
     let mut requests = Vec::new();
-    for key in self.outbox.due_keys(now) {
-      let Some(row) = self.outbox.get(&key).cloned() else { continue };
-      requests.extend(self.plan_delivery(row, now, &mut batch));
+    let rows = self.outbox.rows();
+    let mut launch_in_flight =
+      rows.iter().any(|row| row.is_launch() && matches!(row.status, OutboxStatus::InFlight { .. }));
+    for row in rows.iter().filter(|row| row.status.is_due(now)) {
+      if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
+        continue;
+      }
+      if let Some(request) = self.plan_delivery(row.clone(), now, &mut batch) {
+        launch_in_flight |= row.is_launch();
+        requests.push(request);
+      }
     }
     if self.record_side(batch, now, out) {
       for request in requests {
@@ -32,13 +40,36 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
+  fn needs_receipt(&self, row: &OutboxRecord) -> bool {
+    row.start_unconfirmed() || row.gate_pending() || self.launched_unrecorded(row)
+  }
+
+  fn waits_for_prior_launch(&self, row: &OutboxRecord) -> bool {
+    let OutboxPayload::Launch(order) = &row.payload else { return false };
+    let gated = order.record_start || self.is_gated(&row.repo);
+    self.outbox.rows().iter().filter(|prior| self.needs_receipt(prior)).any(|prior| {
+      !prior.direct_gate()
+        || !self.launched_unrecorded(prior)
+        || gated
+        || (row.repo == prior.repo && row.task == prior.task)
+    })
+  }
+
   /// 1 行の配送を計画する。配送しない行（`Superseded` にした起動命令）は `None`。
   fn plan_delivery(&self, row: OutboxRecord, now: TimestampSecs, batch: &mut CommitBatch) -> Option<PortRequest> {
-    let attempt = row.attempts.saturating_add(1);
     if self.launched_unrecorded(&row) {
+      let attempt = row.attempts;
       batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
       return Some(PortRequest::RecordStart { key: row.key, repo: row.repo });
     }
+    if row.gate_pending() {
+      // 配送行が要求する世代の dispatch を読み戻せない間は再起動しない。
+      return None;
+    }
+    if row.start_unconfirmed() {
+      return self.plan_lookup(&row, batch);
+    }
+    let attempt = row.attempts.saturating_add(1);
     if row.is_launch() && !self.lease_matches(&row) {
       batch.transitions.push(transition(&row, OutboxStatus::Superseded, row.attempts, None));
       batch.audits.extend(superseded_after_attempt(&row));
@@ -59,9 +90,22 @@ impl<S: CommitSink> RuntimeCore<S> {
     Some(PortRequest::Deliver { key: row.key, payload: Box::new(row.payload) })
   }
 
+  fn plan_lookup(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Option<PortRequest> {
+    let OutboxPayload::Launch(order) = &row.payload else { return None };
+    let known = self.dispatches.get(&(row.repo.clone(), order.launch.task.clone()))?;
+    let worktree = known.worktree.as_ref().filter(|_| known.epoch == order.launch.epoch)?.clone();
+    batch.transitions.push(transition(row, OutboxStatus::InFlight { attempt: row.attempts }, row.attempts, None));
+    Some(PortRequest::ReconcileStart {
+      key: row.key.clone(),
+      repo: row.repo.clone(),
+      worktree,
+      record_start: order.record_start,
+    })
+  }
+
   /// ゲート対象の起動命令で、その世代の起動（dispatch）を記録済みか。起動の記録（`record_start`）だけが
   /// 失敗して再試行を待つ命令で、リースが外れても記録の義務は残る（`LaunchedUnrecorded` の後）。
-  fn launched_unrecorded(&self, row: &OutboxRecord) -> bool {
+  pub(super) fn launched_unrecorded(&self, row: &OutboxRecord) -> bool {
     let OutboxPayload::Launch(order) = &row.payload else { return false };
     order.record_start
       && self
@@ -76,12 +120,19 @@ impl<S: CommitSink> RuntimeCore<S> {
     let OutboxStatus::InFlight { attempt } = row.status else { return };
     let mut batch = CommitBatch::default();
     match input.outcome {
-      | DeliveryOutcome::Launched { dispatch, worktree } => {
+      | DeliveryOutcome::Launched { receipt, worktree } => {
+        let attempt = receipt.used_attempts(attempt);
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
-        batch.dispatches.extend(started(&row, dispatch, worktree, now));
+        batch.dispatches.extend(started(&row, Some(receipt.into_id()), worktree, now));
       },
-      | DeliveryOutcome::LaunchedUnrecorded { dispatch, worktree, error } => {
-        batch.dispatches.extend(started(&row, dispatch.clone(), worktree, now));
+      | DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error } => {
+        let attempt = receipt.used_attempts(attempt);
+        let code = match &receipt {
+          | crate::StartReceipt::Direct(_) => OutboxRecord::DIRECT_GATE,
+          | crate::StartReceipt::Located(_) | crate::StartReceipt::LocatedAtStop(_) => OutboxRecord::LOCATED_GATE,
+        };
+        let dispatch = receipt.into_id();
+        batch.dispatches.extend(started(&row, Some(dispatch.clone()), worktree, now));
         batch.audits.push(AuditRecord {
           event_type: "GateRecordStartFailed",
           repo: Some(row.repo.clone()),
@@ -89,7 +140,21 @@ impl<S: CommitSink> RuntimeCore<S> {
           epoch: row.epoch.map(|epoch| epoch.get()),
           summary: json!({ "key": row.key.as_str(), "dispatch": dispatch.as_str(), "kind": format!("{:?}", error.kind()) }),
         });
-        self.fail_delivery(&row, attempt, &error, now, &mut batch);
+        batch.transitions.push(defer(&row, attempt, now, Some(code.into())));
+      },
+      | DeliveryOutcome::Interrupted => {
+        let used = if row.start_unconfirmed() { attempt } else { attempt.saturating_sub(1) };
+        batch.transitions.push(transition(&row, OutboxStatus::FailedRetry { attempt: used, next_at: now }, used, None));
+      },
+      | DeliveryOutcome::StartUnconfirmed(worktree) => {
+        batch.dispatches.extend(started(&row, None, worktree, now));
+        batch.transitions.push(defer(&row, attempt, now, Some(OutboxRecord::START_UNCONFIRMED.into())));
+      },
+      | DeliveryOutcome::StartStillUnconfirmed => {
+        batch.transitions.push(defer(&row, attempt, now, None));
+      },
+      | DeliveryOutcome::Failed(_) if self.launched_unrecorded(&row) => {
+        batch.transitions.push(defer(&row, attempt, now, None));
       },
       | DeliveryOutcome::Completed => {
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
@@ -124,6 +189,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       .iter()
       .filter_map(|row| match row.status {
         | OutboxStatus::InFlight { attempt } => {
+          Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
+        },
+        | OutboxStatus::FailedRetry { attempt, .. } if row.start_unconfirmed() => {
           Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
         },
         | _ => None,
@@ -167,7 +235,7 @@ impl<S: CommitSink> RuntimeCore<S> {
 /// 起動した dispatch と作業ツリーの記録（`Launch` の行だけ）。
 fn started(
   row: &OutboxRecord,
-  dispatch: DispatchId,
+  dispatch: Option<DispatchId>,
   worktree: WorktreePath,
   now: TimestampSecs,
 ) -> Option<DispatchRecord> {
@@ -177,10 +245,16 @@ fn started(
     worker: order.launch.worker.clone(),
     epoch: order.launch.epoch,
     task: order.launch.task.clone(),
-    dispatch: Some(dispatch),
+    dispatch,
     worktree: Some(worktree),
     started_at: now,
   })
+}
+
+fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<String>) -> OutboxTransition {
+  let delay = RetrySchedule::backoff_secs(attempt, crate::PortErrorKind::Unavailable);
+  let next_at = TimestampSecs::new(now.get().saturating_add(delay));
+  transition(row, OutboxStatus::FailedRetry { attempt, next_at }, attempt, code)
 }
 
 fn transition(row: &OutboxRecord, status: OutboxStatus, attempts: u32, last_error: Option<String>) -> OutboxTransition {

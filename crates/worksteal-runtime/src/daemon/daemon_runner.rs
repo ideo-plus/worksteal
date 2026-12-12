@@ -116,11 +116,11 @@ impl Inbox {
 }
 
 /// 単一イベントループ。`ports` が `None`（`--dry-run`）なら、核はポート要求を出さず、標本採りとポーリングもしない。
-pub struct DaemonRunner<S: CommitSink> {
+pub struct DaemonRunner<S: CommitSink, W = Box<dyn std::io::Write + Send>> {
   core: RuntimeCore<S>,
   driver: SyncDriver,
   inbox: Inbox,
-  log: LogSink,
+  log: LogSink<W>,
   dry_run: bool,
   tally: ShellTally,
   next_poll: TimestampSecs,
@@ -129,13 +129,13 @@ pub struct DaemonRunner<S: CommitSink> {
   reloaded_last_turn: bool,
 }
 
-impl<S: CommitSink> DaemonRunner<S> {
+impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// ループを組む。`dry_run` なら状態を変える制御要求に `DryRun` を返す。
   pub fn new(
     core: RuntimeCore<S>,
     driver: SyncDriver,
     inbox: Receiver<LoopMessage>,
-    log: LogSink,
+    log: LogSink<W>,
     dry_run: bool,
   ) -> Self {
     Self {
@@ -673,6 +673,7 @@ fn command_repo(command: &crate::ControlCommand) -> Option<RepoId> {
 const fn kind_name(kind: PortErrorKind) -> &'static str {
   match kind {
     | PortErrorKind::Unavailable => "unavailable",
+    | PortErrorKind::StartUnconfirmed => "start_unconfirmed",
     | PortErrorKind::RateLimited => "rate_limited",
     | PortErrorKind::Malformed => "malformed",
     | PortErrorKind::Rejected => "rejected",
@@ -684,7 +685,7 @@ fn sample_source(error: &PortError) -> &'static str {
   if error.detail().starts_with("heavy-queue") { "heavy_queue" } else { "sysctl" }
 }
 
-impl<S: CommitSink> core::fmt::Debug for DaemonRunner<S> {
+impl<S: CommitSink, W> core::fmt::Debug for DaemonRunner<S, W> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     f.debug_struct("DaemonRunner").field("dry_run", &self.dry_run).finish_non_exhaustive()
   }
