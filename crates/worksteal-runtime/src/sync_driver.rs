@@ -286,12 +286,10 @@ fn handover(
   // 起動後・記録前に落ちた場合、動作中の新担当自身を危険な旧担当と取り違えない。
   match ports.orca.lookup_worker(&launch.idempotency_key, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
-      return Some((
-        finish_start(ports, &launch.repo, order.record_start, crate::StartReceipt::Located(dispatch), path.clone()),
-        "orca",
-      ));
+      let receipt = crate::StartReceipt::found_before_start(dispatch, stop());
+      return Some((finish_start(ports, &launch.repo, order.record_start, receipt, path.clone()), "orca"));
     },
-    | Ok(crate::WorkerLookup::Interrupted) => return None,
+    | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
     | Ok(crate::WorkerLookup::Absent) => {},
   }

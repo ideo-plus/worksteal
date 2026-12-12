@@ -178,6 +178,38 @@ fn rr37_002_dry_run_core_emits_no_request_for_any_input() {
   }
 }
 
+#[test]
+fn handover_recheck_uses_new_child_when_unpushed_changes_are_resolved() {
+  use worksteal_runtime::WorktreeBase;
+  for (state, branch, expected) in [
+    (WorktreeState::NoPrClean, None, WorktreeBase::DefaultBranch),
+    (WorktreeState::NoPrWithPushedBranch, Some("feature/task"), WorktreeBase::PushedBranch("feature/task".into())),
+  ] {
+    let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+    let task = world.enqueue(ALPHA, &[5]);
+    world.timer(TimerInput::ScheduleRound);
+    requeue_with_prior(&mut world, &task);
+    let prior = prior_worktree(&world);
+    let first =
+      WorktreeInspection { unpushed_safe: true, ..inspection(&world, WorktreeState::NoPrWithUnpushedLocalDiff, None) };
+    world.git.set_inspection(prior.clone(), first);
+    world.timer(TimerInput::ScheduleRound);
+    let latest = inspection(&world, state, branch);
+    world.git.set_inspection(prior, latest);
+    let before = world.git.calls().len();
+    world.timer(TimerInput::ScheduleRound);
+    let bases: Vec<_> = world.git.calls()[before..]
+      .iter()
+      .filter_map(|call| match call {
+        | GitCall::PrepareChild(plan) => Some(&plan.base),
+        | _ => None,
+      })
+      .collect();
+    assert_eq!(bases, [&expected]);
+    assert_eq!(world.orca.distinct_starts(), 2);
+  }
+}
+
 /// CodeRabbit（`assignment.rs`）：push 済みブランチからの続行は、検査で見つけたブランチの実名から子作業ツリーを作る。
 #[test]
 fn pushed_branch_handover_uses_the_inspected_branch() {

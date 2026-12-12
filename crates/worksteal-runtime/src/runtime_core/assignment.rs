@@ -103,13 +103,6 @@ impl<S: CommitSink> RuntimeCore<S> {
     let command = GatewayCommand::Tick { repo: repo.clone(), command: TickCommand::ScheduleOne { worker } };
     let Ok(step) = self.gateway.prepare(command, now) else { return };
     let Some(granted) = granted(&step).filter(|candidate| candidate.task == task.to_key()) else { return };
-    if !result
-      .as_ref()
-      .is_ok_and(|inspection| inspection.state == worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff)
-    {
-      self.escalate_unsafe(repo, task, "previous worktree changed or could not be inspected", now, out);
-      return;
-    }
     self.decide_handover(step, &granted, prior, result, now, out);
   }
 

@@ -177,11 +177,49 @@ fn sc_035_an_empty_list_keeps_the_sent_start_pending() {
   assert_eq!((delivery(&world, ALPHA), delivery(&world, BETA), calls(root)), (alpha, beta, trace));
 }
 
+fn seed_existing_worktree_order(world: &World) {
+  let path = world.dir.path().join("worktrees/child-1");
+  let tree = json!({"kind":"Existing", "path":path});
+  assert_eq!(world.raw().execute(
+    "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.worktree',json(?1)) WHERE effect_type='SpawnWorker'",
+    [tree.to_string()],
+  ).unwrap(), 1);
+}
+
 #[test]
-fn sc_035_stop_on_the_successful_final_page_returns_only_the_unused_reservation() {
+fn sc_035_handover_lookup_found_at_stop_returns_unused_reservation() {
+  check_stop_on_final_page(true);
+}
+
+#[test]
+fn sc_035_handover_lookup_interrupted_before_start_returns_unused_reservation() {
   let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
   seed_retry(&mut world, ALPHA, 77);
   prepare(&mut world, 9);
+  seed_existing_worktree_order(&world);
+  fs::write(world.dir.path().join("marked"), "").unwrap();
+  stop_during_lookup(&mut world, 59);
+  let stopped = delivery(&world, ALPHA);
+  assert_eq!((stopped.status.as_str(), stopped.attempts, stopped.dispatch.as_deref()), ("failed_retry", 9, None));
+  assert_eq!(calls(world.dir.path()), "list\n");
+  reboot(world.dir.path(), stopped.due.unwrap());
+  let done = delivery(&world, ALPHA);
+  assert_eq!((done.status.as_str(), done.attempts, done.dispatch.as_deref()), ("delivered", 10, Some("ctx_clock")));
+  assert_eq!(calls(world.dir.path()), "list\nlist\nworkers\nrecord\n");
+}
+
+#[test]
+fn sc_035_stop_on_the_successful_final_page_returns_only_the_unused_reservation() {
+  check_stop_on_final_page(false);
+}
+
+fn check_stop_on_final_page(existing_worktree: bool) {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+  seed_retry(&mut world, ALPHA, 77);
+  prepare(&mut world, 9);
+  if existing_worktree {
+    seed_existing_worktree_order(&world);
+  }
   let root = world.dir.path();
   fs::write(root.join("marked"), "").unwrap();
   fs::write(root.join("gate-down"), "").unwrap();
