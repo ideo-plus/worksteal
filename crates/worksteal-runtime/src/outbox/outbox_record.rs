@@ -80,6 +80,11 @@ impl OutboxRecord {
   pub const fn is_notice(&self) -> bool {
     matches!(self.payload, OutboxPayload::Notice(_))
   }
+
+  /// 元の作業ツリーを開示する通知の行か（SC-018）。
+  pub const fn discloses_worktree(&self) -> bool {
+    matches!(&self.payload, OutboxPayload::Notice(message) if message.body.disclosure().is_some())
+  }
 }
 
 fn notice_task(message: &crate::LieutenantMessage) -> Option<TaskUlid> {

@@ -563,11 +563,7 @@ fn sc_018_a_rejected_hold_survives_restarts_reloads_and_other_deliveries() {
   assert_eq!(world.orca.distinct_starts(), starts + 1);
   assert_eq!(world.notifier.attempts(), 2, "nothing is sent while the target differs");
   reload(&mut world, &original);
-  world.advance(300);
-  world.timer(TimerInput::ScheduleRound);
-  assert_eq!((world.notifier.attempts(), notice_row(&world)), (3, ("failed_retry".to_string(), 0)));
-  world.advance(300);
-  world.timer(TimerInput::ScheduleRound);
+  assert_eq!((world.notifier.attempts(), notice_row(&world)), (3, ("failed_retry".to_string(), 0)), "rejected again");
   world.advance(300);
   world.timer(TimerInput::ScheduleRound);
   assert_eq!(unsafe_notices(&world).len(), 1);
@@ -592,12 +588,12 @@ fn sc_018_a_stored_invalid_target_is_held_and_never_corrected() {
     .expect("store an invalid target");
   world.boot();
   let invalid = config_with(&world, Some("      target_bot: \"worksteal 中将\"\n"), &[RepoSpec::new(ALPHA, 1)]);
-  try_reload(&mut world, &invalid);
+  assert!(!try_reload(&mut world, &invalid), "the invalid name cannot become the current target");
   for _ in 0..12 {
     world.advance(300);
     world.timer(TimerInput::ScheduleRound);
   }
-  assert_eq!(world.notifier.attempts(), 1, "never sent to the invalid name");
+  assert!(unsafe_notices(&world).is_empty(), "never sent to the invalid name");
   assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1));
   let original = config_with(&world, None, &[RepoSpec::new(ALPHA, 1)]);
   reload(&mut world, &original);
@@ -605,7 +601,7 @@ fn sc_018_a_stored_invalid_target_is_held_and_never_corrected() {
     world.advance(300);
     world.timer(TimerInput::ScheduleRound);
   }
-  assert!(world.notifier.delivered().is_empty(), "the invalid name is not corrected to another bot");
+  assert!(unsafe_notices(&world).is_empty(), "the invalid name is not corrected to another bot");
   assert_eq!(notice_row(&world), ("failed_retry".to_string(), 1));
 }
 
@@ -693,9 +689,7 @@ fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
       world.advance(3_600);
     }
     runs += 1;
-    if runs > 8 {
-      panic!("the escalation and both failures happen within a few daemon runs");
-    }
+    assert!(runs <= 8, "the escalation and both failures happen within a few daemon runs");
     let (sender, inbox) = sync_channel(4);
     let (status_reply, status) = sync_channel(1);
     let (metrics_reply, metrics) = sync_channel(1);

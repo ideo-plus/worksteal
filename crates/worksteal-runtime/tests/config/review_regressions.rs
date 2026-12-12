@@ -15,7 +15,11 @@ fn rev28_001_plain_numbers_are_rejected_in_string_fields_and_string_lists() {
     assert_rejects(&yaml, Code::TypeMismatch, "repositories[0].lieutenant_bot");
     let yaml = ConfigDoc::valid(1).repo(0, "allowed_agents", &format!("[{number}]")).render();
     assert_rejects(&yaml, Code::TypeMismatch, "repositories[0].allowed_agents[0]");
-    let quoted = ConfigDoc::valid(1).repo(0, "lieutenant_bot", &format!("\"{number}\"")).render();
+    // 宛先名の規則（SC-018）は既定の `target_bot` にも及ぶので、型の判定だけを見るために宛先を明示する。
+    let quoted = ConfigDoc::valid(1)
+      .repo(0, "lieutenant_bot", &format!("\"{number}\""))
+      .repo(0, "escalation.target_bot", "worksteal-lieutenant")
+      .render();
     assert!(load(&quoted).is_ok(), "quoted `{number}` is a string");
   }
 }

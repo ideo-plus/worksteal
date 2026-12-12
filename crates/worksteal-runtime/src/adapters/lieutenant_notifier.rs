@@ -10,10 +10,9 @@ use worksteal_domain::EscalationReason;
 
 use super::orca::{OrcaCaller, OrcaVerb};
 use crate::{
-  EscalationChannel, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort, PortError, PortErrorKind, RepoId,
+  EscalationChannel, EscalationSettings, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort, PortError,
+  PortErrorKind, RepoId,
 };
-
-const MAX_BOT_NAME_CHARS: usize = 64;
 
 /// 担当中将への連絡口。
 ///
@@ -100,7 +99,7 @@ impl LieutenantNotifier {
     let Some(caller) = &self.caller else {
       return Err(PortError::new(PortErrorKind::Rejected, "lieutenant notice: no orca caller for orca-mail"));
     };
-    if !is_safe_bot_name(&message.target_bot) {
+    if !EscalationSettings::is_addressable_bot(&message.target_bot) {
       return Err(PortError::new(PortErrorKind::Rejected, "lieutenant notice: invalid target bot name"));
     }
     let args = vec![
@@ -137,14 +136,6 @@ impl LieutenantNotifierPort for LieutenantNotifier {
       | EscalationChannel::OrcaMail => self.deliver_orca(message),
     }
   }
-}
-
-/// 1〜64 文字で、`-` で始まらず、空白・制御文字を含まないボット名（`worksteal中将` のような非 ASCII は許す）。
-fn is_safe_bot_name(name: &str) -> bool {
-  let chars = name.chars().count();
-  (1..=MAX_BOT_NAME_CHARS).contains(&chars)
-    && !name.starts_with('-')
-    && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {

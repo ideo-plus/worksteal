@@ -8,10 +8,11 @@ use super::{CommitSink, DeliveryInput, PortRequest, RuntimeCore, RuntimeOutputs}
 use crate::outbox::dead_letter_key;
 use crate::{
   AuditRecord, CommitBatch, DeliveryOutcome, DispatchId, DispatchRecord, LieutenantNotice, OutboxPayload, OutboxRecord,
-  OutboxStatus, OutboxTransition, PortError, RetrySchedule, WorktreePath,
+  OutboxStatus, OutboxTransition, PortError, PortErrorKind, RetrySchedule, WorktreePath,
 };
 
 const LOCATED_STOP_FAILED: &str = "LocatedStopFailed";
+const DISCLOSURE_HELD: &str = "DisclosureHeld";
 
 impl<S: CommitSink> RuntimeCore<S> {
   /// 期限の来た行を配送へ出す。起動命令は有効リースの世代と照合し、違えば `Superseded` にする。
@@ -30,7 +31,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
         continue;
       }
-      if self.route_changed(row) {
+      if self.disclosure_held(row) {
         continue;
       }
       match self.handover_ready(row, &mut batch) {
@@ -71,14 +72,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     Ok(false)
   }
 
-  /// 元の作業ツリーを開示する通知で、そのリポジトリの現行の宛先・経路が生成時と違う（リポジトリが無いを含む）か。
-  /// 違う間は送らず、試行も消費しない（別の宛先・経路へ振り替えず、送達済みにもしない）。
-  fn route_changed(&self, row: &OutboxRecord) -> bool {
+  /// 元の作業ツリーを開示する通知を送れない状態か：保存した宛先が送信できない名前、またはそのリポジトリの現行の
+  /// 宛先・経路が生成時と違う（リポジトリが無いを含む）。その間は送らず、試行も消費しない（別の宛先・経路へ
+  /// 振り替えず、名前を補正せず、送達済みにもしない）。
+  fn disclosure_held(&self, row: &OutboxRecord) -> bool {
     let OutboxPayload::Notice(message) = &row.payload else { return false };
     let Some(disclosure) = message.body.disclosure() else { return false };
-    !self.settings(&row.repo).is_some_and(|settings| {
-      settings.escalation.target_bot == message.target_bot && settings.escalation.channel == disclosure.channel
-    })
+    !crate::EscalationSettings::is_addressable_bot(&message.target_bot)
+      || !self.settings(&row.repo).is_some_and(|settings| {
+        settings.escalation.target_bot == message.target_bot && settings.escalation.channel == disclosure.channel
+      })
   }
 
   fn needs_receipt(&self, row: &OutboxRecord) -> bool {
@@ -297,6 +300,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
+  /// 開示付き通知の `Rejected`（宛先不明を否定できない）だけは、打ち切らずに試行を戻して保留する。
   fn fail_delivery(
     &mut self,
     row: &OutboxRecord,
@@ -305,6 +309,10 @@ impl<S: CommitSink> RuntimeCore<S> {
     now: TimestampSecs,
     batch: &mut CommitBatch,
   ) {
+    if error.kind() == PortErrorKind::Rejected && row.discloses_worktree() {
+      batch.transitions.push(hold_disclosure(row, attempt, now));
+      return;
+    }
     let status = RetrySchedule::after_failure(attempt, error, now);
     let code = format!("{:?}", error.kind());
     batch.transitions.push(transition(row, status, attempt, Some(code)));
@@ -383,6 +391,14 @@ fn started(
     worktree: Some(worktree),
     started_at: now,
   })
+}
+
+/// 宛先不明を否定できない拒否（`Rejected`）を受けた開示付き通知：試行を戻し、`MAX_BACKOFF_SECS` 後に送り直す。
+/// 打ち切り（`DeadLetter`）にも送達済みにもしない。
+fn hold_disclosure(row: &OutboxRecord, attempt: u32, now: TimestampSecs) -> OutboxTransition {
+  let held = attempt.saturating_sub(1);
+  let next_at = TimestampSecs::new(now.get().saturating_add(RetrySchedule::MAX_BACKOFF_SECS));
+  transition(row, OutboxStatus::FailedRetry { attempt: held, next_at }, held, Some(DISCLOSURE_HELD.into()))
 }
 
 fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<String>) -> OutboxTransition {
