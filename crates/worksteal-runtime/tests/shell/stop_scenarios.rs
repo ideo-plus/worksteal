@@ -50,7 +50,7 @@ impl OrcaPort for CountingOrca<'_> {
 }
 
 /// 起動命令 2 件のうち 1 件目の起動中に停止を受けると、1 件目の dispatch は核に記録されて行は完了し、
-/// 2 件目は起動しない（行は `InFlight` のまま残り、再起動の復旧で出し直す）。
+/// 2 件目は試行を予約せず、再起動後の配送で初めて起動する。
 #[test]
 fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
@@ -80,8 +80,13 @@ fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
   assert_eq!(recorded, 1, "the delivered launch is recorded in the core");
   let launches: Vec<_> = world.outbox().into_iter().filter(|row| row.1 == "SpawnWorker").collect();
   assert_eq!(launches.len(), 2, "{launches:?}");
-  assert_eq!(launches.iter().filter(|row| row.2 == "delivered").count(), 1, "{launches:?}");
-  assert_eq!(launches.iter().filter(|row| row.2 == "in_flight").count(), 1, "{launches:?}");
+  assert_eq!((launches[0].2.as_str(), launches[0].3), ("delivered", 1));
+  assert_eq!((launches[1].2.as_str(), launches[1].3), ("pending", 0));
+  world.boot();
+  assert_eq!(world.orca.distinct_starts(), 2);
+  let completed: Vec<_> =
+    world.outbox().into_iter().filter(|row| row.1 == "SpawnWorker").map(|row| (row.2, row.3)).collect();
+  assert_eq!(completed, [("delivered".into(), 1), ("delivered".into(), 1)]);
 }
 
 /// RRR46-002：停止を受けた後の最終確定（実行済みの配送の結果を核へ通す段）では、結果から生まれた行（ここでは

@@ -21,13 +21,20 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     let mut batch = CommitBatch::default();
     let mut requests = Vec::new();
-    let reconcile_first = self.outbox.rows().iter().any(|row| row.start_unconfirmed || self.launched_unrecorded(row));
-    for key in self.outbox.due_keys(now) {
-      let Some(row) = self.outbox.get(&key).cloned() else { continue };
-      if reconcile_first && row.is_launch() && !row.start_unconfirmed && !self.launched_unrecorded(&row) {
+    let rows = self.outbox.rows();
+    let needs_receipt = |row: &OutboxRecord| row.start_unconfirmed || self.launched_unrecorded(row);
+    // 次の起動の試行予約は、先の結果を on_delivery で確定してから行う。
+    let mut hold_new_launch = rows
+      .iter()
+      .any(|row| needs_receipt(row) || (row.is_launch() && matches!(row.status, OutboxStatus::InFlight { .. })));
+    for row in rows.iter().filter(|row| row.status.is_due(now)) {
+      if hold_new_launch && row.is_launch() && !needs_receipt(row) {
         continue;
       }
-      requests.extend(self.plan_delivery(row, now, &mut batch));
+      if let Some(request) = self.plan_delivery(row.clone(), now, &mut batch) {
+        hold_new_launch |= row.is_launch();
+        requests.push(request);
+      }
     }
     if self.record_side(batch, now, out) {
       for request in requests {
