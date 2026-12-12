@@ -4,8 +4,11 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
+
+use worksteal_runtime::HostBudgetMonitor;
 
 use crate::support::{
   ConfigSpec, Daemon, REPO, Scratch, accept_within, code, fake_command, fake_commands, run, seed_leased_tasks, stderr,
@@ -27,6 +30,10 @@ fn doctor_exits_0_when_every_prerequisite_holds() {
   assert!(!report.contains("fail "), "{report}");
   for line in ["ok   config: valid", "ok   orca:run_current:", "ok   orca:worker_start:", "ok   lsof:"] {
     assert!(report.contains(line), "{line} in {report}");
+  }
+  // macOS の固定の場所に `lsof` が無い環境（Linux）では、検索パスの偽物が実際に呼ばれる（RR47-001）。
+  if !Path::new(HostBudgetMonitor::LSOF_PATH).exists() {
+    assert!(log.join("lsof.args").exists(), "the fake lsof on the search path was used");
   }
 }
 

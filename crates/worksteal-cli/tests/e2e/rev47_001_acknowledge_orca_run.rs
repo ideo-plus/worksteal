@@ -8,8 +8,8 @@ use worksteal_runtime::{
 };
 
 use crate::support::{
-  ConfigSpec, Daemon, REPO, RUN_ID, Scratch, bytes, code, fake_commands, seed_with_failed_launch, stderr, stdout,
-  worksteal, write_config,
+  ConfigSpec, Daemon, REPO, RUN_ID, Scratch, bytes, code, fake_command, fake_commands, seed_with_failed_launch, stderr,
+  stdout, worksteal, write_config,
 };
 
 #[test]
@@ -87,4 +87,33 @@ fn acknowledge_orca_run_rejects_usage_and_configuration_errors() {
   let no_handle = run(&["acknowledge-orca-run", "--config", &config.display().to_string()]);
   assert_eq!(code(&no_handle), 2, "orca.caller_handle is required: {}", stderr(&no_handle));
   assert!(!dir.join("s/ws.db").exists(), "no database is created");
+}
+
+/// RR47-003(b)：`orca run-current` が失敗したら、DB を開かずに 3 で終える（DB と `-wal` のバイト列は不変）。
+#[test]
+fn a_failing_run_current_exits_3_without_touching_the_database() {
+  let dir = Scratch::new();
+  let config = write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  let db = dir.join("s/ws.db");
+  std::fs::create_dir_all(dir.join("s")).expect("db dir");
+  let mut store = SqliteStore::open(&db, 1_000).expect("open");
+  assert_eq!(store.bind_orca_run("run_previous").expect("bind"), OrcaRunBinding::Recorded);
+  drop(store);
+  let unavailable = PortError::new(PortErrorKind::Unavailable, "the orca runtime is down");
+  assert_eq!(seed_with_failed_launch(&config, 72, unavailable).len(), 1, "one leased task with a failed launch");
+  let (bin, log) = fake_commands(&dir);
+  fake_command(&bin, &log, "orca", "printf '{\"id\":\"r\",\"ok\":false,\"error\":{\"code\":\"down\"}}\\n'; exit 1");
+  let wal = dir.join("s/ws.db-wal");
+  let before = (bytes(&db), bytes(&wal));
+  assert!(!before.0.is_empty(), "the database exists before the run");
+
+  let failed = worksteal(&dir, Some(&bin), &[])
+    .args(["acknowledge-orca-run", "--config", &config.display().to_string()])
+    .output()
+    .expect("worksteal");
+  assert_eq!(code(&failed), 3, "{}", stderr(&failed));
+  assert!(log.join("orca.args").exists(), "the fake orca was asked for the current run");
+  assert_eq!((bytes(&db), bytes(&wal)), before, "the database is untouched");
+  let stored = ReadOnlySnapshot::inspect(&db).expect("inspect");
+  assert_eq!(stored, StoredMeta { orca_run_id: Some("run_previous".into()), open_launches: 1 });
 }

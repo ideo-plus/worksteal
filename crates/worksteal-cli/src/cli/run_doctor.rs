@@ -2,7 +2,7 @@
 //!
 //! 外部コマンドの出力・パス・環境変数の値は書かない。各項目は固定の説明と数値だけを持つ。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -83,10 +83,12 @@ fn commands(
   checks: &mut Vec<DoctorCheck>,
 ) -> (Option<AbsoluteProgram>, Option<AbsoluteProgram>) {
   let search = context.search_path.as_os_str();
-  let mut resolve = |name: &str, fixed: Option<&str>, required: bool| {
-    let found = fixed
-      .and_then(|fixed| AbsoluteProgram::new(Path::new(fixed)).ok())
-      .or_else(|| AbsoluteProgram::resolve(name, search).ok());
+  // 固定の場所は実際にファイルがあるときだけ使い、なければ `search` を引く（デーモンの `fixed_programs` と同じ）。
+  let mut resolve = |name: &str, fixed: Option<&str>, search: &OsStr, required: bool| {
+    let found = match fixed {
+      | Some(fixed) => AbsoluteProgram::fixed_or_resolve(Path::new(fixed), name, search).ok(),
+      | None => AbsoluteProgram::resolve(name, search).ok(),
+    };
     let level = match (&found, required) {
       | (Some(_), _) => CheckLevel::Ok,
       | (None, true) => CheckLevel::Fail,
@@ -97,18 +99,20 @@ fn commands(
     found
   };
   for name in ["gh", "git"] {
-    resolve(name, None, true);
+    resolve(name, None, search, true);
   }
-  let orca = resolve("orca", None, true);
-  let lsof = resolve("lsof", Some(HostBudgetMonitor::LSOF_PATH), true);
-  resolve("sysctl", Some(HostBudgetMonitor::SYSCTL_PATH), true);
+  let orca = resolve("orca", None, search, true);
+  let lsof = resolve("lsof", Some(HostBudgetMonitor::LSOF_PATH), search, true);
+  resolve("sysctl", Some(HostBudgetMonitor::SYSCTL_PATH), search, true);
   let heavy = &config.global_limits().heavy_queue;
   if heavy.enabled {
+    // 絶対パスの `binary_path` はデーモンもその場所だけを使うので、検索パスへは戻らない。
     let fixed = Path::new(&heavy.binary_path).is_absolute().then_some(heavy.binary_path.as_str());
-    resolve("heavy-queue", fixed, true);
+    let search = if fixed.is_some() { OsStr::new("") } else { search };
+    resolve("heavy-queue", fixed, search, true);
   }
   if cfg!(target_os = "macos") {
-    resolve("plutil", Some("/usr/bin/plutil"), false);
+    resolve("plutil", Some("/usr/bin/plutil"), search, false);
   }
   (orca, lsof)
 }
@@ -197,7 +201,13 @@ fn lsof_check(lsof: AbsoluteProgram, env: &[(EnvVarName, String)]) -> DoctorChec
     | ProcessOutcome::Exited { code, .. } => {
       DoctorCheck::new("lsof", CheckLevel::Fail, format!("exit code {code} in {millis} ms"))
     },
-    | _ => DoctorCheck::new("lsof", CheckLevel::Fail, "lsof did not finish"),
+    | ProcessOutcome::TimedOut => {
+      DoctorCheck::new("lsof", CheckLevel::Fail, format!("did not finish within {} s", PROBE_TIMEOUT.as_secs()))
+    },
+    | ProcessOutcome::Signaled => DoctorCheck::new("lsof", CheckLevel::Fail, "terminated by a signal"),
+    | ProcessOutcome::SpawnFailed(kind) => {
+      DoctorCheck::new("lsof", CheckLevel::Fail, format!("could not start ({kind})"))
+    },
   }
 }
 
@@ -264,15 +274,19 @@ fn binding_check(meta: &StoredMeta, current_run: &str) -> DoctorCheck {
     | OrcaRunBinding::Refused => DoctorCheck::new(
       "orca_run_id",
       CheckLevel::Fail,
-      format!("the run changed while {} worker launches are open", meta.open_launches),
+      format!(
+        "the run changed while {} worker launches are open; run worksteal acknowledge-orca-run after stopping the \
+         service",
+        meta.open_launches
+      ),
     ),
   }
 }
 
 /// `launchctl list <label>` の終了コードだけを見る（読み取りのみ）。
 fn launchd_check(context: &CliContext<'_>, env: &[(EnvVarName, String)]) -> DoctorCheck {
-  let launchctl = AbsoluteProgram::new(Path::new("/bin/launchctl"))
-    .or_else(|_| AbsoluteProgram::resolve("launchctl", context.search_path.as_os_str()));
+  let launchctl =
+    AbsoluteProgram::fixed_or_resolve(Path::new("/bin/launchctl"), "launchctl", context.search_path.as_os_str());
   let Ok(launchctl) = launchctl else {
     return DoctorCheck::new("launchd", CheckLevel::Warn, "launchctl is not available");
   };

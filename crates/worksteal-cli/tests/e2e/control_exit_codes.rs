@@ -207,8 +207,7 @@ fn assert_push_guard(dir: &Scratch, seeded: &[(TaskUlid, FencingEpoch)], target:
   )
   .expect("layout");
   // 防護の設置は `lsof` を呼ばない（アダプタの構築に絶対パスが要るだけ）。
-  let lsof = AbsoluteProgram::new(Path::new(HostBudgetMonitor::LSOF_PATH))
-    .or_else(|_| AbsoluteProgram::resolve("lsof", &search))
+  let lsof = AbsoluteProgram::fixed_or_resolve(Path::new(HostBudgetMonitor::LSOF_PATH), "lsof", &search)
     .unwrap_or_else(|_| program("true"));
   let work_dir = match target {
     | GuardTarget::Explicit(_) => root.join("work"),

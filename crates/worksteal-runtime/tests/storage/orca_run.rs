@@ -166,3 +166,35 @@ fn acknowledging_the_same_run_keeps_its_retries_and_an_unrecorded_run_is_recorde
   assert_eq!(statuses(&fixture)[0].1, "failed_retry", "a retry within the same run is not abandoned");
   assert!(audits(&fixture).is_empty());
 }
+
+/// RR47-003(a)：Run を一度も記録していない DB に配送を始めた起動命令が残っていれば、照合は拒否になり、
+/// 確認で `dead_letter` に移して監査行（前の Run は `null`）を書き、今の Run を記録する。
+#[test]
+fn acknowledging_with_no_recorded_run_dead_letters_started_launches_and_records_the_run() {
+  let mut fixture = Fixture::new();
+  let at = TimestampSecs::new(1_800_000_000);
+  insert_launch(&fixture, "a", "SpawnWorker", "in_flight");
+  insert_launch(&fixture, "b", "ResumeWorker", "failed_retry");
+  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: None, open_launches: 2 });
+
+  let (binding, acknowledged) = fixture.store.acknowledge_orca_run("run_1", at).expect("acknowledge");
+  assert_eq!(binding, OrcaRunBinding::Refused);
+  let previous: Vec<&str> = acknowledged.iter().map(|launch| launch.previous_status.as_str()).collect();
+  assert_eq!(previous, ["in_flight", "failed_retry"]);
+  let acknowledged_code = Some("OrcaRunAcknowledged".to_string());
+  assert_eq!(
+    statuses(&fixture),
+    vec![
+      ("a".into(), "dead_letter".into(), acknowledged_code.clone()),
+      ("b".into(), "dead_letter".into(), acknowledged_code),
+    ]
+  );
+  let rows = audits(&fixture);
+  assert_eq!(rows.len(), 2);
+  for (_, summary) in &rows {
+    for needle in ["\"previous_orca_run_id\":null", "\"orca_run_id\":\"run_1\""] {
+      assert!(summary.contains(needle), "{needle} in {summary}");
+    }
+  }
+  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: Some("run_1".into()), open_launches: 0 });
+}

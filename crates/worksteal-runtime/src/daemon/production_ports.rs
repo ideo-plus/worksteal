@@ -161,9 +161,7 @@ fn shared_agent(config: &ValidatedConfig) -> Result<&str, &'static str> {
 
 /// `lsof`・`sysctl`（macOS の固定の場所、なければ検索パス）と、防護スクリプトが呼ぶ自分自身の実行ファイル。
 fn fixed_programs(search: &OsStr) -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
-  let locate = |fixed: &str, name: &str| {
-    AbsoluteProgram::new(Path::new(fixed)).or_else(|_| AbsoluteProgram::resolve(name, search))
-  };
+  let locate = |fixed: &str, name: &str| AbsoluteProgram::fixed_or_resolve(Path::new(fixed), name, search);
   let lsof = locate(HostBudgetMonitor::LSOF_PATH, "lsof").map_err(|_| "lsof is unavailable")?;
   let sysctl = locate(HostBudgetMonitor::SYSCTL_PATH, "sysctl").map_err(|_| "sysctl is unavailable")?;
   let worksteal = std::env::current_exe().map_err(|_| "the worksteal binary path is unknown")?;

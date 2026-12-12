@@ -86,14 +86,20 @@ pub fn write_config(dir: &Scratch, spec: &ConfigSpec<'_>) -> PathBuf {
 }
 
 /// 偽の外部コマンド。呼ばれるたびに引数を `<log>/<name>.args` へ、環境を `<log>/<name>.env` へ足し、`body` を実行する。
+///
+/// 一意な一時名へ書いて `0755` を付けてから `rename` で差し替える（RR47-001）。実行されうる名前のファイルを書き込みで
+/// 開き直さない。別スレッドの `fork` が一時ファイルの fd を `exec` まで抱える短い窓は残り、その `ETXTBSY` は
+/// `BoundedProcessRunner` の再試行が受け持つ。
 pub fn fake_command(bin: &Path, log: &Path, name: &str, body: &str) {
+  static NEXT: AtomicU32 = AtomicU32::new(0);
   let script = format!(
     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}/{name}.args'\nenv >> '{log}/{name}.env'\n{body}\n",
     log = log.display()
   );
-  let path = bin.join(name);
-  fs::write(&path, script).expect("fake command");
-  fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+  let staged = bin.join(format!(".{name}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+  fs::write(&staged, script).expect("fake command");
+  fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("chmod");
+  fs::rename(&staged, bin.join(name)).expect("install fake command");
 }
 
 /// 本番のデーモンが起動に使う偽の `orca`（`run-current`・`repo list`・`bot list`・`worker-start --help`）と、
