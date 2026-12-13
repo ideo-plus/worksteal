@@ -61,7 +61,8 @@ pub(super) fn label_exclusions(pool: Option<&RepoPool>, issues: &[IssueSnapshot]
     .filter_map(|task| {
       let own: Vec<&IssueSnapshot> = issues.iter().filter(|i| task.linked_issues.contains(&i.number)).collect();
       let labelled = own.iter().any(|i| i.excluded_by_label);
-      (!own.is_empty() && labelled != task.excluded_by_label).then_some((task.key, labelled))
+      ((labelled || own.len() == task.linked_issues.len()) && !own.is_empty() && labelled != task.excluded_by_label)
+        .then_some((task.key, labelled))
     })
     .collect()
 }
@@ -133,10 +134,10 @@ fn blockers(owner: Option<&Task>, linked: &[IssueNumber], issues: &[IssueSnapsho
 
 fn task_issue_observation(task: &Task, issues: &[IssueSnapshot], fetch: Fetch) -> GitHubObservation {
   let own: Vec<&IssueSnapshot> = issues.iter().filter(|i| task.linked_issues.contains(&i.number)).collect();
-  let blockers: Vec<IssueNumber> = own.iter().flat_map(|i| i.blocked_by.iter().copied()).collect();
+  let blockers = blockers(Some(task), &task.linked_issues, issues);
   let updated = match task.pr_number {
     | Some(_) => task.last_github_updated_at.unwrap_or(TimestampSecs::new(0)),
-    | None => own.iter().map(|i| i.updated_at).max().unwrap_or(fetch.started_at),
+    | None => own.iter().map(|i| i.updated_at).chain(task.last_github_updated_at).max().unwrap_or(fetch.started_at),
   };
   GitHubObservation {
     source: fetch.source,
@@ -144,7 +145,7 @@ fn task_issue_observation(task: &Task, issues: &[IssueSnapshot], fetch: Fetch) -
     linked_issues: task.linked_issues.clone(),
     parent_issue: task.parent_issue,
     base_priority: None,
-    blocked_by_issues: normalized(&blockers),
+    blocked_by_issues: blockers,
     closed_issues: Vec::new(),
     pr_number: None,
     fetch_started_at: fetch.started_at,

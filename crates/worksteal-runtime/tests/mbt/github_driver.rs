@@ -135,7 +135,8 @@ impl ActionDriver<'_> {
   fn verify_closures(&mut self, key: u64) -> Result<Vec<ControlReply>, String> {
     let (repo, task) = self.rust_task(key)?;
     let issues = self.issue_snapshots(&self.pre.task(key)?.linked_issues)?;
-    let snapshot = TaskSnapshot { fetch_started_at: rust_time(self.pre.now), issues, pull_request: None };
+    let snapshot =
+      TaskSnapshot { fetch_started_at: rust_time(self.pre.now), issues, pull_request: None, closed_unmerged_pr: None };
     self.send(RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo, task: Some(task), snapshot }))
   }
 
@@ -175,6 +176,7 @@ impl ActionDriver<'_> {
       fetch_started_at: stamp.fetched_at,
       issues: self.issue_snapshots(&linked)?,
       pull_request: Some(pull_request),
+      closed_unmerged_pr: None,
     };
     self.send(RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo, task: Some(task), snapshot }))
   }

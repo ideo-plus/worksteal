@@ -79,6 +79,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     let repo = step.outcome_repo().and_then(|key| step.interns().repo_id(key).cloned());
     let events = step.events().to_vec();
+    self.record_issue_transfers(&step, &mut batch);
     let receipt = match self.sink.persist(step, &batch) {
       | Ok(receipt) => receipt,
       | Err(error) => {
@@ -135,7 +136,23 @@ impl<S: CommitSink> RuntimeCore<S> {
     for dispatch in batch.dispatches {
       self.remember_dispatch(dispatch);
     }
+    for fact in batch.issue_observations {
+      self.observation_revision = self.observation_revision.saturating_add(1);
+      self.issue_revisions.insert((fact.repo.clone(), fact.number), self.observation_revision);
+      self.issue_observations.insert((fact.repo.clone(), fact.number), fact);
+    }
+    for order in batch.refetch {
+      self.refetch.insert(order.delivery.clone(), order);
+    }
+    if let Some(done) = batch.refetch_done {
+      self.refetch.remove(&done);
+      self.fetch_deadlines.remove(&done);
+      self.issued_fetches.remove(&done);
+    }
     if let Some((delivery, received_at)) = batch.webhook {
+      self.webhooks.insert(delivery, received_at);
+    }
+    for (delivery, received_at) in batch.extra_webhooks {
       self.webhooks.insert(delivery, received_at);
     }
     if let Some(hash) = batch.config_hash {

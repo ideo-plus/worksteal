@@ -36,6 +36,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     if out.fatal.is_none() {
       self.recover_in_flight(now, out);
+      if out.fatal.is_none() {
+        self.retry_fetches(now, out);
+      }
     }
   }
 }

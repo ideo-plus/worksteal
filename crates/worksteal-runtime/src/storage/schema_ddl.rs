@@ -5,7 +5,10 @@ pub(crate) const APPLICATION_ID: i64 = 0x5753_5431;
 /// `PRAGMA user_version`。`2` で `worker_dispatches` の `dispatch_id` を NULL 可にし `worktree_path` を足した。
 /// `3` で `scheduler_meta.orca_run_id`（配送を任せた Orca の Run。REV46-006）を足した
 /// （それより前の DB は `ForeignDatabase` で起動時に拒否する。未リリースのためマイグレーションはない）。
-pub(crate) const USER_VERSION: i64 = 3;
+/// `4` で取得元付きの受信印と配送ごとの再取得義務を永続化する。
+/// `7` で各対象の受領時所有者とPR証拠の適用先を保存する。
+/// `8` で配送の保留中に所有者が交代したIssueを保存する。
+pub(crate) const USER_VERSION: i64 = 8;
 
 /// 全表・索引・トリガの定義。`WellFormed` の条件の一部（Issue 排他・PR 一意・`next_epoch` 単調・
 /// リース世代 < `next_epoch`・プール横断の `worker_key` 一意）を DB 制約でも多重に守る。
@@ -190,6 +193,27 @@ CREATE TABLE webhook_dedup (
   delivery_id  TEXT    PRIMARY KEY,
   received_at  INTEGER NOT NULL,
   payload_hash TEXT    NOT NULL
+) STRICT;
+
+CREATE TABLE issue_observations (
+  repo TEXT NOT NULL, number INTEGER NOT NULL CHECK(number > 0), task TEXT,
+  closed INTEGER NOT NULL CHECK(closed IN (0,1)), updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+  fetch_started_at INTEGER NOT NULL CHECK(fetch_started_at >= 0), PRIMARY KEY(repo,number)
+) STRICT;
+CREATE TABLE webhook_refetch (
+  delivery_id TEXT PRIMARY KEY REFERENCES webhook_dedup(delivery_id),
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  received_seq INTEGER NOT NULL CHECK (received_seq > 0 AND received_seq <= generation),
+  required_at INTEGER NOT NULL,
+  repo TEXT NOT NULL,
+  task TEXT,
+  pr INTEGER,
+  issues TEXT NOT NULL,
+  covered_issues TEXT NOT NULL,
+  covered_pr_task TEXT,
+  issue_required_at TEXT NOT NULL,
+  issue_owners TEXT NOT NULL,
+  reassigned_issues TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE audit_events (

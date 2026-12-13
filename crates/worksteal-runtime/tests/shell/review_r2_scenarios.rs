@@ -265,16 +265,23 @@ fn an_issue_timestamp_does_not_make_a_later_pr_merge_stale() {
   };
   world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(issues_only)));
   world.advance(400);
-  let mut closed = open_issue(3, base + 260);
-  closed.closed = true;
-  let merged = TaskSnapshot {
-    fetch_started_at: TimestampSecs::new(world.now),
-    issues: vec![closed],
-    pull_request: Some(pull_request(30, &[3], ObservedGitHubState::Merged, base + 250)),
-  };
-  let input = ObservationInput::TaskSnapshotFetched { repo: repo(ALPHA), task: Some(task.clone()), snapshot: merged };
-  world.drive(RuntimeInput::Observation(input));
-  assert_eq!(world.state(ALPHA, &task), TaskState::Completed, "the merge at 250 is applied after an issue edit at 300");
+  for (issue_time, expected) in [(260, TaskState::AwaitingIssueClose), (301, TaskState::Completed)] {
+    let mut closed = open_issue(3, base + issue_time);
+    closed.closed = true;
+    let merged = TaskSnapshot {
+      fetch_started_at: TimestampSecs::new(world.now),
+      issues: vec![closed],
+      pull_request: Some(pull_request(30, &[3], ObservedGitHubState::Merged, base + 250)),
+      closed_unmerged_pr: None,
+    };
+    let input = ObservationInput::TaskSnapshotFetched { repo: repo(ALPHA), task: Some(task.clone()), snapshot: merged };
+    world.drive(RuntimeInput::Observation(input));
+    assert_eq!(
+      world.state(ALPHA, &task),
+      expected,
+      "the PR merge at 250 remains valid and closure follows the Issue clock"
+    );
+  }
 }
 
 /// CodeRabbit（`observation_step.rs:179`）：Webhook の順序はペイロードの `at` で数える。受信が遅れても、取りこぼした

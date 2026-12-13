@@ -18,6 +18,6 @@ impl<S: CommitSink> RuntimeCore<S> {
       out.fatal = Some(FatalError::Store(error));
       return;
     }
-    self.webhooks.retain(|_, received_at| *received_at >= webhook_before);
+    self.webhooks.retain(|id, received_at| *received_at >= webhook_before || self.refetch.contains_key(id));
   }
 }

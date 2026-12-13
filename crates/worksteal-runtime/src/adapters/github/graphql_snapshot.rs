@@ -82,8 +82,8 @@ pub(crate) struct RawPullRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PullRequestOutcome {
   Snapshot(PullRequestSnapshot),
-  /// `CLOSED` かつ未マージ。スナップショットに入れず、警告と監査のために番号だけを返す（N5）。
-  ClosedUnmerged(PrNumber),
+  /// `CLOSED` かつ未マージ。PR 番号と鮮度を明示的な結果として返す（N5）。
+  ClosedUnmerged(crate::ClosedPullRequest),
 }
 
 /// 1 タスク分の応答。要求した別名が `null` なら `errors` がなくても `Malformed` にする（部分観測を返さない）。
@@ -421,20 +421,22 @@ pub(crate) fn finish_issue(
 ///
 /// `updated_at` は `updatedAt` と最後の Merge Queue イベントの時刻の大きいほう。
 pub(crate) fn finish_pull_request(raw: &RawPullRequest, closing_issues: Vec<IssueNumber>) -> PullRequestOutcome {
+  let event_at = match &raw.last_queue_event {
+    | Some(QueueEvent::Added { at } | QueueEvent::Removed { at, .. }) => Some(*at),
+    | None => None,
+  };
+  let updated_at = event_at.map_or(raw.updated_at, |at| at.max(raw.updated_at));
   let state = match (raw.merged, raw.state, raw.in_merge_queue, &raw.last_queue_event) {
     | (true, ..) => ObservedGitHubState::Merged,
-    | (false, PrState::Closed | PrState::Merged, ..) => return PullRequestOutcome::ClosedUnmerged(raw.number),
+    | (false, PrState::Closed | PrState::Merged, ..) => {
+      return PullRequestOutcome::ClosedUnmerged(crate::ClosedPullRequest { number: raw.number, updated_at });
+    },
     | (false, PrState::Open, true, _) => ObservedGitHubState::InMergeQueue,
     | (false, PrState::Open, false, Some(QueueEvent::Removed { reason, .. })) => {
       map_ejection_reason(reason.as_deref()).map_or(ObservedGitHubState::Open, ObservedGitHubState::Ejected)
     },
     | (false, PrState::Open, false, _) => ObservedGitHubState::Open,
   };
-  let event_at = match &raw.last_queue_event {
-    | Some(QueueEvent::Added { at } | QueueEvent::Removed { at, .. }) => Some(*at),
-    | None => None,
-  };
-  let updated_at = event_at.map_or(raw.updated_at, |at| at.max(raw.updated_at));
   PullRequestOutcome::Snapshot(PullRequestSnapshot {
     number: raw.number,
     closing_issues,
