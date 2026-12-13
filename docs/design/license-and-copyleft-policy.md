@@ -43,7 +43,7 @@ CI では既存の必須ゲート（`CI Gate` / `Lean Verify Gate` / Merge Queue
 - **トリガ**：関係ファイル変更時のみ起動する `pull_request`（`main` 向け、`paths`: `crates/**`, `tools/syn-check/**`, `scripts/**`, `verification/**`, `scanoss.json`, `.github/workflows/scanoss.yml`）、同 `paths` の `push`（`main`）、週次定期（`schedule`）、および手動実行（`workflow_dispatch`）。文書のみの変更など関係のない PR ごとには走らせない。
 - **API 接続先**：API キー不要の公開 OSSKB 無料枠（`policies: copyleft`）
 - **必須ゲートからの分離**：既存の必須チェック `CI Gate` / `Lean Verify Gate` / Merge Queue とは別ワークフローとして独立させている。外部 API 障害や初期誤検知によって GitHub Merge Queue が停止する事態を防ぎつつ、コピーレフト検知結果を可視化するためである。
-- **権限最小化**：fork PR で `pull-requests: write` が付与できず失敗する事態を避けるため、`permissions` は最小権限の `contents: read` のみに絞る。
+- **権限と fork PR 対策**：`scanoss/gha-code-scan@v1` が PR コメント・チェックラン出力に要求する公式必要 4 権限（`contents: read`、`pull-requests: write`、`checks: write`、`actions: read`）のみを付与する。fork PR では書き込み権限が付与できず 403 になり得るため、ジョブ条件に `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository` を設定して同一リポジトリ PR のみに限定する。
 
 ### 送信データの特性とオフライン分離の理由
 

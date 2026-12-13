@@ -27,9 +27,13 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
-# fork PR で pull-requests: write が付与できず失敗する事態を避けるため、最小権限（contents: read）に絞る。
+# scanoss/gha-code-scan@v1 が PR コメント・チェックラン出力に要求する最小 4 権限を付与する。
+# fork PR では書き込み権限が付与されず 403 になり得るため、ジョブ側の if 条件で同一リポジトリ PR のみに限定する。
 permissions:
   contents: read
+  pull-requests: write
+  checks: write
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,6 +42,7 @@ concurrency:
 jobs:
   scanoss-copyleft:
     name: SCANOSS Copyleft Policy Scan
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
