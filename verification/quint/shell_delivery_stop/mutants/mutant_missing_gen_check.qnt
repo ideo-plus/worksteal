@@ -39,6 +39,7 @@ module mutant_missing_gen_check {
     S::restarts_after_commit' = S::restarts_after_commit,
     S::redelivery_before_commit_count' = S::redelivery_before_commit_count,
     S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
+    S::last_restart_found_running' = S::last_restart_found_running,
     S::redelivery_after_commit_count' = S::redelivery_after_commit_count,
   }
 

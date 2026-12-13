@@ -76,6 +76,8 @@ module shell_delivery_stop {
   var redelivery_before_commit_count: int
   // 直前の DB 確定前再起動時点における redelivery_before_commit_count のスナップショット
   var redelivery_count_at_last_restart: int
+  // 直前の DB 確定前再起動で外部がすでに実起動済みだったか
+  var last_restart_found_running: bool
   var redelivery_after_commit_count: int
 
   // ===========================================================================
@@ -109,6 +111,7 @@ module shell_delivery_stop {
     restarts_after_commit' = 0,
     redelivery_before_commit_count' = 0,
     redelivery_count_at_last_restart' = 0,
+    last_restart_found_running' = false,
     redelivery_after_commit_count' = 0,
   }
 
@@ -149,6 +152,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = false,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -183,6 +187,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -224,6 +229,7 @@ module shell_delivery_stop {
       restarts_after_commit' = restarts_after_commit,
       redelivery_before_commit_count' = redelivery_before_commit_count,
       redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+      last_restart_found_running' = last_restart_found_running,
       redelivery_after_commit_count' = redelivery_after_commit_count,
     }
   }
@@ -260,6 +266,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = false,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -296,6 +303,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -337,6 +345,7 @@ module shell_delivery_stop {
     else
       redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -371,6 +380,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -406,6 +416,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -441,6 +452,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -478,6 +490,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_before_commit_count,
+    last_restart_found_running' = extAlreadyStarted,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -513,6 +526,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -547,6 +561,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit + 1,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = false,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -581,6 +596,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -615,6 +631,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -650,6 +667,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -684,6 +702,7 @@ module shell_delivery_stop {
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
     redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -752,7 +771,7 @@ module shell_delivery_stop {
   val restartCommitConsistencyInv: bool = and {
     redelivery_after_commit_count == 0,
     (db_committed_dispatch != None) implies (db_committed_key == Some(pending_delivery_key)),
-    (restarts_before_commit > 0 and external_fact == ExtRunning) implies (
+    last_restart_found_running implies (
       redelivery_before_commit_count == redelivery_count_at_last_restart
     ),
     actual_starts_by_gen.get(1) <= 1,

@@ -12,7 +12,7 @@ use crate::itf_value::ItfValue;
 use crate::observation::{ShellObservation, compare_expected_observed};
 use crate::replay_driver::ShellItfReplayDriver;
 
-const VARS: [&str; 28] = [
+const VARS: [&str; 29] = [
   "phase",
   "current_gen",
   "pending_delivery_key",
@@ -40,6 +40,7 @@ const VARS: [&str; 28] = [
   "restarts_after_commit",
   "redelivery_before_commit_count",
   "redelivery_count_at_last_restart",
+  "last_restart_found_running",
   "redelivery_after_commit_count",
 ];
 
@@ -77,6 +78,7 @@ struct StateBuilder {
   restarts_after_commit: u64,
   redelivery_before_commit_count: u64,
   redelivery_count_at_last_restart: u64,
+  last_restart_found_running: bool,
   redelivery_after_commit_count: u64,
 }
 
@@ -115,6 +117,7 @@ impl StateBuilder {
       restarts_after_commit: 0,
       redelivery_before_commit_count: 0,
       redelivery_count_at_last_restart: 0,
+      last_restart_found_running: false,
       redelivery_after_commit_count: 0,
     }
   }
@@ -168,6 +171,7 @@ impl StateBuilder {
     map.insert("restarts_after_commit".to_string(), bi(self.restarts_after_commit));
     map.insert("redelivery_before_commit_count".to_string(), bi(self.redelivery_before_commit_count));
     map.insert("redelivery_count_at_last_restart".to_string(), bi(self.redelivery_count_at_last_restart));
+    map.insert("last_restart_found_running".to_string(), json!(self.last_restart_found_running));
     map.insert("redelivery_after_commit_count".to_string(), bi(self.redelivery_after_commit_count));
     Value::Object(map)
   }
@@ -301,6 +305,7 @@ fn scenario3a_states() -> Vec<StateBuilder> {
   s3.external_dispatch = Some(1);
   s3.act_gen1 = 1;
   s3.restarts_before_commit = 1;
+  s3.last_restart_found_running = true;
 
   let mut s4 = s3.next_step("reconcilePendingCommit", json!({}));
   s4.phase = "PhaseStartOutcomeKnown";
@@ -315,6 +320,7 @@ fn scenario3a_states() -> Vec<StateBuilder> {
 
   let mut s6 = s5.next_step("restartAfterDbCommit", json!({}));
   s6.restarts_after_commit = 1;
+  s6.last_restart_found_running = false;
   s6.reopened_db_gen = Some(1);
   s6.reopened_db_dispatch = Some(1);
   s6.reopened_db_key = Some(1);

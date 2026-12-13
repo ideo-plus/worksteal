@@ -57,7 +57,7 @@ impl ShellKnowledge {
   }
 }
 
-/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 28 状態変数）。
+/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 29 状態変数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellExpectedState {
   pub phase: ShellPhase,
@@ -87,6 +87,7 @@ pub struct ShellExpectedState {
   pub restarts_after_commit: u64,
   pub redelivery_before_commit_count: u64,
   pub redelivery_count_at_last_restart: u64,
+  pub last_restart_found_running: bool,
   pub redelivery_after_commit_count: u64,
 }
 
@@ -125,6 +126,7 @@ impl ShellExpectedState {
       restarts_after_commit: reader.uint("restarts_after_commit")?,
       redelivery_before_commit_count: reader.uint("redelivery_before_commit_count")?,
       redelivery_count_at_last_restart: reader.uint("redelivery_count_at_last_restart")?,
+      last_restart_found_running: reader.flag("last_restart_found_running")?,
       redelivery_after_commit_count: reader.uint("redelivery_after_commit_count")?,
     })
   }
@@ -152,6 +154,7 @@ impl ShellExpectedState {
       self.restarts_before_commit,
       self.restarts_after_commit,
       self.redelivery_count_at_last_restart,
+      self.last_restart_found_running,
     );
     Ok(())
   }

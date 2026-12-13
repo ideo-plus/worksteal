@@ -149,13 +149,33 @@ impl FakeOrcaSyncEnv {
     Ok(())
   }
 
+  /// DB 確定前クラッシュ（未起動）の `InFlight` 永続化状態（`status='in_flight', last_error_code=NULL`）を再現する。
+  pub fn simulate_in_flight_crash(&self, idempotency_key: &str) -> Result<(), String> {
+    let db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
+    let updated = db
+      .execute(
+        "UPDATE outbox_entries SET status = 'in_flight', last_error_code = NULL WHERE idempotency_key = ?1",
+        [idempotency_key],
+      )
+      .map_err(|e| format!("update in_flight: {e}"))?;
+    if updated != 1 {
+      return Err(format!("simulate_in_flight_crash expected 1 row for {idempotency_key}, updated {updated}"));
+    }
+    Ok(())
+  }
+
   /// 同じ設定と SQLite から再起動する（`Restarted` 入力を流す）。
   pub fn boot_and_restart(&mut self) -> Result<(), String> {
+    self.boot_and_restart_until(None)
+  }
+
+  /// 同じ設定と SQLite から再起動し、必要なら模擬時計の同期点で停止する。
+  pub fn boot_and_restart_until(&mut self, stop_at_sim_secs: Option<u64>) -> Result<(), String> {
     self.core = None;
     let core = StartupOutcome::boot(&self.config_path(), &Self::env_snapshot(), Self::healthy_budget()?)
       .map_err(|e| format!("boot: {e:?}"))?;
     self.core = Some(core);
-    self.drive(RuntimeInput::Restarted, None)
+    self.drive(RuntimeInput::Restarted, stop_at_sim_secs)
   }
 
   /// `SyncDriver` で入力を 1 ラウンド実行する。`stop_at_sim_secs` 指定時は模擬時計の同期点で停止要求を発生させる。

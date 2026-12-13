@@ -38,6 +38,7 @@ module mutant_commit_restart_redelivery {
     S::restarts_after_commit' = S::restarts_after_commit + 1,
     S::redelivery_before_commit_count' = S::redelivery_before_commit_count,
     S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
+    S::last_restart_found_running' = false,
     S::redelivery_after_commit_count' = S::redelivery_after_commit_count + 1,
   }
 

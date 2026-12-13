@@ -315,6 +315,13 @@ impl ShellItfReplayDriver {
         .ok_or_else(|| format!("missing marker for active gen {}", self.active_gen))?;
       self.env.record_external_start_resolved(&marker)?;
     } else {
+      let idempotency_key = self
+        .gen_to_idempotency_key
+        .get(&self.active_gen)
+        .cloned()
+        .ok_or_else(|| format!("missing idempotency key for active gen {}", self.active_gen))?;
+      // 未起動クラッシュ経路：`OrcaStartUnconfirmed` ではなく `InFlight(last_error_code=NULL)` から復元させる。
+      self.env.simulate_in_flight_crash(&idempotency_key)?;
       std::fs::write(self.env.dir.path().join("starts"), "").map_err(|e| format!("clear starts: {e}"))?;
     }
     let history = self.env.read_orca_history(&self.gen_to_marker)?;
@@ -326,10 +333,13 @@ impl ShellItfReplayDriver {
 
   fn reconcile_pending_commit(&mut self) -> Result<(), String> {
     let already_started = self.pre_commit_restart_started.ok_or_else(|| "no pending restart".to_string())?;
+    self.env.reset_sim_clock()?;
     self.env.set_flag("hidden", !already_started)?;
     self.env.set_flag("gate-down", true)?;
     self.env.advance_clock(60);
-    self.env.boot_and_restart()?;
+    // 未起動経路では task-list 完了直後（1 秒）で停止し、後続の `requestStart`（OutboxDue）で実 `Deliver(Launch)` を発火させる。
+    let stop_at = (!already_started).then_some(1_u64);
+    self.env.boot_and_restart_until(stop_at)?;
     Ok(())
   }
 
