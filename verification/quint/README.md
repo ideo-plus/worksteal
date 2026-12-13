@@ -151,3 +151,28 @@
 1. **Apalache 有界ステップ深度の限界**：Apalache `--max-steps=3`（本体）および `--max-steps=4`（有界版）では、5〜12 ステップを要する長大なマルチステップ鎖（マージキュー投入→脱落→スティーリング［6 ステップ］、fast-fail→Cooldown→スティーリング［6 ステップ］、ポイズンピル 3 回上限 `Escalated`［11〜12 ステップ］、`AwaitingIssueClose` 猶予超過警告［5 ステップ］、滞留 PR 昇格［9 ステップ以上］）は単一 Apalache 実行では到達しない。これらの長鎖は、Veil 全状態検査（`worksteal_bounded.qnt` の 58,260,880 状態全探索）、ランダムシミュレーション（120 ステップ × 5000 サンプル）、および決定論的受け入れテスト 47 本で補完し、無界ステップに対する完全証明は後続段の Lean 4（Veil `--proofs`/`#updr` および Aeneas 7 定理）で担う。
 2. **時相性質（Liveness）の公正性制約**：Quint CLI から TLC へ渡す設定には `WF`（弱公正性）を直接埋め込めないため、時相性質の完全検査には弱公正性付き TLA+ `SPECIFICATION` の明示構成が必要である。
 3. **外部境界・TCB**：ネットワーク I/O、GitHub API 実仕様、Orca CLI 実プロセス、ファイルシステム障害、および `git push --no-verify` によるローカル `pre-push` フック迂回はモデル境界外である。
+
+---
+
+## 4. Imperative Shell 境界（配送回復・停止）独立 Quint モデルと Shell 専用 ITF リプレイ（Issue #51）
+
+既存の割当モデル（[worksteal.qnt](worksteal.qnt)）および Lean 4 検証対象（`worksteal-domain`）を一切改変せず、配送回復と停止の Imperative Shell 境界を独立した Quint モデル（[shell_delivery_stop/](shell_delivery_stop/)）として分離構築した。
+
+- **ファイル構成**：
+  - [shell_delivery_stop/shell_delivery_stop.qnt](shell_delivery_stop/shell_delivery_stop.qnt)：外部起動要求（`requestStart`）・外部結果判明（`resolveExternalStart`）・SQLite 確定（`commitDeliveryToDb`）を別々の遷移へ分離した Shell 境界モデル（全 16 action・5 不変条件＋合成 `inv`、Veil 規則準拠で予約語 `invariant` 不使用）。
+  - [shell_delivery_stop/shell_delivery_stop_tests.qnt](shell_delivery_stop/shell_delivery_stop_tests.qnt)：5 シナリオ（8 本の決定論的 `run *Test`、ガード遮断 `.fail()` 含む）。
+  - [shell_delivery_stop/mutants/](shell_delivery_stop/mutants/)：5 不変条件を 1 件ずつ破る負対照ミュータント 5 本。
+  - [../../crates/worksteal-runtime/tests/shell_itf/main.rs](../../crates/worksteal-runtime/tests/shell_itf/main.rs)：既存の `ItfTrace`・`ItfState`・`ItfValue` と `mbt::actionTaken` / `mbt::nondetPicks` を再利用しつつ、`HarnessMirror` 依存の `TraceReplay`（`tests/mbt/`）とは分離した **Shell 専用 ITF リプレイドライバ**（実時間 `sleep` 0・偽 Orca 同期点・模擬時計・実 SQLite 再オープン観測・5 負対照）。
+
+### 4.1 5 シナリオ対応表（SRS・Gherkin・Quint 遷移・Shell ITF 観測点・負対照）
+
+| # | シナリオ概要 | 確定 SRS / Gherkin ID | Quint 遷移・不変条件 | Shell ITF 観測点（偽 Orca / 実 SQLite） | 負対照（Quint ミュータント / Shell 変異） |
+| --- | --- | --- | --- | --- | --- |
+| ① | 旧起動の成否不明なら保留、旧担当の生存確認後は新規起動しない（照合まで応答喪失と未起動を区別不可） | `REQ-WS-033` / `SC-035` | `seedUnknownOldLaunch` → `holdUnknownStart` → `reconcileOldRun` / `noNewGenBeforeReconcileOrWhileOldAliveInv` | `requests_by_gen[2] == 0`、`actual_starts_by_gen[2] == 0`、実 SQLite `worker_dispatches.dispatch_id IS NULL` | [mutant_unknown_as_not_started.qnt](shell_delivery_stop/mutants/mutant_unknown_as_not_started.qnt) / `ShellFaultMode::TreatUnknownAsNotStarted` |
+| ② | 未起動または停止確認後に再割当可能→新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない | `REQ-WS-018`, `REQ-WS-019`, `REQ-WS-033` / `SC-012`, `SC-035` | `reconcileOldRun` → `allowReassign` → `beginTaskList(2)` → `requestStart(2)` → `resolveExternalStart(2)` → `commitDeliveryToDb(2)` → `deliverLateOldResult(1)` / `lateOldResultNeverOverwritesCurrentCommitInv` | `requests_by_gen[2] == 1`、`actual_starts_by_gen[2] == 1`、実 SQLite `db_committed_gen == Some(2)`、`stale_epoch_rejections == 1` | [mutant_missing_gen_check.qnt](shell_delivery_stop/mutants/mutant_missing_gen_check.qnt) / `ShellFaultMode::DropGenerationCheckOnLateOldResult` |
+| ③ | DB 確定前後の再起動で結果・配送識別子の整合を保つ（確定済み再要求 0、確定前は照合結果に応じた再配送回数を ITF 明示） | `REQ-WS-020`, `REQ-WS-033` / `SC-014`, `SC-035` | `restartBeforeDbCommit` → `reconcilePendingCommit` → `commitDeliveryToDb` → `restartAfterDbCommit` / `restartCommitConsistencyInv` | `redelivery_before_commit_count`（起動済み 0 / 未起動 1）、`redelivery_after_commit_count == 0`、実 SQLite 再オープン時の `dispatch_id`・`idempotency_key` 一致 | [mutant_commit_restart_redelivery.qnt](shell_delivery_stop/mutants/mutant_commit_restart_redelivery.qnt) / `ShellFaultMode::RedeliverAfterCommitOnRestart` |
+| ④ | `task-list` 中の停止要求で `worker-start` を開始しない | `REQ-WS-033` / `SC-035` | `beginTaskList(1)` → `requestStop` → `abortBeforeWorkerStart` / `noStartAfterStopDuringTaskListInv` | 偽 Orca 模擬時計同期点（1 秒）で停止、`requests_by_gen[1] == 0`、`actual_starts_by_gen[1] == 0`、実 SQLite に新規起動確定なし | [mutant_missing_stop_recheck.qnt](shell_delivery_stop/mutants/mutant_missing_stop_recheck.qnt) / `ShellFaultMode::SkipStopRecheckAfterTaskList` |
+| ⑤ | `worker-start` 開始後の停止要求では着手済みの結果を SQLite へ永続化し、再オープンで読める | `REQ-WS-033` / `SC-035` | `beginTaskList(1)` → `requestStart(1)` → `requestStop` → `resolveExternalStart(1)` → `commitDeliveryToDb(1)` → `finishStopAfterCommit` → `reopenDbAfterStop` / `startedWorkPersistedOnStopInv` | `requests_by_gen[1] == 1`、実 SQLite 再オープン（`ReadOnlySnapshot::load`＋RO 接続）で `reopened_db_dispatch == Some(1)`・`reopened_db_key == Some(1)` を読み出し | [mutant_stop_drops_commit.qnt](shell_delivery_stop/mutants/mutant_stop_drops_commit.qnt) / `ShellFaultMode::DropCommitOnStopDuringWorkerStart` |
+
+- **共通検証要件（`REQ-WS-029`）**：未対応アクション、必須期待値（ITF 変数）・必須観測値（偽 Orca／実 SQLite）の欠落、および期待値と実測値の差はいずれもリプレイ失敗とする。Orca Bot 運用上の停止・回復境界の探索範囲上限は 2 世代（`GENS = Set(1, 2)`）・1 タスク単位とし、複数タスク同時競合は別途 `tests/shell/simultaneous_launches.rs` で補完する。
+

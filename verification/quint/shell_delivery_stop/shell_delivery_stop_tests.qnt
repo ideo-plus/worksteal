@@ -1,0 +1,150 @@
+// -*- mode: Bluespec; -*-
+// Shell 境界 Quint モデル（shell_delivery_stop.qnt）の 5 シナリオ決定論的テスト
+// すべてのテストは SRS（REQ-WS-018, 019, 020, 029, 033）および Gherkin（SC-012, SC-014, SC-035）に対応し、
+// すべてのアクションの到達性とガード否定（.fail()）を検証する。
+
+module shell_delivery_stop_tests {
+  import shell_delivery_stop.* from "./shell_delivery_stop"
+
+  // シナリオ 1a（SC-035 / REQ-WS-033）：旧起動の成否不明なら保留し、照合前は新世代起動できない。
+  run sc035ShellScenario1UnknownHeldTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(holdUnknownStart)
+      .then(allowReassign.fail())
+      .then(beginTaskList(2).fail())
+      .expect(inv and knowledge == KnowUnknown and requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0)
+
+  // シナリオ 1b（SC-035 / REQ-WS-033）：旧担当の生存を確認したら新規起動せず保留を保つ。
+  run sc035ShellScenario1OldAliveNoNewStartTest =
+    init
+      .then(seedUnknownOldLaunch(ExtRunning))
+      .then(holdUnknownStart)
+      .then(reconcileOldRun)
+      .then(allowReassign.fail())
+      .then(beginTaskList(2).fail())
+      .expect(inv and knowledge == KnowAlive and requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0)
+
+  // シナリオ 2a（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：
+  // 旧起動が未起動であることを確認後に新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない。
+  run sc012And035ShellScenario2ReassignAfterNotStartedTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(reconcileOldRun)
+      .then(allowReassign)
+      .then(beginTaskList(2))
+      .then(requestStart(2))
+      .then(resolveExternalStart(2))
+      .then(commitDeliveryToDb(2))
+      .then(deliverLateOldResult(1))
+      .expect(
+        inv
+          and requests_by_gen.get(2) == 1
+          and actual_starts_by_gen.get(2) == 1
+          and db_committed_gen == Some(2)
+          and db_committed_dispatch == Some(2)
+          and late_old_rejected_count == 1
+      )
+
+  // シナリオ 2b（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：
+  // 旧担当の停止確認後に新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない。
+  run sc012And035ShellScenario2ReassignAfterExitedTest =
+    init
+      .then(seedUnknownOldLaunch(ExtExited))
+      .then(reconcileOldRun)
+      .then(allowReassign)
+      .then(beginTaskList(2))
+      .then(requestStart(2))
+      .then(resolveExternalStart(2))
+      .then(commitDeliveryToDb(2))
+      .then(deliverLateOldResult(1))
+      .expect(
+        inv
+          and requests_by_gen.get(2) == 1
+          and actual_starts_by_gen.get(2) == 1
+          and db_committed_gen == Some(2)
+          and db_committed_dispatch == Some(2)
+          and late_old_rejected_count == 1
+      )
+
+  // シナリオ 3a（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
+  // DB 確定前の再起動（外部起動済み）→照合で既存 dispatch を特定し再要求 0 で確定、確定後再起動も再要求 0。
+  run sc014And035ShellScenario3RestartBeforeCommitAlreadyStartedTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(true))
+      .then(reconcilePendingCommit)
+      .then(commitDeliveryToDb(1))
+      .then(restartAfterDbCommit)
+      .expect(
+        inv
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and redelivery_after_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and reopened_db_dispatch == Some(1)
+          and reopened_db_key == Some(1)
+      )
+
+  // シナリオ 3b（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
+  // DB 確定前の再起動（外部未起動）→照合後に同一配送識別子で 1 回再配送して確定、確定後再起動は再要求 0。
+  run sc014And035ShellScenario3RestartBeforeCommitNotStartedTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(false))
+      .then(reconcilePendingCommit)
+      .then(requestStart(1))
+      .then(resolveExternalStart(1))
+      .then(commitDeliveryToDb(1))
+      .then(restartAfterDbCommit)
+      .expect(
+        inv
+          and requests_by_gen.get(1) == 2
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 1
+          and redelivery_after_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and db_committed_key == Some(1)
+          and reopened_db_key == Some(1)
+      )
+
+  // シナリオ 4（SC-035 / REQ-WS-033）：
+  // task-list 中に停止要求を受けたら worker-start を開始せず停止し、DB に新規起動確定を残さない。
+  run sc035ShellScenario4StopDuringTaskListTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStop)
+      .then(requestStart(1).fail())
+      .then(abortBeforeWorkerStart)
+      .expect(
+        inv
+          and phase == PhaseStopped
+          and requests_by_gen.get(1) == 0
+          and actual_starts_by_gen.get(1) == 0
+          and db_committed_dispatch == None
+      )
+
+  // シナリオ 5（SC-035 / REQ-WS-033）：
+  // worker-start 開始後の停止要求では着手済みの結果を SQLite へ永続化し、再オープンで読める。
+  run sc035ShellScenario5StopDuringWorkerStartPersistsTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(requestStop)
+      .then(resolveExternalStart(1))
+      .then(commitDeliveryToDb(1))
+      .then(finishStopAfterCommit)
+      .then(reopenDbAfterStop)
+      .expect(
+        inv
+          and phase == PhaseStopped
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and db_committed_dispatch == Some(1)
+          and reopened_db_dispatch == Some(1)
+          and reopened_db_key == Some(1)
+      )
+}
