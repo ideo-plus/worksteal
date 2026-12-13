@@ -178,6 +178,20 @@ impl CommitSink for FailingSink {
     self.inner.launch_confirmed(repo, task, epoch)
   }
 
+  fn interrupt_state(
+    &self,
+    key: &worksteal_runtime::IdempotencyKey,
+  ) -> Result<worksteal_runtime::InterruptState, worksteal_runtime::StoreError> {
+    self.inner.interrupt_state(key)
+  }
+
+  fn dead_letter_interrupt(
+    &self,
+    key: &worksteal_runtime::IdempotencyKey,
+  ) -> Result<Option<worksteal_runtime::OutboxRecord>, worksteal_runtime::StoreError> {
+    self.inner.dead_letter_interrupt(key)
+  }
+
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
     self.inner.outbox_counts()
   }
@@ -259,4 +273,139 @@ fn reload_grow_and_add_remove_pool_atomic() {
   assert_eq!(spawn, vec!["superseded".to_string()], "RR27-003: the removed pool's undelivered launch is superseded");
   let interrupts = world.outbox_status("interrupt:acme/beta:");
   assert_eq!(interrupts, vec!["delivered".to_string()], "the interrupt of the removed pool is still delivered");
+}
+
+#[test]
+fn issue43_removed_repos_interrupt_keeps_its_notification_target() {
+  assert_eq!(interrupt_notification_targets(true, false), ["beta-bot"]);
+}
+
+#[test]
+fn sc_045_issue43_reregistered_repo_keeps_the_original_notification_target() {
+  assert_eq!(interrupt_notification_targets(true, true), ["beta-bot"]);
+}
+
+#[test]
+fn issue43_unchanged_repo_retries_notification_to_original_target() {
+  assert_eq!(interrupt_notification_targets(false, false), ["beta-bot"]);
+}
+
+fn interrupt_notification_targets(remove: bool, reregister: bool) -> Vec<String> {
+  interrupt_notification_run(remove, reregister, "orca-mail", false).into_iter().map(|m| m.target_bot).collect()
+}
+
+#[test]
+fn review43_route_survives_replacement_and_restart() {
+  use worksteal_runtime::{EscalationChannel, LieutenantNotifier, LieutenantNotifierPort};
+  for (old, replacement) in [("orca-mail", EscalationChannel::Stdout), ("stdout", EscalationChannel::OrcaMail)] {
+    let messages = interrupt_notification_run(true, true, old, false);
+    assert_eq!(messages.len(), 1);
+    let mut notifier =
+      LieutenantNotifier::new(None, Box::new(std::io::sink())).with_channel(repo("acme/beta"), replacement);
+    assert_eq!(notifier.deliver(&messages[0]).is_ok(), old == "stdout");
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake-orca");
+    let calls = dir.path().join("calls");
+    std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n/bin/cat >/dev/null\nprintf '%s\\n' '{{\"ok\":true,\"result\":{{}}}}'\n", calls.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let caller =
+      worksteal_runtime::OrcaCaller::new(worksteal_runtime::AbsoluteProgram::new(&script).unwrap(), "fixture", vec![])
+        .unwrap();
+    let mut notifier =
+      LieutenantNotifier::new(Some(caller), Box::new(std::io::sink())).with_channel(repo("acme/beta"), replacement);
+    notifier.deliver(&messages[0]).unwrap();
+    let sent = std::fs::read_to_string(calls).unwrap_or_default();
+    assert_eq!(sent.lines().count(), usize::from(old == "orca-mail"));
+    if old == "orca-mail" {
+      assert!(sent.contains("--to=bot:beta-bot"));
+    }
+  }
+}
+
+#[test]
+fn review43_terminal_notice_failure_remains_unresolved_after_restart() {
+  assert!(interrupt_notification_run(true, true, "orca-mail", true).is_empty());
+}
+
+fn interrupt_notification_run(
+  remove: bool,
+  reregister: bool,
+  channel: &str,
+  terminal: bool,
+) -> Vec<worksteal_runtime::LieutenantMessage> {
+  let alpha = RepoSpec::new("acme/alpha", 1);
+  let beta = RepoSpec::new("acme/beta", 1);
+  let mut world = World::start(&[alpha, beta], false);
+  let yaml = config_yaml(&world.db_path(), &[alpha, beta], false);
+  let named = yaml.replacen("lieutenant_bot: lieutenant", "lieutenant_bot: alpha-bot", 1).replace(
+    "lieutenant_bot: lieutenant",
+    &format!("lieutenant_bot: beta-bot\n    escalation:\n      channel: {channel}"),
+  );
+  world.rewrite_config(&named);
+  world.boot();
+  let task = world.enqueue(beta.name, &[43]);
+  world.timer(TimerInput::ScheduleRound);
+  world.orca.fail_next_stop(PortError::new(PortErrorKind::Unavailable, "stop unavailable"));
+  let worker = world.task_worker(beta.name, &task);
+  let epoch = world.lease_epoch(beta.name, &task).unwrap();
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(beta.name),
+    worker,
+    epoch,
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  assert_eq!(world.outbox_status("interrupt:"), ["failed_retry"]);
+  if remove {
+    world.rewrite_config(
+      &config_yaml(&world.db_path(), &[alpha], false)
+        .replace("lieutenant_bot: lieutenant", "lieutenant_bot: alpha-bot"),
+    );
+    let replies = reload(&mut world);
+    assert!(matches!(replies.as_slice(), [ControlReply::Reloaded(..)]), "{replies:?}");
+  }
+  if reregister {
+    let replacement = if channel == "orca-mail" { "stdout" } else { "orca-mail" };
+    world.rewrite_config(
+      &named
+        .replace("beta-bot", "new-beta-bot")
+        .replace(&format!("channel: {channel}"), &format!("channel: {replacement}")),
+    );
+    assert!(matches!(reload(&mut world).as_slice(), [ControlReply::Reloaded(..)]));
+  }
+  world.notifier.fail_next(PortError::new(PortErrorKind::Unavailable, "notification unavailable"));
+  world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, "stop rejected"));
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status("dead-letter:").as_slice(), ["failed_retry"]);
+  if terminal {
+    world.notifier.fail_next(PortError::new(PortErrorKind::Rejected, "original route unavailable"));
+  }
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  if terminal {
+    world.boot();
+    let (status, reason, target): (String,String,String) = world.raw().query_row(
+      "SELECT status,last_error_code,json_extract(payload_json,'$.target_bot') FROM outbox_entries WHERE idempotency_key LIKE 'dead-letter:interrupt:%'",
+      [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).unwrap();
+    assert_eq!(
+      (status.as_str(), reason.as_str(), target.as_str()),
+      ("dead_letter", "InterruptNotificationUnresolved", "beta-bot")
+    );
+  }
+  world
+    .notifier
+    .delivered()
+    .iter()
+    .filter(|m| {
+      matches!(&m.body,
+        LieutenantNotice::DeliveryAbandoned { abandoned_key, .. } if abandoned_key.as_str().starts_with("interrupt:")
+      )
+    })
+    .cloned()
+    .collect()
 }

@@ -82,6 +82,8 @@ impl<S: CommitSink> RuntimeCore<S> {
         let prior = self.dispatches.get(&(repo.clone(), task.clone())).filter(|d| d.epoch == *stale_epoch);
         let worker = worker_id(interns, *worker_key)?;
         Ok(OutboxPayload::Interrupt(InterruptOrder {
+          channel: Some(settings.escalation.channel),
+          target_bot: Some(settings.escalation.target_bot.clone()),
           lookup_run: prior.and_then(|d| d.lookup_run.clone()),
           repo: repo.clone(),
           worker,
@@ -137,7 +139,11 @@ impl<S: CommitSink> RuntimeCore<S> {
       worktree: assignment,
       idempotency_key: key.clone(),
     };
-    Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start: self.is_gated(repo) }))
+    Ok(OutboxPayload::Launch(LaunchOrder {
+      agent: settings.allowed_agents.first().cloned(),
+      launch,
+      record_start: self.is_gated(repo),
+    }))
   }
 }
 
@@ -180,6 +186,7 @@ pub(super) fn notice(
   body: LieutenantNotice,
 ) -> LieutenantMessage {
   LieutenantMessage {
+    channel: None,
     idempotency_key: key.clone(),
     repo: repo.clone(),
     target_bot: settings.escalation.target_bot.clone(),

@@ -12,6 +12,11 @@ pub trait OrcaPort {
   /// 起動直後に記録する（`claude-start-gate record-start`）。
   fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError>;
 
+  /// 永続化された `orca_repo_id` を使って起動直後に記録する（設定削除後も元の表示名を解決する）。
+  fn record_start_for(&mut self, repo: &RepoId, _orca_repo_id: &str) -> Result<(), PortError> {
+    self.record_start(repo)
+  }
+
   /// ワーカーを起動し、その dispatch ID を返す。
   ///
   /// 冪等性の契約：同じ `launch.idempotency_key` の再要求は、前回起動した dispatch の ID を返し、2 本目を起動しない。
@@ -33,6 +38,22 @@ pub trait OrcaPort {
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<Option<StartReceipt>, PortError> {
     if stop() { Ok(None) } else { self.start_worker(launch).map(|id| Some(StartReceipt::Located(id))) }
+  }
+
+  /// 照合・送信前にローカル引数を検証する。既定のポートは準備済みの値をそのまま使用する。
+  fn validate_prepared(&self, _launch: &WorkerLaunch, _agent: &str) -> Result<(), PortError> {
+    Ok(())
+  }
+
+  /// 送信後の結果が判別できないときは StartUnconfirmed を返す。
+  /// 配送時に再認可されたagentで起動する。agentを選択しない試験ポートは通常の起動を使う。
+  fn start_authorized(
+    &mut self,
+    launch: &WorkerLaunch,
+    _agent: &str,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    self.start_worker_until(launch, stop)
   }
 
   /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。`run` を指定したときはその Run だけを照合する。

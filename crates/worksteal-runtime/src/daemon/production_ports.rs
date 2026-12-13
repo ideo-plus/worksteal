@@ -209,6 +209,9 @@ fn register_repositories(
   work_dir: &Path,
   mut parts: Parts,
 ) -> Result<Parts, &'static str> {
+  if let Some(names) = names {
+    parts.gate = parts.gate.with_display_names(names.clone());
+  }
   for settings in config.repositories() {
     let repo = RepoId::parse(&settings.repo).map_err(|_| "invalid repository")?;
     let prefix = &settings.worktree.child_worktree_prefix;

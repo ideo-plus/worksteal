@@ -2,6 +2,7 @@
 
 use worksteal_domain::TimestampSecs;
 
+use super::InterruptState;
 use crate::{CommitBatch, CommitReceipt, IdempotencyKey, PreparedStep, SqliteStore, StoreError};
 
 /// 確定の書き込み口。`EMITS_REQUESTS` が偽の核は、どの入力でもポート要求を 1 つも出さない
@@ -36,6 +37,12 @@ pub trait CommitSink {
     task: &crate::TaskUlid,
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError>;
+
+  /// 元担当の停止命令の配送状態。
+  fn interrupt_state(&self, key: &IdempotencyKey) -> Result<InterruptState, StoreError>;
+
+  /// `dead_letter` 状態の旧停止命令を読み戻す（明示回復時の再試行用）。
+  fn dead_letter_interrupt(&self, key: &IdempotencyKey) -> Result<Option<crate::OutboxRecord>, StoreError>;
 
   /// Outbox の行数を状態の列の値（`pending` など）ごとに返す（`worksteal_outbox_entries`）。
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError>;
@@ -74,6 +81,23 @@ impl CommitSink for SqliteStore {
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError> {
     SqliteStore::launch_confirmed(self, repo, task, epoch)
+  }
+
+  fn interrupt_state(&self, key: &crate::IdempotencyKey) -> Result<InterruptState, crate::StoreError> {
+    Ok(match SqliteStore::interrupt_status(self, key)? {
+      | Some((status, _)) if status == "delivered" => InterruptState::Delivered,
+      | Some((status, error)) if status == "dead_letter" || error.as_deref() == Some("LocatedStopFailed") => {
+        InterruptState::DeadLetter
+      },
+      | _ => InterruptState::Pending,
+    })
+  }
+
+  fn dead_letter_interrupt(
+    &self,
+    key: &crate::IdempotencyKey,
+  ) -> Result<Option<crate::OutboxRecord>, crate::StoreError> {
+    SqliteStore::read_dead_letter_interrupt(self, key)
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {

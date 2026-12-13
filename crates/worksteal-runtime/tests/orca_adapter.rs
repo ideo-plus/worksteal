@@ -454,6 +454,7 @@ fn orca_mail_sends_the_key_first_through_stdin_without_secrets() {
   let mut notifier = LieutenantNotifier::new(Some(orca.caller()), Box::new(std::io::sink()))
     .with_channel(repo(), EscalationChannel::OrcaMail);
   let message = LieutenantMessage {
+    channel: None,
     idempotency_key: IdempotencyKey::parse(&format!("notify:o/r:{TASK}:UnpushedDiffUnsafe:3")).expect("key"),
     repo: repo(),
     target_bot: "worksteal中将".to_string(),
@@ -496,6 +497,7 @@ impl std::io::Write for Sink {
 
 fn disclosed(channel: EscalationChannel, path: &str) -> LieutenantMessage {
   LieutenantMessage {
+    channel: None,
     idempotency_key: IdempotencyKey::parse(&format!("notify:o/r:{TASK}:UnpushedDiffUnsafe:3:0")).expect("key"),
     repo: repo(),
     target_bot: "worksteal中将".to_string(),
@@ -765,4 +767,26 @@ fn a_complete_worker_list_still_returns_its_dispatch_when_stop_arrives() {
     Some(StartReceipt::LocatedAtStop(dispatch("ctx_known")))
   );
   assert!(orca.calls_of("worker-start").is_empty());
+}
+
+#[test]
+fn authorized_send_uses_the_selected_agent_without_another_external_lookup() {
+  let fake = FakeOrca::new();
+  fake.reply("worker-start", &ok(&json!({"dispatchId": "ctx_1"})));
+  let prepared = launch(1, WorktreeAssignment::Existing(wt(&fake.root.join("ws/x"))));
+  let response = fake.adapter().start_authorized(&prepared, "selected-agent", &mut || false).unwrap();
+  assert_eq!(response, Some(StartReceipt::Direct(dispatch("ctx_1"))));
+  let [call]: [String; 1] = fake.calls().try_into().expect("only the authorized send");
+  assert!(call.contains("orchestration worker-start ") && call.contains("--agent=selected-agent"));
+}
+
+#[test]
+fn review43_unknown_start_error_keeps_reconciliation() {
+  let fake = FakeOrca::new();
+  fake.reply("worker-start", &refused("dispatch_outcome_unknown"));
+  fake.reply("task-list", &tasks(&[]));
+  let prepared = launch(1, WorktreeAssignment::Existing(wt(&fake.root.join("ws/x"))));
+  let error = fake.adapter().start_authorized(&prepared, "claude", &mut || false).unwrap_err();
+  assert_eq!(error.kind(), PortErrorKind::StartUnconfirmed);
+  assert_eq!(fake.calls_of("worker-start").len(), 1);
 }

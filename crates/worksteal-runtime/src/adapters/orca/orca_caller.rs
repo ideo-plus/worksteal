@@ -132,13 +132,13 @@ impl OrcaCaller {
   /// `orca repo list --json` の `result` を返す。
   pub fn repo_list(&self) -> Result<Value, PortError> {
     let args = ["repo", "list", "--json"].into_iter().map(OsString::from).collect();
-    self.invoke(args, None, "repo list")
+    self.invoke(args, None, "repo list", PortErrorKind::Rejected)
   }
 
   /// `orca bot list --json` の名前の一覧（`doctor` が `lieutenant_bot`・`escalation.target_bot` の存在を確かめる）。
   pub fn bot_names(&self) -> Result<Vec<String>, PortError> {
     let args = ["bot", "list", "--json"].into_iter().map(OsString::from).collect();
-    let result = self.invoke(args, None, "bot list")?;
+    let result = self.invoke(args, None, "bot list", PortErrorKind::Rejected)?;
     let bots = result
       .get("bots")
       .and_then(Value::as_array)
@@ -162,7 +162,7 @@ impl OrcaCaller {
   }
 
   /// `orca orchestration <verb> [--from] [--run] <args> --json` を実行し、`ok == true` かつ終了コード 0 のときだけ `result` を返す。
-  /// `ok == false` は `Rejected`（`error.code` だけを詳細に残す）、起動失敗・期限切れ・JSON でない非 0 終了は `Unavailable`。
+  /// `ok == false` は起動送信なら `StartUnconfirmed`、他は `Rejected`（`error.code` だけを詳細に残す）、起動失敗・期限切れ・JSON でない非 0 終了は `Unavailable`。
   pub(crate) fn orchestration(
     &self,
     verb: OrcaVerb,
@@ -178,10 +178,18 @@ impl OrcaCaller {
     }
     argv.extend(args);
     argv.push(OsString::from("--json"));
-    self.invoke(argv, stdin, verb.name())
+    let negative_reply =
+      if verb == OrcaVerb::WorkerStart { PortErrorKind::StartUnconfirmed } else { PortErrorKind::Rejected };
+    self.invoke(argv, stdin, verb.name(), negative_reply)
   }
 
-  fn invoke(&self, argv: Vec<OsString>, stdin: Option<Vec<u8>>, what: &str) -> Result<Value, PortError> {
+  fn invoke(
+    &self,
+    argv: Vec<OsString>,
+    stdin: Option<Vec<u8>>,
+    what: &str,
+    negative_reply: PortErrorKind,
+  ) -> Result<Value, PortError> {
     let mut spec = plain_spec(&self.program, argv, &self.env, self.timeout, None);
     spec.stdin = stdin;
     spec.stdout_limit = STDOUT_LIMIT;
@@ -196,7 +204,10 @@ impl OrcaCaller {
     match (envelope.get("ok").and_then(Value::as_bool), output.code) {
       | (Some(true), 0) => Ok(envelope.get("result").cloned().unwrap_or(Value::Null)),
       | (Some(true), code) => Err(error(PortErrorKind::Unavailable, what, &format!("ok with exit code {code}"))),
-      | (Some(false), _) => Err(error(PortErrorKind::Rejected, what, &error_code(&envelope))),
+      | (Some(false), _) => {
+        // worker-start のエラー応答には未起動を証明する項目がない。
+        Err(error(negative_reply, what, &error_code(&envelope)))
+      },
       | (None, _) => Err(error(PortErrorKind::Malformed, what, "missing `ok`")),
     }
   }

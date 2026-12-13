@@ -251,6 +251,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     let interrupt = InterruptOrder {
       lookup_run: prior.lookup_run.clone(),
       repo: prior.repo.clone(),
+      channel: Some(settings.escalation.channel),
+      target_bot: Some(settings.escalation.target_bot.clone()),
       worker: prior.worker.clone(),
       dispatch: prior.dispatch.clone(),
       task: prior.task.clone(),

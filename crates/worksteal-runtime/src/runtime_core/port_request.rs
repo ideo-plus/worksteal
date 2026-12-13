@@ -5,6 +5,8 @@ use crate::{IdempotencyKey, OutboxPayload, RepoId, TaskSnapshotRequest, TaskUlid
 /// 核が出す外部呼び出しの要求。結果は入力として核へ戻る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortRequest {
+  /// 最終認可と送信可能性の永続確定を済ませた起動。
+  StartPrepared { order: Box<crate::LaunchOrder>, worktree: WorktreePath },
   /// Outbox の 1 行を配送する（`InFlight` を永続化してから出す）。
   Deliver {
     /// 行の冪等キー。
@@ -18,6 +20,8 @@ pub enum PortRequest {
     key: IdempotencyKey,
     /// ゲート記録に使う対象。
     repo: RepoId,
+    /// ゲート表示名解決に使う Orca Repo ID。
+    orca_repo_id: String,
     /// 起動要求で実際に使った作業ツリー。
     worktree: WorktreePath,
     /// 起動を確認できた場合にゲート記録を行うか。
@@ -30,6 +34,8 @@ pub enum PortRequest {
     key: IdempotencyKey,
     /// 対象リポジトリ。
     repo: RepoId,
+    /// ゲート表示名解決に使う Orca Repo ID。
+    orca_repo_id: String,
   },
   /// 起動前ゲートを問う（世代の発行の前）。
   CheckStartGate {

@@ -47,13 +47,18 @@ impl OrcaCliAdapter {
     if caller.run_id().is_none() {
       return Err(PortError::new(PortErrorKind::Rejected, "orca adapter needs a run id"));
     }
+    Self::validate_agent(agent)?;
+    Ok(Self { caller, gate, agent: agent.to_string(), layouts: BTreeMap::new(), control_socket: None })
+  }
+
+  fn validate_agent(agent: &str) -> Result<(), PortError> {
     let valid = agent.len() <= MAX_AGENT_LEN
       && agent.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
       && agent.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     if !valid {
       return Err(PortError::new(PortErrorKind::Rejected, "orca agent id must match [a-z0-9][a-z0-9_-]{0,31}"));
     }
-    Ok(Self { caller, gate, agent: agent.to_string(), layouts: BTreeMap::new(), control_socket: None })
+    Ok(())
   }
 
   /// 子作業ツリーの置き場を登録する（`NewChild` の起動先を Git アダプタと同じパスに決める）。
@@ -121,7 +126,7 @@ impl OrcaCliAdapter {
     }
   }
 
-  fn launch_args(&self, launch: &WorkerLaunch, marker: &str) -> Result<Vec<OsString>, PortError> {
+  fn launch_args(&self, launch: &WorkerLaunch, marker: &str, agent: &str) -> Result<Vec<OsString>, PortError> {
     let path = self.worktree_path(launch)?;
     let Some(path) = path.as_path().to_str() else {
       return Err(PortError::new(PortErrorKind::Rejected, "worktree path is not UTF-8"));
@@ -130,10 +135,40 @@ impl OrcaCliAdapter {
     Ok(vec![
       OsString::from("--spec-file=-"),
       OsString::from(format!("--task-title={title}")),
-      OsString::from(format!("--agent={}", self.agent)),
+      OsString::from(format!("--agent={agent}")),
       OsString::from(format!("--model={}", launch.model.as_str())),
       OsString::from(format!("--worktree=path:{path}")),
     ])
+  }
+
+  fn send_start(
+    &mut self,
+    launch: &WorkerLaunch,
+    args: Vec<OsString>,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    let stdin = Some(self.spec_text(launch).into_bytes());
+    if stop() {
+      return Ok(None);
+    }
+    let response = self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin);
+    match response {
+      | Ok(result) => {
+        if let Some(dispatch) = started_dispatch(&result) {
+          return Ok(Some(StartReceipt::Direct(dispatch)));
+        }
+      },
+      | Err(error) if matches!(error.kind(), PortErrorKind::Rejected | PortErrorKind::RateLimited) => {
+        return Err(error);
+      },
+      | _ => {},
+    }
+    if !stop()
+      && let Ok(WorkerLookup::Found(dispatch)) = self.lookup_worker(&launch.idempotency_key, None, stop)
+    {
+      return Ok(Some(StartReceipt::Located(dispatch)));
+    }
+    Err(PortError::new(PortErrorKind::StartUnconfirmed, "worker-start sent; its dispatch still needs reconciliation"))
   }
 
   /// ワーカーへ渡す指示文。作業内容は担当タスクの Issue・PR から読ませ、ここには識別子と報告の手順だけを書く
@@ -311,6 +346,10 @@ impl OrcaPort for OrcaCliAdapter {
     self.gate.record_start(repo)
   }
 
+  fn record_start_for(&mut self, repo: &RepoId, orca_repo_id: &str) -> Result<(), PortError> {
+    self.gate.record_start_for(repo, Some(orca_repo_id))
+  }
+
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
     self
       .start_worker_until(launch, &mut || false)?
@@ -323,35 +362,30 @@ impl OrcaPort for OrcaCliAdapter {
     launch: &WorkerLaunch,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<Option<StartReceipt>, PortError> {
-    let marker = Self::idempotency_marker(&launch.idempotency_key);
-    let args = self.launch_args(launch, &marker)?;
+    let args = self.launch_args(launch, &Self::idempotency_marker(&launch.idempotency_key), &self.agent)?;
     match self.lookup_worker(&launch.idempotency_key, None, stop)? {
       | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::found_before_start(dispatch, stop()))),
       | WorkerLookup::Interrupted => return Ok(None),
       | WorkerLookup::Absent => {},
     }
-    let stdin = Some(self.spec_text(launch).into_bytes());
-    if stop() {
-      return Ok(None);
-    }
-    let response = self.caller.orchestration(OrcaVerb::WorkerStart, args, stdin);
-    match response {
-      | Ok(result) => {
-        if let Some(dispatch) = started_dispatch(&result) {
-          return Ok(Some(StartReceipt::Direct(dispatch)));
-        }
-      },
-      | Err(error) if matches!(error.kind(), PortErrorKind::Rejected | PortErrorKind::RateLimited) => {
-        return Err(error);
-      },
-      | _ => {},
-    }
-    if !stop()
-      && let Ok(WorkerLookup::Found(dispatch)) = self.lookup_worker(&launch.idempotency_key, None, stop)
-    {
-      return Ok(Some(StartReceipt::Located(dispatch)));
-    }
-    Err(PortError::new(PortErrorKind::StartUnconfirmed, "worker-start sent; its dispatch still needs reconciliation"))
+    self.send_start(launch, args, stop)
+  }
+
+  fn validate_prepared(&self, launch: &WorkerLaunch, agent: &str) -> Result<(), PortError> {
+    Self::validate_agent(agent)?;
+    self.launch_args(launch, &Self::idempotency_marker(&launch.idempotency_key), agent).map(|_| ())
+  }
+
+  fn start_authorized(
+    &mut self,
+    launch: &WorkerLaunch,
+    agent: &str,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    Self::validate_agent(agent)?;
+    let marker = Self::idempotency_marker(&launch.idempotency_key);
+    let args = self.launch_args(launch, &marker, agent)?;
+    self.send_start(launch, args, stop)
   }
 
   fn lookup_worker(

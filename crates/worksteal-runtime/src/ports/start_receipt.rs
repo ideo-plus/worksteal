@@ -18,14 +18,6 @@ impl StartReceipt {
     if stopping { Self::LocatedAtStop(id) } else { Self::Located(id) }
   }
 
-  /// 起動前の照合中に停止した場合だけ、未使用の試行予約を一つ戻す。
-  pub(crate) const fn used_attempts(&self, reserved: u32) -> u32 {
-    match self {
-      | Self::LocatedAtStop(_) => reserved.saturating_sub(1),
-      | Self::Direct(_) | Self::Located(_) => reserved,
-    }
-  }
-
   /// dispatch ID を取り出す。
   pub fn into_id(self) -> DispatchId {
     match self {

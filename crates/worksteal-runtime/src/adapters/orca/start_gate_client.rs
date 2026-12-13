@@ -22,12 +22,20 @@ pub struct StartGateClient {
   env: Vec<(EnvVarName, String)>,
   timeout: Duration,
   display_names: BTreeMap<RepoId, String>,
+  names: RepoDisplayNames,
 }
 
 impl StartGateClient {
   /// 呼び出し口を作る。`env` は子プロセスへ渡す許可リスト。
   pub const fn new(program: AbsoluteProgram, env: Vec<(EnvVarName, String)>) -> Self {
-    Self { program, env, timeout: TIMEOUT, display_names: BTreeMap::new() }
+    Self { program, env, timeout: TIMEOUT, display_names: BTreeMap::new(), names: RepoDisplayNames::empty() }
+  }
+
+  /// `orca repo list` の全表示名写像を保持する（設定削除後の `record-start` でも `orca_repo_id` から引けるようにする）。
+  #[must_use]
+  pub fn with_display_names(mut self, names: RepoDisplayNames) -> Self {
+    self.names = names;
+    self
   }
 
   /// `repo` の表示名を `orca_repo_id` から引いて登録する。引けなければ登録しない（安全側の `GateFailed`）。
@@ -47,7 +55,15 @@ impl StartGateClient {
 
   /// `claude-start-gate record-start --repo <表示名>`。
   pub fn record_start(&self, repo: &RepoId) -> Result<(), PortError> {
-    let Some(name) = self.display_names.get(repo) else {
+    self.record_start_for(repo, None)
+  }
+
+  /// `orca_repo_id` が分かれば一覧写像を優先し、なければ登録済みの `repo` 表示名で `record-start` を呼ぶ。
+  pub fn record_start_for(&self, repo: &RepoId, orca_repo_id: Option<&str>) -> Result<(), PortError> {
+    let name = orca_repo_id
+      .and_then(|id| self.names.display_name(id))
+      .or_else(|| self.display_names.get(repo).map(String::as_str));
+    let Some(name) = name else {
       return Err(PortError::new(PortErrorKind::Rejected, "start gate: repository has no Orca display name"));
     };
     let outcome = BoundedProcessRunner::run(&self.spec("record-start", name));

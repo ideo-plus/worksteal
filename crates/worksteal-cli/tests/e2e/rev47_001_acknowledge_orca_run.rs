@@ -255,7 +255,7 @@ fn recover_old_launch(case: RecoveryCase) {
   }
   let listed = format!(
     "orca_run=acknowledged dead_lettered=1\ndead_letter repo={REPO} task_id={} epoch={} effect_type=SpawnWorker \
-     previous_status=failed_retry attempts=1\n",
+     previous_status=failed_retry attempts=0\n",
     task.as_str(),
     epoch.get()
   );

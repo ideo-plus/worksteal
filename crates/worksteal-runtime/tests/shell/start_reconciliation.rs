@@ -204,7 +204,7 @@ fn sc_035_handover_lookup_interrupted_before_start_returns_unused_reservation() 
   assert_eq!(calls(world.dir.path()), "list\n");
   reboot(world.dir.path(), stopped.due.unwrap());
   let done = delivery(&world, ALPHA);
-  assert_eq!((done.status.as_str(), done.attempts, done.dispatch.as_deref()), ("delivered", 10, Some("ctx_clock")));
+  assert_eq!((done.status.as_str(), done.attempts, done.dispatch.as_deref()), ("delivered", 9, Some("ctx_clock")));
   assert_eq!(calls(world.dir.path()), "list\nlist\nworkers\nrecord\n");
 }
 
