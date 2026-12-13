@@ -151,3 +151,44 @@
 1. **Apalache 有界ステップ深度の限界**：Apalache `--max-steps=3`（本体）および `--max-steps=4`（有界版）では、5〜12 ステップを要する長大なマルチステップ鎖（マージキュー投入→脱落→スティーリング［6 ステップ］、fast-fail→Cooldown→スティーリング［6 ステップ］、ポイズンピル 3 回上限 `Escalated`［11〜12 ステップ］、`AwaitingIssueClose` 猶予超過警告［5 ステップ］、滞留 PR 昇格［9 ステップ以上］）は単一 Apalache 実行では到達しない。これらの長鎖は、Veil 全状態検査（`worksteal_bounded.qnt` の 58,260,880 状態全探索）、ランダムシミュレーション（120 ステップ × 5000 サンプル）、および決定論的受け入れテスト 47 本で補完し、無界ステップに対する完全証明は後続段の Lean 4（Veil `--proofs`/`#updr` および Aeneas 7 定理）で担う。
 2. **時相性質（Liveness）の公正性制約**：Quint CLI から TLC へ渡す設定には `WF`（弱公正性）を直接埋め込めないため、時相性質の完全検査には弱公正性付き TLA+ `SPECIFICATION` の明示構成が必要である。
 3. **外部境界・TCB**：ネットワーク I/O、GitHub API 実仕様、Orca CLI 実プロセス、ファイルシステム障害、および `git push --no-verify` によるローカル `pre-push` フック迂回はモデル境界外である。
+
+---
+
+## 4. Imperative Shell 境界（配送回復・停止）独立 Quint モデルと Shell 専用 ITF リプレイ（Issue #51）
+
+既存の割当モデル（[worksteal.qnt](worksteal.qnt)）および Lean 4 検証対象（`worksteal-domain`）を一切改変せず、配送回復と停止の Imperative Shell 境界を独立した Quint モデル（[shell_delivery_stop/](shell_delivery_stop/)）として分離構築した。
+
+- **ファイル構成**：
+  - [shell_delivery_stop/shell_delivery_stop.qnt](shell_delivery_stop/shell_delivery_stop.qnt)：外部起動要求（`requestStart`）・外部結果判明（`resolveExternalStart`）・SQLite 確定（`commitDeliveryToDb`）を別々の遷移へ分離した Shell 境界モデル（全 19 action・5 不変条件＋合成 `inv`、Veil 規則準拠で予約語 `invariant` 不使用）。
+  - [shell_delivery_stop/shell_delivery_stop_tests.qnt](shell_delivery_stop/shell_delivery_stop_tests.qnt)：5 境界（15 正例シナリオ＋ガード遮断 `.fail()` 6 本＋`initInvTest` 計 22 本）。
+  - [shell_delivery_stop/mutants/](shell_delivery_stop/mutants/)：5 不変条件の境界を 1 件ずつ破る負対照ミュータント 9 本（各ミュータントは `quint run` 違反検出＋決定論的反例 `counterexampleTest` を併設）。
+  - [shell_delivery_stop/traces/](shell_delivery_stop/traces/)：[../../scripts/gen_shell_itf_corpus.py](../../scripts/gen_shell_itf_corpus.py) で実 `quint` CLI からバージョン非依存・決定的に生成した正例シナリオ ITF（`scenarios/*.itf.json`＋`*.steps.json`）、全 9 ミュータント反例 ITF（`mutants/*.itf.json`＋`*.steps.json`）、および全ファイルの SHA-256 を記録した `MANIFEST.json`。
+  - [../../crates/worksteal-runtime/tests/shell_itf/main.rs](../../crates/worksteal-runtime/tests/shell_itf/main.rs)：既存の `ItfTrace`・`ItfState`・`ItfValue` と `mbt::actionTaken` / `mbt::nondetPicks`（および `.steps.json`）を再利用しつつ、`HarnessMirror` 依存の `TraceReplay`（`tests/mbt/`）とは分離した **Shell 専用 ITF リプレイドライバ**（実時間 `sleep` 0・偽 Orca 同期点・模擬時計・実 SQLite 再オープン観測）。
+- **実 Quint ITF と手書き入力の区別**：
+  - **実 Quint 出力 ITF を直接再生する試験**（`scenarios.rs`）：正常系 15 シナリオ（`traces/scenarios/*.itf.json`＋`*.steps.json`）、負対照ミュータント 9 本（`traces/mutants/*.itf.json`＋`*.steps.json`）、および実ランタイム停止再確認欠落負対照 1 本（シナリオ 4 実 ITF＋同一停止条件で再確認のみを除去する `SkipStopRecheckAfterTaskList`）。
+  - **不正入力検証用の最小手書き JSON を使うユニット試験**（`scenarios.rs`）：`unsupported_action_fails_replay`、`missing_expected_itf_field_fails_replay`、`duplicate_map_key_in_itf_fails_parsing`、`missing_observation_and_extra_generation_key_fail_comparison`、`reconcile_pending_commit_requires_explicit_marker_visible_pick` の 5 本のみ。
+
+### 4.1 5 境界・9 負対照対応表（SRS・Gherkin・Quint 遷移・Shell ITF 観測点・負対照）
+
+| # | シナリオ概要 | 確定 SRS / Gherkin ID | Quint 遷移・不変条件 | Shell ITF 観測点（偽 Orca / 実 SQLite） | 負対照（実 Quint ミュータント反例 ITF / ランタイム変異） |
+| --- | --- | --- | --- | --- | --- |
+| ① | 旧起動の成否不明なら保留、旧担当の生存確認後および確定前再起動の未照合中は新規起動・再割当しない | `REQ-WS-033` / `SC-035` | `seedUnknownOldLaunch` → `holdUnknownStart` → `reconcileOldRun` / `noNewGenBeforeReconcileOrWhileOldAliveInv` | 実 `OrcaCliAdapter::reconcile_worker`・`SqliteStore::acknowledge_orca_run` 照合の `old_run_knowledge`、`requests_by_gen[2] == 0`、`actual_starts_by_gen[2] == 0`、実 SQLite 未確定 | [mutant_unknown_as_not_started.qnt](shell_delivery_stop/mutants/mutant_unknown_as_not_started.qnt)・[mutant_reassign_unreconciled_restart.qnt](shell_delivery_stop/mutants/mutant_reassign_unreconciled_restart.qnt)（各反例 ITF を実ドライバへ再生し実ランタイム `RecoveryHeld`／不一致を検出） |
+| ② | 未起動または停止確認後に再割当可能→新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない | `REQ-WS-018`, `REQ-WS-019`, `REQ-WS-033` / `SC-012`, `SC-035` | `reconcileOldRun` → `allowReassign` → `beginTaskList(2)` → `requestStart(2)` → `resolveExternalStart(2)` → `commitDeliveryToDb(2)` → `deliverLateOldResult(1)` / `lateOldResultNeverOverwritesCurrentCommitInv` | `requests_by_gen[2] == 1`、`actual_starts_by_gen[2] == 1`、実 SQLite `db_committed_gen == Some(2)`・偽 Orca 発行 `dispatch_id` 独立照合・再起動横断累計 `stale_epoch_rejections == 1` | [mutant_missing_gen_check.qnt](shell_delivery_stop/mutants/mutant_missing_gen_check.qnt)（反例 ITF を実ドライバへ再生し不一致検出） |
+| ③ | DB 確定前後（外部結果判明前・判明後双方）の再起動で結果・配送識別子の整合を保つ（確定済み再要求 0、印不可視時は再送せず同一キーで照合を継続） | `REQ-WS-020`, `REQ-WS-033` / `SC-014`, `SC-035` | `restartBeforeDbCommit` / `restartAfterExternalOutcomeBeforeDbCommit` → `reconcilePendingCommit` → `commitDeliveryToDb` → `restartAfterDbCommit` / `restartCommitConsistencyInv` | `redelivery_before_commit_count == 0`（偽 Orca 履歴から独立集計）、印不可視保留時の `outbox_entries.attempts` 差分 0、`redelivery_after_commit_count == 0`、実 SQLite 再オープン時の `dispatch_id`・`idempotency_key` 厳格照合 | [mutant_commit_restart_redelivery.qnt](shell_delivery_stop/mutants/mutant_commit_restart_redelivery.qnt)・[mutant_double_count_start_after_outcome_restart.qnt](shell_delivery_stop/mutants/mutant_double_count_start_after_outcome_restart.qnt)（各反例 ITF を実ドライバへ再生し不一致検出） |
+| ④ | `task-list` 中の停止要求で `worker-start` を開始しない | `REQ-WS-033` / `SC-035` | `beginTaskList(1)` → `requestStop` → `abortBeforeWorkerStart` / `noStartAfterStopDuringTaskListInv` | 偽 Orca 模擬時計同期点（1 秒）停止、`unregistered_orca_requests == 0`、`requests_by_gen[1] == 0`、`actual_starts_by_gen[1] == 0`、実 SQLite 確定なし | [mutant_missing_stop_recheck.qnt](shell_delivery_stop/mutants/mutant_missing_stop_recheck.qnt)（反例 ITF 再生）＋実 `SyncDriver::drive_until` 停止再確認欠落（`SkipStopRecheckAfterTaskList`） |
+| ⑤ | `worker-start` 開始後または外部結果判明後（DB 確定前）の停止要求では、既知結果ありなら SQLite 確定を必須とし、結果不明時のみ同一配送識別子の永続保持（印不可視時の保留・照合前再停止・再起動後の同一キー照合を含む）を許可する | `REQ-WS-033` / `SC-035` | `requestStop`（`PhaseWorkerStarting` / `PhaseStartOutcomeKnown` / `PhaseHeld`）→ (`resolveExternalStart` → `commitDeliveryToDb` → `finishStopAfterCommit` → `reopenDbAfterStop`) または (`finishStopPreservingUnconfirmed` → `restartFromStoppedUnconfirmed` → `reconcilePendingCommit(markerVisible)`) / `startedWorkPersistedOnStopInv` | 同一 `SyncDriver::drive_until` ラウンド内の FIFO＋`SyncPointOrcaPort::record_start` 同期点で `stop()` 発火・結果受信後 DB 確定前停止を観測（`calls == ["list", "start", "record"]`・`clock == 147`・`interrupted == true`・SQLite 再オープン照合）、および実 SQLite の `OrcaStartUnconfirmed` 永続保持・再停止・印不可視保留照合 | [mutant_stop_drops_commit.qnt](shell_delivery_stop/mutants/mutant_stop_drops_commit.qnt)（確定欠落）・[mutant_stop_discards_unconfirmed.qnt](shell_delivery_stop/mutants/mutant_stop_discards_unconfirmed.qnt)（未確定配送破棄）・[mutant_stop_known_outcome_keeps_key_only.qnt](shell_delivery_stop/mutants/mutant_stop_known_outcome_keeps_key_only.qnt)（既知結果をキー保持のみで破棄） |
+
+### 4.2 探索範囲・有限定数・実測結果・限界
+
+- **有限定数と探索上限**：`GENS = Set(1, 2)`（2 世代）・1 タスク単位。
+  - `quint test verification/quint/shell_delivery_stop/shell_delivery_stop_tests.qnt`：全 22 本通過（正例 15・ガード否定 `.fail()` 6・`initInvTest` 1）。
+  - `quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt`：`[ok] No violation found`。
+  - 負対照ミュータント全 9 本（`quint run --max-steps=15 --invariant=targetInv`）：9 / 9 `[violation]` 検出。
+  - Apalache 有界記号検査（`--kind apalache`, `quint verify --max-steps=12 --invariant=inv`）：`The outcome is: NoError` / `[ok] No violation found`。
+  - Shell 専用 ITF リプレイ（`RUSTFLAGS="-D warnings" cargo test -p worksteal-runtime --test shell_itf --locked`）：33 / 33 通過（実 Quint ITF 15 正例＋9 ミュータント反例＋1 ランタイム負対照＋1 `LaunchedUnrecorded` ゲート再試行＋7 ユニット試験）。
+- **探索範囲外の限界**：
+  1. **有界ステップ・世代上限**：Apalache は最大 12 ステップ、モデルは 2 世代（`gen ∈ {1, 2}`）・1 タスクを上限とする。3 世代以上の多重再割当鎖や 13 ステップ超の長鎖はランダム探索（20 ステップ × 2000 サンプル）および Rust 結合試験で補完する。
+  2. **複数タスク同時競合・OS 実プロセス境界**：複数タスク同時起動競合は `tests/shell/simultaneous_launches.rs`、実 OS シグナル・ソケット・ファイルシステム障害は `tests/shell/` および `crates/worksteal-cli/tests/e2e/` で補完し、実 Orca / 実 GitHub ネットワーク境界はモデル外（TCB）とする。
+- **共通検証要件（`REQ-WS-029`）**：未対応アクション、必須期待値（ITF 変数・重複マップキー含む）・必須観測値（偽 Orca／実 SQLite・未登録起動要求・未対応確定行）の欠落、および期待値と実測値の差はいずれもリプレイ失敗とする。Orca Bot 運用上の ITF 再生成は `python3 -B scripts/gen_shell_itf_corpus.py`、差分検査は `--check` で行う。
+
+

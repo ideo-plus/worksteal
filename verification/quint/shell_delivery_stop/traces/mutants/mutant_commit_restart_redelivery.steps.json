@@ -1,0 +1,1 @@
+{"steps":[{"action":"beginTaskList","args":["1"],"expect_fail":false},{"action":"requestStart","args":["1"],"expect_fail":false},{"action":"resolveExternalStart","args":["1"],"expect_fail":false},{"action":"commitDeliveryToDb","args":["1"],"expect_fail":false},{"action":"buggyRedeliverAfterCommit","args":[],"expect_fail":false}],"test":"mutant_commit_restart_redelivery"}

@@ -1,0 +1,66 @@
+// -*- mode: Quint; -*-
+// 負対照ミュータント 5：外部結果判明後（PhaseStartOutcomeKnown）の停止要求で、
+// 得られた結果を SQLite へ確定せず即停止する欠陥（負対照 8 の未確定配送破棄と境界分離）。
+// 破壊対象不変条件：startedWorkPersistedOnStopInv
+
+module mutant_stop_drops_commit {
+  import shell_delivery_stop as S from "../shell_delivery_stop"
+
+  action init: bool = S::init
+
+  action buggyImmediateStopWithoutCommit: bool = all {
+    S::phase == S::PhaseStartOutcomeKnown,
+    S::stop_requested,
+    // 欠陥：既知の起動結果を SQLite へ確定せずに即 Stopped へ遷移する
+    S::phase' = S::PhaseStopped,
+    S::current_gen' = S::current_gen,
+    S::pending_delivery_key' = S::pending_delivery_key,
+    S::external_fact' = S::external_fact,
+    S::knowledge' = S::knowledge,
+    S::old_run_knowledge' = S::old_run_knowledge,
+    S::gen1_restart_unreconciled' = S::gen1_restart_unreconciled,
+    S::reassign_allowed' = S::reassign_allowed,
+    S::stop_requested' = S::stop_requested,
+    S::stop_during_task_list' = S::stop_during_task_list,
+    S::stop_during_worker_start' = S::stop_during_worker_start,
+    S::requests_at_stop' = S::requests_at_stop,
+    S::actual_starts_at_stop' = S::actual_starts_at_stop,
+    S::external_dispatch' = S::external_dispatch,
+    S::db_committed_gen' = S::None,
+    S::db_committed_dispatch' = S::None,
+    S::db_committed_key' = S::None,
+    S::persisted_unconfirmed_key' = S::None,
+    S::reopened_db_gen' = S::reopened_db_gen,
+    S::reopened_db_dispatch' = S::reopened_db_dispatch,
+    S::reopened_db_key' = S::reopened_db_key,
+    S::committed_gens' = S::committed_gens,
+    S::requests_by_gen' = S::requests_by_gen,
+    S::actual_starts_by_gen' = S::actual_starts_by_gen,
+    S::late_old_rejected_count' = S::late_old_rejected_count,
+    S::restarts_before_commit' = S::restarts_before_commit,
+    S::restarts_after_commit' = S::restarts_after_commit,
+    S::redelivery_before_commit_count' = S::redelivery_before_commit_count,
+    S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
+    S::last_restart_found_running' = S::last_restart_found_running,
+    S::redelivery_after_commit_count' = S::redelivery_after_commit_count,
+  }
+
+  action step: bool = any {
+    S::beginTaskList(1),
+    S::requestStart(1),
+    S::resolveExternalStart(1),
+    S::requestStop,
+    buggyImmediateStopWithoutCommit,
+  }
+
+  val targetInv: bool = S::startedWorkPersistedOnStopInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::resolveExternalStart(1))
+      .then(S::requestStop)
+      .then(buggyImmediateStopWithoutCommit)
+      .expect(not(targetInv))
+}

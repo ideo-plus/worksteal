@@ -27,6 +27,7 @@ impl ReadOnlySnapshot {
     let tx = connection.unchecked_transaction()?;
     let input = state_reader::read_all(&tx, StoreBinding::fresh())?;
     let shell = shell_reader::read_shell(&tx)?;
+    verify_delivered_spawn_dispatches(&tx)?;
     tx.finish()?;
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok((input, shell))
@@ -41,6 +42,33 @@ impl ReadOnlySnapshot {
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok(meta)
   }
+}
+
+fn verify_delivered_spawn_dispatches(tx: &Connection) -> Result<(), StoreError> {
+  let orphan: Option<String> = tx
+    .query_row(
+      "SELECT o.idempotency_key
+       FROM outbox_entries o
+       WHERE o.effect_type = 'SpawnWorker'
+         AND o.status = 'delivered'
+         AND NOT EXISTS (
+           SELECT 1 FROM worker_dispatches d
+           WHERE d.repo_id = o.repo_id
+             AND d.task_key = o.task_key
+             AND d.epoch = o.epoch
+         )
+       LIMIT 1",
+      [],
+      |row| row.get(0),
+    )
+    .map_or_else(
+      |err| if matches!(err, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(StoreError::Sqlite(err)) },
+      |key| Ok(Some(key)),
+    )?;
+  if let Some(key) = orphan {
+    return Err(StoreError::Corrupt { column: "outbox_entries.idempotency_key", value: key });
+  }
+  Ok(())
 }
 
 fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
