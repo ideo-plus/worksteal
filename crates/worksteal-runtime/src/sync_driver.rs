@@ -129,7 +129,8 @@ impl SyncDriver {
     let mut pending = VecDeque::from(requests);
     while let Some(request) = pending.pop_front() {
       if check(DriveCheck::Stop) {
-        stop_before_request(core, request, clock, &mut report);
+        report.interrupted = true;
+        rollback_unstarted_requests(core, clock, &mut report, std::iter::once(request).chain(pending));
         break;
       }
       if report.steps >= self.step_limit {
@@ -140,6 +141,7 @@ impl SyncDriver {
       report.failures.extend(failure);
       let Some(mut input) = input else {
         report.interrupted = true;
+        rollback_unstarted_requests(core, clock, &mut report, pending);
         break;
       };
       report.steps += 1;
@@ -157,7 +159,11 @@ impl SyncDriver {
       let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
       report.replies.extend(outputs.replies);
       report.fatal = outputs.fatal;
-      if report.fatal.is_some() || report.interrupted {
+      if report.fatal.is_some() {
+        break;
+      }
+      if report.interrupted {
+        rollback_unstarted_requests(core, clock, &mut report, outputs.requests.into_iter().chain(pending));
         break;
       }
       for next in outputs.requests {
@@ -311,23 +317,31 @@ fn deliver_from(
   }
 }
 
-fn stop_before_request<S: CommitSink>(
+fn rollback_unstarted_requests<S: CommitSink>(
   core: &mut RuntimeCore<S>,
-  request: PortRequest,
   clock: &dyn ClockPort,
   report: &mut DriveReport,
+  requests: impl IntoIterator<Item = PortRequest>,
 ) {
-  report.interrupted = true;
-  if let PortRequest::StartPrepared { order, .. } = request {
-    // この呼び出しは外部ポートに渡していない。未送信を確定する間は次の配送を出さない。
-    core.hold_dispatch();
-    let input = RuntimeInput::Delivery(DeliveryInput {
-      key: order.launch.idempotency_key,
-      outcome: DeliveryOutcome::Interrupted,
-    });
-    let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
-    report.steps += 1;
-    report.fatal = outputs.fatal;
+  for request in requests {
+    let key = match request {
+      | PortRequest::StartPrepared { order, .. } => Some(order.launch.idempotency_key),
+      | PortRequest::Deliver { key, payload } if matches!(payload.as_ref(), OutboxPayload::Interrupt(order) if order.dispatch.is_some()) => {
+        Some(key)
+      },
+      | _ => None,
+    };
+    if let Some(key) = key {
+      // この呼び出しは外部ポートに渡していない。未送信を確定する間は次の配送を出さない。
+      core.hold_dispatch();
+      let input = RuntimeInput::Delivery(DeliveryInput { key, outcome: DeliveryOutcome::Interrupted });
+      let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
+      report.steps += 1;
+      if outputs.fatal.is_some() {
+        report.fatal = outputs.fatal;
+        break;
+      }
+    }
   }
 }
 

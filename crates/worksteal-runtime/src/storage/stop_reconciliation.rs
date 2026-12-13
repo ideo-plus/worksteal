@@ -30,6 +30,19 @@ pub(super) fn reconcile_open_stops(
   batch: &mut CommitBatch,
   reconcile_stop: &mut StopReconciler<'_>,
 ) -> Result<(), StoreError> {
+  // Run 切替前にすでに dispatch が既知だった未完了停止（STOP_UNKNOWN 監視中を含む）にも旧 Run を記録し、
+  // identified_stops 計上と previous_run_stops_open による全リポジトリ起動保留から漏らさない。
+  if let Some(run) = previous {
+    tx.execute(
+      "UPDATE outbox_entries
+       SET payload_json = json_set(payload_json, '$.lookup_run', ?1)
+       WHERE effect_type = 'InterruptWorker'
+         AND status NOT IN ('delivered', 'dead_letter')
+         AND json_extract(payload_json, '$.dispatch_id') IS NOT NULL
+         AND json_extract(payload_json, '$.lookup_run') IS NULL",
+      [run],
+    )?;
+  }
   for (key, repo, order, attempts) in open_unidentified_stops(tx)? {
     let Some(run) = order.lookup_run.as_deref().or(previous) else {
       return Err(StoreError::RecoveryHeld("cannot resolve interrupt without the original Orca run".into()));

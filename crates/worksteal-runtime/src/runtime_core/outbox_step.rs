@@ -346,9 +346,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         record_unrecorded_launch(row, attempt, receipt, worktree, &error, now, batch);
       },
       | DeliveryOutcome::Interrupted => {
-        let used = row.attempts;
-        let code = (row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)).then(|| "StoppedBeforeStart".into());
-        batch.transitions.push(transition(row, OutboxStatus::FailedRetry { attempt: used, next_at: now }, used, code));
+        batch.transitions.push(rollback_interrupted(row, now));
       },
       | DeliveryOutcome::StartUnconfirmed(worktree) => {
         batch.dispatches.extend(started(row, None, worktree, now));
@@ -766,6 +764,20 @@ impl<S: CommitSink> RuntimeCore<S> {
       .and_then(|t| t.active_lease)
       .is_some_and(|lease| lease.epoch == epoch && matches!(&row.payload, OutboxPayload::Launch(order) if self.gateway.interns().worker_key(&order.launch.worker) == Some(lease.worker_key)))
   }
+}
+
+fn rollback_interrupted(row: &OutboxRecord, now: TimestampSecs) -> OutboxTransition {
+  if row.stop_send_in_flight() {
+    let restored = if row.last_error.as_deref() == Some(OutboxRecord::LOCATED_STOP_SEND_MARKER) {
+      LOCATED_STOP_FAILED
+    } else {
+      "StoppedBeforeStop"
+    };
+    let used = row.attempts.saturating_sub(1);
+    return transition(row, OutboxStatus::FailedRetry { attempt: used, next_at: now }, used, Some(restored.into()));
+  }
+  let code = (row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)).then(|| "StoppedBeforeStart".into());
+  transition(row, OutboxStatus::FailedRetry { attempt: row.attempts, next_at: now }, row.attempts, code)
 }
 
 fn in_flight_attempt_and_code(row: &OutboxRecord, attempt: u32) -> (u32, Option<String>) {

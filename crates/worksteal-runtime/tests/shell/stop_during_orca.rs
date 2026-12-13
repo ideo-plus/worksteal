@@ -626,3 +626,137 @@ fn unidentified_stop_persists_located_dispatch_and_marker_before_calling_worker_
   assert_eq!(stop_calls_final, stop_calls_before_crash, "still 0 worker-stop resends");
   assert_eq!(world.outbox_status(stop_key.as_str()), ["delivered"]);
 }
+
+#[test]
+fn graceful_stop_before_worker_stop_rolls_back_send_marker_and_stops_on_restart() {
+  use worksteal_domain::{RequestedAction, RestrictedAction};
+  use worksteal_runtime::{
+    ControlInput, FakeClock, IdempotencyKey, LieutenantNotice, OrcaCall, PortBundle, RetrySchedule, RuntimeInput,
+    SyncDriver, TaskControl,
+  };
+
+  for lose_start in [false, true] {
+    let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+    world.boot();
+    let task = world.enqueue(ALPHA, &[144]);
+    if lose_start {
+      world.orca.lose_next_start_response();
+    }
+    world.timer(TimerInput::ScheduleRound);
+    let epoch = world.lease_epoch(ALPHA, &task).expect("epoch");
+    let spawn_key = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+    let dispatch = world.orca.dispatch_for(&spawn_key).cloned().expect("started in orca");
+    let stop_key = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+
+    // lose_start=false: 既知 dispatch 停止で worker-stop 呼出し直前に通常停止を受理する。
+    // lose_start=true : dispatch 未記録停止で lookup 完了（StopTargetLocated）直後かつ worker-stop 呼出し前に通常停止を受理する。
+    let driver = SyncDriver::new(world.config_path(), env());
+    let clock = FakeClock::new(TimestampSecs::new(world.now));
+    let mut ports = PortBundle {
+      github: &mut world.github,
+      orca: &mut world.orca,
+      git: &mut world.git,
+      host: &mut world.host,
+      notifier: &mut world.notifier,
+    };
+    let mut checks = 0_u32;
+    let stop_after = if lose_start { 1 } else { 0 };
+    let report = driver.drive_until(
+      world.core.as_mut().expect("core"),
+      &mut ports,
+      &clock,
+      RuntimeInput::Control(ControlInput::Task(TaskControl::RequestRestricted {
+        repo: repo(ALPHA),
+        task: task.clone(),
+        action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+      })),
+      &mut || {
+        let should_stop = checks >= stop_after;
+        checks += 1;
+        should_stop
+      },
+    );
+    assert!(report.interrupted, "lose_start={lose_start}: must stop gracefully before worker-stop");
+    assert!(report.fatal.is_none(), "{report:?}");
+    let stops_before = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+    assert_eq!(stops_before, 0, "lose_start={lose_start}: worker-stop must not have been called yet");
+
+    // 再起動しても STOP_UNKNOWN へ誤遷移せず、worker-stop が 1 回実行されて完了する。
+    world.boot();
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+    let stops_after = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+    assert_eq!(stops_after, 1, "lose_start={lose_start}: worker-stop must execute once after restart");
+    assert!(world.orca.is_stopped(&dispatch), "lose_start={lose_start}: worker must be stopped");
+    assert_eq!(world.outbox_status(&stop_key), ["delivered"]);
+    let stop_unconfirmed =
+      world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count();
+    assert_eq!(stop_unconfirmed, 0, "lose_start={lose_start}: must NOT emit StopUnconfirmed on graceful stop");
+  }
+}
+
+#[test]
+fn known_dispatch_open_stop_gets_lookup_run_on_acknowledge_and_blocks_all_repo_launches() {
+  use worksteal_domain::{OrcaWorkerStatus, RequestedAction, RestrictedAction};
+  use worksteal_runtime::{
+    ControlInput, IdempotencyKey, OrcaStatusSample, PortError, PortErrorKind, ReadOnlySnapshot, RetrySchedule,
+    SqliteStore, TaskControl,
+  };
+
+  let beta = "acme/beta";
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1), RepoSpec::new(beta, 1)], false);
+  let mut store = SqliteStore::open(&world.db_path(), 1000).expect("open store");
+  assert!(store.bind_orca_run("run_old").expect("bind").admits());
+  drop(store);
+  world.boot();
+
+  let task_a = world.enqueue(ALPHA, &[145]);
+  world.timer(TimerInput::ScheduleRound);
+  let epoch_a = world.lease_epoch(ALPHA, &task_a).expect("epoch");
+  let spawn_a = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task_a}:{}", epoch_a.get())).expect("key");
+  let dispatch_a = world.orca.dispatch_for(&spawn_a).cloned().expect("dispatch");
+  world.orca.set_status(dispatch_a.clone(), OrcaStatusSample::Known(OrcaWorkerStatus::Working));
+
+  // Run 切替前に dispatch 既知の停止が StopUnknown 監視中（lookup_run = None）になる。
+  world.orca.fail_next_stop(PortError::new(PortErrorKind::StopUnknown, "stop_unknown"));
+  world.control(ControlInput::Task(TaskControl::RequestRestricted {
+    repo: repo(ALPHA),
+    task: task_a.clone(),
+    action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+  }));
+  let stop_a = format!("interrupt:{ALPHA}:{task_a}:{}", epoch_a.get());
+  assert_eq!(world.outbox_status(&stop_a), ["failed_retry"]);
+
+  // Run が切り替わって acknowledge-orca-run を実行すると、既存 dispatch 既知停止にも lookup_run = run_old が記録される。
+  world.core = None;
+  let mut store = SqliteStore::open(&world.db_path(), 1000).expect("open store");
+  let hash = store.load_shell().expect("load").config_hash;
+  store
+    .acknowledge_orca_run(
+      ("run_new", &hash),
+      TimestampSecs::new(world.now),
+      |_, _, _| Err(worksteal_runtime::StoreError::RecoveryHeld("no open launches".into())),
+      &mut |_, _, _| Err(worksteal_runtime::StoreError::RecoveryHeld("no unidentified stops".into())),
+    )
+    .expect("acknowledge run change");
+  drop(store);
+
+  let inspected = ReadOnlySnapshot::inspect(&world.db_path()).expect("inspect");
+  assert_eq!(inspected.identified_stops, 1, "known-dispatch open stop must be counted in identified_stops");
+
+  // 再起動後、別リポジトリ beta の新規起動は旧 Run 停止完了まで保留される。
+  world.boot();
+  let task_b = world.enqueue(beta, &[200]);
+  world.timer(TimerInput::ScheduleRound);
+  let spawn_b = IdempotencyKey::parse(&format!("spawn:{beta}:{task_b}:2")).expect("spawn_b");
+  assert!(world.orca.dispatch_for(&spawn_b).is_none(), "beta launch must be held while old-run stop is open");
+
+  // alpha の旧 Run 停止が worker-show で終了確認されると、beta の新規起動が解禁される。
+  world.orca.set_status(dispatch_a, OrcaStatusSample::Known(OrcaWorkerStatus::Completed));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&stop_a), ["delivered"]);
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert!(world.orca.dispatch_for(&spawn_b).is_some(), "beta launch must proceed once old-run stop finishes");
+}
