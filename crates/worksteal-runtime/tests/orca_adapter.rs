@@ -413,7 +413,8 @@ fn stop_worker_is_idempotent_only_when_the_agent_is_proven_gone() {
   unknown.reply("worker-stop", &ok(&json!({"processAction": "stop_unknown"})));
   unknown.exit_code("worker-stop", 1);
   unknown.reply("worker-show", &ok(&json!({"projection": {"liveness": {"verdict": "live"}}})));
-  assert!(unknown.adapter().stop_worker(&dispatch("ctx_1")).is_err());
+  let err = unknown.adapter().stop_worker(&dispatch("ctx_1")).expect_err("stop_unknown must error");
+  assert_eq!(err.kind(), PortErrorKind::StopUnknown);
 }
 
 #[test]
@@ -653,7 +654,11 @@ fn a_task_without_a_readable_title_is_undecidable() {
 /// 続きがあると言いながら cursor が無いページで照合を打ち切らない。`hasMore` が真偽値でないページも同じ。
 #[test]
 fn a_page_with_more_results_but_no_cursor_is_undecidable() {
-  for page in [json!({"hasMore": true, "nextCursor": null}), json!({"hasMore": "no"}), json!({})] {
+  for (page, expected_cause) in [
+    (json!({"hasMore": true, "nextCursor": null}), worksteal_runtime::LookupCause::Unconfirmed),
+    (json!({"hasMore": "no"}), worksteal_runtime::LookupCause::Malformed),
+    (json!({}), worksteal_runtime::LookupCause::Malformed),
+  ] {
     let orca = FakeOrca::new();
     orca.reply("task-list", &tasks(&[("task_m", &format!("{} worksteal", marker(6)))]));
     let row = json!({"dispatchId": "ctx_m", "taskId": "task_m", "terminalState": "active"});
@@ -661,7 +666,7 @@ fn a_page_with_more_results_but_no_cursor_is_undecidable() {
     let mut adapter = orca.adapter();
     let path = wt(&orca.root.join("ws/x"));
     let error = adapter.start_worker(&launch(6, WorktreeAssignment::Existing(path))).expect_err("incomplete");
-    assert_eq!(error.kind(), PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Unavailable), "{page}");
+    assert_eq!(error.kind(), PortErrorKind::LookupHeld(expected_cause), "{page}");
     assert!(orca.calls_of("worker-start").is_empty());
   }
 }

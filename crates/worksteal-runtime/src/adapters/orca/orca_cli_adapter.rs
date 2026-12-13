@@ -351,7 +351,7 @@ fn dispatches_of(
       },
     }
   }
-  Err(unavailable("worker-list did not end within the page limit"))
+  Err(held(LookupCause::Unconfirmed, "worker-list did not end within the page limit"))
 }
 
 /// 明示された `hasMore=false` だけを最後のページとし、`hasMore=true` なら空でない cursor を求める。
@@ -360,7 +360,8 @@ fn next_cursor(page: &Value) -> Result<Option<String>, PortError> {
   match (page.pointer("/page/hasMore").and_then(Value::as_bool), cursor) {
     | (Some(false), _) => Ok(None),
     | (Some(true), Some(next)) => Ok(Some(next.to_string())),
-    | _ => Err(unavailable("worker-list page does not say how to continue")),
+    | (Some(true), None) => Err(held(LookupCause::Unconfirmed, "worker-list hasMore=true without nextCursor")),
+    | (None, _) => Err(malformed("worker-list page missing boolean hasMore")),
   }
 }
 

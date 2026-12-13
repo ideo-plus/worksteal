@@ -305,10 +305,11 @@ fn sc_014_a_run_switch_stops_the_unidentified_worker_in_its_original_run() {
   world.timer(TimerInput::OutboxDue);
   assert_eq!(world.outbox_status(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())), ["superseded"]);
   world.core = None;
+  let config_hash = store.load_shell().unwrap().config_hash;
   assert!(!store.bind_orca_run("run_mid").unwrap().admits());
   store
     .acknowledge_orca_run(
-      ("run_mid", ""),
+      ("run_mid", &config_hash),
       TimestampSecs::new(world.now),
       |_, _, _| panic!("no open launch"),
       &mut |run, _, _| {
@@ -322,7 +323,7 @@ fn sc_014_a_run_switch_stops_the_unidentified_worker_in_its_original_run() {
   assert!(!store.bind_orca_run("run_clock").unwrap().admits());
   store
     .acknowledge_orca_run(
-      ("run_clock", ""),
+      ("run_clock", &config_hash),
       TimestampSecs::new(world.now + 1),
       |_, _, _| panic!("no open launch"),
       &mut |_, _, _| panic!("stop already identified"),
@@ -413,4 +414,91 @@ fn sc_035_stop_unknown_monitors_with_worker_show_without_repeating_worker_stop()
   assert_eq!(stop_calls(world.orca.calls()), 1, "still 1 worker-stop call total");
   assert_eq!(world.outbox_status(&stop_key), ["delivered"]);
   assert_eq!(stop_notices(world.notifier.delivered()), 1, "no duplicate stop_unconfirmed notification");
+  let notice = world
+    .notifier
+    .delivered()
+    .iter()
+    .find(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. }))
+    .expect("stop_unconfirmed notice");
+  assert_eq!(
+    worksteal_runtime::LieutenantNotifier::subject(&notice.body),
+    "worksteal: 旧担当の停止を確認できず終了監視へ切り替えました"
+  );
+}
+
+#[test]
+fn crash_while_worker_stop_in_flight_recovers_to_stop_unknown_without_resending_stop() {
+  use worksteal_domain::{OrcaWorkerStatus, RequestedAction, RestrictedAction};
+  use worksteal_runtime::{ControlInput, IdempotencyKey, LieutenantNotice, OrcaCall, OrcaStatusSample, TaskControl};
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[140]);
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("epoch");
+  let spawn_key = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+  let dispatch = world.orca.dispatch_for(&spawn_key).expect("dispatch").clone();
+  world.orca.set_status(dispatch.clone(), OrcaStatusSample::Known(OrcaWorkerStatus::Working));
+
+  // InterruptWorker を発行し、実 worker-stop 完了前にクラッシュした InFlight + OrcaStopMayHaveBeenSent 状態を再現する。
+  world.orca.fail_next_stop(worksteal_runtime::PortError::new(worksteal_runtime::PortErrorKind::Unavailable, "tmp"));
+  world.control(ControlInput::Task(TaskControl::RequestRestricted {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+  }));
+  let stop_key = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+  let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+  db.execute(
+    "UPDATE outbox_entries SET status = 'in_flight', last_error_code = 'OrcaStopMayHaveBeenSent' WHERE idempotency_key = ?1",
+    [&stop_key],
+  )
+  .expect("simulate crash in flight");
+  drop(db);
+
+  let stop_calls_before_crash = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+
+  // 再起動で recover_in_flight が StopUnknown（worker-show 監視＋1 回通知）へ遷移し、worker-stop は再送しない。
+  world.boot();
+  let stop_calls_after_boot = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stop_calls_after_boot, stop_calls_before_crash, "must NOT resend worker-stop after crash");
+  let stop_notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count();
+  assert_eq!(stop_notices, 1, "must notify Orca Bot once on crash recovery into StopUnknown");
+  assert_eq!(world.outbox_status(&stop_key), ["failed_retry"]);
+
+  // worker-show で終了を確認したら worker-stop なしで完了へ収束する。
+  world.orca.set_status(dispatch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed));
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  let stop_calls_final = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stop_calls_final, stop_calls_before_crash, "still 0 worker-stop resends");
+  assert_eq!(world.outbox_status(&stop_key), ["delivered"]);
+}
+
+#[test]
+fn start_held_preserves_prior_attempts_without_decrementing() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[141]);
+  let spawn_key = format!("spawn:{ALPHA}:{task}:1");
+  // 初回起動を lookup held（Unconfirmed）で保留したとき attempt=0 のまま維持される。
+  world.orca.set_lookup_unavailable(true);
+  world.timer(TimerInput::ScheduleRound);
+  let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+  // 過去の試行回数（attempt=2）が記録された行が StartHeld で保留されても減算されないことを確認する。
+  db.execute(
+    "UPDATE outbox_entries SET attempt = 2, last_error_code = 'PreparingLaunch', status = 'failed_retry', next_at = 0 WHERE idempotency_key = ?1",
+    [&spawn_key],
+  )
+  .expect("seed attempt=2");
+  drop(db);
+  world.boot();
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+  let attempt: i64 = db
+    .query_row("SELECT attempt FROM outbox_entries WHERE idempotency_key = ?1", [&spawn_key], |r| r.get(0))
+    .expect("read attempt");
+  assert!(attempt >= 2, "StartHeld must never decrement prior attempt count (got {attempt})");
 }

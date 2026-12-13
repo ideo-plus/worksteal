@@ -385,6 +385,14 @@ impl ShellItfReplayDriver {
       action: RequestedAction::Restricted(RestrictedAction::ForcePush),
     });
     let _ = self.env.drive(RuntimeInput::Control(escalate), None)?;
+    if self.is_operator_confirmed_in_sqlite()
+      && let Some(&epoch) = self.gen_to_epoch.get(&1)
+    {
+      let interrupt_key =
+        IdempotencyKey::parse(&format!("interrupt:{ALPHA}:{task}:{epoch}")).map_err(|e| format!("key: {e:?}"))?;
+      let _ = self.env.confirm_not_started_via_store(&interrupt_key);
+      let _ = self.env.boot_and_restart()?;
+    }
     let recover = ControlInput::Task(TaskControl::RecoverEscalated { repo: FakeOrcaSyncEnv::repo_id()?, task });
     let _ = self.env.drive(RuntimeInput::Control(recover), None)?;
     if self.is_operator_confirmed_in_sqlite() {
@@ -438,13 +446,12 @@ impl ShellItfReplayDriver {
     self.env.set_flag("hidden", true)?;
     self.env.set_flag("defer-outcome", false)?;
     self.env.set_flag("gate-down", false)?;
-    let operator_confirmed = self.is_operator_confirmed_in_sqlite();
-    if generation == 2 && !operator_confirmed {
-      let _ = self.env.drive(RuntimeInput::Timer(TimerInput::ScheduleRound), None)?;
-    }
-    if operator_confirmed && generation == 2 {
+    if self.is_operator_confirmed_in_sqlite() && generation == 2 {
       let resume = ControlInput::Pool(worksteal_runtime::PoolControl::Resume { repo: FakeOrcaSyncEnv::repo_id()? });
       let _ = self.env.drive(RuntimeInput::Control(resume), None)?;
+    }
+    if generation == 2 {
+      let _ = self.env.drive(RuntimeInput::Timer(TimerInput::ScheduleRound), None)?;
     }
     self.env.reset_sim_clock()?;
     self.calls_len_at_inflight_start = self.env.read_calls()?.lines().count();

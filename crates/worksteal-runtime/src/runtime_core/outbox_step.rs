@@ -253,21 +253,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       batch.audits.extend(superseded_after_attempt(&row));
       return None;
     }
-    let (attempt, code) = if row.is_launch() {
-      (
-        row.attempts,
-        Some(
-          row
-            .last_error
-            .as_ref()
-            .filter(|code| code.starts_with("PreparationFailed:"))
-            .cloned()
-            .unwrap_or_else(|| OutboxRecord::PREPARING.into()),
-        ),
-      )
-    } else {
-      (attempt, None)
-    };
+    let (attempt, code) = in_flight_attempt_and_code(&row, attempt);
     batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, code));
     if let OutboxPayload::Launch(order) = &row.payload {
       batch.dispatches.push(DispatchRecord {
@@ -389,7 +375,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   fn must_retry_delivery(&self, row: &OutboxRecord) -> bool {
-    row.last_error.as_deref() == Some(LOCATED_STOP_FAILED)
+    matches!(row.last_error.as_deref(), Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_SEND_MARKER))
       || row.stop_unknown()
       || self.launched_unrecorded(row)
       || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none() || order.lookup_run.is_some())
@@ -465,11 +451,11 @@ impl<S: CommitSink> RuntimeCore<S> {
       summary: json!({"dispatch":dispatch.as_str()}),
     });
     if let Some(task) = row.task.clone() {
-      let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key)) else {
+      let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-retry-pending:{}", row.key)) else {
         out.fatal = Some(super::FatalError::Inconsistent("invalid stop notification key".into()));
         return;
       };
-      let body = LieutenantNotice::StopUnconfirmed { task, dispatch };
+      let body = LieutenantNotice::StopRetryPending { task, dispatch };
       if let Some(notification) = self.delivery_notice(row, key, body) {
         batch.outbox.push(notification);
       } else {
@@ -623,22 +609,49 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// 再起動の直後：配送中だった行を `FailedRetry(next_at = now)` に戻す（直後の配送で出し直す）。
+  /// 既知 dispatch への `worker-stop` 送信開始後にクラッシュした行は、`worker-stop` を再送せず
+  /// `STOP_UNKNOWN`（`worker-show` 監視＋1 回通知）へ切り替える。
   pub(super) fn recover_in_flight(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
-    let transitions = self
-      .outbox
-      .rows()
-      .iter()
-      .filter_map(|row| match row.status {
+    let mut batch = CommitBatch::default();
+    for row in self.outbox.rows() {
+      match row.status {
+        | OutboxStatus::InFlight { attempt } if row.stop_send_in_flight() => {
+          self.recover_stop_send_in_flight(row, attempt, now, &mut batch);
+        },
         | OutboxStatus::InFlight { attempt } => {
-          Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
+          batch.transitions.push(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None));
         },
         | OutboxStatus::FailedRetry { attempt, .. } if row.start_unconfirmed() => {
-          Some(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None))
+          batch.transitions.push(transition(row, OutboxStatus::FailedRetry { attempt, next_at: now }, attempt, None));
         },
-        | _ => None,
-      })
-      .collect();
-    self.record_side(CommitBatch { transitions, ..CommitBatch::default() }, now, out);
+        | _ => {},
+      }
+    }
+    self.record_side(batch, now, out);
+  }
+
+  fn recover_stop_send_in_flight(&self, row: &OutboxRecord, attempt: u32, now: TimestampSecs, batch: &mut CommitBatch) {
+    let OutboxPayload::Interrupt(order) = &row.payload else { return };
+    let Some(dispatch) = order.dispatch.clone() else { return };
+    batch.transitions.push(transition(
+      row,
+      OutboxStatus::FailedRetry { attempt, next_at: now },
+      attempt,
+      Some(OutboxRecord::STOP_UNKNOWN.into()),
+    ));
+    batch.audits.push(AuditRecord {
+      event_type: "StopUnknownEntered",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: row.epoch.map(|e| e.get()),
+      summary: json!({"dispatch": dispatch.as_str(), "recovered_from_crash": true}),
+    });
+    if let Some(task) = row.task.clone()
+      && let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key))
+      && let Some(notification) = self.delivery_notice(row, key, LieutenantNotice::StopUnconfirmed { task, dispatch })
+    {
+      batch.outbox.push(notification);
+    }
   }
 
   /// `Notice` 以外の行をあきらめたときだけ、担当 Orca Bot へ 1 通知らせる（`Notice` の死は連鎖させない）。
@@ -721,6 +734,27 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 }
 
+fn in_flight_attempt_and_code(row: &OutboxRecord, attempt: u32) -> (u32, Option<String>) {
+  if row.is_launch() {
+    let code = row
+      .last_error
+      .as_ref()
+      .filter(|code| code.starts_with("PreparationFailed:"))
+      .cloned()
+      .unwrap_or_else(|| OutboxRecord::PREPARING.into());
+    return (row.attempts, Some(code));
+  }
+  if matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_some()) {
+    let marker = if row.last_error.as_deref() == Some(LOCATED_STOP_FAILED) {
+      OutboxRecord::LOCATED_STOP_SEND_MARKER
+    } else {
+      OutboxRecord::STOP_SEND_MARKER
+    };
+    return (attempt, Some(marker.into()));
+  }
+  (attempt, None)
+}
+
 fn settled_attempt(row: &OutboxRecord, attempt: u32, outcome: &DeliveryOutcome) -> u32 {
   if row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)
     && !matches!(outcome, DeliveryOutcome::StartStillUnconfirmed(_) | DeliveryOutcome::Prepared { .. })
@@ -785,9 +819,8 @@ fn record_unrecorded_launch(
 }
 
 fn retry_unresolved(row: &OutboxRecord, attempt: u32, now: TimestampSecs) -> OutboxTransition {
-  let used = attempt.saturating_sub(1);
   let next_at = TimestampSecs::new(now.get().saturating_add(RetrySchedule::MAX_BACKOFF_SECS));
-  transition(row, OutboxStatus::FailedRetry { attempt: used, next_at }, used, None)
+  transition(row, OutboxStatus::FailedRetry { attempt, next_at }, attempt, None)
 }
 
 fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<String>) -> OutboxTransition {

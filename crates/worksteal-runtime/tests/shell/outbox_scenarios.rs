@@ -925,7 +925,7 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
     }
     world.boot();
     let notices = |world: &World| {
-      world.notifier.delivered().iter().filter(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
+      world.notifier.delivered().iter().filter(|m| matches!(&m.body, LieutenantNotice::StopRetryPending { .. })).count()
     };
     assert_eq!(notices(&world), 0);
     let changed = crate::support::config_yaml(&world.db_path(), &[RepoSpec::new(ALPHA, 1)], false)
@@ -955,8 +955,12 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
         .notifier
         .delivered()
         .iter()
-        .find(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed {dispatch: found, ..} if found == &dispatch))
+        .find(|m| matches!(&m.body, LieutenantNotice::StopRetryPending {dispatch: found, ..} if found == &dispatch))
         .unwrap();
+      assert_eq!(
+        worksteal_runtime::LieutenantNotifier::subject(&message.body),
+        "worksteal: 旧担当の停止に失敗したため停止を再試行しています"
+      );
       assert_eq!(message.repo, repo(ALPHA));
       assert_eq!(message.target_bot, "lieutenant");
       assert_eq!(message.channel, Some(worksteal_runtime::EscalationChannel::OrcaMail));

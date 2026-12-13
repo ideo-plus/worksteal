@@ -429,6 +429,8 @@ fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
   for (status, code, dispatch, path, expected) in [
     ("superseded", "HandoverRejectedBeforeStart", None, None, 1),
     ("superseded", "HandoverRejectedBeforeStart", None, Some("/prepared"), 1),
+    ("dead_letter", "operator_confirmed_not_started", None, None, 1),
+    ("dead_letter", "operator_confirmed_not_started", None, Some("/prepared"), 2),
     ("failed_retry", "StoppedBeforeStart", None, Some("/prepared"), 1),
     ("failed_retry", "OrcaSendMayHaveStarted", None, Some("/prepared"), 2),
     ("superseded", "Unavailable", None, None, 2),
@@ -478,4 +480,30 @@ fn missing_owner_index_is_refused_without_modifying_the_database() {
   assert!(matches!(ReadOnlySnapshot::load(&path), Err(StoreError::SchemaMismatch)));
   assert!(matches!(SqliteStore::open(&path, 1000), Err(StoreError::SchemaMismatch)));
   assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn acknowledge_orca_run_rejects_mismatched_config_hash_when_only_open_interrupts_exist() {
+  let mut fixture = Fixture::new();
+  let db = fixture.raw();
+  db.execute("UPDATE scheduler_meta SET orca_run_id = 'run_old', config_hash = 'expected_hash' WHERE id = 1", [])
+    .unwrap();
+  db.execute(
+    "INSERT INTO outbox_entries (idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,next_at,created_at)
+     VALUES ('interrupt:acme/alpha:01ARZ3NDEKTSV4RRFFQ69G5FAV:1',0,0,'acme/alpha','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'InterruptWorker',
+             json_object('type','Interrupt','worker_id','w-1','task_ulid','01ARZ3NDEKTSV4RRFFQ69G5FAV','stale_epoch',1,'dispatch_id',null,'lookup_run',null),
+             'pending',0,0,0)",
+    [],
+  )
+  .unwrap();
+  let err = fixture
+    .store
+    .acknowledge_orca_run(
+      ("run_new", "wrong_hash"),
+      TimestampSecs::new(100),
+      |_, _, _| Err(StoreError::RecoveryHeld("no open launches".into())),
+      &mut no_stops,
+    )
+    .expect_err("must reject mismatched config hash when open interrupts exist");
+  assert!(matches!(err, StoreError::RecoveryHeld(_)), "{err:?}");
 }

@@ -1,5 +1,5 @@
 //! Shell 専用 ITF リプレイ試験：
-//! - 正常系 16 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
+//! - 正常系 17 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
 //! - 負対照 11 本：実 `quint test --match=counterexampleTest --out-itf` 反例出力（`verification/quint/shell_delivery_stop/traces/mutants/`）を無改変ドライバへ再生し不一致を検出する。
 //! - 実ランタイム負対照 1 本：シナリオ 4 実 ITF に対し同一停止条件のまま停止再確認だけを除去する `SkipStopRecheckAfterTaskList` で失敗を検出する。
 //! - 不正 ITF 入力ユニット試験：未対応アクション・必須欠落・重複マップキー・必須観測欠落・余剰世代キーを検証する（これらのみ最小手書き JSON を使用）。
@@ -44,7 +44,7 @@ fn replay_mutant_must_fail(mutant_name: &str) -> String {
 }
 
 // =============================================================================
-// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 16 シナリオ
+// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 17 シナリオ
 // =============================================================================
 
 #[test]
@@ -75,6 +75,11 @@ fn sc_012_shell_itf_scenario2b_reassign_after_exited_and_rejects_late_old_result
 #[test]
 fn sc_035_shell_itf_scenario2c_reassign_after_pre_commit_restart_reconcile() {
   assert_eq!(replay_scenario_ok("sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest"), 4);
+}
+
+#[test]
+fn sc_035_shell_itf_scenario2d_same_run_restart_confirm_not_started() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario2dSameRunRestartConfirmNotStartedTest"), 10);
 }
 
 #[test]

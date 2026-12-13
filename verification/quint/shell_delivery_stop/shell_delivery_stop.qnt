@@ -284,13 +284,13 @@ module shell_delivery_stop {
     }
   }
 
-  // シナリオ 2a（Issue #73 案 1a）：運用者が外部確認のうえ 1 件指定コマンド（confirm-not-started）を実行したときだけ
-  // KnowNotStarted（未起動確認済み）へ遷移する。
+  // シナリオ 2a / 2d（Issue #73 案 1a）：運用者が外部確認のうえ 1 件指定コマンド（confirm-not-started）を実行したときだけ
+  // KnowNotStarted（未起動確認済み）へ遷移する。旧 Run 未確認（old_run_knowledge == KnowUnknown）に加え、
+  // 同一 Run の再起動未照合（gen1_restart_unreconciled == true）からも未起動確定へ進める。
   action operatorConfirmNotStarted: bool = all {
     phase == PhaseHeld,
-    old_run_knowledge == KnowUnknown,
+    (old_run_knowledge == KnowUnknown) or gen1_restart_unreconciled,
     external_fact == ExtNotStarted,
-    not(gen1_restart_unreconciled),
     not(operator_confirmed_not_started),
     phase' = PhaseHeld,
     current_gen' = current_gen,
@@ -298,7 +298,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = KnowNotStarted,
     old_run_knowledge' = KnowNotStarted,
-    gen1_restart_unreconciled' = gen1_restart_unreconciled,
+    gen1_restart_unreconciled' = false,
     reassign_allowed' = false,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,

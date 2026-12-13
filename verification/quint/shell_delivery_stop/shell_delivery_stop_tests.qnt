@@ -380,4 +380,30 @@ module shell_delivery_stop_tests {
           and db_committed_key == Some(1)
           and persisted_unconfirmed_key == None
       )
+
+  // シナリオ 2d（SC-035 / Issue #73 案 1a）：
+  // 同一 Run 内の DB 確定前再起動で未照合（gen1_restart_unreconciled=true）かつ印不可視のまま保留された後、
+  // 運用者の明示確認（operatorConfirmNotStarted）で未照合を解消して新世代（gen=2）へ再割当できる。
+  run sc035ShellScenario2dSameRunRestartConfirmNotStartedTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(false))
+      .then(reconcilePendingCommit(false))
+      .then(operatorConfirmNotStarted)
+      .then(allowReassign)
+      .then(beginTaskList(2))
+      .then(requestStart(2))
+      .then(resolveExternalStart(2))
+      .then(commitDeliveryToDb(2))
+      .expect(
+        inv
+          and phase == PhaseCommitted
+          and operator_confirmed_not_started
+          and not(gen1_restart_unreconciled)
+          and db_committed_gen == Some(2)
+          and db_committed_dispatch == Some(2)
+          and db_committed_key == Some(2)
+          and committed_gens == Set(2)
+      )
 }

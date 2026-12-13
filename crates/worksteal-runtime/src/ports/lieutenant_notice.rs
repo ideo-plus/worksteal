@@ -43,8 +43,10 @@ pub enum LieutenantNotice {
     /// 違反（最大 `MAX_REPORTED_VIOLATIONS` 件）。
     violations: Vec<ReportedViolation>,
   },
-  /// 旧担当の停止を確認できず、`worker-show` による終了確認監視へ切り替えた。
+  /// 旧担当の停止を確認できず、`worker-show` による終了確認監視へ切り替えた（`stop_unknown`）。
   StopUnconfirmed { task: TaskUlid, dispatch: crate::DispatchId },
+  /// 特定した旧担当への `worker-stop` が失敗したため停止を再試行している（`LOCATED_STOP_FAILED`）。
+  StopRetryPending { task: TaskUlid, dispatch: crate::DispatchId },
   /// 起動・引き継ぎ・停止の照合で不在または担当を確定できず保留した（原因ごとに 1 回通知）。
   LookupHeld {
     /// 保留している配送行の冪等キー。

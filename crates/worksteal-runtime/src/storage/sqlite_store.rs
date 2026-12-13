@@ -222,7 +222,7 @@ impl SqliteStore {
     if binding == OrcaRunBinding::Refused {
       let mut batch = CommitBatch::default();
       let hash: String = tx.query_row("SELECT config_hash FROM scheduler_meta WHERE id=1", [], |row| row.get(0))?;
-      if meta.open_launches > 0 && hash != expected_hash {
+      if (meta.open_launches > 0 || meta.open_interrupts > 0) && hash != expected_hash {
         return Err(StoreError::RecoveryHeld("recovery held: restore the configuration recorded by the daemon".into()));
       }
       acknowledged = reconcile_open_launches(&tx, (meta.orca_run_id.as_deref(), current), &mut batch, &mut reconcile)?;

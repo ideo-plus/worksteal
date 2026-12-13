@@ -53,6 +53,7 @@ impl LieutenantNotifier {
       | LieutenantNotice::Handover { .. } => "worksteal: タスクを別のワーカーへ引き継ぎました",
       | LieutenantNotice::ReloadFailed { .. } => "worksteal: 設定の再読込に失敗しました",
       | LieutenantNotice::StopUnconfirmed { .. } => "worksteal: 旧担当の停止を確認できず終了監視へ切り替えました",
+      | LieutenantNotice::StopRetryPending { .. } => "worksteal: 旧担当の停止に失敗したため停止を再試行しています",
       | LieutenantNotice::LookupHeld { .. } => "worksteal: 照合で担当の有無を確定できず配送を保留しています",
       | LieutenantNotice::DeliveryAbandoned { .. } => "worksteal: 外部への配送をあきらめました",
       | LieutenantNotice::SnapshotUnavailable { .. } => "worksteal: タスクの取り直しを止めました",
@@ -171,6 +172,12 @@ fn notice_fields(notice: &LieutenantNotice) -> Vec<(&'static str, Value)> {
       ("task", json!(task.as_str())),
       ("dispatch", json!(dispatch.as_str())),
       ("remedy", json!("inspect with `orca orchestration worker-show --dispatch <id> --full`")),
+    ],
+    | LieutenantNotice::StopRetryPending { task, dispatch } => vec![
+      ("kind", json!("stop_retry_pending")),
+      ("task", json!(task.as_str())),
+      ("dispatch", json!(dispatch.as_str())),
+      ("remedy", json!("check Orca worker status; worksteal will retry worker-stop")),
     ],
     | LieutenantNotice::LookupHeld { held_key, task, stop, cause } => vec![
       ("kind", json!("lookup_held")),
