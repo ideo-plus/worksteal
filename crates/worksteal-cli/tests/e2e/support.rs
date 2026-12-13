@@ -194,6 +194,13 @@ impl Daemon {
     self.socket.display().to_string()
   }
 
+  /// チェックポイント前の WAL を残すため、試験用デーモンを強制終了して回収する。
+  pub fn kill(mut self) {
+    let mut child = self.child.take().unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+  }
+
   /// `SIGTERM` を送り、終了コードを返す（30 秒以内）。
   pub fn stop(mut self) -> i32 {
     let Some(mut child) = self.child.take() else { return -1 };

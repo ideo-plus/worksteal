@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
 use super::sqlite_store::{read_meta, verify_schema};
@@ -44,8 +44,8 @@ impl ReadOnlySnapshot {
 }
 
 fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
-  let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-  let connection = Connection::open_with_flags(path, flags)?;
+  super::database_files::main_length(path)?.ok_or_else(|| StoreError::Io(std::io::ErrorKind::NotFound.into()))?;
+  let connection = super::database_files::open_reader(path)?;
   let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
   let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
   if (application_id, user_version) != (APPLICATION_ID, USER_VERSION) {

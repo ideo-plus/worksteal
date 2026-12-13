@@ -9,3 +9,4 @@ mod sc_026_dry_run_has_no_side_effects;
 mod sc_027_pause_resume;
 mod sc_034_no_secret_exposure;
 mod support;
+mod wal_preservation;
