@@ -1,0 +1,33 @@
+name: SCANOSS Copyleft Scan
+
+# 既存の必須ゲート（CI Gate / Lean Verify Gate）から独立したワークフローとして実行する。
+# 公開 OSSKB 無料枠の外部 API 障害や初期誤検知によって GitHub Merge Queue を停止させない構成とする。
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scanoss-copyleft:
+    name: SCANOSS Copyleft Policy Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run SCANOSS code scan against public OSSKB (copyleft policy)
+        uses: scanoss/gha-code-scan@v1
+        with:
+          policies: copyleft

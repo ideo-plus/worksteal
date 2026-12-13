@@ -282,6 +282,27 @@ jobs:
       - name: Run aislop scan gate
         run: npm run check:aislop
 
+  cargo-deny-check:
+    name: Cargo Deny (Licenses, Bans, Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Run cargo-deny on root workspace
+        run: cargo deny --locked check licenses bans sources
+
+      - name: Run cargo-deny on tools/syn-check
+        run: cargo deny --locked --workspace --config deny.toml --manifest-path tools/syn-check/Cargo.toml check licenses bans sources
+
   lean-changes:
     name: Detect Lean-relevant changes
     runs-on: ubuntu-latest
@@ -515,6 +536,7 @@ jobs:
       - rust-check
       - syn-check
       - aislop-check
+      - cargo-deny-check
       - lean-verify-gate
     steps:
       - name: Verify all required CI jobs succeeded
@@ -524,6 +546,7 @@ jobs:
           RUST_RESULT: ${{ needs.rust-check.result }}
           SYN_RESULT: ${{ needs.syn-check.result }}
           AISLOP_RESULT: ${{ needs.aislop-check.result }}
+          CARGO_DENY_RESULT: ${{ needs.cargo-deny-check.result }}
           LEAN_GATE_RESULT: ${{ needs.lean-verify-gate.result }}
         run: |
           echo "docs-and-spec-check: ${DOCS_RESULT}"
@@ -531,12 +554,14 @@ jobs:
           echo "rust-check: ${RUST_RESULT}"
           echo "syn-check: ${SYN_RESULT}"
           echo "aislop-check: ${AISLOP_RESULT}"
+          echo "cargo-deny-check: ${CARGO_DENY_RESULT}"
           echo "lean-verify-gate: ${LEAN_GATE_RESULT}"
           if [ "${DOCS_RESULT}" != "success" ] || \
              [ "${QUINT_RESULT}" != "success" ] || \
              [ "${RUST_RESULT}" != "success" ] || \
              [ "${SYN_RESULT}" != "success" ] || \
              [ "${AISLOP_RESULT}" != "success" ] || \
+             [ "${CARGO_DENY_RESULT}" != "success" ] || \
              [ "${LEAN_GATE_RESULT}" != "success" ]; then
             echo "::error::One or more required CI jobs did not succeed."
             exit 1

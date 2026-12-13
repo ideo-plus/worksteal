@@ -29,8 +29,11 @@ SRS / EARS (docs/spec/srs.md)
 | [features/](features/) | Gherkin 受け入れシナリオ（`@SC-*` / `@REQ-WS-*` 双方向追跡） |
 | [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) | ドメインモデル・クレート境界・Lean 4 7 定理・MBT/PBT・AST リンタ設計 |
 | [docs/design/config-schema.md](docs/design/config-schema.md) | `worksteal.yaml` 設定スキーマ仕様・起動時／再読込エラー仕様・PBT クラス |
+| [docs/design/license-and-copyleft-policy.md](docs/design/license-and-copyleft-policy.md) | GPL 混入防止ガイドライン・`cargo-deny` 設定方針・SCANOSS 手動スキャン手順 |
+| [deny.toml](deny.toml) | `cargo-deny 0.20.2` 準拠の依存ライセンス・禁止クレート・ソース検査設定 |
 | [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | 文書・仕様・Gherkin・YAML・Markdown リンクの決定論的整合チェッカ |
-| [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応） |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応、`CI Gate` / `Lean Verify Gate`） |
+| [.github/workflows/scanoss.yml](.github/workflows/scanoss.yml) | SCANOSS コピーレフト断片スキャンワークフロー（公開 OSSKB 無料枠・必須ゲート独立） |
 | [AGENTS.md](AGENTS.md) | リポジトリ固有の永続運用規約（開発・レビュー参加時の必読文書） |
 
 ## ローカル整合チェック
