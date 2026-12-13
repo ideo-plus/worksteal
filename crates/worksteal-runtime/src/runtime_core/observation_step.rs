@@ -55,7 +55,7 @@ impl<S: CommitSink> RuntimeCore<S> {
 
   /// 取得の失敗を監査する。タスクの取り直しが `Malformed` で `MALFORMED_FETCH_LIMIT` 回続いたら（REV30-002）、
   /// PR が紐付いたマージ前のタスクは PR だけを 1 回取り直してマージを確かめ、それ以外（閉じ確認待ちを含む）は
-  /// 担当中将へ 1 回知らせる。上限に達したタスクは閉じ確認の取り直し（`IssueCloseSweep`）から外す。
+  /// 担当 Orca Bot へ 1 回知らせる。上限に達したタスクは閉じ確認の取り直し（`IssueCloseSweep`）から外す。
   fn on_fetch_failed(
     &mut self,
     repo: RepoId,

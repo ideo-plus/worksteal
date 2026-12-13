@@ -105,7 +105,7 @@ fn sc_043_manual_completion_after_close_leak() {
   assert_eq!(world.state(ALPHA, &task), TaskState::Completed, "Q16: manual completion after the leak warning");
 }
 
-/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当中将へ引き継ぎ通知が出る。
+/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当 Orca Bot へ引き継ぎ通知が出る。
 #[test]
 fn sc_014_handover_interrupts_previous_worker() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);

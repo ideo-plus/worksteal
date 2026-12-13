@@ -54,7 +54,7 @@ pub(crate) fn snapshot_unavailable_key(repo: &RepoId, task: &TaskUlid) -> Result
   IdempotencyKey::parse(&format!("snapshot-unavailable:{repo}:{task}"))
 }
 
-/// 配送をあきらめた行を担当中将へ知らせる通知。
+/// 配送をあきらめた行を担当 Orca Bot へ知らせる通知。
 pub(crate) fn dead_letter_key(abandoned: &IdempotencyKey) -> Result<IdempotencyKey, IdError> {
   IdempotencyKey::parse(&format!("dead-letter:{abandoned}"))
 }

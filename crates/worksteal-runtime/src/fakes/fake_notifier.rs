@@ -1,10 +1,10 @@
-//! 届いた連絡を記録する担当中将。
+//! 届いた連絡を記録する担当 Orca Bot。
 
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::{IdempotencyKey, LieutenantMessage, LieutenantNotifierPort, PortError};
 
-/// 届いた連絡を記録する担当中将。失敗させた試行は `delivered` に残らない。
+/// 届いた連絡を記録する担当 Orca Bot。失敗させた試行は `delivered` に残らない。
 #[derive(Debug, Default)]
 pub struct FakeNotifier {
   failures: VecDeque<PortError>,
@@ -13,7 +13,7 @@ pub struct FakeNotifier {
 }
 
 impl FakeNotifier {
-  /// 何でも受け取る担当中将を作る。
+  /// 何でも受け取る担当 Orca Bot を作る。
   pub fn new() -> Self {
     Self::default()
   }

@@ -15,7 +15,7 @@ pub struct QuintMetrics {
   pub pr_conflict_rejections: u64,
   /// 再読込の失敗。
   pub reload_failures: u64,
-  /// 担当中将への通知。
+  /// 担当 Orca Bot への通知。
   pub lieutenant_notifications: u64,
   /// 閉じ漏れの警告。
   pub close_leak_warnings: u64,

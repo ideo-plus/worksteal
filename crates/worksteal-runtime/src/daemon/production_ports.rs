@@ -1,4 +1,4 @@
-//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
+//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当 Orca Bot への連絡）を検証済みの設定から組む。
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};

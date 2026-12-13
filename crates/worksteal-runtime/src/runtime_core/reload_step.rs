@@ -94,7 +94,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     out.replies.push(ControlReply::ReloadRejected(reported));
   }
 
-  /// 通知は現行設定の最初のリポジトリの担当中将へ送る（再読込は特定のリポジトリに属さない）。
+  /// 通知は現行設定の最初のリポジトリの担当 Orca Bot へ送る（再読込は特定のリポジトリに属さない）。
   fn reload_failed_row(&self, active: ConfigHash, body: LieutenantNotice) -> Option<OutboxRecord> {
     let settings = self.config.current().repositories().first()?;
     let repo = RepoId::parse(&settings.repo).ok()?;

@@ -343,7 +343,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     self.record_side(CommitBatch { transitions, ..CommitBatch::default() }, now, out);
   }
 
-  /// `Notice` 以外の行をあきらめたときだけ、担当中将へ 1 通知らせる（`Notice` の死は連鎖させない）。
+  /// `Notice` 以外の行をあきらめたときだけ、担当 Orca Bot へ 1 通知らせる（`Notice` の死は連鎖させない）。
   fn dead_letter_notice(&self, row: &OutboxRecord, detail: &str) -> Option<OutboxRecord> {
     if row.is_notice() {
       return None;

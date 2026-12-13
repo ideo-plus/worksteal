@@ -1,11 +1,11 @@
-//! 担当中将への連絡の本文。
+//! 担当 Orca Bot への連絡の本文。
 
 use worksteal_domain::{EscalationReason, FencingEpoch, IssueNumber, PrNumber};
 
 use super::{ReportedViolation, WorktreeDisclosure};
 use crate::{ConfigHash, ConfigViolation, IdempotencyKey, TaskUlid, WorkerId};
 
-/// 担当中将への連絡の本文。
+/// 担当 Orca Bot への連絡の本文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LieutenantNotice {
   /// エスカレーション（ポイズンピル・禁止操作・未 push 差分・閉じ漏れ）。

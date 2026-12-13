@@ -14,7 +14,7 @@ use crate::{
   PortErrorKind, RepoId,
 };
 
-/// 担当中将への連絡口。
+/// 担当 Orca Bot への連絡口。
 ///
 /// リポジトリごとの `escalation.channel` で送り先を選ぶ（未登録は `orca-mail`）。
 /// - `stdout`：構造化 JSON を 1 行、出力先へ書く。

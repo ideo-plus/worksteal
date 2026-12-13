@@ -98,7 +98,7 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
     @SC-030 @REQ-WS-009
     Scenario: ハイブリッド投入・一時除外・優先度上書きを GitHub 同期と整合させて反映する
       Given GitHub 同期済みの通常タスク Issue #120 と Issue #121 が存在する
-      When 担当中将が worksteal enqueue で Issue 紐付けなしのローカルタスクを投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
+      When 担当 Orca Bot が worksteal enqueue で Issue 紐付けなしのローカルタスクを投入し、Issue #120 を exclude、Issue #121 を BugFirst へ reprioritize する
       Then Issue #120 は元状態を保持したまま一時除外フラグが有効になり割り当てられない
       And Issue #121 は上書き優先度 BugFirst で処理される
       And 新規の 26 文字 ULID タスクキーを持つローカルタスクがキューへ統合され、直後の GitHub 定期ポーリングでもローカル上書きが消失しない

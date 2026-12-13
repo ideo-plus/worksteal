@@ -39,7 +39,7 @@ pub struct RepositorySettings {
   pub orca_repo_id: String,
   /// ローカル主クローンのパス（記述どおりの値。字句的に正規化した値で配列内一意、再読込不可）。
   pub local_clone_path: String,
-  /// 担当中将の識別子。
+  /// 担当 Orca Bot の識別子。
   pub lieutenant_bot: String,
   /// 最大同時ワーカー数。
   pub max_workers: MaxWorkers,

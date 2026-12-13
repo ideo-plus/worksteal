@@ -172,7 +172,7 @@ struct Launch {
   resume: bool,
 }
 
-/// 担当中将への連絡（宛先はリポジトリの `escalation.target_bot`）。
+/// 担当 Orca Bot への連絡（宛先はリポジトリの `escalation.target_bot`）。
 pub(super) fn notice(
   key: &crate::IdempotencyKey,
   repo: &RepoId,
