@@ -193,6 +193,7 @@ const FAKE_GH: &str = r#"printf '%s\n' '{"data":{"rateLimit":{"cost":1,"remainin
 
 fn notice_for(repo: &str) -> LieutenantMessage {
   LieutenantMessage {
+    channel: None,
     idempotency_key: IdempotencyKey::parse("notify:acme/alpha:01ARZ3NDEKTSV4RRFFQ69G5FAV:abandoned:2").expect("key"),
     repo: RepoId::parse(repo).expect("repo"),
     target_bot: "lieutenant".to_string(),

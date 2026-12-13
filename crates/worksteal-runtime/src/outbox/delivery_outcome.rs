@@ -5,6 +5,8 @@ use crate::{PortError, StartReceipt, WorktreePath};
 /// `Deliver` 要求の実行結果。`Launch` の成功だけが起動した dispatch と作業ツリーを返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
+  /// 作業ツリー準備後の最終判定。
+  Prepared { worktree: WorktreePath, permitted: bool },
   /// 新規または既存ワーカーの dispatch が確定した。
   Launched {
     /// dispatch の取得元と、起動前の停止の有無。

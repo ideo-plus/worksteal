@@ -37,6 +37,7 @@ read -r now < clock || exit 1
 echo "$((now + seconds))" > clock
 echo "$verb" >> calls
 if [ "$verb" = workers ] && [ -f workers-down ]; then exit 1; fi
+if [ "$verb" = start ] && [ -f ambiguous-reply ]; then printf '{"ok":false,"error":{"code":"outcome_unknown"}}\n'; exit 1; fi
 printf '{"ok":true,"result":%s}\n' "$result"
 "#;
   let path = root.join("fake-orca");
@@ -123,6 +124,11 @@ fn sc_035_final_attempt_with_lost_response_reconciles_before_another_start() {
 }
 
 #[test]
+fn review43_negative_envelope_on_final_send_preserves_sibling_barrier() {
+  final_attempt(StopDuring::UnknownEnvelope);
+}
+
+#[test]
 fn sc_035_stop_during_failed_worker_list_preserves_the_last_attempt() {
   final_attempt(StopDuring::FailedWorkerList);
 }
@@ -132,10 +138,11 @@ enum StopDuring {
   TaskList,
   FailedWorkerList,
   WorkerStart,
+  UnknownEnvelope,
 }
 
 fn final_attempt(stage: StopDuring) {
-  let lose = stage == StopDuring::WorkerStart;
+  let lose = matches!(stage, StopDuring::WorkerStart | StopDuring::UnknownEnvelope);
   use crate::support::healthy_budget;
   use worksteal_runtime::StartupOutcome;
 
@@ -175,6 +182,9 @@ fn final_attempt(stage: StopDuring) {
     fs::write(root.join("workers-down"), "").unwrap();
   }
   fs::write(root.join(if lose { "lose" } else { "marked" }), "").unwrap();
+  if stage == StopDuring::UnknownEnvelope {
+    fs::write(root.join("ambiguous-reply"), "").unwrap();
+  }
   fs::write(root.join("clock"), "0\n").unwrap();
   let mut orca = clocked_orca(&root);
   let driver = SyncDriver::new(world.config_path(), env());
@@ -215,6 +225,9 @@ fn final_attempt(stage: StopDuring) {
     // 別の配送も期限を迎えたが、最終試行の印はまだ一覧に見えない。
     fs::write(root.join("hidden"), "").unwrap();
     fs::remove_file(root.join("lose")).unwrap();
+    if stage == StopDuring::UnknownEnvelope {
+      fs::remove_file(root.join("ambiguous-reply")).unwrap();
+    }
     let pending = driver.drive(
       &mut core,
       &mut ports,
@@ -237,7 +250,9 @@ fn final_attempt(stage: StopDuring) {
   assert!(report.fatal.is_none(), "{report:?}");
   let calls = fs::read_to_string(root.join("calls")).unwrap();
   let expected = match stage {
-    | StopDuring::WorkerStart => "list\nstart\nlist\nlist\nworkers\nrecord\nlist\nstart\n",
+    | StopDuring::WorkerStart | StopDuring::UnknownEnvelope => {
+      "list\nstart\nlist\nlist\nworkers\nrecord\nlist\nstart\n"
+    },
     | StopDuring::TaskList => "list\nlist\nworkers\nrecord\n",
     | StopDuring::FailedWorkerList => "list\nworkers\nlist\nworkers\nrecord\n",
   };

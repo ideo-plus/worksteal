@@ -17,6 +17,8 @@ const COLUMN: &str = "outbox_entries.payload_json";
 enum Stored {
   Launch(StoredLaunch),
   Interrupt {
+    channel: Option<crate::EscalationChannel>,
+    target_bot: Option<String>,
     worker_id: String,
     task_ulid: String,
     stale_epoch: u64,
@@ -24,6 +26,7 @@ enum Stored {
     lookup_run: Option<String>,
   },
   Notice {
+    channel: Option<crate::EscalationChannel>,
     target_bot: String,
     notice: StoredNotice,
   },
@@ -31,6 +34,7 @@ enum Stored {
 
 #[derive(Serialize, Deserialize)]
 struct StoredLaunch {
+  agent: Option<String>,
   orca_repo_id: String,
   worker_id: String,
   task_ulid: String,
@@ -120,10 +124,12 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
   let stored: Stored = serde_json::from_str(json).map_err(|e| StoreError::payload(&e))?;
   match stored {
     | Stored::Launch(launch) => decode_launch(key, repo, launch),
-    | Stored::Interrupt { worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {
+    | Stored::Interrupt { channel, target_bot, worker_id, task_ulid, stale_epoch, dispatch_id, lookup_run } => {
       let dispatch = dispatch_id.map(|id| DispatchId::parse(&id).map_err(|_| corrupt(&id))).transpose()?;
       let order = InterruptOrder {
         repo: repo.clone(),
+        channel,
+        target_bot,
         worker: worker(&worker_id)?,
         lookup_run,
         dispatch,
@@ -132,11 +138,12 @@ pub(crate) fn decode_payload(key: &IdempotencyKey, repo: &RepoId, json: &str) ->
       };
       Ok(OutboxPayload::Interrupt(order))
     },
-    | Stored::Notice { target_bot, notice } => {
+    | Stored::Notice { channel, target_bot, notice } => {
       let body = decode_notice(notice)?;
       Ok(OutboxPayload::Notice(LieutenantMessage {
         idempotency_key: key.clone(),
         repo: repo.clone(),
+        channel,
         target_bot,
         body,
       }))
@@ -161,12 +168,13 @@ fn decode_launch(key: &IdempotencyKey, repo: &RepoId, stored: StoredLaunch) -> R
     model: model_name(&stored.model)?,
     idempotency_key: key.clone(),
   };
-  Ok(OutboxPayload::Launch(LaunchOrder { launch, record_start: stored.record_start }))
+  Ok(OutboxPayload::Launch(LaunchOrder { agent: stored.agent, launch, record_start: stored.record_start }))
 }
 
 fn stored(payload: &OutboxPayload) -> Stored {
   match payload {
-    | OutboxPayload::Launch(LaunchOrder { launch, record_start }) => Stored::Launch(StoredLaunch {
+    | OutboxPayload::Launch(LaunchOrder { agent, launch, record_start }) => Stored::Launch(StoredLaunch {
+      agent: agent.clone(),
       orca_repo_id: launch.orca_repo_id.clone(),
       worker_id: launch.worker.as_str().to_string(),
       task_ulid: launch.task.as_str().to_string(),
@@ -179,14 +187,18 @@ fn stored(payload: &OutboxPayload) -> Stored {
       pr_number: launch.pr.map(PrNumber::get),
     }),
     | OutboxPayload::Interrupt(order) => Stored::Interrupt {
+      channel: order.channel,
+      target_bot: order.target_bot.clone(),
       worker_id: order.worker.as_str().to_string(),
       task_ulid: order.task.as_str().to_string(),
       stale_epoch: order.stale_epoch.get(),
       lookup_run: order.lookup_run.clone(),
       dispatch_id: order.dispatch.as_ref().map(|d| d.as_str().to_string()),
     },
-    | OutboxPayload::Notice(message) => {
-      Stored::Notice { target_bot: message.target_bot.clone(), notice: stored_notice(&message.body) }
+    | OutboxPayload::Notice(message) => Stored::Notice {
+      channel: message.channel,
+      target_bot: message.target_bot.clone(),
+      notice: stored_notice(&message.body),
     },
   }
 }
@@ -486,10 +498,12 @@ mod tests {
         worktree,
         idempotency_key: key.clone(),
       };
-      roundtrip(OutboxPayload::Launch(LaunchOrder { launch, record_start: resume == 1 }), &key, &repo);
+      roundtrip(OutboxPayload::Launch(LaunchOrder { agent: None, launch, record_start: resume == 1 }), &key, &repo);
     }
     for dispatch in [None, Some(DispatchId::parse("ctx_1").expect("dispatch"))] {
       let order = InterruptOrder {
+        channel: None,
+        target_bot: None,
         lookup_run: Some("run_old".into()),
         repo: repo.clone(),
         worker: worker.clone(),
@@ -532,8 +546,13 @@ mod tests {
       LieutenantNotice::SnapshotUnavailable { task, failures: 3, detail: "graphql_not_found:issue".to_string() },
     ];
     for body in notices {
-      let message =
-        LieutenantMessage { idempotency_key: key.clone(), repo: repo.clone(), target_bot: "bot".to_string(), body };
+      let message = LieutenantMessage {
+        channel: None,
+        idempotency_key: key.clone(),
+        repo: repo.clone(),
+        target_bot: "bot".to_string(),
+        body,
+      };
       roundtrip(OutboxPayload::Notice(message), &key, &repo);
     }
   }
@@ -555,6 +574,7 @@ mod tests {
           worktree: Some(WorktreeDisclosure { path, channel }),
         };
         let message = LieutenantMessage {
+          channel: None,
           idempotency_key: key.clone(),
           repo: repo.clone(),
           target_bot: "worksteal中将".to_string(),

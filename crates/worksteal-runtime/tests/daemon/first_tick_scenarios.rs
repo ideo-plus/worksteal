@@ -34,7 +34,12 @@ impl GitHubPort for TracedGitHub {
 }
 
 /// 起動を記録し、停止の印を立てる（最初のティックだけを見る）。
-struct TracedOrca(FakeOrca, Trace, ShutdownSignal);
+struct TracedOrca(
+  FakeOrca,
+  Trace,
+  ShutdownSignal,
+  Option<(mpsc::SyncSender<worksteal_runtime::LoopMessage>, worksteal_runtime::LoopMessage)>,
+);
 
 impl OrcaPort for TracedOrca {
   fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
@@ -57,6 +62,9 @@ impl OrcaPort for TracedOrca {
     run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
+    if let Some((sender, message)) = self.3.take() {
+      sender.try_send(message).expect("enqueue pause during lookup");
+    }
     self.0.lookup_worker(key, run, stop)
   }
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
@@ -70,6 +78,15 @@ impl OrcaPort for TracedOrca {
 
 #[test]
 fn rr46_007_the_first_tick_polls_github_before_it_assigns() {
+  assert_eq!(first_tick(false), vec!["poll", "launch"]);
+}
+
+#[test]
+fn sc_044_pending_pause_before_final_authorization_prevents_send() {
+  assert_eq!(first_tick(true), vec!["poll"]);
+}
+
+fn first_tick(pause: bool) -> Vec<&'static str> {
   let daemon = Daemon::new();
   let env = EnvSnapshot::from_names([SECRET_ENV]);
   let config = StartupOutcome::validate_config(&daemon.config_path(), &env).expect("valid config");
@@ -86,7 +103,7 @@ fn rr46_007_the_first_tick_polls_github_before_it_assigns() {
   let queued = core.handle(RuntimeEnvelope { now: NOW, input: RuntimeInput::Control(ControlInput::Task(enqueue)) });
   assert!(matches!(queued.replies.as_slice(), [ControlReply::Enqueued(_)]), "{:?}", queued.replies);
   assert!(queued.fatal.is_none() && queued.requests.is_empty());
-  let (_sender, inbox) = mpsc::sync_channel(8);
+  let (sender, inbox) = mpsc::sync_channel(8);
   let signal = ShutdownSignal::new();
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
   let mut runner = DaemonRunner::new(core, SyncDriver::new(daemon.config_path(), env), inbox, log, false)
@@ -120,11 +137,26 @@ fn rr46_007_the_first_tick_polls_github_before_it_assigns() {
     watchdog.raise(ShutdownPlan::start());
   });
   let mut github = TracedGitHub(open, Rc::clone(&trace));
-  let mut orca = TracedOrca(FakeOrca::new(), Rc::clone(&trace), signal);
+  let during_lookup = pause.then(|| {
+    let (reply, response) = mpsc::sync_channel::<worksteal_runtime::ControlResponse>(1);
+    let stop = signal.clone();
+    thread::spawn(move || {
+      if response.recv_timeout(Duration::from_secs(5)).is_ok_and(|r| r.outcome.is_ok()) {
+        stop.raise(ShutdownPlan::start());
+      }
+    });
+    let request = worksteal_runtime::ControlRequest {
+      id: "pause".into(),
+      command: worksteal_runtime::ControlCommand::Pause { repo: None },
+    };
+    let ticket = worksteal_runtime::ControlTicket::new(Duration::from_secs(5));
+    (sender.clone(), worksteal_runtime::LoopMessage::Control { request, reply, ticket })
+  });
+  let mut orca = TracedOrca(FakeOrca::new(), Rc::clone(&trace), signal, during_lookup);
   let (mut git, mut host, mut notifier) =
     (FakeGitWorktree::new(root), FakeHostBudget::new(sample), FakeNotifier::new());
   let mut ports =
     PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
   assert_eq!(runner.run(Some(&mut ports), &FakeClock::new(NOW)), DaemonExit::Stopped);
-  assert_eq!(*trace.borrow(), vec!["poll", "launch"], "the head is observed before the first assignment");
+  trace.borrow().clone()
 }

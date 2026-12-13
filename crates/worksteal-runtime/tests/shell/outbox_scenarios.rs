@@ -47,11 +47,24 @@ fn check_handover_after_retry(expected: &str) {
 }
 
 fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::FencingEpoch, String, String) {
+  let (mut world, task, epoch, spawn, notice) = handover_with_stop_failures(0);
+  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+  world.boot();
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+  (world, task, epoch, spawn, notice)
+}
+
+fn handover_with_stop_failures(
+  stop_failures: usize,
+) -> (World, worksteal_runtime::TaskUlid, worksteal_domain::FencingEpoch, String, String) {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
   worksteal_runtime::SqliteStore::open(&world.db_path(), 1000).unwrap().bind_orca_run("original").unwrap();
   let task = world.enqueue(ALPHA, &[9]);
   world.timer(TimerInput::ScheduleRound);
   let worker = world.task_worker(ALPHA, &task);
+  for _ in 0..stop_failures {
+    world.orca.fail_next_stop(PortError::new(PortErrorKind::Unavailable, "previous worker is still stopping"));
+  }
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
     repo: repo(ALPHA),
     worker: worker.clone(),
@@ -72,28 +85,170 @@ fn pending_handover() -> (World, worksteal_runtime::TaskUlid, worksteal_domain::
       pushed_branch: None,
     },
   );
-  world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "busy"));
+  if stop_failures == 0 {
+    world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "busy"));
+  }
   world.timer(TimerInput::ScheduleRound);
   world.timer(TimerInput::ScheduleRound);
   let epoch = world.lease_epoch(ALPHA, &task).expect("reassigned");
   let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
   let notice = format!("handover:{ALPHA}:{task}:{}", epoch.get());
-  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
-  world.boot();
-  assert_eq!(world.outbox_status(&notice), ["pending"]);
+
   (world, task, epoch, spawn, notice)
 }
 
 #[test]
+fn handover_waits_for_the_old_interrupt_through_restart() {
+  let (mut world, _, _, spawn, notice) = handover_with_stop_failures(2);
+  assert_eq!(world.outbox_status(&spawn), ["pending"]);
+  world.boot();
+  assert_eq!(world.orca.distinct_starts(), 1);
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.orca.distinct_starts(), 2);
+  assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+  assert_eq!(world.outbox_status(&notice), ["delivered"]);
+}
+
+#[test]
+fn handover_rechecks_permission_after_stopping_and_inspecting_before_send() {
+  use worksteal_runtime::{GitCall, OrcaCall, PoolControl, PortBundle, RuntimeEnvelope, SyncDriver};
+  let (mut world, task, epoch, spawn, notice) = pending_handover();
+  let old = world
+    .orca
+    .calls()
+    .iter()
+    .find_map(|call| match call {
+      | OrcaCall::Stop(id) => Some(id.clone()),
+      | _ => None,
+    })
+    .expect("previous dispatch received its interrupt");
+  assert!(world.orca.is_stopped(&old));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  let now = worksteal_domain::TimestampSecs::new(world.now);
+  let due =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: RuntimeInput::Timer(TimerInput::OutboxDue) });
+  let [launch] = due.requests.try_into().expect("one handover to prepare");
+  let before = world.git.calls().len();
+  let prepared = SyncDriver::new(world.config_path(), crate::support::env()).execute(
+    &mut PortBundle {
+      github: &mut world.github,
+      orca: &mut world.orca,
+      git: &mut world.git,
+      host: &mut world.host,
+      notifier: &mut world.notifier,
+    },
+    launch,
+  );
+  assert!(world.git.calls()[before..].iter().any(|call| matches!(call, GitCall::Inspect(_))));
+  world.control(ControlInput::Pool(PoolControl::Pause { repo: repo(ALPHA) }));
+  let denied = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: prepared });
+  assert!(denied.fatal.is_none() && denied.requests.is_empty());
+  world.boot();
+  assert_eq!(world.orca.distinct_starts(), 1);
+  assert!(world.recorded_dispatch(ALPHA, &task, epoch).is_none());
+  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+  world.control(ControlInput::Pool(PoolControl::Resume { repo: repo(ALPHA) }));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.orca.distinct_starts(), 2);
+  assert_eq!(world.outbox_status(&notice), ["delivered"]);
+}
+
+#[test]
 fn an_absent_handover_after_an_in_flight_crash_recovers_the_previous_tree() {
+  check_absent_handover(false);
+}
+
+#[test]
+fn graceful_stop_before_authorized_send_recovers_the_previous_tree() {
+  check_absent_handover(true);
+}
+
+fn stop_at_send_marker(world: &mut World, spawn: &str, fail_commit: bool) -> worksteal_runtime::DriveReport {
+  use worksteal_runtime::{FakeClock, OrcaCall, PortBundle, SyncDriver};
+  let db = world.raw();
+  let attempts = || {
+    db.query_row("SELECT attempt FROM outbox_entries WHERE idempotency_key=?1", [spawn], |r| r.get::<_, i64>(0))
+      .unwrap()
+  };
+  let before = attempts();
+  let sends = |world: &World| world.orca.calls().iter().filter(|call| matches!(call, OrcaCall::Start(_))).count();
+  let starts = sends(world);
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let mut marked = false;
+  let mut stop = || {
+    marked = db
+      .query_row(
+        "SELECT status='in_flight' AND last_error_code='OrcaSendMayHaveStarted'
+       FROM outbox_entries WHERE idempotency_key=?1",
+        [spawn],
+        |r| r.get(0),
+      )
+      .unwrap();
+    if marked && fail_commit {
+      db.execute_batch(
+        "CREATE TRIGGER reject_unsent BEFORE UPDATE ON outbox_entries
+        WHEN NEW.last_error_code='StoppedBeforeStart' BEGIN SELECT RAISE(ABORT,'stop commit failed'); END;",
+      )
+      .unwrap();
+    }
+    marked
+  };
+  let report = driver.drive_until(
+    world.core.as_mut().unwrap(),
+    &mut ports,
+    &FakeClock::new(worksteal_domain::TimestampSecs::new(world.now)),
+    RuntimeInput::Timer(TimerInput::OutboxDue),
+    &mut stop,
+  );
+  assert!(marked && report.interrupted);
+  assert_eq!(sends(world) - starts, 0, "no external start after the marker");
+  assert_eq!(attempts(), before);
+  let code: String =
+    db.query_row("SELECT last_error_code FROM outbox_entries WHERE idempotency_key=?1", [spawn], |r| r.get(0)).unwrap();
+  assert_eq!(code, if fail_commit { "OrcaSendMayHaveStarted" } else { "StoppedBeforeStart" });
+  assert!(!world.notifier.delivered().iter().any(|m| matches!(m.body, LieutenantNotice::Handover { .. })));
+  report
+}
+
+#[test]
+fn failed_graceful_stop_commit_keeps_authorized_send_uncertain() {
+  let (mut world, _, _, spawn, notice) = pending_handover();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  assert!(stop_at_send_marker(&mut world, &spawn, true).fatal.is_some());
+  assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  world.raw().execute_batch("DROP TRIGGER reject_unsent").unwrap();
+  world.boot();
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+  assert_eq!(world.orca.distinct_starts(), 1);
+  assert_eq!(world.outbox_status(&notice), ["pending"]);
+}
+
+fn check_absent_handover(graceful: bool) {
   let (mut world, task, epoch, spawn, notice) = pending_handover();
   world.advance(RetrySchedule::MAX_BACKOFF_SECS);
-  let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
-    now: worksteal_domain::TimestampSecs::new(world.now),
-    input: RuntimeInput::Timer(TimerInput::OutboxDue),
-  });
-  assert_eq!(step.requests.len(), 1);
-  assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  if graceful {
+    assert!(stop_at_send_marker(&mut world, &spawn, false).fatal.is_none());
+  } else {
+    let step = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
+      now: worksteal_domain::TimestampSecs::new(world.now),
+      input: RuntimeInput::Timer(TimerInput::OutboxDue),
+    });
+    assert_eq!(step.requests.len(), 1);
+    assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
+  }
   let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).unwrap();
   world.git.set_inspection(
     path.clone(),
@@ -161,16 +316,20 @@ fn a_started_handover_after_an_in_flight_crash_keeps_the_new_owner() {
   });
   let [request] = step.requests.try_into().expect("one launch");
   let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
-  let _lost = driver.execute(
-    &mut worksteal_runtime::PortBundle {
-      github: &mut world.github,
-      orca: &mut world.orca,
-      git: &mut world.git,
-      host: &mut world.host,
-      notifier: &mut world.notifier,
-    },
-    request,
-  );
+  let mut ports = worksteal_runtime::PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let prepared = driver.execute(&mut ports, request);
+  let authorized = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope {
+    now: worksteal_domain::TimestampSecs::new(world.now),
+    input: prepared,
+  });
+  let [start] = authorized.requests.try_into().expect("one authorized launch");
+  let _lost = driver.execute(&mut ports, start);
   assert_eq!(world.outbox_status(&spawn), ["in_flight"]);
   assert_eq!(world.orca.distinct_starts(), 2);
   world.git.fail_next_inspect(PortError::new(PortErrorKind::Unavailable, "Git operation in progress"));
@@ -201,6 +360,9 @@ fn sc_014_handover_sent_before_crash_is_redelivered_with_the_same_key() {
   };
   let input = driver.execute(&mut ports, launch);
   let next = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input });
+  let [authorized] = next.requests.try_into().expect("one authorized launch");
+  let launched = driver.execute(&mut ports, authorized);
+  let next = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: launched });
   let [send] = next.requests.try_into().expect("one handover");
   let _uncommitted = driver.execute(&mut ports, send);
   assert_eq!(world.outbox_status(&spawn), ["delivered"]);
@@ -387,6 +549,10 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
       world.notifier.delivered().iter().filter(|m| matches!(&m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
     };
     assert_eq!(notices(&world), 0);
+    let changed = crate::support::config_yaml(&world.db_path(), &[RepoSpec::new(ALPHA, 1)], false)
+      .replace("lieutenant_bot: lieutenant", "lieutenant_bot: Replacement\n    escalation:\n      channel: stdout");
+    world.rewrite_config(&changed);
+    world.boot();
     world.orca.set_lookup_unavailable(false);
     if started {
       for _ in 0..2 {
@@ -414,9 +580,72 @@ fn sc_014_unidentified_interrupt_survives_restart_until_orca_can_resolve_it() {
         .unwrap();
       assert_eq!(message.repo, repo(ALPHA));
       assert_eq!(message.target_bot, "lieutenant");
+      assert_eq!(message.channel, Some(worksteal_runtime::EscalationChannel::OrcaMail));
     }
     let stops = world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
     assert_eq!(stops, if started { 3 } else { 0 });
     assert_eq!(notices(&world), usize::from(started));
   }
+}
+
+#[test]
+fn issue43_pending_launch_rechecks_the_allowed_model() {
+  let repos = [RepoSpec::new(ALPHA, 1)];
+  let mut world = World::start(&repos, false);
+  world.enqueue(ALPHA, &[43]);
+  world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare unavailable"));
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.outbox_status("spawn:"), ["failed_retry"]);
+  let starts = |world: &World| {
+    world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Start(_))).count()
+  };
+  assert_eq!(starts(&world), 0);
+  let yaml = crate::support::config_yaml(&world.db_path(), &repos, false);
+  world.rewrite_config(&yaml.replace("gemini-4-neon-medium", "gemini-4-neon-low"));
+  let report = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+  assert!(matches!(report.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(starts(&world), 0, "the queued model lost its permission");
+}
+
+#[test]
+fn issue43_pending_launch_rechecks_the_gate() {
+  use worksteal_runtime::{GateDenial, OrcaCall, StartGateVerdict};
+
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+  world.enqueue(ALPHA, &[43]);
+  world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare unavailable"));
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.outbox_status("spawn:"), ["failed_retry"]);
+  assert!(!world.orca.calls().iter().any(|call| matches!(call, OrcaCall::Start(_))));
+  world.orca.set_gate(repo(ALPHA), StartGateVerdict::Denied(GateDenial::MinGap));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.orca.calls().iter().filter(|call| matches!(call, OrcaCall::Start(_))).count(), 0);
+}
+
+#[test]
+fn sc_044_issue43_pause_before_retry_blocks_send() {
+  assert_eq!(starts_after_worktree_preparation(true), 0);
+}
+
+#[test]
+fn issue43_current_permission_allows_one_retry() {
+  assert_eq!(starts_after_worktree_preparation(false), 1);
+}
+
+fn starts_after_worktree_preparation(pause: bool) -> usize {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.enqueue(ALPHA, &[43]);
+  world.git.fail_next_guard(PortError::new(PortErrorKind::Unavailable, "guard unavailable"));
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.outbox_status("spawn:"), ["failed_retry"]);
+  assert_eq!(world.git.prepared_count(), 1);
+  if pause {
+    world.control(ControlInput::Pool(worksteal_runtime::PoolControl::Pause { repo: repo(ALPHA) }));
+  }
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Start(_))).count()
 }

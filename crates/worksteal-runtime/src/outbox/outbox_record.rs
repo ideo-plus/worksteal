@@ -27,6 +27,8 @@ pub struct OutboxRecord {
 }
 
 impl OutboxRecord {
+  pub(crate) const PREPARING: &'static str = "PreparingLaunch";
+  pub(crate) const SEND_MARKER: &'static str = "OrcaSendMayHaveStarted";
   pub(crate) const START_UNCONFIRMED: &'static str = "OrcaStartUnconfirmed";
 
   pub(crate) const DIRECT_GATE: &'static str = "GateRecordPendingDirect";
@@ -35,7 +37,7 @@ impl OutboxRecord {
 
   /// 起動の応答が不明で印の照合を待っている。
   pub fn start_unconfirmed(&self) -> bool {
-    self.last_error.as_deref() == Some(Self::START_UNCONFIRMED)
+    matches!(self.last_error.as_deref(), Some(Self::START_UNCONFIRMED | Self::SEND_MARKER))
   }
 
   pub(crate) fn direct_gate(&self) -> bool {

@@ -5,6 +5,8 @@ use crate::{IdempotencyKey, OutboxPayload, RepoId, TaskSnapshotRequest, TaskUlid
 /// 核が出す外部呼び出しの要求。結果は入力として核へ戻る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortRequest {
+  /// 最終認可と送信可能性の永続確定を済ませた起動。
+  StartPrepared { order: Box<crate::LaunchOrder>, worktree: WorktreePath },
   /// Outbox の 1 行を配送する（`InFlight` を永続化してから出す）。
   Deliver {
     /// 行の冪等キー。

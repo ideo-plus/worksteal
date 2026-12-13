@@ -128,12 +128,14 @@ fn effect_row(effect: &DomainEffect, repo: &RepoId, step: &PreparedStep, seq: u6
         }),
         idempotency_key: key.clone(),
       };
-      (key, OutboxPayload::Launch(LaunchOrder { launch, record_start: false }))
+      (key, OutboxPayload::Launch(LaunchOrder { agent: None, launch, record_start: false }))
     },
     | DomainEffect::InterruptWorker { worker_key, task_key, stale_epoch } => {
       let task = TaskUlid::from_key(*task_key);
       let key = IdempotencyKey::parse(&format!("interrupt:{repo}:{task}:{}", stale_epoch.get())).expect("key");
       let order = InterruptOrder {
+        channel: None,
+        target_bot: None,
         lookup_run: None,
         repo: repo.clone(),
         worker: worker(*worker_key),
@@ -154,8 +156,13 @@ fn effect_row(effect: &DomainEffect, repo: &RepoId, step: &PreparedStep, seq: u6
         unclosed_issues: unclosed_issues.clone(),
         worktree: None,
       };
-      let message =
-        LieutenantMessage { idempotency_key: key.clone(), repo: repo.clone(), target_bot: "bot".to_string(), body };
+      let message = LieutenantMessage {
+        channel: None,
+        idempotency_key: key.clone(),
+        repo: repo.clone(),
+        target_bot: "bot".to_string(),
+        body,
+      };
       (key, OutboxPayload::Notice(message))
     },
   };

@@ -124,12 +124,16 @@ impl fmt::Debug for LieutenantNotifier {
 impl LieutenantNotifierPort for LieutenantNotifier {
   fn deliver(&mut self, message: &LieutenantMessage) -> Result<(), PortError> {
     let registered = self.channels.get(&message.repo).copied();
-    let channel = match message.body.disclosure() {
-      | Some(disclosure) if registered != Some(disclosure.channel) => {
+    let channel = match (message.body.disclosure(), message.channel) {
+      | (Some(disclosure), _) if registered != Some(disclosure.channel) => {
         return Err(PortError::new(PortErrorKind::Unavailable, "lieutenant notice: the fixed route is not registered"));
       },
-      | Some(disclosure) => disclosure.channel,
-      | None => registered.unwrap_or(EscalationChannel::OrcaMail),
+      | (Some(disclosure), _) => disclosure.channel,
+      | (None, Some(channel)) => channel,
+      | (None, None) if message.reports_failed_interrupt() => {
+        return Err(PortError::new(PortErrorKind::Rejected, "interrupt notification route unresolved"));
+      },
+      | (None, None) => registered.unwrap_or(EscalationChannel::OrcaMail),
     };
     match channel {
       | EscalationChannel::Stdout => self.deliver_stdout(message),
@@ -205,6 +209,7 @@ mod tests {
 
   fn message(body: LieutenantNotice) -> LieutenantMessage {
     LieutenantMessage {
+      channel: None,
       idempotency_key: IdempotencyKey::parse("notify:o/r:01ARZ3NDEKTSV4RRFFQ69G5FAV:UnpushedDiffUnsafe:3")
         .expect("key"),
       repo: RepoId::parse("o/r").expect("repo"),

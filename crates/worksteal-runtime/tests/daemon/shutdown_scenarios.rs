@@ -146,7 +146,11 @@ fn rr46_003_an_expired_shutdown_starts_no_further_launch_step() {
   let view = runner.core().view();
   let launches: Vec<_> =
     view.outbox().iter().filter(|row| row.is_launch()).map(|row| (row.status.column(), row.attempts)).collect();
-  assert_eq!(launches, [("in_flight", 1), ("pending", 0)], "only the launch that entered Git reserved an attempt");
+  assert_eq!(
+    launches,
+    [("in_flight", 0), ("pending", 0)],
+    "preparation stopped before either launch used a send attempt"
+  );
 }
 
 /// PRRT_kwDOWNkIuc7C_ykP：クライアントのスレッドが停止を送る前に panic しても、ハーネスはループを止めて後始末を

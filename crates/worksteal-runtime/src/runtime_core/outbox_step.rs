@@ -3,8 +3,8 @@
 use serde_json::json;
 use worksteal_domain::TimestampSecs;
 
-use super::outbox_rendering::notice;
 use super::{CommitSink, DeliveryInput, PortRequest, RuntimeCore, RuntimeOutputs};
+use crate::LieutenantMessage;
 use crate::outbox::dead_letter_key;
 use crate::{
   AuditRecord, CommitBatch, DeliveryOutcome, DispatchId, DispatchRecord, LieutenantNotice, OutboxPayload, OutboxRecord,
@@ -49,12 +49,37 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     if self.record_side(batch, now, out) {
       for request in requests {
-        Self::request(out, request);
+        self.release_delivery(request, out);
       }
     }
   }
 
+  fn release_delivery(&mut self, request: PortRequest, out: &mut RuntimeOutputs) {
+    if let PortRequest::Deliver { key, payload } = &request
+      && matches!(**payload, OutboxPayload::Launch(_))
+    {
+      self.preparing_launch = Some((key.clone(), self.config.current().config_hash()));
+    }
+    Self::request(out, request);
+  }
+
   fn handover_ready(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Result<bool, crate::StoreError> {
+    if let OutboxPayload::Launch(order) = &row.payload
+      && !self.needs_receipt(row)
+      && self.lease_matches(row)
+    {
+      let launch = &order.launch;
+      let key = crate::outbox::handover_key(&row.repo, &launch.task, launch.epoch)
+        .map_err(|e| crate::StoreError::Corrupt { column: "handover key", value: e.to_string() })?;
+      if let Some(pending) = self.outbox.get(&key)
+        && let OutboxPayload::Notice(message) = &pending.payload
+        && let LieutenantNotice::Handover { task, stale_epoch, .. } = &message.body
+      {
+        let key = crate::outbox::interrupt_key(&row.repo, task, *stale_epoch)
+          .map_err(|e| crate::StoreError::Corrupt { column: "interrupt key", value: e.to_string() })?;
+        return self.sink.interrupt_delivered(&key);
+      }
+    }
     let OutboxPayload::Notice(message) = &row.payload else { return Ok(true) };
     let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body else { return Ok(true) };
     if self.sink.launch_confirmed(&row.repo, task, *new_epoch)? {
@@ -84,7 +109,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       })
   }
 
-  fn needs_receipt(&self, row: &OutboxRecord) -> bool {
+  pub(super) fn needs_receipt(&self, row: &OutboxRecord) -> bool {
     row.start_unconfirmed() || row.gate_pending() || self.launched_unrecorded(row)
   }
 
@@ -113,13 +138,34 @@ impl<S: CommitSink> RuntimeCore<S> {
     if row.start_unconfirmed() {
       return self.plan_lookup(&row, batch);
     }
+    if let OutboxPayload::Launch(order) = &row.payload
+      && self.lease_matches(&row)
+      && !self.permits_launch(order)
+    {
+      return None;
+    }
     let attempt = row.attempts.saturating_add(1);
     if row.is_launch() && !self.lease_matches(&row) {
       batch.transitions.push(transition(&row, OutboxStatus::Superseded, row.attempts, None));
       batch.audits.extend(superseded_after_attempt(&row));
       return None;
     }
-    batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
+    let (attempt, code) = if row.is_launch() {
+      (
+        row.attempts,
+        Some(
+          row
+            .last_error
+            .as_ref()
+            .filter(|code| code.starts_with("PreparationFailed:"))
+            .cloned()
+            .unwrap_or_else(|| OutboxRecord::PREPARING.into()),
+        ),
+      )
+    } else {
+      (attempt, None)
+    };
+    batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, code));
     if let OutboxPayload::Launch(order) = &row.payload {
       batch.dispatches.push(DispatchRecord {
         lookup_run: None,
@@ -164,14 +210,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     let Some(row) = self.outbox.get(&input.key).cloned() else { return };
     let OutboxStatus::InFlight { attempt } = row.status else { return };
     let mut batch = CommitBatch::default();
+    let attempt = settled_attempt(&row, attempt, &input.outcome);
     match input.outcome {
+      | DeliveryOutcome::Prepared { worktree, permitted } => {
+        return self.authorize_prepared(&row, worktree, permitted, now, out);
+      },
       | DeliveryOutcome::Launched { receipt, worktree } => {
-        let attempt = receipt.used_attempts(attempt);
         batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
         batch.dispatches.extend(started(&row, Some(receipt.into_id()), worktree, now));
       },
       | DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error } => {
-        let attempt = receipt.used_attempts(attempt);
         let code = match &receipt {
           | crate::StartReceipt::Direct(_) => OutboxRecord::DIRECT_GATE,
           | crate::StartReceipt::Located(_) | crate::StartReceipt::LocatedAtStop(_) => OutboxRecord::LOCATED_GATE,
@@ -188,8 +236,13 @@ impl<S: CommitSink> RuntimeCore<S> {
         batch.transitions.push(defer(&row, attempt, now, Some(code.into())));
       },
       | DeliveryOutcome::Interrupted => {
-        let used = if row.start_unconfirmed() { attempt } else { attempt.saturating_sub(1) };
-        batch.transitions.push(transition(&row, OutboxStatus::FailedRetry { attempt: used, next_at: now }, used, None));
+        let used = row.attempts;
+        batch.transitions.push(transition(
+          &row,
+          OutboxStatus::FailedRetry { attempt: used, next_at: now },
+          used,
+          (row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)).then(|| "StoppedBeforeStart".into()),
+        ));
       },
       | DeliveryOutcome::StartUnconfirmed(worktree) => {
         batch.dispatches.extend(started(&row, None, worktree, now));
@@ -239,14 +292,23 @@ impl<S: CommitSink> RuntimeCore<S> {
       epoch: row.epoch.map(|e| e.get()),
       summary: json!({"dispatch":dispatch.as_str()}),
     });
-    if let (Some(settings), Some(task)) = (self.settings(&row.repo), row.task.clone()) {
+    if let Some(task) = row.task.clone() {
       let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key)) else {
         out.fatal = Some(super::FatalError::Inconsistent("invalid stop notification key".into()));
         return;
       };
       let body = LieutenantNotice::StopUnconfirmed { task, dispatch };
-      let message = notice(&key, &row.repo, settings, body);
-      batch.outbox.push(OutboxRecord::pending(key, row.repo.clone(), OutboxPayload::Notice(message)));
+      if let Some(notification) = self.delivery_notice(row, key, body) {
+        batch.outbox.push(notification);
+      } else {
+        batch.audits.push(AuditRecord {
+          event_type: "InterruptTargetUnresolved",
+          repo: Some(row.repo.clone()),
+          task: row.task.clone(),
+          epoch: row.epoch.map(|e| e.get()),
+          summary: json!({"key":row.key.as_str()}),
+        });
+      }
     }
     self.record_side(batch, now, out);
   }
@@ -299,6 +361,36 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
+  fn authorize_prepared(
+    &mut self,
+    row: &OutboxRecord,
+    worktree: WorktreePath,
+    permitted: bool,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let attempt = row.attempts;
+    let mut batch = CommitBatch::default();
+    let OutboxPayload::Launch(order) = &row.payload else { return };
+    if self.needs_receipt(row) {
+      return;
+    }
+    let same_config = self
+      .preparing_launch
+      .take()
+      .is_some_and(|(key, config)| key == row.key && config == self.config.current().config_hash());
+    if !self.dispatch_held && permitted && same_config && self.lease_matches(row) && self.permits_launch(order) {
+      batch.dispatches.extend(started(row, None, worktree.clone(), now));
+      batch.transitions.push(transition(row, row.status, attempt, Some(OutboxRecord::SEND_MARKER.into())));
+      if self.record_side(batch, now, out) {
+        Self::request(out, PortRequest::StartPrepared { order: Box::new(order.clone()), worktree });
+      }
+      return;
+    }
+    batch.transitions.push(defer(row, attempt, now, Some("LaunchDenied".into())));
+    self.record_side(batch, now, out);
+  }
+
   /// 失敗を再試行の予定か `DeadLetter` にする（`Notice` 以外をあきらめたら通知を 1 通積む）。
   /// 開示付き通知は打ち切らない：再試行の予定は従来どおり（バックオフで試行を消費する）だが、`DeadLetter` に
   /// なる失敗（`Rejected`・`Malformed` など宛先不明を否定できない失敗、または上限に達した一時エラー）は、
@@ -311,16 +403,50 @@ impl<S: CommitSink> RuntimeCore<S> {
     now: TimestampSecs,
     batch: &mut CommitBatch,
   ) {
-    let status = RetrySchedule::after_failure(attempt, error, now);
+    let (retry, code) = if row.is_launch() && !row.start_unconfirmed() {
+      let previous = row
+        .last_error
+        .as_deref()
+        .and_then(|s| s.strip_prefix("PreparationFailed:"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+      let failures = previous.saturating_add(1);
+      (failures, format!("PreparationFailed:{failures}"))
+    } else {
+      (attempt, format!("{:?}", error.kind()))
+    };
+    let status = match RetrySchedule::after_failure(retry, error, now) {
+      | OutboxStatus::FailedRetry { next_at, .. } => OutboxStatus::FailedRetry { attempt, next_at },
+      | status => status,
+    };
     if status == OutboxStatus::DeadLetter && row.discloses_worktree() {
       batch.transitions.push(hold_disclosure(row, attempt, now));
       return;
     }
-    let code = format!("{:?}", error.kind());
+    let code = if status == OutboxStatus::DeadLetter
+      && matches!(&row.payload, OutboxPayload::Notice(message) if message.reports_failed_interrupt())
+    {
+      "InterruptNotificationUnresolved".to_owned()
+    } else {
+      code
+    };
     batch.transitions.push(transition(row, status, attempt, Some(code)));
     if status == OutboxStatus::DeadLetter {
       self.counters.outbox_dead_letters = self.counters.outbox_dead_letters.saturating_add(1);
-      batch.outbox.extend(self.dead_letter_notice(row, error.detail()));
+      if let Some(notification) = self.dead_letter_notice(row, error.detail()) {
+        batch.outbox.push(notification);
+      } else if matches!(&row.payload, OutboxPayload::Interrupt(_)) {
+        batch.audits.push(AuditRecord {
+          event_type: "InterruptTargetUnresolved",
+          repo: Some(row.repo.clone()),
+          task: row.task.clone(),
+          epoch: row.epoch.map(|e| e.get()),
+          summary: json!({ "key": row.key.as_str() }),
+        });
+        if let Some(transition) = batch.transitions.last_mut() {
+          transition.last_error = Some("InterruptTargetUnresolved".into());
+        }
+      }
     }
   }
 
@@ -348,15 +474,56 @@ impl<S: CommitSink> RuntimeCore<S> {
     if row.is_notice() {
       return None;
     }
-    let settings = self.settings(&row.repo).or_else(|| self.config.current().repositories().first())?;
     let key = dead_letter_key(&row.key).ok()?;
     let body = LieutenantNotice::DeliveryAbandoned {
       abandoned_key: row.key.clone(),
       task: row.task.clone(),
       detail: detail.to_string(),
     };
-    let message = notice(&key, &row.repo, settings, body);
+    self.delivery_notice(row, key, body)
+  }
+
+  fn delivery_notice(
+    &self,
+    row: &OutboxRecord,
+    key: crate::IdempotencyKey,
+    body: LieutenantNotice,
+  ) -> Option<OutboxRecord> {
+    let (target_bot, channel) = match &row.payload {
+      | OutboxPayload::Interrupt(order) => match (&order.target_bot, order.channel) {
+        | (Some(bot), Some(route)) => (bot, Some(route)),
+        | (None, _) => {
+          (self.config.current().daemon().operations_bot.as_ref()?, Some(crate::EscalationChannel::OrcaMail))
+        },
+        | _ => return None,
+      },
+      | _ => (&self.settings(&row.repo)?.escalation.target_bot, None),
+    };
+    let message = LieutenantMessage {
+      channel,
+      idempotency_key: key.clone(),
+      repo: row.repo.clone(),
+      target_bot: target_bot.clone(),
+      body,
+    };
     Some(OutboxRecord::pending(key, row.repo.clone(), OutboxPayload::Notice(message)))
+  }
+
+  fn permits_launch(&self, order: &crate::LaunchOrder) -> bool {
+    let launch = &order.launch;
+    let Some(settings) = self.settings(&launch.repo) else { return false };
+    let scheduler = self.gateway.scheduler();
+    !scheduler.global_paused
+      && scheduler.host_budget.allows_dispatch()
+      && self.pool(&launch.repo).is_some_and(|pool| {
+        !pool.paused && pool.tasks.iter().any(|task| task.key == launch.task.to_key() && !task.is_excluded())
+      })
+      && settings.orca_repo_id == launch.orca_repo_id
+      && order.agent.is_some()
+      && settings.allowed_agents.first() == order.agent.as_ref()
+      && settings.allowed_models.iter().any(|m| m == launch.model.as_str())
+      && !settings.forbidden_models.iter().any(|m| m.matches(launch.model.as_str()))
+      && order.record_start == self.is_gated(&launch.repo)
   }
 
   /// 起動命令の世代が、そのタスクの有効リースの世代と一致するか。
@@ -371,7 +538,17 @@ impl<S: CommitSink> RuntimeCore<S> {
       .iter()
       .find(|t| t.key == task_key)
       .and_then(|t| t.active_lease)
-      .is_some_and(|lease| lease.epoch == epoch)
+      .is_some_and(|lease| lease.epoch == epoch && matches!(&row.payload, OutboxPayload::Launch(order) if self.gateway.interns().worker_key(&order.launch.worker) == Some(lease.worker_key)))
+  }
+}
+
+fn settled_attempt(row: &OutboxRecord, attempt: u32, outcome: &DeliveryOutcome) -> u32 {
+  if row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)
+    && !matches!(outcome, DeliveryOutcome::StartStillUnconfirmed | DeliveryOutcome::Prepared { .. })
+  {
+    attempt.saturating_add(1)
+  } else {
+    attempt
   }
 }
 

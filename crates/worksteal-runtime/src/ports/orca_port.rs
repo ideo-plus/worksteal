@@ -35,6 +35,22 @@ pub trait OrcaPort {
     if stop() { Ok(None) } else { self.start_worker(launch).map(|id| Some(StartReceipt::Located(id))) }
   }
 
+  /// 照合・送信前にローカル引数を検証する。既定のポートは準備済みの値をそのまま使用する。
+  fn validate_prepared(&self, _launch: &WorkerLaunch, _agent: &str) -> Result<(), PortError> {
+    Ok(())
+  }
+
+  /// 送信後の結果が判別できないときは StartUnconfirmed を返す。
+  /// 配送時に再認可されたagentで起動する。agentを選択しない試験ポートは通常の起動を使う。
+  fn start_authorized(
+    &mut self,
+    launch: &WorkerLaunch,
+    _agent: &str,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    self.start_worker_until(launch, stop)
+  }
+
   /// 起動を行わずに、同じ配送キーで開始した担当だけを探す。`run` を指定したときはその Run だけを照合する。
   fn lookup_worker(
     &mut self,

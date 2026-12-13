@@ -47,6 +47,10 @@ impl ShutdownSignal {
     self.reload.store(true, Ordering::SeqCst);
   }
 
+  pub(super) fn reload_pending(&self) -> bool {
+    self.reload.load(Ordering::SeqCst)
+  }
+
   /// 保留中の再読込を取り出す（あれば `true` を返し、保留を消す）。
   pub fn take_reload(&self) -> bool {
     self.reload.swap(false, Ordering::SeqCst)

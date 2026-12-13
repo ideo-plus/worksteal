@@ -66,6 +66,14 @@ impl SqliteStore {
     )?)
   }
 
+  pub(crate) fn interrupt_delivered(&self, key: &crate::IdempotencyKey) -> Result<bool, StoreError> {
+    Ok(self.connection.query_row(
+      "SELECT EXISTS(SELECT 1 FROM outbox_entries WHERE idempotency_key=?1 AND effect_type='InterruptWorker' AND status='delivered')",
+      [key.as_str()],
+      |row| row.get(0),
+    )?)
+  }
+
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
   pub fn connection_pragmas(&self) -> Result<[(&'static str, i64); 3], StoreError> {
     let mut out = [("synchronous", 0), ("foreign_keys", 0), ("trusted_schema", 0)];

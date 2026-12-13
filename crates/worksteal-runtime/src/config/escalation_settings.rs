@@ -6,7 +6,7 @@ use super::{ConfigErrorCode, EscalationChannel};
 
 const KEYS: &[&str] = &["target_bot", "channel", "include_diff_summary"];
 const MAX_BOT_NAME_CHARS: usize = 64;
-const ADDRESSABLE: &str =
+pub(super) const ADDRESSABLE: &str =
   "must be 1..=64 characters, must not start with `-`, and must not contain whitespace or control characters";
 const DEFAULTED_ADDRESSABLE: &str = "is the default escalation.target_bot, so it must be 1..=64 characters, must not \
                                      start with `-`, and must not contain whitespace or control characters";

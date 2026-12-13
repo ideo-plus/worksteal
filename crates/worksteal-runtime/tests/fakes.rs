@@ -60,6 +60,7 @@ fn launch(idempotency_key: &str) -> WorkerLaunch {
 
 fn message(idempotency_key: &str) -> LieutenantMessage {
   LieutenantMessage {
+    channel: None,
     idempotency_key: key(idempotency_key),
     repo: repo(),
     target_bot: "lieutenant".to_string(),

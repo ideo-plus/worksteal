@@ -8,6 +8,7 @@ const SECRET_DETAIL: &str = "token ghp_dummy_secret_value rejected; diff: +let p
 
 fn message(body: LieutenantNotice) -> LieutenantMessage {
   LieutenantMessage {
+    channel: None,
     idempotency_key: IdempotencyKey::parse("notify:o/r:01ARZ3NDEKTSV4RRFFQ69G5FAV:abandoned:2").expect("key"),
     repo: RepoId::parse("o/r").expect("repo"),
     target_bot: "worksteal中将".to_string(),

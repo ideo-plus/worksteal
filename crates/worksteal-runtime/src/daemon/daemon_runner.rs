@@ -8,6 +8,7 @@ use worksteal_domain::{TaskState, TimestampSecs};
 
 use super::control_route::{response, status, to_inputs};
 use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ShutdownPlan, ShutdownSignal};
+use crate::sync_driver::DriveCheck;
 use crate::{
   ActivityProbe, ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlReply, ControlRequest, ControlResponse,
   DispatchRecord, DriveReport, HeartbeatInput, LogEvent, LogRecord, LogSink, MetricsSnapshot, ObservationInput,
@@ -92,6 +93,21 @@ impl Inbox {
       }
     }
     self.shutdown.is_some()
+  }
+
+  /// 準備中に届いた変更を先に処理できるよう、この配送の認可を次回へ延期する。
+  fn drive_check(&mut self, check: DriveCheck) -> bool {
+    if self.stop_requested() {
+      return true;
+    }
+    matches!(check, DriveCheck::AuthorizationPending)
+      && (self.signal.reload_pending()
+        || self.held.len() == HELD_LIMIT
+        || self.held.iter().any(|m| match m {
+          | LoopMessage::Control { request, .. } => !request.command.is_read_only(),
+          | LoopMessage::Webhook(_) => true,
+          | _ => false,
+        }))
   }
 
   /// 共有の印を見て、立っていれば停止を始める。受け口は読まない。
@@ -274,15 +290,32 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
       return flow;
     }
     let inbox = &mut self.inbox;
-    let report =
-      self.driver.resume_until(&mut self.core, &mut owner.bundle(), clock, requests, &mut || inbox.stop_requested());
+    let report = self.driver.run_requests(
+      &mut self.core,
+      &mut owner.bundle(),
+      clock,
+      requests,
+      &mut |check| inbox.drive_check(check),
+      DriveReport::default(),
+    );
     self.settle(clock, &report)
   }
 
   /// 要求を実行する前ごとに停止の要求を確かめながら駆動し、配送の失敗をログに出す。
   fn drive_one(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
+    let handled = self.handle(clock, input);
+    if let Flow::Stop(exit) = handled.flow {
+      return Flow::Stop(exit);
+    }
     let inbox = &mut self.inbox;
-    let report = self.driver.drive_until(&mut self.core, ports, clock, input, &mut || inbox.stop_requested());
+    let report = self.driver.run_requests(
+      &mut self.core,
+      ports,
+      clock,
+      handled.requests,
+      &mut |check| inbox.drive_check(check),
+      DriveReport { steps: 1, ..DriveReport::default() },
+    );
     self.settle(clock, &report)
   }
 

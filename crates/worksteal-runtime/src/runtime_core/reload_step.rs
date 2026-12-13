@@ -49,6 +49,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     };
     let batch = CommitBatch { config_hash: Some(attempted), ..CommitBatch::default() };
     if self.commit_step(step, batch, out).is_some() {
+      if attempted != self.config.current().config_hash() {
+        self.preparing_launch = None;
+      }
       self.config = staged;
       self.prune_gates(now);
       out.replies.push(ControlReply::Reloaded(attempted, changed));
