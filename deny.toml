@@ -12,6 +12,8 @@ feature-depth = 1
 ignore = []
 
 [licenses]
+# dev-dependencies のみから到達するクレートもライセンス検査対象に含める。
+include-dev = true
 # パーミッシブライセンスのみを明示的に許可する（GPL / AGPL / LGPL / MPL 等のコピーレフトは含めない）。
 allow = [
   "MIT",

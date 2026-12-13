@@ -17,7 +17,7 @@
 
 ルート直下の [deny.toml](../../deny.toml)（`cargo-deny 0.20.2` 準拠、`[graph] all-features = true`）を単一正本とし、ルートワークスペースおよび `tools/syn-check` の双方を検査する。
 
-- **`[licenses]`**：明示的 `allow` リスト方式とし、パーミッシブライセンス（`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`）のみを許可する。コピーレフトライセンスは一切記載しない。`publish = false` のワークスペース内クレートのみ `[licenses.private] ignore = true` で除外する。
+- **`[licenses]`**：`include-dev = true` により `dev-dependencies` のみから到達するクレートも含めて検査し、明示的 `allow` リスト方式でパーミッシブライセンス（`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`）のみを許可する。コピーレフトライセンスは一切記載しない。`publish = false` のワークスペース内クレートのみ `[licenses.private] ignore = true` で除外する。
 - **`[bans]`**：ワイルドカード依存を拒否（`wildcards = "deny"`、ワークスペース内 path 依存のみ `allow-wildcard-paths = true`）、重複バージョンは警告（`multiple-versions = "warn"`）とする。
 - **`[sources]`**：`crates.io` 以外の未知レジストリおよび未知 Git ソースを拒否する（`unknown-registry = "deny"`, `unknown-git = "deny"`）。
 
