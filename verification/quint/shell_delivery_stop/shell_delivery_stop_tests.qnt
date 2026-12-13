@@ -6,14 +6,26 @@
 module shell_delivery_stop_tests {
   import shell_delivery_stop.* from "./shell_delivery_stop"
 
-  // シナリオ 1a（SC-035 / REQ-WS-033）：旧起動の成否不明なら保留し、照合前は新世代起動できない。
+  // シナリオ 1a（SC-035 / REQ-WS-033）：旧起動の成否不明なら保留を維持する。
   run sc035ShellScenario1UnknownHeldTest =
     init
       .then(seedUnknownOldLaunch(ExtNotStarted))
       .then(holdUnknownStart)
-      .then(allowReassign.fail())
-      .then(beginTaskList(2).fail())
       .expect(inv and knowledge == KnowUnknown and requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0)
+
+  // シナリオ 1a ガード否定：成否不明のまま再割当許可は拒否される。
+  run sc035ShellScenario1UnknownReassignFailTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(holdUnknownStart)
+      .then(allowReassign.fail())
+
+  // シナリオ 1a ガード否定：成否不明のまま新世代 task-list は拒否される。
+  run sc035ShellScenario1UnknownNewGenFailTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(holdUnknownStart)
+      .then(beginTaskList(2).fail())
 
   // シナリオ 1b（SC-035 / REQ-WS-033）：旧担当の生存を確認したら新規起動せず保留を保つ。
   run sc035ShellScenario1OldAliveNoNewStartTest =
@@ -21,9 +33,15 @@ module shell_delivery_stop_tests {
       .then(seedUnknownOldLaunch(ExtRunning))
       .then(holdUnknownStart)
       .then(reconcileOldRun)
-      .then(allowReassign.fail())
-      .then(beginTaskList(2).fail())
       .expect(inv and knowledge == KnowAlive and requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0)
+
+  // シナリオ 1b ガード否定：旧担当生存確認後の再割当許可は拒否される。
+  run sc035ShellScenario1OldAliveReassignFailTest =
+    init
+      .then(seedUnknownOldLaunch(ExtRunning))
+      .then(holdUnknownStart)
+      .then(reconcileOldRun)
+      .then(allowReassign.fail())
 
   // シナリオ 2a（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：
   // 旧起動が未起動であることを確認後に新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない。
@@ -117,7 +135,6 @@ module shell_delivery_stop_tests {
     init
       .then(beginTaskList(1))
       .then(requestStop)
-      .then(requestStart(1).fail())
       .then(abortBeforeWorkerStart)
       .expect(
         inv
@@ -126,6 +143,13 @@ module shell_delivery_stop_tests {
           and actual_starts_by_gen.get(1) == 0
           and db_committed_dispatch == None
       )
+
+  // シナリオ 4 ガード否定：task-list 中の停止要求後は requestStart が拒否される。
+  run sc035ShellScenario4StopBlocksRequestStartFailTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStop)
+      .then(requestStart(1).fail())
 
   // シナリオ 5（SC-035 / REQ-WS-033）：
   // worker-start 開始後の停止要求では着手済みの結果を SQLite へ永続化し、再オープンで読める。

@@ -54,7 +54,7 @@ impl FakeOrcaSyncEnv {
     fs::write(dir.path().join("listing"), EMPTY_LISTING).map_err(|e| format!("write listing: {e}"))?;
     let root = WorktreePath::parse(&dir.path().join("worktrees")).map_err(|e| format!("worktree root: {e}"))?;
     let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e}"))?,
+      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
       active_lean_builds: 0,
       active_apalache_runs: 0,
     };
@@ -85,8 +85,8 @@ impl FakeOrcaSyncEnv {
 
   pub fn healthy_budget() -> Result<GlobalHostBudget, String> {
     Ok(GlobalHostBudget {
-      kern_num_files_ratio_permille: Permille::new(100).map_err(|e| format!("permille: {e}"))?,
-      max_kern_num_files_permille: Permille::new(900).map_err(|e| format!("permille: {e}"))?,
+      kern_num_files_ratio_permille: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
+      max_kern_num_files_permille: Permille::new(900).map_err(|e| format!("permille: {e:?}"))?,
       active_lean_builds: 0,
       max_lean_builds: 1,
       active_apalache_runs: 0,
@@ -146,6 +146,27 @@ impl FakeOrcaSyncEnv {
       text.push_str(&format!("{marker}\n"));
       fs::write(path, text).map_err(|e| format!("write starts: {e}"))?;
     }
+    Ok(())
+  }
+
+  /// 旧 Run 確認後の `acknowledge-orca-run` に相当する旧世代 Launch 行の `dead_letter` 化と
+  /// 確認済み作業ツリーパスの記録を SQLite へ反映する。
+  pub fn acknowledge_old_launch_dead_letter(
+    &self,
+    idempotency_key: &str,
+    worktree: &WorktreePath,
+  ) -> Result<(), String> {
+    let db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
+    db.execute(
+      "UPDATE outbox_entries SET status = 'dead_letter', last_error_code = 'OrcaRunAcknowledged' WHERE idempotency_key = ?1",
+      [idempotency_key],
+    )
+    .map_err(|e| format!("update dead_letter: {e}"))?;
+    db.execute(
+      "UPDATE worker_dispatches SET worktree_path = COALESCE(worktree_path, ?1) WHERE repo_id = ?2",
+      rusqlite::params![worktree.as_path().display().to_string(), ALPHA],
+    )
+    .map_err(|e| format!("update worktree: {e}"))?;
     Ok(())
   }
 
@@ -236,7 +257,7 @@ impl FakeOrcaSyncEnv {
       .map_err(|e| format!("open sqlite ro: {e}"))?;
     let mut stmt = db
       .prepare(
-        "SELECT d.epoch, d.dispatch_id, o.idempotency_key
+        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status
          FROM worker_dispatches d
          LEFT JOIN outbox_entries o
            ON o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch AND o.effect_type = 'SpawnWorker'
@@ -248,7 +269,12 @@ impl FakeOrcaSyncEnv {
       .query_map(rusqlite::params![ALPHA, task.as_str()], |row| {
         let raw_epoch = row.get::<_, i64>(0)?;
         let epoch = u64::try_from(raw_epoch).unwrap_or(0);
-        Ok(SqliteDispatchRow { epoch, dispatch_id: row.get(1)?, idempotency_key: row.get(2)? })
+        Ok(SqliteDispatchRow {
+          epoch,
+          dispatch_id: row.get(1)?,
+          idempotency_key: row.get(2)?,
+          outbox_status: row.get(3)?,
+        })
       })
       .map_err(|e| format!("query sqlite: {e}"))?
       .collect::<Result<Vec<_>, _>>()
@@ -270,6 +296,7 @@ pub struct SqliteDispatchRow {
   pub epoch: u64,
   pub dispatch_id: Option<String>,
   pub idempotency_key: Option<String>,
+  pub outbox_status: Option<String>,
 }
 
 fn match_gen_by_marker(line: &str, gen_to_marker: &BTreeMap<u64, String>) -> Option<u64> {
