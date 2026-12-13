@@ -24,6 +24,8 @@ pub struct CommitBatch {
   pub dispatches: Vec<DispatchRecord>,
   /// 処理済みにした Webhook の配送（`delivery_id_hash`・受信時刻）。
   pub webhook: Option<(super::WebhookKey, TimestampSecs)>,
+  /// 複数所有 PR の永続再取得義務に対応する派生キーの `webhook_dedup` 行。
+  pub extra_webhooks: Vec<(super::WebhookKey, TimestampSecs)>,
   /// 適用した設定のハッシュ（`scheduler_meta.config_hash`）。ドメインのステップと一緒のときだけ書く。
   pub config_hash: Option<ConfigHash>,
 }
@@ -39,6 +41,7 @@ impl CommitBatch {
       && self.audits.is_empty()
       && self.dispatches.is_empty()
       && self.webhook.is_none()
+      && self.extra_webhooks.is_empty()
       && self.config_hash.is_none()
   }
 }

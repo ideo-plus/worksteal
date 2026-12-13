@@ -1060,4 +1060,151 @@ fn cr_r2_major1_multi_task_pr_fetch_failure_isolates_other_task_and_issues() {
     .query_row("SELECT updated_at FROM issue_observations WHERE repo=?1 AND number=8", [ALPHA], |r| r.get(0))
     .unwrap();
   assert_eq!(saved_8, i64::try_from(t1.get()).unwrap(), "issue #8 observation must still be persisted");
+  // PR #43 obligation must remain persisted in SQLite and recover after restart.
+  let remaining_prs: Vec<i64> = world
+    .raw()
+    .prepare("SELECT pr FROM webhook_refetch ORDER BY pr")
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+  assert_eq!(remaining_prs, vec![43], "PRRT_kwDOWNkIuc7DepPi: failed PR #43 must keep its persistent obligation");
+
+  world.boot();
+  world.advance(10);
+  let t2 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t2,
+    issues: vec![IssueSnapshot {
+      number: issue(8),
+      closed: true,
+      is_bug: false,
+      excluded_by_label: false,
+      parent: None,
+      blocked_by: vec![],
+      updated_at: t2,
+    }],
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(43),
+      closing_issues: vec![issue(8)],
+      state: ObservedGitHubState::Merged,
+      updated_at: t2,
+      head_ref_name: None,
+    }],
+  });
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.state(ALPHA, &task_b), TaskState::Completed, "PR #43 must recover after restart");
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 0, "PR #43 obligation must complete in the same transaction as its merge");
+}
+
+#[test]
+fn cr_r3_major1_multi_pr_obligations_survive_crash_after_issue_completion() {
+  use worksteal_runtime::{PortBundle, PortRequest, RuntimeEnvelope, SyncDriver};
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
+  let task_a = world.enqueue(ALPHA, &[7]);
+  let task_b = world.enqueue(ALPHA, &[8]);
+  world.timer(TimerInput::ScheduleRound);
+  link_pr(&mut world, &task_a, 42);
+  link_pr(&mut world, &task_b, 43);
+  let t0 = TimestampSecs::new(world.now);
+  deliver(
+    &mut world,
+    981,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(42), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  deliver(
+    &mut world,
+    982,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(43), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+    ],
+    pull_requests: vec![
+      PullRequestSnapshot {
+        number: pr(42),
+        closing_issues: vec![issue(7)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+      PullRequestSnapshot {
+        number: pr(43),
+        closing_issues: vec![issue(8)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+    ],
+  });
+  let out = world.core.as_mut().unwrap().handle(RuntimeEnvelope {
+    now: t1,
+    input: RuntimeInput::Observation(ObservationInput::WebhookReceived(WebhookDelivery {
+      delivery_id_hash: 983,
+      received_at: t1,
+      event: WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] },
+    })),
+  });
+  assert!(out.fatal.is_none());
+  // Execute ONLY the Issue-only Refetch (pr: None), then crash before PR #42 and PR #43 run.
+  let issue_req = out
+    .requests
+    .into_iter()
+    .find(|req| matches!(req, PortRequest::Refetch(o) if o.request.pr.is_none()))
+    .expect("issue-only refetch request");
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let issue_res = driver.execute(&mut ports, issue_req);
+  let applied = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now: t1, input: issue_res });
+  assert!(applied.fatal.is_none());
+
+  // Crash right after Issue-only completion; both PR #42 and PR #43 obligations must remain persisted.
+  let persisted_prs: Vec<i64> = world
+    .raw()
+    .prepare("SELECT pr FROM webhook_refetch ORDER BY pr")
+    .unwrap()
+    .query_map([], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+  assert_eq!(persisted_prs, vec![42, 43], "PRRT_kwDOWNkIuc7DepPi: both PR obligations must survive issue completion");
+
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.state(ALPHA, &task_a), TaskState::Completed);
+  assert_eq!(world.state(ALPHA, &task_b), TaskState::Completed);
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 0);
 }

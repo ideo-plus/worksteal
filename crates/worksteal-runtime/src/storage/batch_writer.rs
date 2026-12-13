@@ -54,11 +54,10 @@ pub(crate) fn write_batch(
 
 fn write_webhook_batch(tx: &Transaction<'_>, batch: &CommitBatch) -> Result<(), StoreError> {
   if let Some((delivery, received_at)) = &batch.webhook {
-    let id = delivery.encode();
-    tx.prepare_cached(
-      "INSERT INTO webhook_dedup (delivery_id, received_at, payload_hash) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING",
-    )?
-    .execute(params![id, to_sql_int(received_at.get(), "webhook_dedup.received_at")?])?;
+    insert_webhook_dedup(tx, delivery, *received_at)?;
+  }
+  for (delivery, received_at) in &batch.extra_webhooks {
+    insert_webhook_dedup(tx, delivery, *received_at)?;
   }
   for fact in &batch.issue_observations {
     fact.write(tx)?;
@@ -69,6 +68,19 @@ fn write_webhook_batch(tx: &Transaction<'_>, batch: &CommitBatch) -> Result<(), 
   if let Some(done) = &batch.refetch_done {
     tx.execute("DELETE FROM webhook_refetch WHERE delivery_id=?1", [done.encode()])?;
   }
+  Ok(())
+}
+
+fn insert_webhook_dedup(
+  tx: &Transaction<'_>,
+  delivery: &super::WebhookKey,
+  received_at: worksteal_domain::TimestampSecs,
+) -> Result<(), StoreError> {
+  let id = delivery.encode();
+  tx.prepare_cached(
+    "INSERT INTO webhook_dedup (delivery_id, received_at, payload_hash) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING",
+  )?
+  .execute(params![id, to_sql_int(received_at.get(), "webhook_dedup.received_at")?])?;
   Ok(())
 }
 

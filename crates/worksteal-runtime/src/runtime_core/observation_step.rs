@@ -286,4 +286,96 @@ impl<S: CommitSink> RuntimeCore<S> {
     });
     Some(delivery)
   }
+
+  /// 複数所有 PR を持つ Issue-only 配送について、各 PR の独立した永続再取得義務を同一取引へ積む。
+  pub(super) fn add_multi_pr_refetches(
+    &self,
+    batch: &mut CommitBatch,
+    repo: &RepoId,
+    parent: &crate::WebhookKey,
+    issues: &[IssueNumber],
+    now: TimestampSecs,
+  ) -> Vec<crate::WebhookKey> {
+    let Some(pool) = self.pool(repo) else { return Vec::new() };
+    let mut linked_prs = std::collections::BTreeMap::new();
+    for n in issues {
+      if let Some(task) = owning_task(Some(pool), None, &[*n])
+        && task.state != worksteal_domain::TaskState::AwaitingIssueClose
+        && let Some(pr) = task.pr_number
+      {
+        linked_prs.entry(pr).or_insert_with(|| (TaskUlid::from_key(task.key), task.linked_issues.clone()));
+      }
+    }
+    if linked_prs.len() <= 1 {
+      return Vec::new();
+    }
+    let mut next_gen =
+      batch.refetch.iter().map(|o| o.generation).chain(self.refetch.values().map(|o| o.generation)).max().unwrap_or(0);
+    let mut derived_keys = Vec::with_capacity(linked_prs.len());
+    for (pr_num, (task_ulid, mut task_issues)) in linked_prs {
+      next_gen = next_gen.saturating_add(1);
+      task_issues.sort_unstable();
+      task_issues.dedup();
+      let request = TaskSnapshotRequest { repo: repo.clone(), issues: task_issues, pr: Some(pr_num) };
+      self.bump_overlapping_refetches(batch, &request, next_gen, now);
+      let derived = crate::WebhookKey::derived_pr(repo.clone(), parent.hash, pr_num);
+      batch.extra_webhooks.push((derived.clone(), now));
+      batch.refetch.push(crate::RefetchOrder {
+        received_seq: next_gen,
+        issue_required_at: vec![(now, TimestampSecs::new(0)); request.issues.len()],
+        covered_issues: Vec::new(),
+        reassigned_issues: Vec::new(),
+        covered_pr_task: None,
+        issue_owners: request
+          .issues
+          .iter()
+          .map(|n| owning_task(Some(pool), None, &[*n]).map(|t| TaskUlid::from_key(t.key)))
+          .collect(),
+        delivery: derived.clone(),
+        generation: next_gen,
+        required_at: now,
+        task: Some(task_ulid),
+        request,
+      });
+      derived_keys.push(derived);
+    }
+    derived_keys
+  }
+
+  fn bump_overlapping_refetches(
+    &self,
+    batch: &mut CommitBatch,
+    request: &TaskSnapshotRequest,
+    generation: u64,
+    now: TimestampSecs,
+  ) {
+    for existing in self.refetch.values().filter(|o| o.overlaps(request)) {
+      if let Some(target) = batch.refetch.iter_mut().find(|o| o.delivery == existing.delivery) {
+        apply_overlap_bump(target, request, generation, now);
+      } else {
+        let mut copy = existing.clone();
+        apply_overlap_bump(&mut copy, request, generation, now);
+        batch.refetch.push(copy);
+      }
+    }
+  }
+}
+
+fn apply_overlap_bump(
+  target: &mut crate::RefetchOrder,
+  request: &TaskSnapshotRequest,
+  generation: u64,
+  now: TimestampSecs,
+) {
+  for (n, (floor, _)) in target.request.issues.iter().zip(&mut target.issue_required_at) {
+    if request.issues.contains(n) {
+      *floor = (*floor).max(now);
+    }
+  }
+  target.covered_issues.retain(|n| !request.issues.contains(n));
+  if request.pr.is_some() && request.pr == target.request.pr {
+    target.covered_pr_task = None;
+  }
+  target.generation = generation;
+  target.required_at = target.required_at.max(now);
 }

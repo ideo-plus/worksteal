@@ -152,6 +152,9 @@ impl<S: CommitSink> RuntimeCore<S> {
     if let Some((delivery, received_at)) = batch.webhook {
       self.webhooks.insert(delivery, received_at);
     }
+    for (delivery, received_at) in batch.extra_webhooks {
+      self.webhooks.insert(delivery, received_at);
+    }
     if let Some(hash) = batch.config_hash {
       self.applied_hash = hash.to_hex();
     }
