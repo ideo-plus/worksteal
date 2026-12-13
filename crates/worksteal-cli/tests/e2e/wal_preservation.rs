@@ -176,3 +176,23 @@ fn dangling_database_link_preserves_daemon_wal_on_every_startup_path() {
   }
   assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn dangling_database_link_without_wal_initializes_target() {
+  use crate::support::Daemon;
+  use std::os::unix::fs::symlink;
+
+  let dir = Scratch::new();
+  write_config(&dir, &ConfigSpec { production: true, extra: "", repo_extra: "" });
+  fs::create_dir_all(dir.join("s")).unwrap();
+  let alias = dir.join("s/ws.db");
+  let target = dir.join("s/state.db");
+  symlink("state.db", &alias).unwrap();
+  let (bin, _) = fake_commands(&dir);
+  let daemon = Daemon::start(&dir, worksteal(&dir, Some(&bin), &[]), false);
+  assert_eq!(daemon.stop(), 0);
+  assert_eq!(fs::read_link(&alias).unwrap(), Path::new("state.db"));
+  let meta = fs::symlink_metadata(&target).unwrap();
+  assert!(meta.is_file() && meta.len() > 0);
+  ReadOnlySnapshot::inspect(&alias).unwrap();
+}

@@ -1,7 +1,6 @@
 //! SQLite WAL ストアの接続・スキーマ初期化・保存・読込。
 
 use std::fs::DirBuilder;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -227,11 +226,11 @@ fn open_verified(
 }
 
 fn preflight(path: &Path) -> Result<bool, StoreError> {
-  if super::database_files::main_length(path)?.is_none() {
-    // SQLite の CREATE に任せると、事前検査後に本体を失った組を新規作成してしまう。
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(StoreError::Io)?;
+  // SQLite の CREATE に任せると、事前検査後に本体を失った組を新規作成してしまう。
+  if super::database_files::create_missing(path)? {
     return Ok(true);
   }
+  super::database_files::main_length(path)?;
   let reader = super::database_files::open_reader(path)?;
   check_database(&reader)
 }
@@ -543,5 +542,27 @@ mod tests {
       std::fs::remove_file(&wal).unwrap();
       std::fs::rename(dir.path().join("original.db"), &path).unwrap();
     }
+  }
+
+  #[test]
+  fn dangling_symlink_without_wal_initializes_target_and_keeps_link() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let alias = dir.path().join("ws.db");
+    let intermediate = nested.join("middle");
+    let target = dir.path().join("state.db");
+    symlink(&intermediate, &alias).unwrap();
+    symlink("../state.db", &intermediate).unwrap();
+
+    drop(SqliteStore::open(&alias, 1000).unwrap());
+
+    assert_eq!(std::fs::read_link(&alias).unwrap(), intermediate);
+    assert_eq!(std::fs::read_link(&intermediate).unwrap(), Path::new("../state.db"));
+    let meta = std::fs::symlink_metadata(&target).unwrap();
+    assert!(meta.is_file() && meta.len() > 0);
+    crate::ReadOnlySnapshot::inspect(&alias).unwrap();
   }
 }

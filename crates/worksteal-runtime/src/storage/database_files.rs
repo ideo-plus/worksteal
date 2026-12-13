@@ -1,6 +1,10 @@
 //! SQLite が最初のページを読む前に、本体のない WAL を検出する。
 
-use std::{fs, io, path::Path};
+use std::{
+  fs, io,
+  os::unix::fs::OpenOptionsExt,
+  path::{Path, PathBuf},
+};
 
 use rusqlite::{Connection, FileControl, OpenFlags};
 
@@ -15,8 +19,18 @@ pub(super) fn main_length(path: &Path) -> Result<Option<u64>, StoreError> {
   Ok(length)
 }
 
+/// 本体が未作成なら、残存 WAL とリンク循環を検査したうえで実体先を排他作成し `true` を返す。
+pub(super) fn create_missing(path: &Path) -> Result<bool, StoreError> {
+  if file_length(path)?.is_some() {
+    return Ok(false);
+  }
+  let target = check_wal_through_links(path)?;
+  fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(target).map_err(StoreError::Io)?;
+  Ok(true)
+}
+
 /// 本体が欠落しても末尾のリンクは読める。SQLite が実体名で残す WAL と、元の名前の WAL を保全する。
-fn check_wal_through_links(path: &Path) -> Result<(), StoreError> {
+fn check_wal_through_links(path: &Path) -> Result<PathBuf, StoreError> {
   let mut current = path.to_owned();
   // 同梱 SQLite の SQLITE_MAX_SYMLINKS と同じ上限。検査中にリンクが変化しても有限回で止める。
   for _ in 0..=100 {
@@ -27,7 +41,9 @@ fn check_wal_through_links(path: &Path) -> Result<(), StoreError> {
     }
     match fs::read_link(&current) {
       | Ok(target) => current = current.with_file_name(target),
-      | Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => return Ok(()),
+      | Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidInput) => {
+        return Ok(current);
+      },
       | Err(error) => return Err(StoreError::Io(error)),
     }
   }

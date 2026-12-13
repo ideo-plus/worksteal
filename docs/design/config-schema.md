@@ -121,7 +121,7 @@
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス（本番モードのデーモン起動時は絶対パスであること。相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当 Orca Bot 識別子 | 空文字 | `REQ-WS-026` |
+| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`）。段 3e のデーモンは 1 つのエージェントで起動するので、本番モードでは全リポジトリの先頭要素が同じであること（違えば起動時・再読込時とも `CFG_INCONSISTENT`） | 空配列、空要素 | `REQ-WS-005` |
 | `repositories[].allowed_models` | string[] | 必須 | なし | 1〜64 件、各要素 256 バイト以下、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`）、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
