@@ -2,7 +2,7 @@
 # GPL / AGPL / LGPL 等のコピーレフトを一切許可せず、明示的 allow リストのパーミッシブライセンスのみを許可する。
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [output]

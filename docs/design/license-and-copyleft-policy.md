@@ -15,7 +15,7 @@
 
 ## 2. `cargo-deny` による依存・ライセンス検査
 
-ルート直下の [deny.toml](../../deny.toml)（`cargo-deny 0.20.2` 準拠）を単一正本とし、ルートワークスペースおよび `tools/syn-check` の双方を検査する。
+ルート直下の [deny.toml](../../deny.toml)（`cargo-deny 0.20.2` 準拠、`[graph] all-features = true`）を単一正本とし、ルートワークスペースおよび `tools/syn-check` の双方を検査する。
 
 - **`[licenses]`**：明示的 `allow` リスト方式とし、パーミッシブライセンス（`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`）のみを許可する。コピーレフトライセンスは一切記載しない。`publish = false` のワークスペース内クレートのみ `[licenses.private] ignore = true` で除外する。
 - **`[bans]`**：ワイルドカード依存を拒否（`wildcards = "deny"`、ワークスペース内 path 依存のみ `allow-wildcard-paths = true`）、重複バージョンは警告（`multiple-versions = "warn"`）とする。
@@ -30,7 +30,7 @@ cargo deny --offline --locked check licenses bans sources
 cargo deny --offline --locked --workspace --config deny.toml --manifest-path tools/syn-check/Cargo.toml check licenses bans sources
 ```
 
-CI では [.github/workflows/ci.yml](../../.github/workflows/ci.yml) の `cargo-deny-check` ジョブで `cargo-deny@0.20.2` を用いて同一検査を行い、`CI Gate` の必須条件に含める。
+CI では既存の必須ゲート（`CI Gate` / `Lean Verify Gate` / Merge Queue）へ影響させない独立ワークフロー [.github/workflows/cargo-deny.yml](../../.github/workflows/cargo-deny.yml) として分離し、依存マニフェスト・`Cargo.lock`・`deny.toml` 変更時（`pull_request` / `push` の `paths` 指定）、週次定期（`schedule`）、および手動実行（`workflow_dispatch`）で `cargo-deny@0.20.2` による同一検査を行う（関係のない PR ごとには走らせない）。
 
 ## 3. SCANOSS によるコード断片スキャン
 
@@ -40,10 +40,10 @@ CI では [.github/workflows/ci.yml](../../.github/workflows/ci.yml) の `cargo-
 
 [.github/workflows/scanoss.yml](../../.github/workflows/scanoss.yml) で `scanoss/gha-code-scan@v1` を実行する。
 
-- **トリガ**：`pull_request`（`main` 向け）、`push`（`main`）、`workflow_dispatch`
+- **トリガ**：関係ファイル変更時のみ起動する `pull_request`（`main` 向け、`paths`: `crates/**`, `tools/syn-check/**`, `scripts/**`, `verification/**`, `scanoss.json`, `.github/workflows/scanoss.yml`）、同 `paths` の `push`（`main`）、週次定期（`schedule`）、および手動実行（`workflow_dispatch`）。文書のみの変更など関係のない PR ごとには走らせない。
 - **API 接続先**：API キー不要の公開 OSSKB 無料枠（`policies: copyleft`）
-- **必須ゲートからの分離**：既存の必須チェック `CI Gate` / `Lean Verify Gate` とは別ワークフローとして独立させている。外部 API 障害や初期誤検知によって GitHub Merge Queue が停止する事態を防ぎつつ、コピーレフト検知結果を PR 上で可視化するためである。
-- **権限最小化**：`contents: read` と `pull-requests: write` のみを付与する。
+- **必須ゲートからの分離**：既存の必須チェック `CI Gate` / `Lean Verify Gate` / Merge Queue とは別ワークフローとして独立させている。外部 API 障害や初期誤検知によって GitHub Merge Queue が停止する事態を防ぎつつ、コピーレフト検知結果を可視化するためである。
+- **権限最小化**：fork PR で `pull-requests: write` が付与できず失敗する事態を避けるため、`permissions` は最小権限の `contents: read` のみに絞る。
 
 ### 送信データの特性とオフライン分離の理由
 
@@ -55,18 +55,20 @@ CI では [.github/workflows/ci.yml](../../.github/workflows/ci.yml) の `cargo-
 大きなコード追加や外部仕様からの新規実装後にローカルから任意確認したい場合は、`scanoss-py` を用いる。ネットワーク接続が発生するため、明示的な許可がある環境・タイミングでのみ実行する。
 
 ```sh
-# 1. 隔離環境へ scanoss を導入する（初回のみ）
-python3 -m venv .venv-scanoss
-.venv-scanoss/bin/pip install scanoss
+# 1. リポジトリ外の一時ディレクトリに隔離環境を作り scanoss を導入する
+#    （リポジトリ配下へ venv を置くと venv 内の依存パッケージがスキャン対象に巻き込まれるため避ける）
+venv_dir="$(mktemp -d)"
+out_file="$(mktemp /tmp/worksteal-scanoss.XXXXXX.json)"
+trap 'rm -rf "${venv_dir}" "${out_file}"' EXIT
+
+python3 -m venv "${venv_dir}"
+"${venv_dir}/bin/pip" install scanoss
 
 # 2. リポジトリをスキャンして結果を JSON へ出力する（暗号指紋のみ送信）
-.venv-scanoss/bin/scanoss-py scan . --output /tmp/worksteal-scanoss.json
+"${venv_dir}/bin/scanoss-py" scan . --output "${out_file}"
 
 # 3. コピーレフトポリシー検査を実行する
-.venv-scanoss/bin/scanoss-py inspect copyleft --input /tmp/worksteal-scanoss.json
-
-# 4. 一時環境と出力を削除する（リポジトリへ一時物を残さない）
-rm -rf .venv-scanoss /tmp/worksteal-scanoss.json
+"${venv_dir}/bin/scanoss-py" inspect copyleft --input "${out_file}"
 ```
 
 ### 誤検知（False Positive）の管理方針

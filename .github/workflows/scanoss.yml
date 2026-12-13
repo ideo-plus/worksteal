@@ -1,19 +1,35 @@
 name: SCANOSS Copyleft Scan
 
-# 既存の必須ゲート（CI Gate / Lean Verify Gate）から独立したワークフローとして実行する。
-# 公開 OSSKB 無料枠の外部 API 障害や初期誤検知によって GitHub Merge Queue を停止させない構成とする。
+# 既存の必須ゲート（CI Gate / Lean Verify Gate / Merge Queue）から独立したワークフローとして実行する。
+# 関係ファイル変更時・週次定期・手動実行のみで起動し、公開 OSSKB 無料枠の外部 API 障害や初期誤検知でマージキューを止めない。
 on:
   pull_request:
     branches:
       - main
+    paths:
+      - crates/**
+      - tools/syn-check/**
+      - scripts/**
+      - verification/**
+      - scanoss.json
+      - .github/workflows/scanoss.yml
   push:
     branches:
       - main
+    paths:
+      - crates/**
+      - tools/syn-check/**
+      - scripts/**
+      - verification/**
+      - scanoss.json
+      - .github/workflows/scanoss.yml
+  schedule:
+    - cron: '0 4 * * 1'
   workflow_dispatch:
 
+# fork PR で pull-requests: write が付与できず失敗する事態を避けるため、最小権限（contents: read）に絞る。
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

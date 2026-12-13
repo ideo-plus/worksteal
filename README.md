@@ -33,7 +33,8 @@ SRS / EARS (docs/spec/srs.md)
 | [deny.toml](deny.toml) | `cargo-deny 0.20.2` 準拠の依存ライセンス・禁止クレート・ソース検査設定 |
 | [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | 文書・仕様・Gherkin・YAML・Markdown リンクの決定論的整合チェッカ |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応、`CI Gate` / `Lean Verify Gate`） |
-| [.github/workflows/scanoss.yml](.github/workflows/scanoss.yml) | SCANOSS コピーレフト断片スキャンワークフロー（公開 OSSKB 無料枠・必須ゲート独立） |
+| [.github/workflows/cargo-deny.yml](.github/workflows/cargo-deny.yml) | `cargo-deny` 依存・ライセンス検査ワークフロー（依存変更・週次定期・手動で起動、必須ゲート独立） |
+| [.github/workflows/scanoss.yml](.github/workflows/scanoss.yml) | SCANOSS コピーレフト断片スキャンワークフロー（関係ファイル変更・週次定期・手動で起動、必須ゲート独立） |
 | [AGENTS.md](AGENTS.md) | リポジトリ固有の永続運用規約（開発・レビュー参加時の必読文書） |
 
 ## ローカル整合チェック
