@@ -153,3 +153,423 @@ fn malformed_fetch_falls_back_to_the_pull_request_alone() {
   assert_eq!(fetches.len(), 4, "three failures and one fallback: {fetches:?}");
   assert!(last.issues.is_empty() && last.pr == Some(pr(400)), "the fallback asks for the PR alone: {last:?}");
 }
+
+#[test]
+fn issue43_reconcile_survives_restart_after_dedup_commit() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let event = WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(43)), issues: vec![issue(7)] };
+  let now = TimestampSecs::new(world.now);
+  let delivery = WebhookDelivery { delivery_id_hash: 43, received_at: now, event: event.clone() };
+  let input = RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery));
+  let out = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope { now, input });
+  assert!(out.fatal.is_none());
+  assert!(!out.requests.is_empty());
+  // 取引確定後、ドライバが取得を実行する直前に停止する。
+  drop(out);
+  world.boot();
+  deliver(&mut world, 43, event);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.core().view().counters().duplicate_webhooks, 1);
+  let expected = worksteal_runtime::TaskSnapshotRequest { repo: repo(ALPHA), issues: vec![issue(7)], pr: Some(pr(43)) };
+  assert_eq!(task_fetches(&world), [expected]);
+}
+
+#[test]
+fn sc_046_issue43_old_response_leaves_new_receipt_recoverable() {
+  assert_eq!(fetches_after_response_and_restart(true), 1);
+}
+
+#[test]
+fn issue43_completed_receipt_stays_complete_after_restart() {
+  assert_eq!(fetches_after_response_and_restart(false), 0);
+}
+
+fn fetches_after_response_and_restart(receive_new: bool) -> usize {
+  use worksteal_runtime::{PortBundle, RuntimeEnvelope, SyncDriver};
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let early = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: early,
+    pull_requests: vec![],
+    issues: [7, 8]
+      .map(|n| IssueSnapshot {
+        number: issue(n),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: early,
+      })
+      .to_vec(),
+  });
+  let receipt = |id, now, issues| RuntimeEnvelope {
+    now,
+    input: RuntimeInput::Observation(ObservationInput::WebhookReceived(WebhookDelivery {
+      delivery_id_hash: id,
+      received_at: now,
+      event: WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues },
+    })),
+  };
+  let first = world.core.as_mut().unwrap().handle(receipt(2, early, vec![issue(7)]));
+  let [request] = first.requests.try_into().expect("one request for E2");
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let response = driver.execute(&mut ports, request);
+  if receive_new {
+    world.advance(1);
+    let pending =
+      world.core.as_mut().unwrap().handle(receipt(3, TimestampSecs::new(world.now), vec![issue(7), issue(8)]));
+    assert!(pending.fatal.is_none());
+  }
+  let applied =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now: TimestampSecs::new(world.now), input: response });
+  assert!(applied.fatal.is_none());
+  let before = task_fetches(&world).len();
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  task_fetches(&world)[before..]
+    .iter()
+    .filter(|r| r.repo == repo(ALPHA) && r.issues.contains(&issue(if receive_new { 8 } else { 7 })))
+    .count()
+}
+
+#[test]
+fn cr_major1_issue_only_refetch_expands_all_task_issues_for_label_unexclude() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[7, 8]);
+  let t0 = TimestampSecs::new(world.now);
+  let snap = |at, excluded_7| RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: at,
+    pull_requests: vec![],
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: excluded_7,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: at,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: at,
+      },
+    ],
+  };
+  world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(snap(t0, true))));
+  assert!(world.task(ALPHA, &task).excluded_by_label, "setup: task must be excluded by label");
+
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(snap(t1, false));
+  deliver(&mut world, 101, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7)] });
+
+  assert!(
+    !world.task(ALPHA, &task).excluded_by_label,
+    "PRRT_kwDOWNkIuc7DZZsA: issue-only refetch must expand owned task issues [7, 8] to clear label exclusion"
+  );
+}
+
+#[test]
+fn cr_major2_dropped_pr_group_keeps_applicable_fresh_issue() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = world.enqueue(ALPHA, &[7, 8]);
+  let t0 = TimestampSecs::new(world.now);
+  // Seed #8 with a newer saved observation (updated_at = t0 + 100) and link PR #42.
+  let seed_t = TimestampSecs::new(t0.get() + 100);
+  let seed = RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: seed_t,
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(42),
+      closing_issues: vec![issue(7), issue(8)],
+      state: ObservedGitHubState::Open,
+      updated_at: seed_t,
+      head_ref_name: None,
+    }],
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t0,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: seed_t,
+      },
+    ],
+  };
+  world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(seed)));
+  assert_eq!(world.task(ALPHA, &task).pr_number, Some(pr(42)));
+
+  // Now refetch PR #42 + [7, 8]: #7 is fresh (closed=true, updated_at = t0 + 200),
+  // #8 is stale (updated_at = t0 + 50 < seed_t).
+  world.advance(200);
+  let t2 = TimestampSecs::new(world.now);
+  let stale_8 = TimestampSecs::new(t0.get() + 50);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t2,
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(42),
+      closing_issues: vec![issue(7), issue(8)],
+      state: ObservedGitHubState::Open,
+      updated_at: t2,
+      head_ref_name: None,
+    }],
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t2,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: stale_8,
+      },
+    ],
+  });
+  deliver(
+    &mut world,
+    201,
+    WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(42)), issues: vec![issue(7), issue(8)] },
+  );
+
+  let (closed_7, updated_7): (i64, i64) = world
+    .raw()
+    .query_row("SELECT closed, updated_at FROM issue_observations WHERE repo=?1 AND number=7", [ALPHA], |r| {
+      Ok((r.get(0)?, r.get(1)?))
+    })
+    .unwrap();
+  assert_eq!(
+    (closed_7, updated_7),
+    (1, i64::try_from(t2.get()).unwrap()),
+    "PRRT_kwDOWNkIuc7DZZsH: fresh issue #7 must be persisted even when PR group is dropped due to stale #8"
+  );
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 1, "delivery must remain pending because PR group / #8 was not satisfied");
+}
+
+#[test]
+fn cr_major3_pending_newer_delivery_does_not_block_current_generation_issue_observation() {
+  use worksteal_runtime::{PortRequest, RuntimeEnvelope};
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let _t7 = world.enqueue(ALPHA, &[7]);
+  let _t8 = world.enqueue(ALPHA, &[8]);
+
+  // E2 arrives for #7; initial fetch fails.
+  world.github.fail_next(PortError::new(PortErrorKind::Unavailable, "transient e2"));
+  deliver(&mut world, 302, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7)] });
+
+  // E3 arrives for PR #42 + [7, 8]; E3 updates E2's generation, and E3's fetch fails (#8 deleted).
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.fail_next(PortError::new(PortErrorKind::Malformed, "issue 8 deleted"));
+  deliver(
+    &mut world,
+    303,
+    WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(42)), issues: vec![issue(7), issue(8)] },
+  );
+
+  // Advance past retry deadline; re-issue E2 at current generation and return fresh #7 (closed=true).
+  world.advance(10);
+  let t2 = TimestampSecs::new(world.now);
+  let fresh_7 = RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t2,
+    pull_requests: vec![],
+    issues: vec![IssueSnapshot {
+      number: issue(7),
+      closed: true,
+      is_bug: false,
+      excluded_by_label: false,
+      parent: None,
+      blocked_by: vec![],
+      updated_at: t2,
+    }],
+  };
+  let retry_out =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now: t2, input: RuntimeInput::Timer(TimerInput::OutboxDue) });
+  assert!(retry_out.fatal.is_none());
+  let e2_order = retry_out
+    .requests
+    .into_iter()
+    .find_map(|req| match req {
+      | PortRequest::Refetch(order) if order.delivery.hash == 302 => Some(order),
+      | _ => None,
+    })
+    .expect("E2 must be re-issued on OutboxDue");
+  assert!(e2_order.generation >= 2 && e2_order.required_at >= t1);
+
+  let applied = world.core.as_mut().unwrap().handle(RuntimeEnvelope {
+    now: t2,
+    input: RuntimeInput::Observation(ObservationInput::Refetched {
+      delivery: e2_order.delivery,
+      generation: e2_order.generation,
+      received_seq: e2_order.received_seq,
+      result: Ok(fresh_7),
+      closed_unmerged_pr: None,
+    }),
+  });
+  assert!(applied.fatal.is_none());
+
+  let saved: Option<(i64, i64)> = world
+    .raw()
+    .query_row("SELECT closed, updated_at FROM issue_observations WHERE repo=?1 AND number=7", [ALPHA], |r| {
+      Ok((r.get(0)?, r.get(1)?))
+    })
+    .ok();
+  assert_eq!(
+    saved,
+    Some((1, i64::try_from(t2.get()).unwrap())),
+    "PRRT_kwDOWNkIuc7DZZsN: current-generation E2 response must persist fresh #7 even while E3 is pending"
+  );
+  // E3 must still be pending!
+  let e3_pending: i64 = world
+    .raw()
+    .query_row("SELECT count(*) FROM webhook_refetch WHERE delivery_id=?1", [format!("{ALPHA}:{:016x}", 303u64)], |r| {
+      r.get(0)
+    })
+    .unwrap();
+  assert_eq!(e3_pending, 1, "E3 must remain pending after E2 completes #7");
+}
+
+#[test]
+fn cr_minor1_unlinked_open_pr_completes_only_its_own_delivery() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let t0 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t0,
+    issues: vec![],
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(42),
+      closing_issues: vec![],
+      state: ObservedGitHubState::Open,
+      updated_at: t0,
+      head_ref_name: None,
+    }],
+  });
+  deliver(&mut world, 401, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(42)), issues: vec![] });
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 0, "PRRT_kwDOWNkIuc7DZZsE: unlinked open PR delivery must complete on valid response");
+  let fetches_before = task_fetches(&world).len();
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(task_fetches(&world).len(), fetches_before, "completed unlinked PR must not refetch after restart");
+}
+
+#[test]
+fn cr_minor2_all_reassigned_delivery_stops_retrying_while_keeping_history() {
+  use worksteal_runtime::TaskControl;
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let t0 = TimestampSecs::new(world.now);
+  let task_t = world.enqueue(ALPHA, &[7]);
+  // Delivery for #7 fails initially while owned by task T.
+  world.github.fail_next(PortError::new(PortErrorKind::Unavailable, "transient"));
+  deliver(&mut world, 501, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7)] });
+
+  // Complete task T and enqueue task U owning #7 (transfers #7 from T to U).
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task_t).unwrap().get();
+  world.control(ControlInput::Report(ReportControl::ReportComplete {
+    repo: repo(ALPHA),
+    task: task_t,
+    epoch,
+    closed_issues: vec![issue(7)],
+  }));
+  let _task_u = world.control(ControlInput::Task(TaskControl::Enqueue {
+    repo: repo(ALPHA),
+    linked_issues: vec![issue(7)],
+    parent_issue: None,
+    blocked_by_issues: vec![],
+    priority: worksteal_domain::PriorityTier::Normal,
+  }));
+
+  let before = task_fetches(&world).len();
+  world.advance(20);
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(
+    task_fetches(&world).len(),
+    before,
+    "PRRT_kwDOWNkIuc7DZZsJ: delivery whose targets are all reassigned must not keep retrying"
+  );
+  // Transfer history & dedup mark must remain preserved in SQLite.
+  let (refetch_count, dedup_count): (i64, i64) = world
+    .raw()
+    .query_row(
+      "SELECT (SELECT count(*) FROM webhook_refetch WHERE delivery_id=?1), (SELECT count(*) FROM webhook_dedup WHERE delivery_id=?1)",
+      [format!("{ALPHA}:{:016x}", 501u64)],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap();
+  assert_eq!((refetch_count, dedup_count), (1, 1), "transfer history and dedup mark must be preserved");
+  let _ = t0;
+}
+
+#[test]
+fn cr_minor3_closed_unmerged_pr_completes_while_missing_pr_stays_pending() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let t0 = TimestampSecs::new(world.now);
+  // Case A: PR #42 is missing from response (no snapshot, no closed_unmerged_pr) -> stays pending.
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t0,
+    issues: vec![],
+    pull_requests: vec![],
+  });
+  deliver(&mut world, 601, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(42)), issues: vec![] });
+  let pending_missing: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending_missing, 1, "missing PR response must keep delivery pending");
+
+  // Case B: PR #42 is confirmed closed without merge -> completes!
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![],
+    pull_requests: vec![],
+  });
+  world.github.close_pr_unmerged(&repo(ALPHA), pr(42), t1);
+  world.timer(TimerInput::OutboxDue);
+  let pending_closed: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(
+    pending_closed, 0,
+    "PRRT_kwDOWNkIuc7DZZsK: confirmed closed-unmerged PR with valid freshness must complete the delivery"
+  );
+}

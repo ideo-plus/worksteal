@@ -16,8 +16,7 @@ use super::graphql_snapshot::{
 use super::{LabelPolicy, PaginationLedger, RateLimitWindow};
 use crate::{
   AbsoluteProgram, BoundedProcessRunner, ClockPort, EnvValue, EnvVarName, GitHubPort, IssueSnapshot, PortError,
-  PortErrorKind, ProcessOutcome, ProcessSpec, PullRequestSnapshot, RepoId, RepoSnapshot, SecretValue, TaskSnapshot,
-  TaskSnapshotRequest,
+  PortErrorKind, ProcessOutcome, ProcessSpec, RepoId, RepoSnapshot, SecretValue, TaskSnapshot, TaskSnapshotRequest,
 };
 
 const OUTER_MAX_PAGES: usize = 50;
@@ -275,19 +274,17 @@ impl<C: ClockPort> GitHubGraphQlAdapter<C> {
     repo: &RepoId,
     coords: &RepoCoords<'_>,
     raw: RawPullRequest,
-  ) -> Result<Option<PullRequestSnapshot>, PortError> {
+  ) -> Result<PullRequestOutcome, PortError> {
     let number = raw.number.get();
     let closing = self.complete_nested(coords, number, MoreTarget::Closing, raw.closing.clone(), closing_item)?;
-    match finish_pull_request(&raw, closing) {
-      | PullRequestOutcome::Snapshot(snapshot) => Ok(Some(snapshot)),
-      | PullRequestOutcome::ClosedUnmerged(pr) => {
-        let entry = (repo.clone(), pr);
-        if !self.closed_unmerged.contains(&entry) {
-          self.closed_unmerged.push(entry);
-        }
-        Ok(None)
-      },
+    let outcome = finish_pull_request(&raw, closing);
+    if let PullRequestOutcome::ClosedUnmerged(closed) = &outcome {
+      let entry = (repo.clone(), closed.number);
+      if !self.closed_unmerged.contains(&entry) {
+        self.closed_unmerged.push(entry);
+      }
     }
+    Ok(outcome)
   }
 
   fn fetch_task_chunk(
@@ -350,7 +347,9 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
     }
     let mut pull_requests = Vec::with_capacity(raw_prs.len());
     for raw in raw_prs {
-      pull_requests.extend(self.complete_pull_request(repo, &coords, raw)?);
+      if let PullRequestOutcome::Snapshot(snapshot) = self.complete_pull_request(repo, &coords, raw)? {
+        pull_requests.push(snapshot);
+      }
     }
     Ok(RepoSnapshot { repo: repo.clone(), fetch_started_at, issues, pull_requests })
   }
@@ -363,9 +362,12 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
       | Some(pr) => self.fetch_task_chunk(&coords, &[], Some(pr))?.1,
       | None => None,
     };
-    let pull_request = match raw_pr {
-      | Some(raw) => self.complete_pull_request(&request.repo, &coords, raw)?,
-      | None => None,
+    let (pull_request, closed_unmerged_pr) = match raw_pr {
+      | Some(raw) => match self.complete_pull_request(&request.repo, &coords, raw)? {
+        | PullRequestOutcome::Snapshot(snapshot) => (Some(snapshot), None),
+        | PullRequestOutcome::ClosedUnmerged(closed) => (None, Some(closed)),
+      },
+      | None => (None, None),
     };
     let mut issues = Vec::with_capacity(request.issues.len());
     for chunk in request.issues.chunks(TASK_QUERY_MAX_ISSUES) {
@@ -373,7 +375,7 @@ impl<C: ClockPort> GitHubPort for GitHubGraphQlAdapter<C> {
         issues.push(self.complete_issue(&coords, raw, &policy)?);
       }
     }
-    Ok(TaskSnapshot { fetch_started_at, issues, pull_request })
+    Ok(TaskSnapshot { fetch_started_at, issues, pull_request, closed_unmerged_pr })
   }
 
   fn rate_limit_remaining(&self) -> Option<u64> {

@@ -5,6 +5,14 @@ use crate::{PortError, RepoId, RepoSnapshot, TaskSnapshot, TaskUlid, WebhookDeli
 /// ポーラー・即時リコンシリエーション・Webhook からの観測。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservationInput {
+  /// 永続義務を発行したときの世代に対応する結果。
+  Refetched {
+    delivery: crate::WebhookKey,
+    generation: u64,
+    received_seq: u64,
+    result: Result<RepoSnapshot, PortError>,
+    closed_unmerged_pr: Option<crate::ClosedPullRequest>,
+  },
   /// リポジトリ単位の定期スナップショット。
   RepoSnapshotFetched(RepoSnapshot),
   /// 1 タスク分の即時リコンシリエーション。

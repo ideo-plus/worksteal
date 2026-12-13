@@ -32,6 +32,9 @@ mod planned_operation;
 mod pool_control;
 mod pool_reconciliation;
 mod port_request;
+mod refetch_evidence;
+mod refetch_groups;
+mod refetch_step;
 mod reload_step;
 mod report_control;
 mod report_step;
@@ -94,7 +97,13 @@ pub struct RuntimeCore<S: CommitSink> {
   dispatches: BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
   samples: BTreeMap<(RepoId, WorkerId, FencingEpoch), OrcaStatusSample>,
   malformed_fetches: BTreeMap<(RepoId, TaskUlid), u32>,
-  webhooks: BTreeMap<u64, TimestampSecs>,
+  issue_observations: BTreeMap<(RepoId, worksteal_domain::IssueNumber), crate::IssueObservation>,
+  refetch: BTreeMap<crate::WebhookKey, crate::RefetchOrder>,
+  fetch_deadlines: BTreeMap<crate::WebhookKey, TimestampSecs>,
+  issued_fetches: BTreeMap<crate::WebhookKey, BTreeMap<u64, u64>>,
+  observation_revision: u64,
+  issue_revisions: BTreeMap<(RepoId, worksteal_domain::IssueNumber), u64>,
+  webhooks: BTreeMap<crate::WebhookKey, TimestampSecs>,
   tally: MetricTally,
   pr_heads: BTreeMap<(RepoId, PrNumber), String>,
   reload_failures: u64,
@@ -126,6 +135,16 @@ impl<S: CommitSink> RuntimeCore<S> {
       dispatches,
       samples: BTreeMap::new(),
       malformed_fetches: BTreeMap::new(),
+      issue_observations: shell
+        .issue_observations
+        .into_iter()
+        .map(|fact| ((fact.repo.clone(), fact.number), fact))
+        .collect(),
+      refetch: shell.refetch.into_iter().map(|o| (o.delivery.clone(), o)).collect(),
+      fetch_deadlines: BTreeMap::new(),
+      issued_fetches: BTreeMap::new(),
+      observation_revision: 0,
+      issue_revisions: BTreeMap::new(),
       webhooks: shell.webhook_deliveries.into_iter().collect(),
       tally: MetricTally::default(),
       pr_heads: BTreeMap::new(),
@@ -185,7 +204,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       | TimerInput::StalePrSweep => self.sweep_stale_prs(now, out),
       | TimerInput::IssueCloseSweep => self.sweep_issue_closures(out),
       | TimerInput::ScheduleRound => self.schedule_round(now, out),
-      | TimerInput::OutboxDue => {},
+      | TimerInput::OutboxDue => self.retry_fetches(now, out),
       | TimerInput::Maintenance => self.maintain(now, out),
     }
   }

@@ -55,6 +55,8 @@ pub enum PortRequest {
     /// 前の担当の作業ツリー。
     worktree: WorktreePath,
   },
+  /// 配送単位で確定した再取得。
+  Refetch(crate::RefetchOrder),
   /// 1 タスク分を取り直す。
   FetchTaskSnapshot {
     /// 対象タスク（未知の Issue なら `None`）。

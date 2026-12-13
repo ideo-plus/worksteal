@@ -68,11 +68,11 @@ pub use outbox::{
   OutboxTransition, RetrySchedule,
 };
 pub use ports::{
-  ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, DispatchId, GateDenial, GitHubPort, GitWorktreePort,
-  HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort,
-  OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot,
-  ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent,
-  WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeDisclosure,
+  ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, ClosedPullRequest, DispatchId, GateDenial,
+  GitHubPort, GitWorktreePort, HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice,
+  LieutenantNotifierPort, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot,
+  RepoSnapshot, ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery,
+  WebhookEvent, WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeDisclosure,
   WorktreeInspection, WorktreePath,
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
@@ -88,7 +88,8 @@ pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
   AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey,
-  LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, ReadOnlySnapshot, ShellRecords,
-  SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord,
+  IssueObservation, LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, PrCoverage,
+  ReadOnlySnapshot, RefetchOrder, ShellRecords, SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord,
+  WebhookKey,
 };
 pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

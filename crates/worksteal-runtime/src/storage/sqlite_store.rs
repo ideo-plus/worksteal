@@ -146,7 +146,7 @@ impl SqliteStore {
   ) -> Result<PrunedRows, StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let webhooks = tx.execute(
-      "DELETE FROM webhook_dedup WHERE received_at < ?1",
+      "DELETE FROM webhook_dedup WHERE received_at < ?1 AND delivery_id NOT IN (SELECT delivery_id FROM webhook_refetch)",
       [to_sql_int(webhook_before.get(), "received_at")?],
     )?;
     let audits = tx.execute(

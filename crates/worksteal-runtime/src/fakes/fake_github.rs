@@ -11,6 +11,7 @@ use crate::{GitHubPort, PortError, RepoId, RepoSnapshot, TaskSnapshot, TaskSnaps
 #[derive(Debug, Default)]
 pub struct FakeGitHub {
   repos: BTreeMap<RepoId, RepoSnapshot>,
+  closed_unmerged: BTreeMap<(RepoId, PrNumber), TimestampSecs>,
   failures: VecDeque<PortError>,
   calls: Vec<GitHubCall>,
 }
@@ -48,6 +49,12 @@ impl FakeGitHub {
       found.state = state;
       found.updated_at = at;
     }
+  }
+
+  /// PR を未マージで閉じた状態として記録する（スナップショットから外し、確認済み閉鎖として返す）。
+  pub fn close_pr_unmerged(&mut self, repo: &RepoId, pr: PrNumber, at: TimestampSecs) {
+    self.repo_mut(repo).pull_requests.retain(|p| p.number != pr);
+    self.closed_unmerged.insert((repo.clone(), pr), at);
   }
 
   /// 次の呼び出し 1 回を `error` で失敗させる（積んだ順に消費する）。
@@ -95,6 +102,13 @@ impl GitHubPort for FakeGitHub {
     let snapshot = self.snapshot(&request.repo);
     let issues = snapshot.issues.into_iter().filter(|i| request.issues.contains(&i.number)).collect();
     let pull_request = snapshot.pull_requests.into_iter().find(|p| Some(p.number) == request.pr);
-    Ok(TaskSnapshot { fetch_started_at: snapshot.fetch_started_at, issues, pull_request })
+    let closed_unmerged_pr = request.pr.filter(|_| pull_request.is_none()).and_then(|number| {
+      self
+        .closed_unmerged
+        .get(&(request.repo.clone(), number))
+        .copied()
+        .map(|updated_at| crate::ClosedPullRequest { number, updated_at })
+    });
+    Ok(TaskSnapshot { fetch_started_at: snapshot.fetch_started_at, issues, pull_request, closed_unmerged_pr })
   }
 }

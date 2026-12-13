@@ -237,6 +237,7 @@ impl SyncDriver {
         let result = ports.git.inspect_worktree(&worktree);
         RuntimeInput::Gate(GateInput::WorktreeInspected { seq, repo, task, worktree, result })
       },
+      | PortRequest::Refetch(order) => refetch(ports, order),
       | PortRequest::FetchTaskSnapshot { task, request } => match ports.github.fetch_task_snapshot(&request) {
         | Ok(snapshot) => {
           RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo: request.repo, task, snapshot })
@@ -246,6 +247,32 @@ impl SyncDriver {
       | PortRequest::ReadConfig => RuntimeInput::Config(self.read_config()),
     }
   }
+}
+
+fn refetch(ports: &mut PortBundle<'_>, order: crate::RefetchOrder) -> RuntimeInput {
+  let (result, closed_unmerged_pr) = if order.request.pr.is_none() && order.request.issues.is_empty() {
+    (ports.github.fetch_repo_snapshot(&order.request.repo), None)
+  } else {
+    match ports.github.fetch_task_snapshot(&order.request) {
+      | Ok(snapshot) => (
+        Ok(crate::RepoSnapshot {
+          repo: order.request.repo,
+          fetch_started_at: snapshot.fetch_started_at,
+          issues: snapshot.issues,
+          pull_requests: snapshot.pull_request.into_iter().collect(),
+        }),
+        snapshot.closed_unmerged_pr,
+      ),
+      | Err(error) => (Err(error), None),
+    }
+  };
+  RuntimeInput::Observation(ObservationInput::Refetched {
+    delivery: order.delivery,
+    generation: order.generation,
+    received_seq: order.received_seq,
+    result,
+    closed_unmerged_pr,
+  })
 }
 
 /// 1 行の配送。どこかで失敗したら配送全体を失敗として返す（各段は冪等なので再配送で最初からやり直せる）。

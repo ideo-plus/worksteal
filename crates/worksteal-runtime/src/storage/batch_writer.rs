@@ -45,17 +45,31 @@ pub(crate) fn write_batch(
   for dispatch in &batch.dispatches {
     write_dispatch(tx, dispatch)?;
   }
-  if let Some((delivery, received_at)) = batch.webhook {
-    let id = format!("{delivery:016x}");
+  write_webhook_batch(tx, batch)?;
+  if let Some(hash) = batch.config_hash {
+    tx.execute("UPDATE scheduler_meta SET config_hash = ?1 WHERE id = 1", [hash.to_hex()])?;
+  }
+  Ok(skipped)
+}
+
+fn write_webhook_batch(tx: &Transaction<'_>, batch: &CommitBatch) -> Result<(), StoreError> {
+  if let Some((delivery, received_at)) = &batch.webhook {
+    let id = delivery.encode();
     tx.prepare_cached(
       "INSERT INTO webhook_dedup (delivery_id, received_at, payload_hash) VALUES (?1, ?2, ?1) ON CONFLICT DO NOTHING",
     )?
     .execute(params![id, to_sql_int(received_at.get(), "webhook_dedup.received_at")?])?;
   }
-  if let Some(hash) = batch.config_hash {
-    tx.execute("UPDATE scheduler_meta SET config_hash = ?1 WHERE id = 1", [hash.to_hex()])?;
+  for fact in &batch.issue_observations {
+    fact.write(tx)?;
   }
-  Ok(skipped)
+  for order in &batch.refetch {
+    order.write(tx)?;
+  }
+  if let Some(done) = &batch.refetch_done {
+    tx.execute("DELETE FROM webhook_refetch WHERE delivery_id=?1", [done.encode()])?;
+  }
+  Ok(())
 }
 
 /// Shell だけの小さなトランザクションの位置：現在の `commit_seq` と、その中で次に空いている `effect_index`。
