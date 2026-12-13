@@ -201,6 +201,27 @@ module shell_delivery_stop_tests {
           and reopened_db_key == Some(1)
       )
 
+  // シナリオ 5c（SC-035 / REQ-WS-033）：
+  // 外部結果判明後・DB 確定前（PhaseStartOutcomeKnown）の停止要求でも着手済みの結果を SQLite へ永続化し、再オープンで読める。
+  run sc035ShellScenario5StopAfterExternalOutcomePersistsTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(resolveExternalStart(1))
+      .then(requestStop)
+      .then(commitDeliveryToDb(1))
+      .then(finishStopAfterCommit)
+      .then(reopenDbAfterStop)
+      .expect(
+        inv
+          and phase == PhaseStopped
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and db_committed_dispatch == Some(1)
+          and reopened_db_dispatch == Some(1)
+          and reopened_db_key == Some(1)
+      )
+
   // シナリオ 5b（SC-035 / REQ-WS-033）：
   // worker-start 開始後の停止要求で成否不明のまま停止しても配送識別子を永続保持し、再起動後に同一キーで照合・確定する。
   run sc035ShellScenario5StopPreservingUnconfirmedAndReconcileTest =

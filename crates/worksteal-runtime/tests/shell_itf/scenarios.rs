@@ -1,5 +1,5 @@
 //! Shell 専用 ITF リプレイ試験：
-//! - 正常系 10 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
+//! - 正常系 11 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
 //! - 負対照 8 本：実 `quint run --mbt --out-itf` 反例出力（`verification/quint/shell_delivery_stop/traces/mutants/`）を無改変ドライバへ再生し不一致を検出する。
 //! - 実ランタイム負対照 1 本：シナリオ 4 実 ITF に対し `SkipStopRecheckAfterTaskList` で停止再確認欠落を検出する。
 //! - 不正 ITF 入力ユニット試験：未対応アクション・必須欠落・重複マップキー・必須観測欠落・余剰世代キーを検証する（これらのみ最小手書き JSON を使用）。
@@ -47,7 +47,7 @@ fn replay_mutant_must_fail(mutant_name: &str) -> String {
 }
 
 // =============================================================================
-// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 10 シナリオ
+// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 11 シナリオ
 // =============================================================================
 
 #[test]
@@ -96,6 +96,11 @@ fn sc_035_shell_itf_scenario5a_stop_during_worker_start_persists_and_reopens_db(
 }
 
 #[test]
+fn sc_035_shell_itf_scenario5c_stop_after_external_outcome_persists_and_reopens_db() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario5StopAfterExternalOutcomePersistsTest"), 7);
+}
+
+#[test]
 fn sc_035_shell_itf_scenario5b_stop_preserving_unconfirmed_reconciles_same_key() {
   assert_eq!(replay_scenario_ok("sc035ShellScenario5StopPreservingUnconfirmedAndReconcileTest"), 7);
 }
@@ -141,13 +146,13 @@ fn sc_035_negative_control_scenario4_runtime_missing_stop_recheck_fails() {
 #[test]
 fn sc_035_negative_control_mutant5_stop_drops_commit_fails() {
   let err = replay_mutant_must_fail("mutant_stop_drops_commit");
-  assert!(err.contains("expected vs observed") || err.contains("SQLite"), "{err}");
+  assert!(err.contains("db_committed_gen"), "{err}");
 }
 
 #[test]
 fn sc_035_negative_control_mutant6_reassign_unreconciled_restart_fails() {
   let err = replay_mutant_must_fail("mutant_reassign_unreconciled_restart");
-  assert!(err.contains("unreconciled"), "{err}");
+  assert!(err.contains("RecoveryHeld"), "{err}");
 }
 
 #[test]

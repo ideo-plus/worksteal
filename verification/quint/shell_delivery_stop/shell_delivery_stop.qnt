@@ -637,9 +637,9 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 4/5：task-list 中または worker-start 中に停止要求を受信する。
+  // シナリオ 4/5：task-list 中・worker-start 中・外部結果判明後（DB 確定前）に停止要求を受信する。
   action requestStop: bool = all {
-    phase == PhaseTaskListing or phase == PhaseWorkerStarting,
+    phase == PhaseTaskListing or phase == PhaseWorkerStarting or phase == PhaseStartOutcomeKnown,
     not(stop_requested),
     phase' = phase,
     current_gen' = current_gen,
@@ -651,7 +651,9 @@ module shell_delivery_stop {
     reassign_allowed' = reassign_allowed,
     stop_requested' = true,
     stop_during_task_list' = (stop_during_task_list or (phase == PhaseTaskListing)),
-    stop_during_worker_start' = (stop_during_worker_start or (phase == PhaseWorkerStarting)),
+    stop_during_worker_start' = (
+      stop_during_worker_start or (phase == PhaseWorkerStarting) or (phase == PhaseStartOutcomeKnown)
+    ),
     requests_at_stop' = requests_by_gen.get(current_gen),
     actual_starts_at_stop' = actual_starts_by_gen.get(current_gen),
     external_dispatch' = external_dispatch,

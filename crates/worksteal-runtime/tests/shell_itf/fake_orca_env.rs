@@ -2,20 +2,24 @@
 //! 実時間の `sleep` は一切使用しない。
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
-use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
+use worksteal_domain::{GlobalHostBudget, OrcaWorkerStatus, Permille, TimestampSecs};
 use worksteal_runtime::{
-  AbsoluteProgram, ChildWorktreeLayout, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget,
-  FakeNotifier, HostBudgetSample, IdempotencyKey, OrcaCaller, OrcaCliAdapter, PortBundle, ReadOnlySnapshot,
-  RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartupOutcome, SyncDriver,
-  TaskUlid, WorktreePath,
+  AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree,
+  FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation, OrcaCaller, OrcaCliAdapter,
+  OrcaPort, OrcaStatusSample, PortBundle, ReadOnlySnapshot, RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput,
+  SqliteStore, StartGateClient, StartupOutcome, StoreError, SyncDriver, TaskUlid, WorkerLookup, WorktreePath,
 };
 
 use crate::expected_state::ShellKnowledge;
@@ -24,6 +28,64 @@ pub const ALPHA: &str = "acme/alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
 const GATE_COMMAND: &str = "/usr/local/bin/claude-start-gate";
 const EMPTY_LISTING: &str = r#"{"runId":"run_clock","count":0,"tasks":[]}"#;
+
+/// 同一 `SyncDriver::drive_until` ラウンド内の `worker-start` を決定論的 FIFO 同期点で一時停止するハンドル。
+/// 実時間 `sleep` を一切使わず、`requestStart` / `requestStop` / `resolveExternalStart` / `commitDeliveryToDb`
+/// を同一実行ラウンドのままステップ同期する。
+pub struct InflightLaunchRound {
+  stop_flag: Arc<AtomicBool>,
+  pause_in: File,
+  pause_out: BufReader<File>,
+  handle: Option<JoinHandle<InflightOutcome>>,
+}
+
+struct InflightOutcome {
+  core: RuntimeCore<SqliteStore>,
+  github: FakeGitHub,
+  git: FakeGitWorktree,
+  host: FakeHostBudget,
+  notifier: FakeNotifier,
+  result: Result<bool, String>,
+}
+
+impl InflightLaunchRound {
+  /// 実行中の `SyncDriver::drive_until` へ停止要求を通知する（`stop()` が直ちに `true` を返す）。
+  pub fn request_stop(&self) {
+    self.stop_flag.store(true, Ordering::Release);
+  }
+
+  /// 偽 Orca の FIFO 同期点へ 1 行コマンドを送信する。
+  pub fn send_cmd(&mut self, cmd: &str) -> Result<(), String> {
+    writeln!(self.pause_in, "{cmd}").map_err(|e| format!("write pause-in ({cmd}): {e}"))?;
+    self.pause_in.flush().map_err(|e| format!("flush pause-in ({cmd}): {e}"))
+  }
+
+  /// 偽 Orca の FIFO 同期点から期待する到達通知（`requested` / `resolved`）を受信する。
+  pub fn wait_for(&mut self, expected: &str) -> Result<(), String> {
+    let mut line = String::new();
+    let n = self.pause_out.read_line(&mut line).map_err(|e| format!("read pause-out: {e}"))?;
+    if n == 0 {
+      return Err(format!("pause-out closed before `{expected}`"));
+    }
+    let got = line.trim();
+    if got != expected {
+      return Err(format!("expected sync point `{expected}`, got `{got}`"));
+    }
+    Ok(())
+  }
+}
+
+impl Drop for InflightLaunchRound {
+  fn drop(&mut self) {
+    if let Some(handle) = self.handle.take() {
+      self.stop_flag.store(true, Ordering::Release);
+      let _ = writeln!(self.pause_in, "abort");
+      let _ = writeln!(self.pause_in, "abort");
+      let _ = self.pause_in.flush();
+      let _ = handle.join();
+    }
+  }
+}
 
 /// 偽 Orca の履歴と実 SQLite の独立観測を行う Shell 環境。
 pub struct FakeOrcaSyncEnv {
@@ -34,10 +96,11 @@ pub struct FakeOrcaSyncEnv {
   pub host: FakeHostBudget,
   pub notifier: FakeNotifier,
   pub now: u64,
+  pub current_run: String,
 }
 
 impl FakeOrcaSyncEnv {
-  /// 一時 SQLite・設定 YAML・偽 Orca スクリプトを構築し、`StartupOutcome::boot` で起動する。
+  /// 一時 SQLite・設定 YAML・偽 Orca スクリプトを構築し、`StartupOutcome::boot` で起動して初期 Run を紐付ける。
   pub fn new() -> Result<Self, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let db = dir.path().join("state").join("worksteal.db");
@@ -76,7 +139,13 @@ impl FakeOrcaSyncEnv {
       host: FakeHostBudget::new(sample),
       notifier: FakeNotifier::new(),
       now: 1_000_000,
+      current_run: "run_clock".to_string(),
     };
+    let _ = env.boot_and_restart()?;
+    env.core = None;
+    let mut store = SqliteStore::open(&env.db_path(), 1000).map_err(|e| format!("open store for bind: {e:?}"))?;
+    let _ = store.bind_orca_run("run_clock").map_err(|e| format!("bind_orca_run: {e:?}"))?;
+    drop(store);
     let _ = env.boot_and_restart()?;
     Ok(env)
   }
@@ -147,86 +216,78 @@ impl FakeOrcaSyncEnv {
       .map_err(|e| format!("write old-verdict: {e}"))
   }
 
-  /// 偽 Orca バイナリへ `task-list` および `worker-show` を実際に実行し、旧 Run の照合結果を観測する。
-  pub fn query_old_run_verdict(&self, marker: &str) -> Result<ShellKnowledge, String> {
+  /// 実 `OrcaCliAdapter::reconcile_worker` および `OrcaPort` を通じて旧 Run の照合結果を観測する。
+  pub fn reconcile_old_run_via_adapter(&self, key: &IdempotencyKey) -> Result<ShellKnowledge, String> {
     let fake = write_fake_orca_script(self.dir.path())?;
-    let list_out = Command::new(fake.as_path())
-      .args(["orchestration", "task-list", "--run=run_clock"])
-      .output()
-      .map_err(|e| format!("run fake-orca task-list: {e}"))?;
-    if !list_out.status.success() {
-      return Ok(ShellKnowledge::Unknown);
+    let caller = OrcaCaller::new(fake, "test", Vec::new())
+      .map_err(|e| format!("caller: {e:?}"))?
+      .with_run(&self.current_run)
+      .map_err(|e| format!("run: {e:?}"))?;
+    match OrcaCliAdapter::reconcile_worker(&caller, key, None) {
+      | Ok(None) => Ok(ShellKnowledge::NotStarted),
+      | Ok(Some(_)) => Ok(ShellKnowledge::Exited),
+      | Err(_) => {
+        let mut adapter = build_clocked_orca(self.dir.path(), &self.current_run)?;
+        let Ok(WorkerLookup::Found(dispatch)) = adapter.lookup_worker(key, Some(&self.current_run), &mut || false)
+        else {
+          return Ok(ShellKnowledge::Unknown);
+        };
+        match adapter.worker_status(&dispatch) {
+          | Ok(OrcaStatusSample::Known(OrcaWorkerStatus::Working | OrcaWorkerStatus::Idle)) => {
+            Ok(ShellKnowledge::Alive)
+          },
+          | _ => Ok(ShellKnowledge::Unknown),
+        }
+      },
     }
-    let list_json: Value = serde_json::from_slice(&list_out.stdout).map_err(|e| format!("parse task-list: {e}"))?;
-    let tasks = list_json["result"]["tasks"].as_array().ok_or_else(|| "task-list missing tasks array".to_string())?;
-    let found = tasks.iter().any(|t| t["title"].as_str().is_some_and(|title| title.contains(marker)));
-    if !found {
-      return Ok(ShellKnowledge::NotStarted);
-    }
-    let show_out = Command::new(fake.as_path())
-      .args(["orchestration", "worker-show", "--dispatch=ctx_old"])
-      .output()
-      .map_err(|e| format!("run fake-orca worker-show: {e}"))?;
-    if !show_out.status.success() {
-      return Ok(ShellKnowledge::Unknown);
-    }
-    let show_json: Value = serde_json::from_slice(&show_out.stdout).map_err(|e| format!("parse worker-show: {e}"))?;
-    match show_json["result"]["projection"]["liveness"]["verdict"].as_str() {
-      | Some("live") => Ok(ShellKnowledge::Alive),
-      | Some("exited") => Ok(ShellKnowledge::Exited),
-      | _ => Ok(ShellKnowledge::Unknown),
-    }
+  }
+
+  /// 実 `SqliteStore::acknowledge_orca_run` と `OrcaCliAdapter::reconcile_worker` を通じて旧 Run を受け入れる。
+  /// 旧担当の不在・終了が確認できない場合、実ランタイム自身が `StoreError::RecoveryHeld` で拒否する。
+  pub fn acknowledge_old_run_via_store(&mut self, next_run: &str) -> Result<Vec<AcknowledgedLaunch>, String> {
+    self.core = None;
+    let fake = write_fake_orca_script(self.dir.path())?;
+    let base_caller = OrcaCaller::new(fake, "test", Vec::new()).map_err(|e| format!("caller: {e:?}"))?;
+    let mut store = SqliteStore::open(&self.db_path(), 1000).map_err(|e| format!("open sqlite: {e:?}"))?;
+    let hash = store.load_shell().map_err(|e| format!("load_shell: {e:?}"))?.config_hash;
+    let tree_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
+    let layout = ChildWorktreeLayout::new(tree_root.clone(), tree_root, "ws").map_err(|e| format!("layout: {e:?}"))?;
+    let (_, acknowledged) = store
+      .acknowledge_orca_run((next_run, &hash), TimestampSecs::new(self.now), |previous, order, prior| {
+        let old_run = previous.ok_or_else(|| StoreError::RecoveryHeld("previous run is unknown".into()))?;
+        let old_caller = base_caller
+          .clone()
+          .with_run(old_run)
+          .map_err(|e| StoreError::RecoveryHeld(format!("invalid previous run: {e:?}")))?;
+        let dispatch =
+          OrcaCliAdapter::reconcile_worker(&old_caller, &order.launch.idempotency_key, prior.dispatch.as_ref())
+            .map_err(|e| StoreError::RecoveryHeld(format!("old run reconciliation refused: {e:?}")))?;
+        let worktree =
+          prior.worktree.clone().or_else(|| layout.child_path(&order.launch.task, order.launch.epoch).ok());
+        match dispatch {
+          | None => Ok(LaunchReconciliation::NotStarted(worktree)),
+          | Some(dispatch) => {
+            let worktree =
+              worktree.ok_or_else(|| StoreError::RecoveryHeld("exited launch missing prior worktree".into()))?;
+            Ok(LaunchReconciliation::Exited { dispatch, worktree })
+          },
+        }
+      })
+      .map_err(|e| format!("acknowledge_orca_run failed: {e:?}"))?;
+    self.current_run = next_run.to_string();
+    Ok(acknowledged)
   }
 
   /// 偽 Orca の `task-list` 照合結果に冪等印を書き込む。
   pub fn write_listing_marker(&self, key: &IdempotencyKey) -> Result<(), String> {
     let marker = OrcaCliAdapter::idempotency_marker(key);
     let body = json!({
-      "runId": "run_clock",
+      "runId": self.current_run,
       "count": 1,
       "tasks": [{"id": "old", "title": marker}],
     })
     .to_string();
     fs::write(self.dir.path().join("listing"), body).map_err(|e| format!("write listing: {e}"))
-  }
-
-  /// 偽 Orca の外部結果判明ログ（`starts`）へ確定した起動の印を 1 行記録する。
-  pub fn record_external_start_resolved(&self, marker: &str) -> Result<(), String> {
-    let path = self.dir.path().join("starts");
-    let mut text = fs::read_to_string(&path).map_err(|e| format!("read starts: {e}"))?;
-    if !text.lines().any(|line| line.contains(marker)) {
-      text.push_str(&format!("{marker}\n"));
-      fs::write(path, text).map_err(|e| format!("write starts: {e}"))?;
-    }
-    Ok(())
-  }
-
-  /// 旧 Run 確認後の `acknowledge-orca-run` に相当する旧世代 Launch 行の `dead_letter` 化と
-  /// 確認済み作業ツリーパスの記録を、同一 SQLite トランザクション内で原子的に確定する。
-  pub fn acknowledge_old_launch_dead_letter(
-    &self,
-    idempotency_key: &str,
-    worktree: &WorktreePath,
-  ) -> Result<(), String> {
-    let mut db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
-    let tx = db.transaction().map_err(|e| format!("begin tx: {e}"))?;
-    let updated = tx
-      .execute(
-        "UPDATE outbox_entries SET status = 'dead_letter', last_error_code = 'OrcaRunAcknowledged' WHERE idempotency_key = ?1",
-        [idempotency_key],
-      )
-      .map_err(|e| format!("update dead_letter: {e}"))?;
-    if updated != 1 {
-      return Err(format!(
-        "acknowledge_old_launch_dead_letter expected 1 row for {idempotency_key}, updated {updated}"
-      ));
-    }
-    tx.execute(
-      "UPDATE worker_dispatches SET worktree_path = COALESCE(worktree_path, ?1) WHERE repo_id = ?2",
-      rusqlite::params![worktree.as_path().display().to_string(), ALPHA],
-    )
-    .map_err(|e| format!("update worktree: {e}"))?;
-    tx.commit().map_err(|e| format!("commit tx: {e}"))
   }
 
   /// DB 確定前クラッシュ（未起動）の `InFlight` 永続化状態（`status='in_flight', last_error_code=NULL`）を再現する。
@@ -258,9 +319,109 @@ impl FakeOrcaSyncEnv {
     self.drive(RuntimeInput::Restarted, stop_at_sim_secs)
   }
 
+  /// `SyncDriver::drive_until` をバックグラウンドスレッドで起動し、`worker-start` の FIFO 同期点
+  /// （`requested`）まで進めて一時停止する。
+  pub fn start_inflight_launch(&mut self, input: RuntimeInput) -> Result<InflightLaunchRound, String> {
+    let in_path = self.dir.path().join("pause-in");
+    let out_path = self.dir.path().join("pause-out");
+    for path in [&in_path, &out_path] {
+      if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("remove old fifo: {e}"))?;
+      }
+    }
+    let status =
+      Command::new("mkfifo").arg(&in_path).arg(&out_path).status().map_err(|e| format!("run mkfifo: {e}"))?;
+    if !status.success() {
+      return Err(format!("mkfifo failed with status {status}"));
+    }
+    let pause_in =
+      OpenOptions::new().read(true).write(true).open(&in_path).map_err(|e| format!("open pause-in: {e}"))?;
+    let pause_out_file =
+      OpenOptions::new().read(true).write(true).open(&out_path).map_err(|e| format!("open pause-out: {e}"))?;
+    let mut exit_notify = pause_out_file.try_clone().map_err(|e| format!("clone pause-out: {e}"))?;
+
+    self.set_flag("pause-worker-start", true)?;
+    let mut core = self.core.take().ok_or_else(|| "RuntimeCore is not booted".to_string())?;
+    let dummy_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
+    let dummy_sample = HostBudgetSample {
+      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
+      active_lean_builds: 0,
+      active_apalache_runs: 0,
+    };
+    let mut github = std::mem::replace(&mut self.github, FakeGitHub::new());
+    let mut git = std::mem::replace(&mut self.git, FakeGitWorktree::new(dummy_root));
+    let mut host = std::mem::replace(&mut self.host, FakeHostBudget::new(dummy_sample));
+    let mut notifier = std::mem::replace(&mut self.notifier, FakeNotifier::new());
+
+    let root = self.dir.path().to_path_buf();
+    let config_path = self.config_path();
+    let run_id = self.current_run.clone();
+    let now = self.now;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+
+    let handle = thread::spawn(move || {
+      let result = match build_clocked_orca(&root, &run_id) {
+        | Ok(mut orca) => {
+          let driver = SyncDriver::new(config_path, Self::env_snapshot());
+          let mut ports = PortBundle {
+            github: &mut github,
+            orca: &mut orca,
+            git: &mut git,
+            host: &mut host,
+            notifier: &mut notifier,
+          };
+          let clock = FakeClock::new(TimestampSecs::new(now));
+          let report =
+            driver.drive_until(&mut core, &mut ports, &clock, input, &mut || thread_stop.load(Ordering::Acquire));
+          if let Some(fatal) = report.fatal {
+            Err(format!("fatal runtime error: {fatal:?}"))
+          } else {
+            Ok(report.interrupted)
+          }
+        },
+        | Err(err) => Err(err),
+      };
+      let _ = writeln!(exit_notify, "thread-exit");
+      let _ = exit_notify.flush();
+      InflightOutcome { core, github, git, host, notifier, result }
+    });
+
+    let mut round =
+      InflightLaunchRound { stop_flag, pause_in, pause_out: BufReader::new(pause_out_file), handle: Some(handle) };
+    if let Err(err) = round.wait_for("requested") {
+      let thread_res = self.restore_inflight(round);
+      let calls = self.read_calls().unwrap_or_default();
+      return Err(format!("{err}; thread_result={thread_res:?}; calls={calls:?}"));
+    }
+    Ok(round)
+  }
+
+  /// 一時停止中の `InflightLaunchRound` へ最終コマンドを送り、同一 `drive_until` ラウンドを完了して状態を復元する。
+  pub fn finish_inflight_launch(&mut self, mut round: InflightLaunchRound, cmd: &str) -> Result<bool, String> {
+    round.send_cmd(cmd)?;
+    self.restore_inflight(round)
+  }
+
+  fn restore_inflight(&mut self, mut round: InflightLaunchRound) -> Result<bool, String> {
+    let outcome = round
+      .handle
+      .take()
+      .ok_or_else(|| "inflight round already joined".to_string())?
+      .join()
+      .map_err(|_| "inflight SyncDriver thread panicked".to_string())?;
+    self.core = Some(outcome.core);
+    self.github = outcome.github;
+    self.git = outcome.git;
+    self.host = outcome.host;
+    self.notifier = outcome.notifier;
+    self.set_flag("pause-worker-start", false)?;
+    outcome.result
+  }
+
   /// `SyncDriver` で入力を 1 ラウンド実行し、`report.interrupted` を返す。
   pub fn drive(&mut self, input: RuntimeInput, stop_at_sim_secs: Option<u64>) -> Result<bool, String> {
-    let mut orca = build_clocked_orca(self.dir.path())?;
+    let mut orca = build_clocked_orca(self.dir.path(), &self.current_run)?;
     let driver = SyncDriver::new(self.config_path(), Self::env_snapshot());
     let mut ports = PortBundle {
       github: &mut self.github,
@@ -325,14 +486,21 @@ impl FakeOrcaSyncEnv {
     Ok(out)
   }
 
-  /// 実 SQLite を読み取り専用で再オープンし、全 dispatch 行＋outbox 行を独立に読み取る。
+  /// 実 SQLite を読み取り専用で再オープンし、全 dispatch 行＋outbox 行＋旧 Run 承認有無を独立に読み取る。
   pub fn read_sqlite_committed(&self, task: &TaskUlid) -> Result<Vec<SqliteDispatchRow>, String> {
     let _ = ReadOnlySnapshot::load(&self.db_path()).map_err(|e| format!("ReadOnlySnapshot::load: {e:?}"))?;
     let db = Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
       .map_err(|e| format!("open sqlite ro: {e}"))?;
     let mut stmt = db
       .prepare(
-        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status, o.last_error_code
+        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status, o.last_error_code,
+                EXISTS (
+                  SELECT 1 FROM audit_events a
+                  WHERE a.event_type = 'OrcaRunAcknowledged'
+                    AND a.repo_id = d.repo_id
+                    AND a.task_key = d.task_key
+                    AND a.epoch = d.epoch
+                ) AS acked
          FROM worker_dispatches d
          LEFT JOIN outbox_entries o
            ON o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch AND o.effect_type = 'SpawnWorker'
@@ -344,12 +512,14 @@ impl FakeOrcaSyncEnv {
       .query_map(rusqlite::params![ALPHA, task.as_str()], |row| {
         let raw_epoch = row.get::<_, i64>(0)?;
         let epoch = u64::try_from(raw_epoch).unwrap_or(0);
+        let acked: i64 = row.get(5)?;
         Ok(SqliteDispatchRow {
           epoch,
           dispatch_id: row.get(1)?,
           idempotency_key: row.get(2)?,
           outbox_status: row.get(3)?,
           last_error_code: row.get(4)?,
+          acknowledged_old_run: acked != 0,
         })
       })
       .map_err(|e| format!("query sqlite: {e}"))?
@@ -375,6 +545,7 @@ pub struct SqliteDispatchRow {
   pub idempotency_key: Option<String>,
   pub outbox_status: Option<String>,
   pub last_error_code: Option<String>,
+  pub acknowledged_old_run: bool,
 }
 
 fn match_gen_by_marker(line: &str, gen_to_marker: &BTreeMap<u64, String>) -> Option<u64> {
@@ -390,11 +561,11 @@ fn posix_single_quote(raw: &str) -> String {
   format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
-fn build_clocked_orca(root: &Path) -> Result<OrcaCliAdapter, String> {
+fn build_clocked_orca(root: &Path, run_id: &str) -> Result<OrcaCliAdapter, String> {
   let fake = write_fake_orca_script(root)?;
   let caller = OrcaCaller::new(fake.clone(), "test", Vec::new())
     .map_err(|e| format!("caller: {e:?}"))?
-    .with_run("run_clock")
+    .with_run(run_id)
     .map_err(|e| format!("run: {e:?}"))?;
   let names = RepoDisplayNames::parse(&json!({"repos": [{"id": "id", "displayName": "alpha"}]}))
     .map_err(|e| format!("repos: {e:?}"))?;
@@ -414,8 +585,18 @@ cd @QUOTED_ROOT@ || exit 1
 case "$1:$2" in
   check:*) echo 'OK: 0/8'; exit 0 ;;
   orchestration:task-list)
+    if [ -f old-run-unreconciled ]; then
+      echo list-unavailable >> calls
+      exit 1
+    fi
+    req_run="run_clock"
+    for arg do
+      case "$arg" in
+        --run=*) req_run="${arg#--run=}" ;;
+      esac
+    done
     verb=list; seconds=59
-    result='{"runId":"run_clock","count":0,"tasks":[]}'
+    result="{\"runId\":\"$req_run\",\"count\":0,\"tasks\":[]}"
     if [ -f marked ] && [ ! -f hidden ] && [ -s listing ]; then
       result=$(cat listing)
     fi
@@ -423,7 +604,17 @@ case "$1:$2" in
   orchestration:worker-show)
     verb=show; seconds=1
     verdict=$(tr -d '\n' < old-verdict)
-    result="{\"projection\":{\"liveness\":{\"verdict\":\"$verdict\"}}}"
+    case "$verdict" in
+      live)
+        result='{"projection":{"stage":{"activity":"working","worker":"running"},"liveness":{"verdict":"live"}}}'
+        ;;
+      exited)
+        result='{"projection":{"stage":{"activity":"done","worker":"exited"},"outcome":"succeeded","liveness":{"verdict":"exited"}}}'
+        ;;
+      *)
+        result='{"projection":{"liveness":{"verdict":"unknown"}}}'
+        ;;
+    esac
     ;;
   orchestration:worker-stop)
     verb=stop; seconds=1; result='{}'
@@ -437,26 +628,66 @@ case "$1:$2" in
     done
     echo "$title" >> start-requests
     verb=start; seconds=59
-    if [ -f fail-start ]; then
-      read -r now < clock || exit 1
-      echo "$((now + seconds))" > clock
-      echo "$verb" >> calls
-      exit 1
-    fi
-    read -r seq < dispatch-seq || seq=0
-    seq=$((seq + 1))
-    echo "$seq" > dispatch-seq
-    did="ctx_clock_$seq"
-    marker=$(printf '%s' "$title" | awk '{print $1}')
-    printf '%s\t%s\n' "$did" "$marker" >> issued-dispatches
-    printf '%s\n' "$did" > latest-dispatch
-    if [ ! -f defer-outcome ]; then
-      echo "$title" >> starts
-    fi
-    result="{\"dispatchId\":\"$did\"}"
-    if [ -f lose ]; then
-      touch marked
-      result='{}'
+    if [ -f pause-worker-start ] && [ -p pause-in ] && [ -p pause-out ]; then
+      printf 'requested\n' > pause-out
+      read -r cmd < pause-in || cmd=abort
+      case "$cmd" in
+        resolve)
+          read -r seq < dispatch-seq || seq=0
+          seq=$((seq + 1))
+          echo "$seq" > dispatch-seq
+          did="ctx_clock_$seq"
+          marker=$(printf '%s' "$title" | awk '{print $1}')
+          printf '%s\t%s\n' "$did" "$marker" >> issued-dispatches
+          printf '%s\n' "$did" > latest-dispatch
+          echo "$title" >> starts
+          touch marked
+          printf 'resolved\n' > pause-out
+          read -r cmd2 < pause-in || cmd2=abort
+          case "$cmd2" in
+            commit) result="{\"dispatchId\":\"$did\"}" ;;
+            *) result='{}' ;;
+          esac
+          ;;
+        lose-started)
+          read -r seq < dispatch-seq || seq=0
+          seq=$((seq + 1))
+          echo "$seq" > dispatch-seq
+          did="ctx_clock_$seq"
+          marker=$(printf '%s' "$title" | awk '{print $1}')
+          printf '%s\t%s\n' "$did" "$marker" >> issued-dispatches
+          printf '%s\n' "$did" > latest-dispatch
+          echo "$title" >> starts
+          touch marked
+          result='{}'
+          ;;
+        *)
+          touch marked
+          result='{}'
+          ;;
+      esac
+    else
+      if [ -f fail-start ]; then
+        read -r now < clock || exit 1
+        echo "$((now + seconds))" > clock
+        echo "$verb" >> calls
+        exit 1
+      fi
+      read -r seq < dispatch-seq || seq=0
+      seq=$((seq + 1))
+      echo "$seq" > dispatch-seq
+      did="ctx_clock_$seq"
+      marker=$(printf '%s' "$title" | awk '{print $1}')
+      printf '%s\t%s\n' "$did" "$marker" >> issued-dispatches
+      printf '%s\n' "$did" > latest-dispatch
+      if [ ! -f defer-outcome ]; then
+        echo "$title" >> starts
+      fi
+      result="{\"dispatchId\":\"$did\"}"
+      if [ -f lose ]; then
+        touch marked
+        result='{}'
+      fi
     fi
     ;;
   orchestration:worker-list)

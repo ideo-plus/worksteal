@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 
 use worksteal_domain::{IssueNumber, PriorityTier, RequestedAction, RestrictedAction, TimestampSecs, WorktreeState};
 use worksteal_runtime::{
-  ControlInput, ControlReply, IdempotencyKey, OrcaCliAdapter, ReportControl, RetrySchedule, RuntimeInput, TaskControl,
-  TaskUlid, TimerInput, WorktreeInspection, WorktreePath,
+  ControlInput, ControlReply, IdempotencyKey, OrcaCliAdapter, ReportControl, RetrySchedule, RuntimeInput,
+  StartupOutcome, TaskControl, TaskUlid, TimerInput, WorktreeInspection, WorktreePath,
 };
 
 use crate::action_map::{ExternalFact, ShellAction, StepEntry, decode_action, decode_step_entry};
 use crate::expected_state::{ShellExpectedState, ShellKnowledge};
-use crate::fake_orca_env::{ALPHA, FakeOrcaSyncEnv, SqliteDispatchRow};
+use crate::fake_orca_env::{ALPHA, FakeOrcaSyncEnv, InflightLaunchRound, SqliteDispatchRow};
 use crate::fault_injection::ShellFaultMode;
 use crate::itf_state::ItfState;
 use crate::itf_trace::ItfTrace;
@@ -34,10 +34,12 @@ pub struct ShellItfReplayDriver {
   gen_to_idempotency_key: BTreeMap<u64, String>,
   /// 現在進行中の論理世代。
   active_gen: u64,
-  /// 偽 Orca への実照合（`task-list`＋`worker-show`）で得た旧 Run 知識。
+  /// 実 `OrcaCliAdapter::reconcile_worker` / `OrcaPort` 照合で得た旧 Run 知識。
   observed_old_run_knowledge: ShellKnowledge,
-  /// 世代 1 の確定前再起動が未照合のままか。
-  gen1_restart_unreconciled: bool,
+  /// 同一 `SyncDriver::drive_until` ラウンドで一時停止中の `worker-start` ハンドル。
+  inflight: Option<InflightLaunchRound>,
+  /// `inflight` ラウンド開始時点の `calls` 行数（同ラウンドの呼び出し列検証用）。
+  calls_len_at_inflight_start: usize,
   /// `worker-start` 開始後に停止要求を受けたか。
   stop_during_worker_start: bool,
   /// DB 確定前再起動時の外部実起動有無。
@@ -66,7 +68,8 @@ impl ShellItfReplayDriver {
       gen_to_idempotency_key: BTreeMap::new(),
       active_gen: 1,
       observed_old_run_knowledge: ShellKnowledge::NotStarted,
-      gen1_restart_unreconciled: false,
+      inflight: None,
+      calls_len_at_inflight_start: 0,
       stop_during_worker_start: false,
       pre_commit_restart_started: None,
       requests_at_pre_commit_restart: None,
@@ -221,6 +224,7 @@ impl ShellItfReplayDriver {
     self.active_gen = 1;
     self.observed_old_run_knowledge = ShellKnowledge::Unknown;
     self.env.reset_sim_clock()?;
+    self.env.set_flag("old-run-unreconciled", false)?;
     self.env.set_flag("hidden", true)?;
     self.env.set_flag("defer-outcome", false)?;
     match fact {
@@ -248,7 +252,10 @@ impl ShellItfReplayDriver {
     let key = self.register_gen_marker(1, &task, first.epoch)?;
     if matches!(fact, ExternalFact::Running | ExternalFact::Exited) {
       self.env.write_listing_marker(&key)?;
+      self.env.set_flag("marked", true)?;
     }
+    // 旧 Run 照合（reconcileOldRun）を実行するまでは旧 Run の状態が未確定であることを偽 Orca 側へ設定する。
+    self.env.set_flag("old-run-unreconciled", true)?;
     Ok(())
   }
 
@@ -259,30 +266,26 @@ impl ShellItfReplayDriver {
   }
 
   fn reconcile_old_run(&mut self) -> Result<(), String> {
+    self.env.set_flag("old-run-unreconciled", false)?;
     self.env.set_flag("hidden", false)?;
     self.env.advance_clock(60);
-    let marker = self.gen_to_marker.get(&1).cloned().ok_or_else(|| "missing gen=1 marker".to_string())?;
-    // 偽 Orca バイナリへ task-list / worker-show を実際に呼び出して旧 Run の判定を観測する。
-    self.observed_old_run_knowledge = self.env.query_old_run_verdict(&marker)?;
+    let raw_key = self.gen_to_idempotency_key.get(&1).cloned().ok_or_else(|| "missing gen=1 key".to_string())?;
+    let key = IdempotencyKey::parse(&raw_key).map_err(|e| format!("idempotency key: {e:?}"))?;
+    // 実 `OrcaCliAdapter::reconcile_worker` および `OrcaPort` を通じて旧 Run の照合結果を観測する。
+    self.observed_old_run_knowledge = self.env.reconcile_old_run_via_adapter(&key)?;
     Ok(())
   }
 
   fn allow_reassign(&mut self) -> Result<(), String> {
-    if self.gen1_restart_unreconciled {
-      return Err("allow_reassign refused: gen=1 pre-commit restart is still unreconciled".to_string());
-    }
-    if !matches!(self.observed_old_run_knowledge, ShellKnowledge::NotStarted | ShellKnowledge::Exited) {
-      return Err(format!(
-        "allow_reassign refused: old run verdict is {:?} (must be NotStarted or Exited)",
-        self.observed_old_run_knowledge
-      ));
-    }
     let task = self.ensure_task_enqueued()?;
-    let tree_path =
-      WorktreePath::parse(&self.env.dir.path().join("worktrees/verified-old")).map_err(|e| format!("tree: {e}"))?;
-    if let Some(old_key) = self.gen_to_idempotency_key.get(&1).cloned() {
-      self.env.acknowledge_old_launch_dead_letter(&old_key, &tree_path)?;
-      let _ = self.env.boot_and_restart()?;
+    // ドライバ側のフラグ自己判定は行わず、実 `SqliteStore::acknowledge_orca_run` と
+    // `OrcaCliAdapter::reconcile_worker` 自身の照合・拒否判定を通す。
+    let acknowledged = self.env.acknowledge_old_run_via_store("run_clock_2")?;
+    let _ = self.env.boot_and_restart()?;
+    if acknowledged.iter().any(|row| row.record_start_pending) {
+      self.env.set_flag("gate-down", false)?;
+      self.env.advance_clock(60);
+      let _ = self.env.drive(RuntimeInput::Timer(TimerInput::OutboxDue), None)?;
     }
     let escalate = ControlInput::Task(TaskControl::RequestRestricted {
       repo: FakeOrcaSyncEnv::repo_id()?,
@@ -294,19 +297,18 @@ impl ShellItfReplayDriver {
     let _ = self.env.drive(RuntimeInput::Control(recover), None)?;
     self.env.advance_clock(3600);
     let _ = self.env.drive(RuntimeInput::Timer(TimerInput::CooldownSweep), None)?;
-    self.register_clean_worktree_inspections(&tree_path);
+    self.register_clean_worktree_inspections();
     self.active_gen = 2;
     Ok(())
   }
 
-  fn register_clean_worktree_inspections(&mut self, fallback: &WorktreePath) {
+  fn register_clean_worktree_inspections(&mut self) {
     let clean = WorktreeInspection {
       state: WorktreeState::NoPrClean,
       unpushed_safe: true,
       inspected_at: TimestampSecs::new(self.env.now),
       pushed_branch: None,
     };
-    self.env.git.set_inspection(fallback.clone(), clean.clone());
     if let Ok(db) =
       rusqlite::Connection::open_with_flags(self.env.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
       && let Ok(mut stmt) = db.prepare("SELECT worktree_path FROM worker_dispatches WHERE worktree_path IS NOT NULL")
@@ -324,10 +326,12 @@ impl ShellItfReplayDriver {
     let _task = self.ensure_task_enqueued()?;
     self.active_gen = generation;
     self.env.reset_sim_clock()?;
+    self.env.set_flag("old-run-unreconciled", false)?;
     self.env.set_flag("fail-start", false)?;
     self.env.set_flag("lose", false)?;
     self.env.set_flag("hidden", false)?;
     self.env.set_flag("defer-outcome", false)?;
+    self.env.set_flag("gate-down", false)?;
     self.stop_during_worker_start = false;
     Ok(())
   }
@@ -335,24 +339,31 @@ impl ShellItfReplayDriver {
   fn request_start(&mut self, generation: u64) -> Result<(), String> {
     let task = self.ensure_task_enqueued()?;
     self.active_gen = generation;
-    self.env.reset_sim_clock()?;
-    self.env.set_flag("defer-outcome", true)?;
-    self.env.set_flag("gate-down", true)?;
-    self.env.set_flag("lose", true)?;
+    self.env.set_flag("old-run-unreconciled", false)?;
+    self.env.set_flag("gate-down", false)?;
     self.env.set_flag("hidden", true)?;
-    if self.pre_commit_restart_started == Some(false) {
+    let round = if self.pre_commit_restart_started == Some(false) {
       self.env.advance_clock(RetrySchedule::MAX_BACKOFF_SECS);
-      let _ = self.env.boot_and_restart()?;
+      self.env.core = None;
+      let core = StartupOutcome::boot(
+        &self.env.config_path(),
+        &FakeOrcaSyncEnv::env_snapshot(),
+        FakeOrcaSyncEnv::healthy_budget()?,
+      )
+      .map_err(|e| format!("boot for redelivery: {e:?}"))?;
+      self.env.core = Some(core);
+      self.env.reset_sim_clock()?;
+      self.calls_len_at_inflight_start = self.env.read_calls()?.lines().count();
+      self.env.start_inflight_launch(RuntimeInput::Restarted)?
     } else {
       if generation == 2 {
         let _ = self.env.drive(RuntimeInput::Timer(TimerInput::ScheduleRound), None)?;
       }
       self.env.reset_sim_clock()?;
-      let _ = self.env.drive(RuntimeInput::Timer(TimerInput::ScheduleRound), None)?;
-    }
-    self.env.set_flag("lose", false)?;
-    self.env.set_flag("defer-outcome", false)?;
-    self.env.set_flag("hidden", false)?;
+      self.calls_len_at_inflight_start = self.env.read_calls()?.lines().count();
+      self.env.start_inflight_launch(RuntimeInput::Timer(TimerInput::ScheduleRound))?
+    };
+    self.inflight = Some(round);
     let rows = self.env.read_sqlite_committed(&task)?;
     let latest = rows.last().ok_or_else(|| "request_start missing dispatch row".to_string())?;
     let key = self.register_gen_marker(generation, &task, latest.epoch)?;
@@ -360,37 +371,48 @@ impl ShellItfReplayDriver {
     Ok(())
   }
 
-  fn resolve_external_start(&mut self, generation: u64) -> Result<(), String> {
-    let marker =
-      self.gen_to_marker.get(&generation).cloned().ok_or_else(|| format!("missing marker for gen={generation}"))?;
-    self.env.record_external_start_resolved(&marker)?;
-    self.env.set_flag("gate-down", false)?;
-    Ok(())
+  fn resolve_external_start(&mut self, _generation: u64) -> Result<(), String> {
+    let round = self.inflight.as_mut().ok_or_else(|| "resolve_external_start without inflight launch".to_string())?;
+    round.send_cmd("resolve")?;
+    round.wait_for("resolved")
   }
 
   fn commit_delivery_to_db(&mut self, generation: u64) -> Result<(), String> {
     self.env.set_flag("gate-down", false)?;
     self.env.set_flag("hidden", false)?;
-    self.env.set_flag("marked", true)?;
-    self.env.reset_sim_clock()?;
-    self.env.advance_clock(RetrySchedule::MAX_BACKOFF_SECS);
-    let stop_at = self.stop_during_worker_start.then_some(89_u64);
-    let interrupted = self.env.drive(RuntimeInput::Timer(TimerInput::OutboxDue), stop_at)?;
-    if self.stop_during_worker_start {
-      if !interrupted {
-        return Err("Scenario 5 expected drive_until to observe stop interruption during settlement".to_string());
+    if let Some(round) = self.inflight.take() {
+      let interrupted = self.env.finish_inflight_launch(round, "commit")?;
+      if self.stop_during_worker_start {
+        if !interrupted {
+          return Err("Scenario 5 expected same-round drive_until to observe stop interruption".to_string());
+        }
+        let all_calls = self.env.read_calls()?;
+        let round_calls: Vec<&str> = all_calls.lines().skip(self.calls_len_at_inflight_start).collect();
+        if round_calls != ["list", "start", "record"] {
+          return Err(format!(
+            "Scenario 5 expected same-round [list, start, record] without ReconcileStart; got {round_calls:?}"
+          ));
+        }
+        let elapsed = self.env.read_sim_clock()?;
+        if elapsed != 147 {
+          return Err(format!("Scenario 5 expected sim clock 147 after list+start+record, got {elapsed}"));
+        }
       }
-      let calls = self.env.read_calls()?;
-      if !calls.lines().any(|line| line == "record") {
-        return Err(format!("Scenario 5 expected gate record completion before stop; calls={calls:?}"));
-      }
+    } else {
+      self.env.set_flag("marked", true)?;
+      self.env.reset_sim_clock()?;
+      self.env.advance_clock(RetrySchedule::MAX_BACKOFF_SECS);
+      let _ = self.env.drive(RuntimeInput::Timer(TimerInput::OutboxDue), None)?;
     }
     let task = self.ensure_task_enqueued()?;
     let rows = self.env.read_sqlite_committed(&task)?;
     let epoch = self.gen_to_epoch.get(&generation).copied().ok_or_else(|| format!("unknown gen {generation}"))?;
-    let committed = rows
-      .iter()
-      .find(|r| r.epoch == epoch && r.dispatch_id.is_some() && r.outbox_status.as_deref() == Some("delivered"));
+    let committed = rows.iter().find(|r| {
+      !r.acknowledged_old_run
+        && r.epoch == epoch
+        && r.dispatch_id.is_some()
+        && r.outbox_status.as_deref() == Some("delivered")
+    });
     if committed.is_none() {
       return Err(format!("SQLite commit missing for gen={generation} (epoch={epoch})"));
     }
@@ -419,18 +441,17 @@ impl ShellItfReplayDriver {
   fn restart_before_db_commit(&mut self, ext_already_started: bool) -> Result<(), String> {
     self.pre_commit_restart_started = Some(ext_already_started);
     self.stop_during_worker_start = false;
-    if self.active_gen == 1 {
-      self.gen1_restart_unreconciled = true;
+    if let Some(round) = self.inflight.take() {
+      self.env.set_flag("hidden", true)?;
+      let cmd = if ext_already_started { "lose-started" } else { "lose" };
+      let _ = self.env.finish_inflight_launch(round, cmd)?;
     }
     self.env.set_flag("marked", ext_already_started)?;
     self.env.set_flag("hidden", !ext_already_started)?;
     if ext_already_started {
-      let marker = self
-        .gen_to_marker
-        .get(&self.active_gen)
-        .cloned()
-        .ok_or_else(|| format!("missing marker for active gen {}", self.active_gen))?;
-      self.env.record_external_start_resolved(&marker)?;
+      // 外部で起動済みの旧ワーカーは生存中（reconcile_worker が未終了として拒否する実状態）。
+      self.env.set_old_worker_verdict("live")?;
+      self.env.set_flag("old-run-unreconciled", false)?;
     } else {
       let idempotency_key = self
         .gen_to_idempotency_key
@@ -439,6 +460,7 @@ impl ShellItfReplayDriver {
         .ok_or_else(|| format!("missing idempotency key for active gen {}", self.active_gen))?;
       self.env.simulate_in_flight_crash(&idempotency_key)?;
       std::fs::write(self.env.dir.path().join("starts"), "").map_err(|e| format!("clear starts: {e}"))?;
+      self.env.set_flag("old-run-unreconciled", true)?;
     }
     let history = self.env.read_orca_history(&self.gen_to_marker)?;
     let current_reqs = history.requests.get(&self.active_gen).copied().unwrap_or(0);
@@ -450,11 +472,14 @@ impl ShellItfReplayDriver {
   fn restart_after_outcome_before_db_commit(&mut self) -> Result<(), String> {
     // 外部実起動は既に resolveExternalStart で計上済み（starts に記録済み）なので二重加算せず再起動する。
     self.pre_commit_restart_started = Some(true);
-    if self.active_gen == 1 {
-      self.gen1_restart_unreconciled = true;
+    if let Some(round) = self.inflight.take() {
+      self.env.set_flag("hidden", true)?;
+      let _ = self.env.finish_inflight_launch(round, "lose")?;
     }
     self.env.set_flag("marked", true)?;
     self.env.set_flag("hidden", false)?;
+    self.env.set_old_worker_verdict("live")?;
+    self.env.set_flag("old-run-unreconciled", false)?;
     let history = self.env.read_orca_history(&self.gen_to_marker)?;
     let current_reqs = history.requests.get(&self.active_gen).copied().unwrap_or(0);
     self.requests_at_pre_commit_restart = Some(current_reqs);
@@ -465,14 +490,12 @@ impl ShellItfReplayDriver {
   fn reconcile_pending_commit(&mut self) -> Result<(), String> {
     let already_started = self.pre_commit_restart_started.ok_or_else(|| "no pending restart".to_string())?;
     self.env.reset_sim_clock()?;
+    self.env.set_flag("old-run-unreconciled", false)?;
     self.env.set_flag("hidden", !already_started)?;
     self.env.set_flag("gate-down", true)?;
     self.env.advance_clock(60);
     let stop_at = (!already_started).then_some(1_u64);
     let _ = self.env.boot_and_restart_until(stop_at)?;
-    if self.active_gen == 1 {
-      self.gen1_restart_unreconciled = false;
-    }
     Ok(())
   }
 
@@ -483,7 +506,8 @@ impl ShellItfReplayDriver {
   }
 
   fn request_stop(&mut self) {
-    if !self.gen_to_epoch.is_empty() {
+    if let Some(round) = &self.inflight {
+      round.request_stop();
       self.stop_during_worker_start = true;
     }
   }
@@ -501,17 +525,24 @@ impl ShellItfReplayDriver {
   }
 
   fn finish_stop_after_commit(&mut self) -> Result<(), String> {
-    let task = self.ensure_task_enqueued()?;
-    let rows = self.env.read_sqlite_committed(&task)?;
-    let has_committed = rows.iter().any(|r| r.dispatch_id.is_some() && r.outbox_status.as_deref() == Some("delivered"));
-    if !has_committed {
-      return Err("finishStopAfterCommit refused: SQLite has no committed dispatch".to_string());
+    // 既知の外部起動結果が未確定のまま停止に入った場合でも、実ランタイムは結果を落とさず永続化して停止する。
+    if let Some(round) = self.inflight.take() {
+      self.env.set_flag("gate-down", false)?;
+      self.env.set_flag("hidden", false)?;
+      let _ = self.env.finish_inflight_launch(round, "commit")?;
     }
     self.env.core = None;
     Ok(())
   }
 
   fn finish_stop_preserving_unconfirmed(&mut self) -> Result<(), String> {
+    if let Some(round) = self.inflight.take() {
+      self.env.set_flag("hidden", true)?;
+      let interrupted = self.env.finish_inflight_launch(round, "lose")?;
+      if !interrupted {
+        return Err("Scenario 5b expected same-round drive_until to observe stop interruption".to_string());
+      }
+    }
     let task = self.ensure_task_enqueued()?;
     let rows = self.env.read_sqlite_committed(&task)?;
     let preserved = rows.iter().rev().find(|r| {
@@ -528,6 +559,26 @@ impl ShellItfReplayDriver {
 
   fn restart_from_stopped_unconfirmed(&mut self, ext_already_started: bool) -> Result<(), String> {
     self.persisted_unconfirmed_key = None;
+    if ext_already_started {
+      // 成否不明停止時に外部で既に起動完了していたケース：偽 Orca 側の外部結果・listing を整備して再起動する。
+      let marker = self
+        .gen_to_marker
+        .get(&self.active_gen)
+        .cloned()
+        .ok_or_else(|| format!("missing marker for active gen {}", self.active_gen))?;
+      let path = self.env.dir.path().join("starts");
+      let mut text = std::fs::read_to_string(&path).map_err(|e| format!("read starts: {e}"))?;
+      if !text.lines().any(|line| line.contains(&marker)) {
+        text.push_str(&format!("{marker}\n"));
+        std::fs::write(&path, text).map_err(|e| format!("write starts: {e}"))?;
+      }
+      let issued_path = self.env.dir.path().join("issued-dispatches");
+      let mut issued = std::fs::read_to_string(&issued_path).map_err(|e| format!("read issued-dispatches: {e}"))?;
+      if !issued.lines().any(|line| line.contains(&marker)) {
+        issued.push_str(&format!("ctx_clock_1\t{marker}\n"));
+        std::fs::write(&issued_path, issued).map_err(|e| format!("write issued-dispatches: {e}"))?;
+      }
+    }
     self.restart_before_db_commit(ext_already_started)
   }
 
@@ -539,7 +590,7 @@ impl ShellItfReplayDriver {
     let issued = self.env.read_issued_dispatches()?;
     let mut latest = None;
     for row in &rows {
-      if row.outbox_status.as_deref() == Some("delivered") {
+      if !row.acknowledged_old_run && row.outbox_status.as_deref() == Some("delivered") {
         latest = Some(self.map_delivered_row(row, &issued)?);
       }
     }
@@ -644,7 +695,7 @@ impl ShellItfReplayDriver {
     let mut committed = Vec::new();
     let mut latest = None;
     for row in &rows {
-      if row.outbox_status.as_deref() == Some("delivered") {
+      if !row.acknowledged_old_run && row.outbox_status.as_deref() == Some("delivered") {
         match self.map_delivered_row(row, &issued) {
           | Ok(triple) => {
             committed.push(triple.0);

@@ -1,5 +1,6 @@
 // -*- mode: Quint; -*-
-// 負対照ミュータント 5：worker-start 開始後の停止要求で即終了し、SQLite へ確定せず停止する欠陥。
+// 負対照ミュータント 5：外部結果判明後（PhaseStartOutcomeKnown）の停止要求で、
+// 得られた結果を SQLite へ確定せず即停止する欠陥（負対照 8 の未確定配送破棄と境界分離）。
 // 破壊対象不変条件：startedWorkPersistedOnStopInv
 
 module mutant_stop_drops_commit {
@@ -8,9 +9,9 @@ module mutant_stop_drops_commit {
   action init: bool = S::init
 
   action buggyImmediateStopWithoutCommit: bool = all {
-    S::phase == S::PhaseWorkerStarting,
+    S::phase == S::PhaseStartOutcomeKnown,
     S::stop_requested,
-    // 欠陥：結果確定・SQLite 保存を行わずに即 Stopped へ遷移する
+    // 欠陥：既知の起動結果を SQLite へ確定せずに即 Stopped へ遷移する
     S::phase' = S::PhaseStopped,
     S::current_gen' = S::current_gen,
     S::pending_delivery_key' = S::pending_delivery_key,
@@ -47,6 +48,7 @@ module mutant_stop_drops_commit {
   action step: bool = any {
     S::beginTaskList(1),
     S::requestStart(1),
+    S::resolveExternalStart(1),
     S::requestStop,
     buggyImmediateStopWithoutCommit,
   }
