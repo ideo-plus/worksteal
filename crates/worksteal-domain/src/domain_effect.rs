@@ -34,7 +34,7 @@ pub enum DomainEffect {
     /// 無効化された旧フェンシング世代番号。
     stale_epoch: FencingEpoch,
   },
-  /// `Escalated` 遷移または PR マージ後 Issue 閉じ漏れを担当中将へ通知する。
+  /// `Escalated` 遷移または PR マージ後 Issue 閉じ漏れを担当 Orca Bot へ通知する。
   NotifyLieutenant {
     /// 対象タスクキー。
     task_key: TaskKey,

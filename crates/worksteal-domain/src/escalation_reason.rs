@@ -1,4 +1,4 @@
-//! 担当中将へエスカレーション・通知する原因分類。
+//! 担当 Orca Bot へエスカレーション・通知する原因分類。
 
 use crate::{AttemptCount, RestrictedAction};
 

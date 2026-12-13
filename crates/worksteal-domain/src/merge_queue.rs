@@ -43,7 +43,7 @@ fn transition_task_to_merge_queue(
 ) -> bool {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  // `Escalated` は担当中将の手動解決まで GitHub 観測で動かさない。
+  // `Escalated` は担当 Orca Bot の手動解決まで GitHub 観測で動かさない。
   if matches!(
     prev_state,
     TaskState::InMergeQueue | TaskState::AwaitingIssueClose | TaskState::Completed | TaskState::Escalated
@@ -79,7 +79,7 @@ fn transition_task_to_merged(
 ) {
   let prev_state = pool.tasks[task_idx].state;
   let task_key = pool.tasks[task_idx].key;
-  // `Escalated` は担当中将の手動解決（`complete_escalated_task` など）まで GitHub 観測で動かさない。
+  // `Escalated` は担当 Orca Bot の手動解決（`complete_escalated_task` など）まで GitHub 観測で動かさない。
   if matches!(prev_state, TaskState::Completed | TaskState::Escalated) {
     outcome.push_event(DomainEvent::ObservationIgnored { task_key: Some(task_key) });
     return;

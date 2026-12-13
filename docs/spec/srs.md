@@ -18,9 +18,9 @@
 
 ### 1.2 適用範囲
 
-`worksteal` は macOS 上で `launchd` 常駐デーモンおよび CLI として動作し、複数リポジトリの GitHub Issue・Open PR・Merge Queue を監視して Orca ワーカーへの決定論的なタスク割当、マージキュー投入時のワーカー解放、脱落 PR および停止ワーカー残タスクの責務移譲スティーリング、複合ハートビートによる異常検知、フェンシングトークンによるスプリットブレイン防止、およびポイズンピル検知と担当中将へのエスカレーションを行う。
+`worksteal` は macOS 上で `launchd` 常駐デーモンおよび CLI として動作し、複数リポジトリの GitHub Issue・Open PR・Merge Queue を監視して Orca ワーカーへの決定論的なタスク割当、マージキュー投入時のワーカー解放、脱落 PR および停止ワーカー残タスクの責務移譲スティーリング、複合ハートビートによる異常検知、フェンシングトークンによるスプリットブレイン防止、およびポイズンピル検知と担当 Orca Bot へのエスカレーションを行う。
 
-要件分解、Issue 起票、設計承認、CI 経路変更承認、およびエスカレーション後の例外判断は `worksteal` の適用範囲外とし、担当中将（LLM）およびオーナーの責務とする。
+要件分解、Issue 起票、設計承認、CI 経路変更承認、およびエスカレーション後の例外判断は `worksteal` の適用範囲外とし、担当 Orca Bot（LLM）およびオーナーの責務とする。
 
 ### 1.3 関連文書
 
@@ -50,8 +50,8 @@
 | フェンシングトークン（`epoch`） | タスク割当およびスティーリングごとに単調増加する正整数世代番号（`FencingEpoch`）。旧ワーカーからの遅延書き込みや報告を拒否するために用いる。 |
 | スティーリング（責務移譲） | マージキューから脱落・エラーとなった PR、または停止・リース失効したワーカーのローカル deque 残タスクを、同一リポジトリプール内の空きワーカーへ移譲してリカバリする動作。 |
 | ポイズンピル | 同一タスクまたは PR が連続失敗または連続スティールの規定上限に到達し、自動再試行を続けても収束しない異常状態。 |
-| `Escalated` | 自動処理の対象外または上限超過により、`worksteal` が自動介入を停止して担当中将へ原因サマリ付きで通知した状態。 |
-| 担当中将 | リポジトリの判断・例外対応・承認申請を担う Orca Bot（例：`worksteal中将`）。 |
+| `Escalated` | 自動処理の対象外または上限超過により、`worksteal` が自動介入を停止して担当 Orca Bot へ原因サマリ付きで通知した状態。 |
+| 担当 Orca Bot | リポジトリの判断・例外対応・承認申請を担う Orca Bot（例：`worksteal-lieutenant`）。 |
 | TCB（Trusted Computing Base） | 形式検証の正しさを保証するために正しく動作すると前提せざるを得ない最小限の公理、ツールチェイン、コンパイラ、OS、ハードウェアの範囲。 |
 
 ---
@@ -63,7 +63,7 @@
 | ステークホルダー | 役割と関心事 |
 | --- | --- |
 | オーナー | 全体要件（Q1〜Q12）の決定権者。破壊的操作の防止、ホスト資源保護、禁止モデル抑止、および承認境界の遵守を求める。 |
-| 担当中将（LLM） | リポジトリ単位の運用責任者。定常フローを `worksteal` に委ね、要件分解・設計承認・`Escalated` 事案の判断に専念する。 |
+| 担当 Orca Bot（LLM） | リポジトリ単位の運用責任者。定常フローを `worksteal` に委ね、要件分解・設計承認・`Escalated` 事案の判断に専念する。 |
 | Orca ワーカー | 実際のコーディング・検証・PR 作成を実行するエージェント。重複割当や作業差分消失なくタスクを受け取る。 |
 | レビュアー・保守者 | SRS、Gherkin、Quint、Lean 4、MBT/PBT のトレーサビリティと機械検証ゲートにより品質を監査する。 |
 
@@ -121,7 +121,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q1
 - **受け入れシナリオ**：`SC-027`
-- **要求文**：運用者または担当中将から `worksteal pause`（全体または対象リポジトリ指定）を受け取ったとき、システムは即座に新規タスク割当、スティーリング起動、および自動再開を停止し、`worksteal resume` を受け取ったときに停止前の整合状態を維持したまま自動運転を再開しなければならない。
+- **要求文**：運用者または担当 Orca Bot から `worksteal pause`（全体または対象リポジトリ指定）を受け取ったとき、システムは即座に新規タスク割当、スティーリング起動、および自動再開を停止し、`worksteal resume` を受け取ったときに停止前の整合状態を維持したまま自動運転を再開しなければならない。
 
 #### REQ-WS-004：破壊的操作の不実行
 - **EARS 区分**：Unwanted behavior
@@ -173,7 +173,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q3
 - **受け入れシナリオ**：`SC-030`, `SC-037`
-- **要求文**：担当中将またはオーナーから `worksteal enqueue`（複数 Issue を 1 タスクへ束ねる投入例 `worksteal enqueue --repo <repo> --issues 101,102 [--parent-issue 100]`、および Issue 紐付けなしのローカル投入を含む）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外はタスクの主状態（`InMergeQueue`・`Escalated` 等）を破壊しない直交フラグ（`excluded_locally` / `excluded_by_label`）として保持して解除時に元状態へ復帰させ、上書きされた優先度を即時反映しなければならない。
+- **要求文**：担当 Orca Bot またはオーナーから `worksteal enqueue`（複数 Issue を 1 タスクへ束ねる投入例 `worksteal enqueue --repo <repo> --issues 101,102 [--parent-issue 100]`、および Issue 紐付けなしのローカル投入を含む）、`worksteal exclude`（一時除外）、または `worksteal reprioritize`（優先度上書き）を受け取ったとき、システムは GitHub 同期結果を破壊せずにローカル上書き層として合成し、一時除外はタスクの主状態（`InMergeQueue`・`Escalated` 等）を破壊しない直交フラグ（`excluded_locally` / `excluded_by_label`）として保持して解除時に元状態へ復帰させ、上書きされた優先度を即時反映しなければならない。
 
 ### 4.4 PR / Merge Queue 二段観測と冪等収束（Q4）
 
@@ -269,7 +269,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q7
 - **受け入れシナリオ**：`SC-014`
-- **要求文**：タスクのスティーリングが確定し新 `FencingEpoch` が発行されたとき、システムは旧ワーカーに対して中断通知または停止指示（`InterruptWorker`）を発行しなければならない。担当中将への引き継ぎ通知は、同一リポジトリ・タスク・新世代の起動成功を永続化してから配送し、未起動のまま配送を断念または取り消した場合は再起動後も送信してはならない。
+- **要求文**：タスクのスティーリングが確定し新 `FencingEpoch` が発行されたとき、システムは旧ワーカーに対して中断通知または停止指示（`InterruptWorker`）を発行しなければならない。担当 Orca Bot への引き継ぎ通知は、同一リポジトリ・タスク・新世代の起動成功を永続化してから配送し、未起動のまま配送を断念または取り消した場合は再起動後も送信してはならない。
 
 ### 4.8 スティーリング時の作業ツリー引き継ぎ（Q8）
 
@@ -305,7 +305,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q9
 - **受け入れシナリオ**：`SC-019`
-- **要求文**：もし同一タスクまたは PR の連続失敗・スティール回数（`AttemptCount`）が増加した場合、システムは設定されたバックオフ間隔（既定 `[30, 120, 300]` 秒）に従って `Cooldown` を適用し、回数が `retry.max_attempts`（既定 3 回、設定変更可）以上に到達したときは即座に `Escalated` へ遷移させ、原因サマリ付きで担当中将へ通知しなければならない。
+- **要求文**：もし同一タスクまたは PR の連続失敗・スティール回数（`AttemptCount`）が増加した場合、システムは設定されたバックオフ間隔（既定 `[30, 120, 300]` 秒）に従って `Cooldown` を適用し、回数が `retry.max_attempts`（既定 3 回、設定変更可）以上に到達したときは即座に `Escalated` へ遷移させ、原因サマリ付きで担当 Orca Bot へ通知しなければならない。
 
 #### REQ-WS-025：自動実行許可範囲と禁止操作 5 領域の無条件 `Escalated`
 - **EARS 区分**：Unwanted behavior
@@ -315,7 +315,7 @@ flowchart LR
 - **受け入れシナリオ**：`SC-020`, `SC-021`
 - **要求文**：システムは自動実行を「ワーカー起動・続行／リカバリ指示・通常ブランチ作業・通常 PR 更新・通常キュー再投入」に限定し、もし `ForcePush`（履歴破壊を伴うブランチ削除を含む）、`BranchProtectionChange`、`DesignApproval`、`CiWorkflowChangeApproval`、または `ExternalRepoOperation` のいずれかを要求された場合、自動実行を拒否して無条件に `Escalated` へ遷移させなければならない。
 
-### 4.10 担当中将（LLM）との責務分離（Q10）
+### 4.10 担当 Orca Bot（LLM）との責務分離（Q10）
 
 #### REQ-WS-026：決定論的フロー制御と判断・例外対応の分離
 - **EARS 区分**：Ubiquitous
@@ -323,7 +323,7 @@ flowchart LR
 - **検証手段**：MBT, AST リンタ
 - **根拠要件**：Q10
 - **受け入れシナリオ**：`SC-019`, `SC-021`, `SC-043`
-- **要求文**：システムは台帳維持、複合ハートビート、自動割当、マージキュー投入解放、脱落スティーリング、および枠・WIP・`bug-first`・依存関係の強制を決定論的ロジックのみで完結させ、要件分解、設計承認、`Escalated` 事案の原因判断、および PR マージ後の Issue 閉じ漏れ対応はすべて担当中将へ原因サマリ（タスク ID、履歴、`epoch`、差分状態、失敗理由、または未クローズ Issue 一覧）付きで委譲しなければならない。
+- **要求文**：システムは台帳維持、複合ハートビート、自動割当、マージキュー投入解放、脱落スティーリング、および枠・WIP・`bug-first`・依存関係の強制を決定論的ロジックのみで完結させ、要件分解、設計承認、`Escalated` 事案の原因判断、および PR マージ後の Issue 閉じ漏れ対応はすべて担当 Orca Bot へ原因サマリ（タスク ID、履歴、`epoch`、差分状態、失敗理由、または未クローズ Issue 一覧）付きで委譲しなければならない。
 
 ### 4.11 YAML 設定スキーマ検証と再読込（Q12）
 
@@ -375,7 +375,7 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q4, Q10, オーナー追記仕様（Issue #9）
 - **受け入れシナリオ**：`SC-042`, `SC-043`
-- **要求文**：タスクに対応する PR がマージされたことを観測したとき、システムはリコンシリエーションで `linked_issues` 全件が GitHub 上で `CLOSED` になったことを照合し、全件 `CLOSED`（または `linked_issues` が空）であればタスクを `Completed` へ遷移させ、猶予時間（`issue_close_verify_grace_sec`）経過後も 1 件以上が未クローズのまま残る場合は `AwaitingIssueClose` を維持しつつ閉じ漏れとして担当中将へ未クローズ Issue 一覧付きの警告・通知（`NotifyLieutenant`）を発行し、閉じ漏れを黙殺してはならない。
+- **要求文**：タスクに対応する PR がマージされたことを観測したとき、システムはリコンシリエーションで `linked_issues` 全件が GitHub 上で `CLOSED` になったことを照合し、全件 `CLOSED`（または `linked_issues` が空）であればタスクを `Completed` へ遷移させ、猶予時間（`issue_close_verify_grace_sec`）経過後も 1 件以上が未クローズのまま残る場合は `AwaitingIssueClose` を維持しつつ閉じ漏れとして担当 Orca Bot へ未クローズ Issue 一覧付きの警告・通知（`NotifyLieutenant`）を発行し、閉じ漏れを黙殺してはならない。
 
 ---
 
@@ -388,7 +388,7 @@ flowchart LR
 | Orca CLI | 出力→入力 | ローカルプロセス実行（`orca`） | ワーカー状態照会、起動・再開・中断通知。タイムアウトおよび終了コード検証を必須とする。 |
 | Git / Worktree | 出力→入力 | ローカルプロセス実行（`git`） | リモート PR ブランチ取得、child worktree 作成、未 push / 未コミット差分検査。元 worktree 破壊や force push を禁止。 |
 | ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`heavy-queue status` | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
-| 担当中将通知 | 出力 | Orca メール／ボット通知経路 | `Escalated` 遷移時および PR マージ後の Issue 閉じ漏れ検知時に原因サマリまたは未クローズ Issue 一覧を送信。秘密情報を含めない。 |
+| 担当 Orca Bot 通知 | 出力 | Orca メール／Orca Bot 通知経路 | `Escalated` 遷移時および PR マージ後の Issue 閉じ漏れ検知時に原因サマリまたは未クローズ Issue 一覧を送信。秘密情報を含めない。 |
 | Prometheus メトリクス | 出力 | HTTP `GET /metrics`（既定 `127.0.0.1`、任意の有効 IP 指定可） | 読み取り専用。`vega-nas` 等からの直接収集に対応。資格情報や作業差分本文を露出しない。 |
 | 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 単調永続化、正規化 26 文字 ULID 主キー、アクティブ Issue / PR 一意制約、クラッシュ復元。 |
 
@@ -496,7 +496,7 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 | Q7 | 単調増加 `epoch` 発行・旧 `epoch` 拒否・旧ワーカー中断通知の二段守り | `REQ-WS-018`, `REQ-WS-019`, `REQ-WS-020`, `REQ-WS-033` | `SC-012`, `SC-013`, `SC-014`, `SC-035` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q8 | 作業ツリー引き継ぎ 3 分岐と未 push 差分の黙殺・消失禁止 | `REQ-WS-021`, `REQ-WS-022`, `REQ-WS-023` | `SC-006`, `SC-015`, `SC-016`, `SC-017`, `SC-018` | Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q9 | ポイズンピル 3 回上限＋バックオフ、許可範囲限定と禁止操作 5 領域 `Escalated` | `REQ-WS-004`, `REQ-WS-024`, `REQ-WS-025` | `SC-019`, `SC-020`, `SC-021` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
-| Q10 | 定常の決定論的フロー制御と担当中将（LLM）の判断・例外・閉じ漏れ対応の責務分離 | `REQ-WS-026`, `REQ-WS-037` | `SC-019`, `SC-021`, `SC-042`, `SC-043` | Quint, MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
+| Q10 | 定常の決定論的フロー制御と担当 Orca Bot（LLM）の判断・例外・閉じ漏れ対応の責務分離 | `REQ-WS-026`, `REQ-WS-037` | `SC-019`, `SC-021`, `SC-042`, `SC-043` | Quint, MBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q11 | 形式検証 2 層分離（Lean 4 7 定理 / Quint / MBT / PBT / AST リンタ / Prometheus） | `REQ-WS-027`, `REQ-WS-028`, `REQ-WS-029`, `REQ-WS-030`, `REQ-WS-033` | `SC-032`, `SC-033`, `SC-034`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q12 | `worksteal.yaml` 宣言的記述、起動時 Fail-First 検証、再読込原子維持、PBT | `REQ-WS-031`, `REQ-WS-032` | `SC-022`, `SC-023`, `SC-024`, `SC-025`, `SC-036` | PBT, MBT | [config-schema.md](../design/config-schema.md) |
 | オーナー追記仕様（Issue #9） | ULID サロゲートキー（`TaskKey { hi, lo }`）、1 タスク対複数 Issue・0..1 PR、Issue 排他性・PR 一意性、依存全件解決、最高優先度継承、マージ後全件 `CLOSED` 照合 | `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036`, `REQ-WS-037` | `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041`, `SC-042`, `SC-043` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |

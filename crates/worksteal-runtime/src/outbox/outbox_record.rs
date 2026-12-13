@@ -76,7 +76,7 @@ impl OutboxRecord {
     matches!(self.payload, OutboxPayload::Launch(_))
   }
 
-  /// 担当中将への連絡か（`DeadLetter` の通知を連鎖させない判定に使う）。
+  /// 担当 Orca Bot への連絡か（`DeadLetter` の通知を連鎖させない判定に使う）。
   pub const fn is_notice(&self) -> bool {
     matches!(self.payload, OutboxPayload::Notice(_))
   }

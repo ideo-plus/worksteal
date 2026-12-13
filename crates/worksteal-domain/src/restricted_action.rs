@@ -1,6 +1,6 @@
 //! 無条件で `Escalated` へ倒すべき禁止操作 5 領域。
 
-/// 自動実行を禁止し担当中将・オーナーへエスカレーションする操作領域。
+/// 自動実行を禁止し担当 Orca Bot・オーナーへエスカレーションする操作領域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestrictedAction {
   /// `git push --force` および履歴破壊を伴うブランチ削除。

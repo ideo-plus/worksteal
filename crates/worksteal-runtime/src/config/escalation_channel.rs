@@ -1,6 +1,6 @@
-//! 担当中将への通知経路（`escalation.channel`）。
+//! 担当 Orca Bot への通知経路（`escalation.channel`）。
 
-/// 担当中将への通知経路（`escalation.channel`）。
+/// 担当 Orca Bot への通知経路（`escalation.channel`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalationChannel {
   /// Orca のメールで通知する。

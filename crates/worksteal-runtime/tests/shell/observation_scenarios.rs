@@ -111,7 +111,7 @@ fn awaiting_issue_close(world: &mut World) -> TaskUlid {
   task
 }
 
-/// REV37-013：Issue を引けない（`Malformed`）取得が続くタスクは、上限の回数で取り直しを止めて担当中将へ 1 回知らせる。
+/// REV37-013：Issue を引けない（`Malformed`）取得が続くタスクは、上限の回数で取り直しを止めて担当 Orca Bot へ 1 回知らせる。
 #[test]
 fn repeatedly_malformed_fetch_stops_and_notifies_once() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);

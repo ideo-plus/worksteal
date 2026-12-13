@@ -155,7 +155,7 @@ pub fn resume_repo(pool: &mut RepoPool) -> TransitionOutcome {
   set_pool_paused(pool, false)
 }
 
-/// `AwaitingIssueClose` 状態のタスクを担当中将の明示指示で `Completed` へ完了させる。
+/// `AwaitingIssueClose` 状態のタスクを担当 Orca Bot の明示指示で `Completed` へ完了させる。
 pub fn complete_awaiting_task_manually(
   pool: &mut RepoPool,
   task_key: TaskKey,
@@ -179,7 +179,7 @@ pub fn complete_awaiting_task_manually(
   Ok(outcome)
 }
 
-/// `Escalated` 状態のタスクを担当中将の明示指示で復帰させ、`attempts` を `0` へリセットする。
+/// `Escalated` 状態のタスクを担当 Orca Bot の明示指示で復帰させ、`attempts` を `0` へリセットする。
 pub fn recover_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<TransitionOutcome, DomainError> {
   let Some(task_idx) = find_task_index(pool, task_key) else {
     return Err(DomainError::TaskNotFound);
@@ -201,7 +201,7 @@ pub fn recover_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<
   Ok(outcome)
 }
 
-/// 外部の判定（禁止操作の要求・引き継ぎ不能な未 push 差分）でタスクを `Escalated` へ倒し、担当中将へ通知する。
+/// 外部の判定（禁止操作の要求・引き継ぎ不能な未 push 差分）でタスクを `Escalated` へ倒し、担当 Orca Bot へ通知する。
 ///
 /// 検査順は `TaskNotFound` → `InvalidStateTransition`（`Completed` / `Escalated`）とし、すべて状態を変更する前に判定する。
 /// 受理時は有効リースを外して担当スロットを `Idle` へ戻し（`InterruptWorker` を発行）、`global_queue` から除く。
@@ -245,7 +245,7 @@ pub fn escalate_task(
   Ok(outcome)
 }
 
-/// `Escalated` 状態のタスクを担当中将の明示指示で `Completed` へ完了させ、`attempts` を `0` へリセットする。
+/// `Escalated` 状態のタスクを担当 Orca Bot の明示指示で `Completed` へ完了させ、`attempts` を `0` へリセットする。
 ///
 /// `GlobalPriorityQueue` とすべての `LocalDeque` から除く（`Completed` のタスクをキューへ残さない）。
 pub fn complete_escalated_task(pool: &mut RepoPool, task_key: TaskKey) -> Result<TransitionOutcome, DomainError> {
