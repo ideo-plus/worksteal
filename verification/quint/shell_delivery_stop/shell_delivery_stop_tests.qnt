@@ -321,4 +321,27 @@ module shell_delivery_stop_tests {
           and db_committed_key == Some(1)
           and persisted_unconfirmed_key == None
       )
+
+  // シナリオ 5f（SC-035 / REQ-WS-033）：
+  // 未起動の旧配送（seedUnknownOldLaunch(ExtNotStarted)）を停止しても同一配送キーを永続保持し、
+  // 再起動後に外部実起動が確認された場合は同一キー照合で旧 Run 稼働中（KnowAlive）を確認して確定する。
+  run sc035ShellScenario5fSeedUnknownNotStartedStopAndReconcileTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(requestStop)
+      .then(finishStopPreservingUnconfirmed)
+      .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit(true))
+      .then(commitDeliveryToDb(1))
+      .expect(
+        inv
+          and phase == PhaseCommitted
+          and old_run_knowledge == KnowAlive
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and db_committed_key == Some(1)
+          and persisted_unconfirmed_key == None
+      )
 }

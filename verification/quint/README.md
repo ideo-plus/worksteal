@@ -160,12 +160,12 @@
 
 - **ファイル構成**：
   - [shell_delivery_stop/shell_delivery_stop.qnt](shell_delivery_stop/shell_delivery_stop.qnt)：外部起動要求（`requestStart`）・外部結果判明（`resolveExternalStart`）・SQLite 確定（`commitDeliveryToDb`）を別々の遷移へ分離した Shell 境界モデル（全 19 action・5 不変条件＋合成 `inv`、Veil 規則準拠で予約語 `invariant` 不使用）。
-  - [shell_delivery_stop/shell_delivery_stop_tests.qnt](shell_delivery_stop/shell_delivery_stop_tests.qnt)：5 境界（14 正例シナリオ＋ガード遮断 `.fail()` 6 本＋`initInvTest` 計 21 本）。
+  - [shell_delivery_stop/shell_delivery_stop_tests.qnt](shell_delivery_stop/shell_delivery_stop_tests.qnt)：5 境界（15 正例シナリオ＋ガード遮断 `.fail()` 6 本＋`initInvTest` 計 22 本）。
   - [shell_delivery_stop/mutants/](shell_delivery_stop/mutants/)：5 不変条件の境界を 1 件ずつ破る負対照ミュータント 9 本（各ミュータントは `quint run` 違反検出＋決定論的反例 `counterexampleTest` を併設）。
   - [shell_delivery_stop/traces/](shell_delivery_stop/traces/)：[../../scripts/gen_shell_itf_corpus.py](../../scripts/gen_shell_itf_corpus.py) で実 `quint` CLI からバージョン非依存・決定的に生成した正例シナリオ ITF（`scenarios/*.itf.json`＋`*.steps.json`）、全 9 ミュータント反例 ITF（`mutants/*.itf.json`＋`*.steps.json`）、および全ファイルの SHA-256 を記録した `MANIFEST.json`。
   - [../../crates/worksteal-runtime/tests/shell_itf/main.rs](../../crates/worksteal-runtime/tests/shell_itf/main.rs)：既存の `ItfTrace`・`ItfState`・`ItfValue` と `mbt::actionTaken` / `mbt::nondetPicks`（および `.steps.json`）を再利用しつつ、`HarnessMirror` 依存の `TraceReplay`（`tests/mbt/`）とは分離した **Shell 専用 ITF リプレイドライバ**（実時間 `sleep` 0・偽 Orca 同期点・模擬時計・実 SQLite 再オープン観測）。
 - **実 Quint ITF と手書き入力の区別**：
-  - **実 Quint 出力 ITF を直接再生する試験**（`scenarios.rs`）：正常系 14 シナリオ（`traces/scenarios/*.itf.json`＋`*.steps.json`）、負対照ミュータント 9 本（`traces/mutants/*.itf.json`＋`*.steps.json`）、および実ランタイム停止再確認欠落負対照 1 本（シナリオ 4 実 ITF＋同一停止条件で再確認のみを除去する `SkipStopRecheckAfterTaskList`）。
+  - **実 Quint 出力 ITF を直接再生する試験**（`scenarios.rs`）：正常系 15 シナリオ（`traces/scenarios/*.itf.json`＋`*.steps.json`）、負対照ミュータント 9 本（`traces/mutants/*.itf.json`＋`*.steps.json`）、および実ランタイム停止再確認欠落負対照 1 本（シナリオ 4 実 ITF＋同一停止条件で再確認のみを除去する `SkipStopRecheckAfterTaskList`）。
   - **不正入力検証用の最小手書き JSON を使うユニット試験**（`scenarios.rs`）：`unsupported_action_fails_replay`、`missing_expected_itf_field_fails_replay`、`duplicate_map_key_in_itf_fails_parsing`、`missing_observation_and_extra_generation_key_fail_comparison`、`reconcile_pending_commit_requires_explicit_marker_visible_pick` の 5 本のみ。
 
 ### 4.1 5 境界・9 負対照対応表（SRS・Gherkin・Quint 遷移・Shell ITF 観測点・負対照）
@@ -181,11 +181,11 @@
 ### 4.2 探索範囲・有限定数・実測結果・限界
 
 - **有限定数と探索上限**：`GENS = Set(1, 2)`（2 世代）・1 タスク単位。
-  - `quint test verification/quint/shell_delivery_stop/shell_delivery_stop_tests.qnt`：全 21 本通過（正例 14・ガード否定 `.fail()` 6・`initInvTest` 1）。
+  - `quint test verification/quint/shell_delivery_stop/shell_delivery_stop_tests.qnt`：全 22 本通過（正例 15・ガード否定 `.fail()` 6・`initInvTest` 1）。
   - `quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt`：`[ok] No violation found`。
   - 負対照ミュータント全 9 本（`quint run --max-steps=15 --invariant=targetInv`）：9 / 9 `[violation]` 検出。
   - Apalache 有界記号検査（`--kind apalache`, `quint verify --max-steps=12 --invariant=inv`）：`The outcome is: NoError` / `[ok] No violation found`。
-  - Shell 専用 ITF リプレイ（`RUSTFLAGS="-D warnings" cargo test -p worksteal-runtime --test shell_itf --locked`）：31 / 31 通過（実 Quint ITF 14 正例＋9 ミュータント反例＋1 ランタイム負対照＋7 ユニット試験）。
+  - Shell 専用 ITF リプレイ（`RUSTFLAGS="-D warnings" cargo test -p worksteal-runtime --test shell_itf --locked`）：33 / 33 通過（実 Quint ITF 15 正例＋9 ミュータント反例＋1 ランタイム負対照＋1 `LaunchedUnrecorded` ゲート再試行＋7 ユニット試験）。
 - **探索範囲外の限界**：
   1. **有界ステップ・世代上限**：Apalache は最大 12 ステップ、モデルは 2 世代（`gen ∈ {1, 2}`）・1 タスクを上限とする。3 世代以上の多重再割当鎖や 13 ステップ超の長鎖はランダム探索（20 ステップ × 2000 サンプル）および Rust 結合試験で補完する。
   2. **複数タスク同時競合・OS 実プロセス境界**：複数タスク同時起動競合は `tests/shell/simultaneous_launches.rs`、実 OS シグナル・ソケット・ファイルシステム障害は `tests/shell/` および `crates/worksteal-cli/tests/e2e/` で補完し、実 Orca / 実 GitHub ネットワーク境界はモデル外（TCB）とする。

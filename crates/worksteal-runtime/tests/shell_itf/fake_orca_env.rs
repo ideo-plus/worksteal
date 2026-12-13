@@ -29,6 +29,8 @@ use crate::expected_state::ShellKnowledge;
 use crate::fault_injection::ShellFaultMode;
 
 pub const ALPHA: &str = "acme/alpha";
+const ALPHA_ORCA_REPO_ID: &str = "00000000-0000-4000-8000-000000000000";
+const ALPHA_DISPLAY_NAME: &str = "alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
 const GATE_COMMAND: &str = "/usr/local/bin/claude-start-gate";
 const EMPTY_LISTING: &str = r#"{"runId":"run_clock","count":0,"tasks":[]}"#;
@@ -50,9 +52,13 @@ pub enum SyncEvent {
 pub enum RecordCmd {
   /// `record-start` を通常実行して SQLite 確定へ進める。
   Commit,
-  /// 結果受信後・DB 配送確定前の障害（`LaunchedUnrecorded`）を再現する。
+  /// `record-start` 失敗（`LaunchedUnrecorded`＝dispatch 保存済み・ゲート記録未完了）を再現する。
   FailGate,
+  /// 外部成功応答（dispatchId）受信後、`RuntimeCore` へ結果を渡して SQLite へ保存する前にプロセス異常終了を再現する。
+  AbortBeforeCore,
 }
+
+struct AbortBeforeCoreSignal;
 
 struct ExitNotifier(Sender<SyncEvent>);
 
@@ -69,27 +75,37 @@ struct SyncPointOrcaPort {
   skip_stop_recheck_after_task_list: bool,
 }
 
+impl SyncPointOrcaPort {
+  fn sync_record_start(
+    &mut self,
+    run: impl FnOnce(&mut OrcaCliAdapter) -> Result<(), PortError>,
+  ) -> Result<(), PortError> {
+    if self.skip_stop_recheck_after_task_list {
+      return run(&mut self.inner);
+    }
+    let _ = self.events_tx.send(SyncEvent::OutcomeReceived);
+    match self.record_cmd_rx.recv_timeout(SYNC_WAIT_TIMEOUT) {
+      | Ok(RecordCmd::Commit) => run(&mut self.inner),
+      | Ok(RecordCmd::FailGate) => {
+        Err(PortError::new(PortErrorKind::Unavailable, "simulated gate failure after outcome"))
+      },
+      | Ok(RecordCmd::AbortBeforeCore) => std::panic::panic_any(AbortBeforeCoreSignal),
+      | Err(_) => Err(PortError::new(PortErrorKind::Unavailable, "record_start sync channel closed")),
+    }
+  }
+}
+
 impl OrcaPort for SyncPointOrcaPort {
   fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
     self.inner.check_start_gate(repo)
   }
 
   fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError> {
-    if self.skip_stop_recheck_after_task_list {
-      return self.inner.record_start(repo);
-    }
-    let _ = self.events_tx.send(SyncEvent::OutcomeReceived);
-    match self.record_cmd_rx.recv_timeout(SYNC_WAIT_TIMEOUT) {
-      | Ok(RecordCmd::Commit) => self.inner.record_start(repo),
-      | Ok(RecordCmd::FailGate) => {
-        Err(PortError::new(PortErrorKind::Unavailable, "simulated crash after outcome before DB delivery commit"))
-      },
-      | Err(_) => Err(PortError::new(PortErrorKind::Unavailable, "record_start sync channel closed")),
-    }
+    self.sync_record_start(|inner| inner.record_start(repo))
   }
 
-  fn record_start_for(&mut self, repo: &RepoId, _orca_repo_id: &str) -> Result<(), PortError> {
-    self.record_start(repo)
+  fn record_start_for(&mut self, repo: &RepoId, orca_repo_id: &str) -> Result<(), PortError> {
+    self.sync_record_start(|inner| inner.record_start_for(repo, orca_repo_id))
   }
 
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
@@ -230,13 +246,13 @@ impl FakeOrcaSyncEnv {
   pub fn new() -> Result<Self, String> {
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let db = dir.path().join("state").join("worksteal.db");
+    let quoted_db = serde_json::to_string(&db.display().to_string()).map_err(|e| format!("quote sqlite_path: {e}"))?;
     let yaml = format!(
-      "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: {}\nwebhook:\n  \
+      "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: {quoted_db}\nwebhook:\n  \
        secret_env: {SECRET_ENV}\norca:\n  start_gate_command: {GATE_COMMAND}\nrepositories:\n  - repo: {ALPHA}\n    \
-       orca_repo_id: 00000000-0000-4000-8000-000000000000\n    local_clone_path: /srv/repos/r0\n    lieutenant_bot: \
+       orca_repo_id: {ALPHA_ORCA_REPO_ID}\n    local_clone_path: /srv/repos/r0\n    lieutenant_bot: \
        lieutenant\n    max_workers: 1\n    allowed_agents: [claude]\n    allowed_models: [gemini-4-neon-medium]\n    \
-       forbidden_models: [\"*high*\", \"*xhigh*\"]\n",
-      db.display()
+       forbidden_models: [\"*high*\", \"*xhigh*\"]\n"
     );
     fs::write(dir.path().join("worksteal.yaml"), yaml).map_err(|e| format!("write config: {e}"))?;
     for (name, content) in [
@@ -543,15 +559,23 @@ impl FakeOrcaSyncEnv {
             notifier: &mut notifier,
           };
           let clock = FakeClock::new(TimestampSecs::new(now));
-          let report = if skip_recheck {
-            driver.drive(&mut core, &mut ports, &clock, input)
-          } else {
-            driver.drive_until(&mut core, &mut ports, &clock, input, &mut || thread_stop.load(Ordering::Acquire))
-          };
-          if let Some(fatal) = report.fatal {
-            Err(format!("fatal runtime error: {fatal:?}"))
-          } else {
-            Ok(report.interrupted)
+          let drive_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if skip_recheck {
+              driver.drive(&mut core, &mut ports, &clock, input)
+            } else {
+              driver.drive_until(&mut core, &mut ports, &clock, input, &mut || thread_stop.load(Ordering::Acquire))
+            }
+          }));
+          match drive_res {
+            | Ok(report) => {
+              if let Some(fatal) = report.fatal {
+                Err(format!("fatal runtime error: {fatal:?}"))
+              } else {
+                Ok(report.interrupted)
+              }
+            },
+            | Err(payload) if payload.is::<AbortBeforeCoreSignal>() => Ok(false),
+            | Err(payload) => std::panic::resume_unwind(payload),
           }
         },
         | Err(err) => Err(err),
@@ -796,9 +820,13 @@ fn build_clocked_orca(root: &Path, run_id: &str) -> Result<OrcaCliAdapter, Strin
     .map_err(|e| format!("caller: {e:?}"))?
     .with_run(run_id)
     .map_err(|e| format!("run: {e:?}"))?;
-  let names = RepoDisplayNames::parse(&json!({"repos": [{"id": "id", "displayName": "alpha"}]}))
-    .map_err(|e| format!("repos: {e:?}"))?;
-  let gate = StartGateClient::new(fake, Vec::new()).with_repo(FakeOrcaSyncEnv::repo_id()?, "id", &names);
+  let names = RepoDisplayNames::parse(&json!({
+    "repos": [{"id": ALPHA_ORCA_REPO_ID, "displayName": ALPHA_DISPLAY_NAME}]
+  }))
+  .map_err(|e| format!("repos: {e:?}"))?;
+  let gate = StartGateClient::new(fake, Vec::new())
+    .with_repo(FakeOrcaSyncEnv::repo_id()?, ALPHA_ORCA_REPO_ID, &names)
+    .with_display_names(names);
   let tree = WorktreePath::parse(&root.join("worktrees")).map_err(|e| format!("tree: {e}"))?;
   let layout = ChildWorktreeLayout::new(tree.clone(), tree, "ws").map_err(|e| format!("layout: {e:?}"))?;
   let adapter = OrcaCliAdapter::new(caller, gate, "claude")
@@ -931,6 +959,10 @@ case "$1:$2" in
     result="{\"workers\":[{\"taskId\":\"old\",\"dispatchId\":\"$did\"}],\"page\":{\"hasMore\":false}}"
     ;;
   record-start:*)
+    if [ "$2" != "--repo" ] || [ "$3" != "alpha" ]; then
+      echo "record-wrong-repo:$2:$3" >> calls
+      exit 1
+    fi
     if [ -f gate-down ]; then
       echo record-failed >> calls
       exit 1

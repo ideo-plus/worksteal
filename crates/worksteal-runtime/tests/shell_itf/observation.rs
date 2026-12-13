@@ -17,6 +17,8 @@ pub struct ShellObservation {
   pub unconfirmed_retryable: bool,
   /// 不可視印の保留照合（`reconcilePendingCommit(false)`）前後で消費した SQLite `attempts` 増分（`REQ-WS-033`：0 必須）。
   pub unconfirmed_attempt_delta_on_hold: u64,
+  /// `task-list` 中の停止（`abortBeforeWorkerStart`）前後で消費した SQLite `attempts` 増分（`REQ-WS-033`：0 必須）。
+  pub attempt_delta_on_pre_start_stop: u64,
   /// 世代別の外部起動要求回数（偽 Orca 履歴から取得）。
   pub requests_by_gen: BTreeMap<u64, u64>,
   /// 世代別の外部実起動回数（偽 Orca 履歴から取得）。
@@ -122,6 +124,9 @@ fn check_held_unconfirmed(expected: &ShellExpectedState, observed: &ShellObserva
     );
     check_eq("sqlite_unconfirmed_retryable", &true, &observed.unconfirmed_retryable, diffs);
     check_eq("sqlite_unconfirmed_attempt_delta_on_hold", &0_u64, &observed.unconfirmed_attempt_delta_on_hold, diffs);
+  }
+  if expected.phase == ShellPhase::Stopped && expected.stop_during_task_list && expected.db_committed_gen.is_none() {
+    check_eq("sqlite_attempt_delta_on_pre_start_stop", &0_u64, &observed.attempt_delta_on_pre_start_stop, diffs);
   }
 }
 

@@ -66,6 +66,8 @@ pub struct ShellItfReplayDriver {
   requests_at_last_pre_commit_restart: Option<u64>,
   /// 直近の印不可視保留照合で `outbox_entries.attempts` が増えた差分（`REQ-WS-033` 検証用）。
   unconfirmed_attempt_delta_on_hold: u64,
+  /// `task-list` 中の停止（`abortBeforeWorkerStart`）前後で `outbox_entries.attempt` が増えた差分（`REQ-WS-033` 検証用）。
+  attempt_delta_on_pre_start_stop: u64,
   /// DB 確定時点の偽 Orca 総要求数。
   total_requests_at_commit: Option<u64>,
   /// 停止／再起動後に SQLite を再オープンして読み出した `(gen, dispatch_gen, key_gen)`。
@@ -96,6 +98,7 @@ impl ShellItfReplayDriver {
       cumulative_redelivery_before_commit: 0,
       requests_at_last_pre_commit_restart: None,
       unconfirmed_attempt_delta_on_hold: 0,
+      attempt_delta_on_pre_start_stop: 0,
       total_requests_at_commit: None,
       reopened_snapshot: None,
       cumulative_late_old_rejected: 0,
@@ -152,6 +155,7 @@ impl ShellItfReplayDriver {
 
   fn apply_action(&mut self, action: ShellAction) -> Result<(), String> {
     self.unconfirmed_attempt_delta_on_hold = 0;
+    self.attempt_delta_on_pre_start_stop = 0;
     match action {
       | ShellAction::SeedUnknownOldLaunch(_)
       | ShellAction::HoldUnknownStart
@@ -533,9 +537,49 @@ impl ShellItfReplayDriver {
     Ok(())
   }
 
+  fn latest_active_outbox_attempts(&self) -> Result<(Option<String>, u64), String> {
+    let Some(task) = &self.task else {
+      return Ok((None, 0));
+    };
+    let rows = self.env.read_sqlite_committed(task)?;
+    let row = rows.iter().rev().find(|r| !r.acknowledged_old_run);
+    Ok(row.map_or((None, 0), |r| (r.idempotency_key.clone(), r.attempts)))
+  }
+
+  /// `record_start` 失敗（`LaunchedUnrecorded`＝dispatch 保存済み）からの再起動・ゲート再試行経路を検証する補助入口。
+  pub fn verify_launched_unrecorded_gate_retry(&mut self) -> Result<(), String> {
+    self.begin_task_list(1)?;
+    self.request_start(1)?;
+    self.resolve_external_start(1)?;
+    let round = self.inflight.take().ok_or_else(|| "missing inflight round for FailGate".to_string())?;
+    self.inflight_at_task_list = false;
+    let _ = self.env.finish_inflight_via_record(round, RecordCmd::FailGate)?;
+    let task = self.ensure_task_enqueued()?;
+    let before_restart = self.env.read_sqlite_committed(&task)?;
+    if !before_restart.iter().any(|r| !r.acknowledged_old_run && r.dispatch_id.is_some()) {
+      return Err("LaunchedUnrecorded expected dispatch_id persisted before restart".to_string());
+    }
+    self.env.core = None;
+    self.env.set_flag("gate-down", false)?;
+    self.env.advance_clock(60);
+    let _ = self.env.boot_and_restart()?;
+    let after_restart = self.env.read_sqlite_committed(&task)?;
+    let committed = after_restart
+      .iter()
+      .any(|r| !r.acknowledged_old_run && r.dispatch_id.is_some() && r.outbox_status.as_deref() == Some("delivered"));
+    if !committed {
+      return Err("LaunchedUnrecorded gate retry did not commit delivery after restart".to_string());
+    }
+    let history = self.env.read_orca_history(&self.gen_to_marker)?;
+    if history.requests.get(&1).copied().unwrap_or(0) != 1 {
+      return Err(format!("LaunchedUnrecorded retry sent duplicate worker-start: {:?}", history.requests));
+    }
+    Ok(())
+  }
+
   fn restart_after_outcome_before_db_commit(&mut self) -> Result<(), String> {
-    // すでに実ランタイムが成功応答（dispatchId）を受信して `record_start` 境界で待機しているため、
-    // `RecordCmd::FailGate` で `LaunchedUnrecorded`（DB 配送未確定）として再起動する。
+    // 実ランタイムが成功応答（dispatchId）を受信して `record_start` 境界へ到達した後、
+    // 結果を `RuntimeCore` へ渡して SQLite へ保存する前にラウンドを中断する。
     self.pre_commit_restart_started = Some(true);
     self.stop_requested = false;
     self.stop_during_worker_start = false;
@@ -544,7 +588,12 @@ impl ShellItfReplayDriver {
       .take()
       .ok_or_else(|| "restart_after_outcome_before_db_commit without inflight round".to_string())?;
     self.inflight_at_task_list = false;
-    let _ = self.env.finish_inflight_via_record(round, RecordCmd::FailGate)?;
+    let _ = self.env.finish_inflight_via_record(round, RecordCmd::AbortBeforeCore)?;
+    let task = self.ensure_task_enqueued()?;
+    let rows = self.env.read_sqlite_committed(&task)?;
+    if rows.iter().any(|r| !r.acknowledged_old_run && r.dispatch_id.is_some()) {
+      return Err("expected SQLite dispatch_id to remain NULL before DB commit on restart".to_string());
+    }
     self.env.set_flag("marked", true)?;
     self.env.set_flag("hidden", false)?;
     self.env.set_old_worker_verdict("live")?;
@@ -639,7 +688,13 @@ impl ShellItfReplayDriver {
     self.env.set_flag("pause-worker-start", false)?;
     let round = self.inflight.take().ok_or_else(|| "abortBeforeWorkerStart without inflight task-list".to_string())?;
     self.inflight_at_task_list = false;
+    let (before_key, before_attempts) = self.latest_active_outbox_attempts()?;
     let _ = self.env.finish_inflight_via_fifo(round, "proceed")?;
+    let (after_key, after_attempts) = self.latest_active_outbox_attempts()?;
+    if before_key != after_key {
+      return Err(format!("pre-start stop changed delivery key: before={before_key:?}, after={after_key:?}"));
+    }
+    self.attempt_delta_on_pre_start_stop = after_attempts.saturating_sub(before_attempts);
     let elapsed = self.env.read_sim_clock()?;
     if elapsed == 0 {
       return Err("simulated clock did not advance during task-list".to_string());
@@ -691,13 +746,20 @@ impl ShellItfReplayDriver {
 
   fn restart_from_stopped_unconfirmed(&mut self, ext_already_started: bool) -> Result<(), String> {
     if ext_already_started {
-      // 通常経路と同じ dispatch-seq 採番で一意の dispatch ID を発行し、starts に冪等記録する。
+      // 通常経路と同じ dispatch-seq 採番で一意の dispatch ID を発行し、starts と task-list 一覧へ冪等記録する。
       let marker = self
         .gen_to_marker
         .get(&self.active_gen)
         .cloned()
         .ok_or_else(|| format!("missing marker for active gen {}", self.active_gen))?;
       let _ = self.env.allocate_dispatch_id(&marker)?;
+      let raw_key = self
+        .gen_to_idempotency_key
+        .get(&self.active_gen)
+        .cloned()
+        .ok_or_else(|| format!("missing idempotency key for active gen {}", self.active_gen))?;
+      let key = IdempotencyKey::parse(&raw_key).map_err(|e| format!("idempotency key: {e:?}"))?;
+      self.env.write_listing_marker(&key)?;
       let path = self.env.dir.path().join("starts");
       let mut text = std::fs::read_to_string(&path).map_err(|e| format!("read starts: {e}"))?;
       if !text.lines().any(|line| line.contains(&marker)) {
@@ -793,6 +855,7 @@ impl ShellItfReplayDriver {
       unconfirmed_delivery_key: sql.unconfirmed_key,
       unconfirmed_retryable: sql.unconfirmed_retryable,
       unconfirmed_attempt_delta_on_hold: self.unconfirmed_attempt_delta_on_hold,
+      attempt_delta_on_pre_start_stop: self.attempt_delta_on_pre_start_stop,
       requests_by_gen,
       actual_starts_by_gen,
       unregistered_orca_requests,
