@@ -12,6 +12,11 @@ pub trait OrcaPort {
   /// 起動直後に記録する（`claude-start-gate record-start`）。
   fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError>;
 
+  /// 永続化された `orca_repo_id` を使って起動直後に記録する（設定削除後も元の表示名を解決する）。
+  fn record_start_for(&mut self, repo: &RepoId, _orca_repo_id: &str) -> Result<(), PortError> {
+    self.record_start(repo)
+  }
+
   /// ワーカーを起動し、その dispatch ID を返す。
   ///
   /// 冪等性の契約：同じ `launch.idempotency_key` の再要求は、前回起動した dispatch の ID を返し、2 本目を起動しない。

@@ -79,8 +79,9 @@ pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcom
 pub use runtime_bootstrap::RuntimeBootstrap;
 pub use runtime_core::{
   CommitSink, ConfigInput, ControlInput, ControlReply, DeliveryInput, DryRunSink, EnvSnapshot, FatalError, GateInput,
-  HeartbeatInput, ObservationInput, PlannedOperation, PoolControl, PortRequest, ReportControl, RuntimeCore,
-  RuntimeCounters, RuntimeEnvelope, RuntimeInput, RuntimeOutputs, RuntimeView, TaskControl, TimerInput, build_dry_run,
+  HeartbeatInput, InterruptState, ObservationInput, PlannedOperation, PoolControl, PortRequest, ReportControl,
+  RuntimeCore, RuntimeCounters, RuntimeEnvelope, RuntimeInput, RuntimeOutputs, RuntimeView, TaskControl, TimerInput,
+  build_dry_run,
 };
 pub use secret::SecretValue;
 pub use startup_outcome::StartupOutcome;

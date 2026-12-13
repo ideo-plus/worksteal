@@ -2,6 +2,7 @@
 
 use worksteal_domain::TimestampSecs;
 
+use super::InterruptState;
 use crate::{CommitBatch, CommitReceipt, IdempotencyKey, PreparedStep, SqliteStore, StoreError};
 
 /// 確定の書き込み口。`EMITS_REQUESTS` が偽の核は、どの入力でもポート要求を 1 つも出さない
@@ -37,8 +38,8 @@ pub trait CommitSink {
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError>;
 
-  /// 元担当の停止命令が配送済みか。
-  fn interrupt_delivered(&self, key: &IdempotencyKey) -> Result<bool, StoreError>;
+  /// 元担当の停止命令の配送状態。
+  fn interrupt_state(&self, key: &IdempotencyKey) -> Result<InterruptState, StoreError>;
 
   /// Outbox の行数を状態の列の値（`pending` など）ごとに返す（`worksteal_outbox_entries`）。
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError>;
@@ -79,8 +80,12 @@ impl CommitSink for SqliteStore {
     SqliteStore::launch_confirmed(self, repo, task, epoch)
   }
 
-  fn interrupt_delivered(&self, key: &crate::IdempotencyKey) -> Result<bool, crate::StoreError> {
-    SqliteStore::interrupt_delivered(self, key)
+  fn interrupt_state(&self, key: &crate::IdempotencyKey) -> Result<InterruptState, crate::StoreError> {
+    Ok(match SqliteStore::interrupt_status(self, key)?.as_deref() {
+      | Some("delivered") => InterruptState::Delivered,
+      | Some("dead_letter") => InterruptState::DeadLetter,
+      | _ => InterruptState::Pending,
+    })
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {

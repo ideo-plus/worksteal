@@ -3,7 +3,7 @@
 use serde_json::json;
 use worksteal_domain::TimestampSecs;
 
-use super::{CommitSink, DeliveryInput, PortRequest, RuntimeCore, RuntimeOutputs};
+use super::{CommitSink, DeliveryInput, InterruptState, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::LieutenantMessage;
 use crate::outbox::dead_letter_key;
 use crate::{
@@ -21,6 +21,17 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn dispatch_due(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
     if !S::EMITS_REQUESTS {
       return;
+    }
+    match self.find_dead_lettered_handover() {
+      | Ok(Some((row, interrupt_key))) => {
+        self.abort_handover_after_interrupt_dead_letter(&row, &interrupt_key, now, out);
+        return;
+      },
+      | Ok(None) => {},
+      | Err(error) => {
+        out.fatal = Some(super::FatalError::Store(error));
+        return;
+      },
     }
     let mut batch = CommitBatch::default();
     let mut requests = Vec::new();
@@ -63,22 +74,88 @@ impl<S: CommitSink> RuntimeCore<S> {
     Self::request(out, request);
   }
 
-  fn handover_ready(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Result<bool, crate::StoreError> {
-    if let OutboxPayload::Launch(order) = &row.payload
-      && !self.needs_receipt(row)
-      && self.lease_matches(row)
-    {
-      let launch = &order.launch;
-      let key = crate::outbox::handover_key(&row.repo, &launch.task, launch.epoch)
-        .map_err(|e| crate::StoreError::Corrupt { column: "handover key", value: e.to_string() })?;
-      if let Some(pending) = self.outbox.get(&key)
-        && let OutboxPayload::Notice(message) = &pending.payload
-        && let LieutenantNotice::Handover { task, stale_epoch, .. } = &message.body
+  fn handover_interrupt_key(&self, row: &OutboxRecord) -> Result<Option<crate::IdempotencyKey>, crate::StoreError> {
+    let OutboxPayload::Launch(order) = &row.payload else { return Ok(None) };
+    if self.needs_receipt(row) || !self.lease_matches(row) {
+      return Ok(None);
+    }
+    let launch = &order.launch;
+    let key = crate::outbox::handover_key(&row.repo, &launch.task, launch.epoch)
+      .map_err(|e| crate::StoreError::Corrupt { column: "handover key", value: e.to_string() })?;
+    let Some(pending) = self.outbox.get(&key) else { return Ok(None) };
+    let OutboxPayload::Notice(message) = &pending.payload else { return Ok(None) };
+    let LieutenantNotice::Handover { task, stale_epoch, .. } = &message.body else { return Ok(None) };
+    let interrupt = crate::outbox::interrupt_key(&row.repo, task, *stale_epoch)
+      .map_err(|e| crate::StoreError::Corrupt { column: "interrupt key", value: e.to_string() })?;
+    Ok(Some(interrupt))
+  }
+
+  fn find_dead_lettered_handover(&self) -> Result<Option<(OutboxRecord, crate::IdempotencyKey)>, crate::StoreError> {
+    for row in self.outbox.rows() {
+      if let Some(interrupt_key) = self.handover_interrupt_key(row)?
+        && self.sink.interrupt_state(&interrupt_key)? == InterruptState::DeadLetter
       {
-        let key = crate::outbox::interrupt_key(&row.repo, task, *stale_epoch)
-          .map_err(|e| crate::StoreError::Corrupt { column: "interrupt key", value: e.to_string() })?;
-        return self.sink.interrupt_delivered(&key);
+        return Ok(Some((row.clone(), interrupt_key)));
       }
+    }
+    Ok(None)
+  }
+
+  fn abort_handover_after_interrupt_dead_letter(
+    &mut self,
+    row: &OutboxRecord,
+    interrupt_key: &crate::IdempotencyKey,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let mut batch = CommitBatch::default();
+    let OutboxPayload::Launch(order) = &row.payload else { return };
+    batch.transitions.push(transition(row, OutboxStatus::Superseded, row.attempts, Some("InterruptDeadLetter".into())));
+    batch.audits.push(AuditRecord {
+      event_type: "HandoverAbortedInterruptFailed",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: Some(order.launch.epoch.get()),
+      summary: json!({ "interrupt_key": interrupt_key.as_str() }),
+    });
+    if let Ok(key) = crate::outbox::handover_key(&row.repo, &order.launch.task, order.launch.epoch)
+      && let Some(notice) = self.outbox.get(&key)
+    {
+      batch.transitions.push(transition(notice, OutboxStatus::Superseded, notice.attempts, None));
+    }
+    if self.lease_matches(row) {
+      let command = crate::GatewayCommand::task(
+        row.repo.clone(),
+        crate::TaskCommand::Escalate {
+          task: order.launch.task.to_key(),
+          cause: worksteal_domain::ExternalEscalationCause::UnpushedDiffUnsafe,
+        },
+      );
+      let prior = match &order.launch.worktree {
+        | crate::WorktreeAssignment::Existing(path) => Some(path.clone()),
+        | crate::WorktreeAssignment::NewChild(_) => None,
+      };
+      self.apply_command_with(command, batch, prior, now, out);
+    } else {
+      self.record_side(batch, now, out);
+    }
+    if out.fatal.is_none() {
+      let slot = (row.repo.clone(), order.launch.task.clone());
+      match self.sink.latest_owner(&row.repo, &order.launch.task) {
+        | Ok(Some(owner)) => {
+          self.dispatches.insert(slot, owner);
+        },
+        | Ok(None) => {
+          self.dispatches.remove(&slot);
+        },
+        | Err(error) => out.fatal = Some(super::FatalError::Store(error)),
+      }
+    }
+  }
+
+  fn handover_ready(&self, row: &OutboxRecord, batch: &mut CommitBatch) -> Result<bool, crate::StoreError> {
+    if let Some(interrupt_key) = self.handover_interrupt_key(row)? {
+      return Ok(self.sink.interrupt_state(&interrupt_key)? == InterruptState::Delivered);
     }
     let OutboxPayload::Notice(message) = &row.payload else { return Ok(true) };
     let LieutenantNotice::Handover { task, new_epoch, .. } = &message.body else { return Ok(true) };
@@ -127,9 +204,14 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 1 行の配送を計画する。配送しない行（`Superseded` にした起動命令）は `None`。
   fn plan_delivery(&self, row: OutboxRecord, now: TimestampSecs, batch: &mut CommitBatch) -> Option<PortRequest> {
     if self.launched_unrecorded(&row) {
+      let OutboxPayload::Launch(order) = &row.payload else { return None };
       let attempt = row.attempts;
       batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt }, attempt, None));
-      return Some(PortRequest::RecordStart { key: row.key, repo: row.repo });
+      return Some(PortRequest::RecordStart {
+        key: row.key,
+        repo: row.repo,
+        orca_repo_id: order.launch.orca_repo_id.clone(),
+      });
     }
     if row.gate_pending() {
       // 配送行が要求する世代の dispatch を読み戻せない間は再起動しない。
@@ -189,6 +271,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     Some(PortRequest::ReconcileStart {
       key: row.key.clone(),
       repo: row.repo.clone(),
+      orca_repo_id: order.launch.orca_repo_id.clone(),
       worktree,
       record_start: order.record_start,
     })

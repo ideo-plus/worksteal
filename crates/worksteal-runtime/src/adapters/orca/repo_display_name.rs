@@ -13,6 +13,11 @@ use crate::{PortError, PortErrorKind};
 pub struct RepoDisplayNames(BTreeMap<String, String>);
 
 impl RepoDisplayNames {
+  /// 空の写像（`const fn` 初期化用）。
+  pub(crate) const fn empty() -> Self {
+    Self(BTreeMap::new())
+  }
+
   /// `repo list` の `result`（`{"repos": [{"id", "displayName"}, …]}`）を解析する。
   pub fn parse(result: &Value) -> Result<Self, PortError> {
     let Some(repos) = result.get("repos").and_then(Value::as_array) else {

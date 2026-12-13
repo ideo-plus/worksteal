@@ -426,3 +426,245 @@ fn every_startup_violation_is_logged_with_its_code_and_path() {
     assert!(fields.iter().any(|(_, _, logged)| *logged == path), "{path}: {fields:?}");
   }
 }
+
+/// PRRT_kwDOWNkIuc7DZZr-：ゲート記録待ちの起動行を残したまま設定からリポジトリを削除しても、
+/// 再読込・再起動の両方で元の表示名による `record-start` を完了し、他プールのゲート対象起動を再開できる。
+#[test]
+fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload_and_restart() {
+  use worksteal_domain::{
+    GlobalHostBudget, IssueNumber, ObservedGitHubState, Permille, PrNumber, PriorityTier, TimestampSecs,
+  };
+  use worksteal_runtime::{
+    ConfigInput, ControlInput, FakeClock, FakeGitHub, FakeHostBudget, FakeNotifier, GitWorktreePort, HostBudgetSample,
+    ObservationInput, PortBundle, PortError, PullRequestSnapshot, RepoSnapshot, RetrySchedule, RuntimeCore,
+    RuntimeInput, SqliteStore, SyncDriver, TaskControl, TimerInput, WorktreeInspection, WorktreePath,
+  };
+
+  struct LayoutGit(std::path::PathBuf);
+  impl GitWorktreePort for LayoutGit {
+    fn inspect_worktree(&mut self, _worktree: &WorktreePath) -> Result<WorktreeInspection, PortError> {
+      Err(PortError::new(PortErrorKind::Unavailable, "not called in this test"))
+    }
+    fn prepare_child_worktree(&mut self, plan: &ChildWorktreePlan) -> Result<WorktreePath, PortError> {
+      let orca_repo_id = if plan.repo.as_str() == "acme/alpha" {
+        "00000000-0000-4000-8000-000000000000"
+      } else {
+        "00000000-0000-4000-8000-000000000002"
+      };
+      let path = self.0.join("w/worktrees").join(orca_repo_id).join(format!("ws-steal-{}", plan.task));
+      fs::create_dir_all(&path).expect("worktree dir");
+      Ok(WorktreePath::parse(&path).expect("worktree path"))
+    }
+    fn install_push_guard(
+      &mut self,
+      _worktree: &WorktreePath,
+      _task: &TaskUlid,
+      _epoch: FencingEpoch,
+    ) -> Result<(), PortError> {
+      Ok(())
+    }
+  }
+
+  let busy_count = |core: &RuntimeCore<SqliteStore>, repo: &RepoId| {
+    let view = core.view();
+    let repo_key = view.interns().repo_key(repo).expect("repo key");
+    let index = view.scheduler().find_pool_index(repo_key).expect("pool");
+    view.scheduler().pools[index].busy_count()
+  };
+
+  for restart_after_reload in [false, true] {
+    let dir = tempfile::Builder::new().prefix("wsr").tempdir_in("/tmp").expect("tempdir");
+    let bin = bin_dir("\"run_1\"");
+    let orca_script = "printf '%s\\n' \"$*\" >> \"${0%/*}/orca.log\"\n\
+       case \"$*\" in \
+         *'repo list'*) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"repos\":[\
+           {\"id\":\"00000000-0000-4000-8000-000000000000\",\"displayName\":\"alpha\"},\
+           {\"id\":\"00000000-0000-4000-8000-000000000002\",\"displayName\":\"gamma\"}]}}\\n' ;; \
+         *'task-list'*) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"runId\":\"run_1\",\"count\":0,\"tasks\":[]}}\\n' ;; \
+         *'worker-start'*) n=1; if [ -f \"${0%/*}/seq\" ]; then n=$(($(cat \"${0%/*}/seq\") + 1)); fi; \
+           echo \"$n\" > \"${0%/*}/seq\"; \
+           printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"dispatchId\":\"ctx_%s\"}}\\n' \"$n\" ;; \
+         *) printf '{\"id\":\"r\",\"ok\":true,\"result\":{\"runId\":\"run_1\"}}\\n' ;; \
+       esac";
+    script(bin.path(), "orca", orca_script);
+    let gate_path = bin.path().join("fake-gate");
+    script(
+      bin.path(),
+      "fake-gate",
+      "printf '%s\\n' \"$*\" >> \"${0%/*}/gate.log\"\n\
+       if [ \"$1\" = \"record-start\" ] && [ -f \"${0%/*}/fail-record\" ]; then exit 1; fi\n\
+       exit 0",
+    );
+    let search = OsString::from(bin.path());
+    let gate_yaml = format!("  start_gate_command: {}\n", gate_path.display());
+    let alpha_yaml = repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "");
+    let gamma_yaml = repo_yaml("acme/gamma", 2, "/srv/r2", "claude", "");
+    let yaml_both = production_yaml(dir.path(), "", &gate_yaml, &(alpha_yaml + &gamma_yaml));
+    let config_path = write_config(dir.path(), &yaml_both);
+    let env = EnvSnapshot::default();
+    let config_both = StartupOutcome::validate_config(&config_path, &env).expect("valid");
+    let mut ports = ProductionPorts::assemble_with(&config_both, &socket(dir.path()), &search, None).expect("ports");
+    let healthy = GlobalHostBudget {
+      kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
+      max_kern_num_files_permille: Permille::new(900).expect("permille"),
+      active_lean_builds: 0,
+      max_lean_builds: 1,
+      active_apalache_runs: 0,
+      max_apalache_runs: 1,
+    };
+    let sample = HostBudgetSample {
+      kern_num_files_ratio: Permille::new(100).expect("permille"),
+      active_lean_builds: 0,
+      active_apalache_runs: 0,
+    };
+    let mut core = StartupOutcome::boot(&config_path, &env, healthy).expect("boot");
+    let driver = SyncDriver::new(config_path.clone(), env.clone());
+    let mut github = FakeGitHub::new();
+    let mut git = LayoutGit(dir.path().to_path_buf());
+    let mut host = FakeHostBudget::new(sample);
+    let mut notifier = FakeNotifier::new();
+    let mut now = 1000_u64;
+
+    // 1. acme/alpha のタスクを投入し、record-start 一時失敗で起動記録待ちにする。
+    fs::write(bin.path().join("fail-record"), "").expect("fail-record");
+    let alpha = RepoId::parse("acme/alpha").unwrap();
+    let gamma = RepoId::parse("acme/gamma").unwrap();
+    let drive = |core: &mut RuntimeCore<SqliteStore>,
+                 ports: &mut ProductionPorts,
+                 now: u64,
+                 input: RuntimeInput,
+                 github: &mut FakeGitHub,
+                 git: &mut LayoutGit,
+                 host: &mut FakeHostBudget,
+                 notifier: &mut FakeNotifier| {
+      let mut bundle = PortBundle { github, orca: ports.bundle().orca, git, host, notifier };
+      let report = driver.drive(core, &mut bundle, &FakeClock::new(TimestampSecs::new(now)), input);
+      assert!(report.fatal.is_none(), "{report:?}");
+      report
+    };
+    drive(&mut core, &mut ports, now, RuntimeInput::Restarted, &mut github, &mut git, &mut host, &mut notifier);
+    let enqueued = drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Control(ControlInput::Task(TaskControl::Enqueue {
+        repo: alpha.clone(),
+        linked_issues: vec![IssueNumber::new(10).unwrap()],
+        parent_issue: None,
+        blocked_by_issues: Vec::new(),
+        priority: PriorityTier::Normal,
+      })),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    assert!(!enqueued.replies.is_empty());
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Timer(TimerInput::ScheduleRound),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    let open_alpha = core.view().outbox().iter().any(|r| r.repo == alpha && r.is_launch());
+    assert!(open_alpha, "alpha launch must remain open awaiting record_start");
+
+    // 2. alpha のタスクを MQ に入れて worker を Idle にし、設定から acme/alpha を削除する。
+    now += 10;
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(RepoSnapshot {
+        repo: alpha.clone(),
+        fetch_started_at: TimestampSecs::new(now),
+        issues: vec![],
+        pull_requests: vec![PullRequestSnapshot {
+          number: PrNumber::new(10).unwrap(),
+          closing_issues: vec![IssueNumber::new(10).unwrap()],
+          state: ObservedGitHubState::InMergeQueue,
+          updated_at: TimestampSecs::new(now),
+          head_ref_name: Some("feat/10".into()),
+        }],
+      })),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    assert_eq!(busy_count(&core, &alpha), 0, "alpha worker must be Idle");
+
+    // 3. acme/alpha を設定から削除して再読込（＋必要なら再起動）する。
+    let yaml_gamma_only = production_yaml(dir.path(), "", &gate_yaml, &gamma_yaml);
+    write_config(dir.path(), &yaml_gamma_only);
+    let config_gamma = StartupOutcome::validate_config(&config_path, &env).expect("valid");
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Config(ConfigInput::ReloadRequested),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    ports = if restart_after_reload {
+      core = StartupOutcome::boot(&config_path, &env, healthy).expect("reboot");
+      let mut fresh = ProductionPorts::assemble_with(&config_gamma, &socket(dir.path()), &search, None).expect("fresh");
+      drive(&mut core, &mut fresh, now, RuntimeInput::Restarted, &mut github, &mut git, &mut host, &mut notifier);
+      fresh
+    } else {
+      ports.rebuild(&config_gamma).expect("rebuilt").expect("ports")
+    };
+
+    // 4. record-start 障害を解消し、alpha の記録完了と gamma のゲート起動再開を検証する。
+    fs::remove_file(bin.path().join("fail-record")).expect("recover gate");
+    now += RetrySchedule::MAX_BACKOFF_SECS;
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Timer(TimerInput::OutboxDue),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    let still_open = core.view().outbox().iter().any(|r| r.repo == alpha && r.is_launch());
+    assert!(!still_open, "restart={restart_after_reload}: alpha record_start must complete after repo removal");
+    let gate_log = fs::read_to_string(bin.path().join("gate.log")).expect("gate.log");
+    assert!(gate_log.contains("record-start --repo alpha"), "restart={restart_after_reload}: {gate_log}");
+
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Control(ControlInput::Task(TaskControl::Enqueue {
+        repo: gamma.clone(),
+        linked_issues: vec![IssueNumber::new(20).unwrap()],
+        parent_issue: None,
+        blocked_by_issues: Vec::new(),
+        priority: PriorityTier::Normal,
+      })),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    drive(
+      &mut core,
+      &mut ports,
+      now,
+      RuntimeInput::Timer(TimerInput::ScheduleRound),
+      &mut github,
+      &mut git,
+      &mut host,
+      &mut notifier,
+    );
+    assert_eq!(busy_count(&core, &gamma), 1, "restart={restart_after_reload}: gamma must resume gated launch");
+  }
+}

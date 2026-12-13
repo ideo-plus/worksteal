@@ -111,6 +111,30 @@ fn handover_waits_for_the_old_interrupt_through_restart() {
   assert_eq!(world.outbox_status(&notice), ["delivered"]);
 }
 
+/// PRRT_kwDOWNkIuc7DZZsD：引き継ぎ時の旧担当停止命令が再試行上限で `dead_letter` になったとき、
+/// 新起動を送信せず（安全性維持）、新起動・引き継ぎ通知を `superseded` にしてタスクを回復可能な `Escalated` へ移す。
+#[test]
+fn handover_interrupt_dead_letter_escalates_task_and_supersedes_launch() {
+  let max_attempts = usize::try_from(RetrySchedule::MAX_ATTEMPTS).unwrap();
+  let (mut world, task, _, spawn, notice) = handover_with_stop_failures(max_attempts);
+  let interrupt = format!("interrupt:{ALPHA}:{task}:1");
+  for _ in 0..max_attempts {
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+  }
+  assert_eq!(world.outbox_status(&interrupt), ["dead_letter"]);
+  assert_eq!(world.orca.distinct_starts(), 1, "new launch must never be sent while old stop is unconfirmed");
+  assert_eq!(world.outbox_status(&spawn), ["superseded"], "pending launch must not stall forever");
+  assert_eq!(world.outbox_status(&notice), ["superseded"], "handover notice must not stall forever");
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "task must enter recoverable Escalated state");
+  let view = world.core().view();
+  let repo_key = view.interns().repo_key(&repo(ALPHA)).expect("repo key");
+  let index = view.scheduler().find_pool_index(repo_key).expect("pool");
+  assert_eq!(view.scheduler().pools[index].busy_count(), 0, "worker slot must be released back to Idle");
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "operator must be able to recover the escalated task");
+}
+
 #[test]
 fn handover_rechecks_permission_after_stopping_and_inspecting_before_send() {
   use worksteal_runtime::{GitCall, OrcaCall, PoolControl, PortBundle, RuntimeEnvelope, SyncDriver};

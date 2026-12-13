@@ -346,6 +346,10 @@ impl OrcaPort for OrcaCliAdapter {
     self.gate.record_start(repo)
   }
 
+  fn record_start_for(&mut self, repo: &RepoId, orca_repo_id: &str) -> Result<(), PortError> {
+    self.gate.record_start_for(repo, Some(orca_repo_id))
+  }
+
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
     self
       .start_worker_until(launch, &mut || false)?

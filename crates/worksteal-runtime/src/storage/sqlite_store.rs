@@ -66,12 +66,18 @@ impl SqliteStore {
     )?)
   }
 
-  pub(crate) fn interrupt_delivered(&self, key: &crate::IdempotencyKey) -> Result<bool, StoreError> {
-    Ok(self.connection.query_row(
-      "SELECT EXISTS(SELECT 1 FROM outbox_entries WHERE idempotency_key=?1 AND effect_type='InterruptWorker' AND status='delivered')",
-      [key.as_str()],
-      |row| row.get(0),
-    )?)
+  pub(crate) fn interrupt_status(&self, key: &crate::IdempotencyKey) -> Result<Option<String>, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(
+      self
+        .connection
+        .query_row(
+          "SELECT status FROM outbox_entries WHERE idempotency_key=?1 AND effect_type='InterruptWorker'",
+          [key.as_str()],
+          |row| row.get(0),
+        )
+        .optional()?,
+    )
   }
 
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。

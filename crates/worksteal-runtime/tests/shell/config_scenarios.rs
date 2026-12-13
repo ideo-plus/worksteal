@@ -178,11 +178,11 @@ impl CommitSink for FailingSink {
     self.inner.launch_confirmed(repo, task, epoch)
   }
 
-  fn interrupt_delivered(
+  fn interrupt_state(
     &self,
     key: &worksteal_runtime::IdempotencyKey,
-  ) -> Result<bool, worksteal_runtime::StoreError> {
-    self.inner.interrupt_delivered(key)
+  ) -> Result<worksteal_runtime::InterruptState, worksteal_runtime::StoreError> {
+    self.inner.interrupt_state(key)
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {

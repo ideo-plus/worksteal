@@ -20,6 +20,8 @@ pub enum PortRequest {
     key: IdempotencyKey,
     /// ゲート記録に使う対象。
     repo: RepoId,
+    /// ゲート表示名解決に使う Orca Repo ID。
+    orca_repo_id: String,
     /// 起動要求で実際に使った作業ツリー。
     worktree: WorktreePath,
     /// 起動を確認できた場合にゲート記録を行うか。
@@ -32,6 +34,8 @@ pub enum PortRequest {
     key: IdempotencyKey,
     /// 対象リポジトリ。
     repo: RepoId,
+    /// ゲート表示名解決に使う Orca Repo ID。
+    orca_repo_id: String,
   },
   /// 起動前ゲートを問う（世代の発行の前）。
   CheckStartGate {

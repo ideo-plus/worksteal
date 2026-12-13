@@ -198,8 +198,8 @@ impl SyncDriver {
         return (Some(RuntimeInput::Delivery(DeliveryInput { key: order.launch.idempotency_key, outcome })), failure);
       },
       | PortRequest::Deliver { key, payload } => (key, payload),
-      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
-        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
+      | PortRequest::ReconcileStart { key, repo, orca_repo_id, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, &orca_repo_id, worktree, record_start, stop);
         return (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), None);
       },
       | other => return (Some(self.execute_other(ports, other)), None),
@@ -218,12 +218,12 @@ impl SyncDriver {
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
       },
-      | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
-        let outcome = lookup_start(ports, &key, &repo, worktree, record_start, &mut || false);
+      | PortRequest::ReconcileStart { key, repo, orca_repo_id, worktree, record_start } => {
+        let outcome = lookup_start(ports, &key, &repo, &orca_repo_id, worktree, record_start, &mut || false);
         RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
-      | PortRequest::RecordStart { key, repo } => {
-        let outcome = match ports.orca.record_start(&repo) {
+      | PortRequest::RecordStart { key, repo, orca_repo_id } => {
+        let outcome = match ports.orca.record_start_for(&repo, &orca_repo_id) {
           | Ok(()) => DeliveryOutcome::Completed,
           | Err(error) => DeliveryOutcome::Failed(error),
         };
@@ -356,7 +356,10 @@ fn handover(
   match ports.orca.lookup_worker(&launch.idempotency_key, None, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       let receipt = crate::StartReceipt::found_before_start(dispatch, stop());
-      return Some((finish_start(ports, &launch.repo, order.record_start, receipt, path.clone()), "orca"));
+      return Some((
+        finish_start(ports, &launch.repo, &launch.orca_repo_id, order.record_start, receipt, path.clone()),
+        "orca",
+      ));
     },
     | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) => return Some((DeliveryOutcome::HandoverLookupFailed(error), "orca")),
@@ -404,7 +407,10 @@ fn start_in_worktree(
   match ports.orca.lookup_worker(&launch.idempotency_key, None, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       let receipt = crate::StartReceipt::found_before_start(dispatch, stop());
-      return Some((finish_start(ports, &launch.repo, order.record_start, receipt, worktree), "orca"));
+      return Some((
+        finish_start(ports, &launch.repo, &launch.orca_repo_id, order.record_start, receipt, worktree),
+        "orca",
+      ));
     },
     | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
@@ -433,20 +439,21 @@ fn send_prepared(
     },
     | Err(error) => return DeliveryOutcome::Failed(error),
   };
-  finish_start(ports, &launch.repo, order.record_start, receipt, worktree)
+  finish_start(ports, &launch.repo, &launch.orca_repo_id, order.record_start, receipt, worktree)
 }
 
 fn lookup_start(
   ports: &mut PortBundle<'_>,
   key: &crate::IdempotencyKey,
   repo: &crate::RepoId,
+  orca_repo_id: &str,
   worktree: WorktreePath,
   record: bool,
   stop: &mut dyn FnMut() -> bool,
 ) -> DeliveryOutcome {
   match ports.orca.lookup_worker(key, None, stop) {
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
-      finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
+      finish_start(ports, repo, orca_repo_id, record, crate::StartReceipt::Located(dispatch), worktree)
     },
     | Ok(crate::WorkerLookup::Absent) | Err(_) => DeliveryOutcome::StartStillUnconfirmed,
     | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::StartStillUnconfirmed,
@@ -456,11 +463,12 @@ fn lookup_start(
 fn finish_start(
   ports: &mut PortBundle<'_>,
   repo: &crate::RepoId,
+  orca_repo_id: &str,
   record: bool,
   receipt: crate::StartReceipt,
   worktree: WorktreePath,
 ) -> DeliveryOutcome {
-  if record && let Err(error) = ports.orca.record_start(repo) {
+  if record && let Err(error) = ports.orca.record_start_for(repo, orca_repo_id) {
     return DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error };
   }
   DeliveryOutcome::Launched { receipt, worktree }

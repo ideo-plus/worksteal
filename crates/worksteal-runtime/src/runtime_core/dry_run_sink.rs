@@ -74,8 +74,8 @@ impl CommitSink for DryRunSink {
     Ok(false)
   }
 
-  fn interrupt_delivered(&self, _key: &crate::IdempotencyKey) -> Result<bool, crate::StoreError> {
-    Ok(false)
+  fn interrupt_state(&self, _key: &crate::IdempotencyKey) -> Result<super::InterruptState, crate::StoreError> {
+    Ok(super::InterruptState::Pending)
   }
 
   /// dry-run は確定した行を持たない（核の未完了の行だけが数えられる）。
