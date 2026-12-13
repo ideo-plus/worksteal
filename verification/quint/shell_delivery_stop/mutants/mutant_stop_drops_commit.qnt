@@ -54,4 +54,13 @@ module mutant_stop_drops_commit {
   }
 
   val targetInv: bool = S::startedWorkPersistedOnStopInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::resolveExternalStart(1))
+      .then(S::requestStop)
+      .then(buggyImmediateStopWithoutCommit)
+      .expect(not(targetInv))
 }

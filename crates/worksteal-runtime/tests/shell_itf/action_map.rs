@@ -46,7 +46,7 @@ pub enum ShellAction {
   DeliverLateOldResult(u64),
   RestartBeforeDbCommit(bool),
   RestartAfterExternalOutcomeBeforeDbCommit,
-  ReconcilePendingCommit,
+  ReconcilePendingCommit(bool),
   RestartAfterDbCommit,
   RequestStop,
   AbortBeforeWorkerStart,
@@ -78,6 +78,9 @@ pub fn decode_step_entry(entry: &StepEntry) -> Result<ShellAction, String> {
   if let Some(action) = decode_step_lifecycle(&entry.action, &entry.args)? {
     return Ok(action);
   }
+  if let Some(action) = decode_mutant_action(&entry.action) {
+    return Ok(action);
+  }
   Err(format!("unsupported Shell step action: {}", entry.action))
 }
 
@@ -101,7 +104,7 @@ fn decode_step_lifecycle(name: &str, args: &[String]) -> Result<Option<ShellActi
   let action = match name {
     | "restartBeforeDbCommit" => ShellAction::RestartBeforeDbCommit(parse_bool_arg(args, 0)?),
     | "restartAfterExternalOutcomeBeforeDbCommit" => ShellAction::RestartAfterExternalOutcomeBeforeDbCommit,
-    | "reconcilePendingCommit" => ShellAction::ReconcilePendingCommit,
+    | "reconcilePendingCommit" => ShellAction::ReconcilePendingCommit(parse_bool_arg(args, 0)?),
     | "restartAfterDbCommit" => ShellAction::RestartAfterDbCommit,
     | "requestStop" => ShellAction::RequestStop,
     | "abortBeforeWorkerStart" => ShellAction::AbortBeforeWorkerStart,
@@ -237,7 +240,9 @@ fn decode_lifecycle_action(
       ShellAction::RestartBeforeDbCommit(picks.flag_or("extAlreadyStarted", last_restart_found_running)?)
     },
     | "restartAfterExternalOutcomeBeforeDbCommit" => ShellAction::RestartAfterExternalOutcomeBeforeDbCommit,
-    | "reconcilePendingCommit" => ShellAction::ReconcilePendingCommit,
+    | "reconcilePendingCommit" => {
+      ShellAction::ReconcilePendingCommit(picks.flag_or("markerVisible", last_restart_found_running)?)
+    },
     | "restartAfterDbCommit" => ShellAction::RestartAfterDbCommit,
     | "requestStop" => ShellAction::RequestStop,
     | "abortBeforeWorkerStart" => ShellAction::AbortBeforeWorkerStart,
@@ -263,6 +268,7 @@ fn decode_mutant_action(name: &str) -> Option<ShellAction> {
     | "buggyAllowReassignWhileUnreconciledRestart" => ShellAction::AllowReassign,
     | "buggyRestartAfterOutcomeDoubleCount" => ShellAction::RestartAfterExternalOutcomeBeforeDbCommit,
     | "buggyStopDiscardingUnconfirmed" => ShellAction::FinishStopPreservingUnconfirmed,
+    | "buggyStopKnownOutcomeKeepsKeyOnly" => ShellAction::FinishStopAfterCommit,
     | _ => return None,
   };
   Some(action)

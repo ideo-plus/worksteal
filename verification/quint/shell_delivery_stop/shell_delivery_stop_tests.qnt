@@ -93,6 +93,27 @@ module shell_delivery_stop_tests {
           and late_old_rejected_count == 1
       )
 
+  // シナリオ 2c（SC-035 / REQ-WS-033）：
+  // 確定前再起動（外部未起動）の照合完了後、未照合フラグが解消されて世代 2 へ再割当し 1 回だけ起動・確定する。
+  run sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(false))
+      .then(reconcilePendingCommit(false))
+      .then(allowReassign)
+      .then(beginTaskList(2))
+      .then(requestStart(2))
+      .then(resolveExternalStart(2))
+      .then(commitDeliveryToDb(2))
+      .expect(
+        inv
+          and requests_by_gen.get(2) == 1
+          and actual_starts_by_gen.get(2) == 1
+          and db_committed_gen == Some(2)
+          and db_committed_dispatch == Some(2)
+      )
+
   // シナリオ 3a（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
   // DB 確定前の再起動（外部起動済み）→照合で既存 dispatch を特定し再要求 0 で確定、確定後再起動も再要求 0。
   run sc014And035ShellScenario3RestartBeforeCommitAlreadyStartedTest =
@@ -100,7 +121,7 @@ module shell_delivery_stop_tests {
       .then(beginTaskList(1))
       .then(requestStart(1))
       .then(restartBeforeDbCommit(true))
-      .then(reconcilePendingCommit)
+      .then(reconcilePendingCommit(true))
       .then(commitDeliveryToDb(1))
       .then(restartAfterDbCommit)
       .expect(
@@ -121,7 +142,7 @@ module shell_delivery_stop_tests {
       .then(beginTaskList(1))
       .then(requestStart(1))
       .then(restartBeforeDbCommit(false))
-      .then(reconcilePendingCommit)
+      .then(reconcilePendingCommit(false))
       .then(requestStart(1))
       .then(resolveExternalStart(1))
       .then(commitDeliveryToDb(1))
@@ -145,7 +166,7 @@ module shell_delivery_stop_tests {
       .then(requestStart(1))
       .then(resolveExternalStart(1))
       .then(restartAfterExternalOutcomeBeforeDbCommit)
-      .then(reconcilePendingCommit)
+      .then(reconcilePendingCommit(true))
       .then(commitDeliveryToDb(1))
       .then(restartAfterDbCommit)
       .expect(
@@ -231,7 +252,7 @@ module shell_delivery_stop_tests {
       .then(requestStop)
       .then(finishStopPreservingUnconfirmed)
       .then(restartFromStoppedUnconfirmed(true))
-      .then(reconcilePendingCommit)
+      .then(reconcilePendingCommit(true))
       .then(commitDeliveryToDb(1))
       .expect(
         inv
@@ -241,5 +262,33 @@ module shell_delivery_stop_tests {
           and redelivery_before_commit_count == 0
           and db_committed_dispatch == Some(1)
           and db_committed_key == Some(1)
+          and persisted_unconfirmed_key == None
+      )
+
+  // シナリオ 5d（SC-035 / REQ-WS-033）：
+  // 応答喪失後の停止・再起動で一覧に印が見えない間は同一配送キーと起動要求数を保ったまま保留し、
+  // 照合前に再停止・再起動しても永続キーを失わず、後の照合で印を確認したら再要求 0 で確定する。
+  run sc035ShellScenario5dInvisibleMarkerHoldAndReStopPreservesKeyTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(requestStop)
+      .then(finishStopPreservingUnconfirmed)
+      .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit(false))
+      .then(requestStop)
+      .then(finishStopPreservingUnconfirmed)
+      .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit(true))
+      .then(commitDeliveryToDb(1))
+      .expect(
+        inv
+          and phase == PhaseCommitted
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and db_committed_key == Some(1)
+          and persisted_unconfirmed_key == None
       )
 }

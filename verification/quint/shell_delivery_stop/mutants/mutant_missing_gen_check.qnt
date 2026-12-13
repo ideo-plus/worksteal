@@ -57,4 +57,16 @@ module mutant_missing_gen_check {
   }
 
   val targetInv: bool = S::lateOldResultNeverOverwritesCurrentCommitInv
+
+  run counterexampleTest =
+    init
+      .then(S::seedUnknownOldLaunch(S::ExtNotStarted))
+      .then(S::reconcileOldRun)
+      .then(S::allowReassign)
+      .then(S::beginTaskList(2))
+      .then(S::requestStart(2))
+      .then(S::resolveExternalStart(2))
+      .then(S::commitDeliveryToDb(2))
+      .then(buggyAcceptLateOldResult(1))
+      .expect(not(targetInv))
 }

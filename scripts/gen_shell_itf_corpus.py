@@ -4,7 +4,9 @@
 生成物（すべて `verification/quint/shell_delivery_stop/traces/` 配下）:
 - `scenarios/<test>.itf.json`: `quint test --out-itf` の実出力（正規化済み）。
 - `scenarios/<test>.steps.json`: `shell_delivery_stop_tests.qnt` の `.then(...)` 列から抽出したステップ表。
-- `mutants/<mutant>.itf.json`: 全 8 ミュータントの `quint run --mbt --seed=0x2a --invariant=targetInv` 実反例 ITF。
+- `mutants/<mutant>.itf.json` / `.steps.json`: 全 9 ミュータントについて
+  `quint run --max-steps=15 --invariant=targetInv` の `[violation]` 検出を確認したうえで、
+  `quint test --match=counterexampleTest --out-itf` により Quint バージョン非依存に決定生成した実反例 ITF とステップ表。
 - `MANIFEST.json`: 全生成ファイルの SHA-256 とステップ数。
 """
 
@@ -21,7 +23,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-SEED = "0x2a"
 MUTANT_MAX_STEPS = 15
 SHELL_DIR_REL = Path("verification/quint/shell_delivery_stop")
 TESTS_REL = SHELL_DIR_REL / "shell_delivery_stop_tests.qnt"
@@ -31,7 +32,9 @@ VOLATILE_META = ("timestamp", "description")
 IMPORTED_INIT_TESTS = {"initInvTest": []}
 
 RUN_HEADER = re.compile(r"^\s*run\s+(\w+)\s*=\s*$")
-STEP_CALL = re.compile(r"^(\w+)(?:\((.*)\))?$", re.DOTALL)
+THEN_CALL = re.compile(r"\.then\s*\(")
+STEP_CALL = re.compile(r"^(?:[A-Za-z_]\w*::)?(\w+)(?:\((.*)\))?$", re.DOTALL)
+QUALIFIER = re.compile(r"\b[A-Za-z_]\w*::")
 
 
 class ShellCorpusError(Exception):
@@ -55,7 +58,9 @@ def resolve_quint(explicit: str | None, root: Path) -> str:
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return os.path.abspath(candidate)
-    fail("Quint 実行ファイルが見つかりません（--quint、QUINT_BIN、node_modules/.bin/quint、または PATH）")
+    fail(
+        "Quint 実行ファイルが見つかりません（--quint、QUINT_BIN、node_modules/.bin/quint、または PATH）"
+    )
     return ""
 
 
@@ -73,11 +78,11 @@ def split_top_level(text: str) -> list[str]:
         elif ch == ")":
             depth -= 1
         if ch == "," and depth == 0:
-            parts.append("".join(current).strip())
+            parts.append(QUALIFIER.sub("", "".join(current).strip()))
             current = []
         else:
             current.append(ch)
-    tail = "".join(current).strip()
+    tail = QUALIFIER.sub("", "".join(current).strip())
     if tail:
         parts.append(tail)
     return parts
@@ -114,16 +119,18 @@ def parse_then_chain(name: str, body: str) -> list[dict]:
     steps: list[dict] = []
     cursor = 0
     while True:
-        found = body.find(".then(", cursor)
-        if found < 0:
+        found = THEN_CALL.search(body, cursor)
+        if found is None:
             return steps
-        inner, cursor = balanced_call(body, found + len(".then"))
+        inner, cursor = balanced_call(body, found.end() - 1)
         steps.append(parse_step(" ".join(inner.split())))
 
 
 def extract_steps(tests_source: str) -> dict[str, list[dict]]:
     lines = strip_comments(tests_source).splitlines()
-    starts = [(i, m.group(1)) for i, line in enumerate(lines) if (m := RUN_HEADER.match(line))]
+    starts = [
+        (i, m.group(1)) for i, line in enumerate(lines) if (m := RUN_HEADER.match(line))
+    ]
     tests: dict[str, list[dict]] = {}
     for pos, (line_idx, name) in enumerate(starts):
         end = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
@@ -152,8 +159,19 @@ def normalize_trace(path: Path) -> dict:
 
 
 def write_json(path: Path, value: object) -> None:
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    )
     path.write_bytes(text.encode("utf-8"))
+
+
+def verify_step_count(name: str, trace: dict, steps: list[dict]) -> None:
+    state_transitions = len(trace.get("states", [])) - 1
+    if state_transitions != len(steps):
+        fail(
+            f"{name}: ITF 遷移数 ({state_transitions}) とステップ表件数 ({len(steps)}) が一致しません"
+        )
 
 
 def generate_scenarios(quint: str, root: Path, out: Path) -> None:
@@ -163,6 +181,7 @@ def generate_scenarios(quint: str, root: Path, out: Path) -> None:
         cwd=root,
         capture_output=True,
         text=True,
+        check=False,
     )
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
@@ -178,8 +197,11 @@ def generate_scenarios(quint: str, root: Path, out: Path) -> None:
         if name not in tests:
             fail(f"{name}: ステップ表がありません")
         trace = normalize_trace(trace_path)
+        verify_step_count(name, trace, tests[name])
         write_json(trace_path, trace)
-        write_json(scen_dir / f"{name}.steps.json", {"test": name, "steps": tests[name]})
+        write_json(
+            scen_dir / f"{name}.steps.json", {"test": name, "steps": tests[name]}
+        )
 
 
 def generate_mutants(quint: str, root: Path, out: Path) -> None:
@@ -189,30 +211,58 @@ def generate_mutants(quint: str, root: Path, out: Path) -> None:
         fail("ミュータント仕様が 0 本です")
     for mutant in mutants:
         stem = mutant.stem
-        out_path = mut_out / f"{stem}.itf.json"
-        completed = subprocess.run(
+        rel_mutant = str(mutant.relative_to(root))
+        run_res = subprocess.run(
             [
                 quint,
                 "run",
-                "--mbt",
-                f"--seed={SEED}",
                 "--max-samples=200",
                 f"--max-steps={MUTANT_MAX_STEPS}",
                 "--invariant=targetInv",
-                "--n-threads=1",
-                f"--out-itf={out_path}",
-                str(mutant.relative_to(root)),
+                rel_mutant,
             ],
             cwd=root,
             capture_output=True,
             text=True,
+            check=False,
         )
-        combined = completed.stdout + completed.stderr
-        if "[violation]" not in combined or not out_path.is_file():
+        combined = run_res.stdout + run_res.stderr
+        if "[violation]" not in combined or run_res.returncode == 0:
             sys.stderr.write(combined)
-            fail(f"{stem}: [violation] 反例 ITF を生成できませんでした (exit={completed.returncode})")
-        trace = normalize_trace(out_path)
-        write_json(out_path, trace)
+            fail(
+                f"{stem}: quint run が [violation] を検出しませんでした (exit={run_res.returncode})"
+            )
+        with tempfile.TemporaryDirectory(prefix=f"mut-{stem}-") as mut_tmp:
+            test_res = subprocess.run(
+                [
+                    quint,
+                    "test",
+                    "--match=counterexampleTest",
+                    f"--out-itf={Path(mut_tmp) / '{test}.itf.json'}",
+                    rel_mutant,
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if test_res.returncode != 0:
+                sys.stderr.write(test_res.stdout)
+                sys.stderr.write(test_res.stderr)
+                fail(
+                    f"{stem}: counterexampleTest が終了コード {test_res.returncode} で失敗しました"
+                )
+            raw_itf = Path(mut_tmp) / "counterexampleTest.itf.json"
+            if not raw_itf.is_file():
+                fail(f"{stem}: counterexampleTest.itf.json が出力されませんでした")
+            steps_map = extract_steps(mutant.read_text(encoding="utf-8"))
+            if "counterexampleTest" not in steps_map:
+                fail(f"{stem}: counterexampleTest のステップ表がありません")
+            trace = normalize_trace(raw_itf)
+            steps = steps_map["counterexampleTest"]
+            verify_step_count(stem, trace, steps)
+            write_json(mut_out / f"{stem}.itf.json", trace)
+            write_json(mut_out / f"{stem}.steps.json", {"test": stem, "steps": steps})
 
 
 def write_manifest(out: Path) -> None:
@@ -224,13 +274,11 @@ def write_manifest(out: Path) -> None:
         if rel.endswith(".itf.json"):
             entry["steps"] = len(json.loads(data)["states"]) - 1
         files.append(entry)
-    manifest = {"seed": SEED, "mutant_max_steps": MUTANT_MAX_STEPS, "files": files}
+    manifest = {"mutant_max_steps": MUTANT_MAX_STEPS, "files": files}
     write_json(out / "MANIFEST.json", manifest)
 
 
 def generate(quint: str, root: Path, out: Path) -> None:
-    if out.exists():
-        shutil.rmtree(out)
     for sub in ("scenarios", "mutants"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     generate_scenarios(quint, root, out)
@@ -238,8 +286,37 @@ def generate(quint: str, root: Path, out: Path) -> None:
     write_manifest(out)
 
 
+def generate_atomic(quint: str, root: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".traces-staging-", dir=target.parent))
+    backup = target.parent / f".traces-backup-{os.getpid()}"
+    try:
+        generate(quint, root, staging)
+        if backup.exists():
+            shutil.rmtree(backup)
+        moved_existing = False
+        if target.exists():
+            target.rename(backup)
+            moved_existing = True
+        try:
+            staging.rename(target)
+        except Exception:
+            if moved_existing and backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        if moved_existing and backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
 def tree_bytes(base: Path) -> dict[str, bytes]:
-    return {p.relative_to(base).as_posix(): p.read_bytes() for p in sorted(base.rglob("*")) if p.is_file()}
+    return {
+        p.relative_to(base).as_posix(): p.read_bytes()
+        for p in sorted(base.rglob("*"))
+        if p.is_file()
+    }
 
 
 def check(quint: str, root: Path) -> int:
@@ -248,16 +325,22 @@ def check(quint: str, root: Path) -> int:
         out = Path(tmp) / "traces"
         generate(quint, root, out)
         fresh, existing = tree_bytes(out), tree_bytes(committed)
-    differing = sorted(p for p in set(fresh) | set(existing) if fresh.get(p) != existing.get(p))
+    differing = sorted(
+        p for p in set(fresh) | set(existing) if fresh.get(p) != existing.get(p)
+    )
     for path in differing:
         print(f"差分: {TRACES_REL.as_posix()}/{path}", file=sys.stderr)
     return 1 if differing else 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Shell 境界 Quint ITF コーパスを生成・検査する。")
+    parser = argparse.ArgumentParser(
+        description="Shell 境界 Quint ITF コーパスを生成・検査する。"
+    )
     parser.add_argument("--quint", help="Quint 実行ファイルパス")
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parent.parent
+    )
     parser.add_argument("--check", action="store_true", help="再生成して差分を検査する")
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -265,8 +348,14 @@ def main(argv: list[str] | None = None) -> int:
         quint = resolve_quint(args.quint, root)
         if args.check:
             return check(quint, root)
-        generate(quint, root, root / TRACES_REL)
-    except (ShellCorpusError, subprocess.CalledProcessError, OSError, KeyError, ValueError) as err:
+        generate_atomic(quint, root, root / TRACES_REL)
+    except (
+        ShellCorpusError,
+        subprocess.CalledProcessError,
+        OSError,
+        KeyError,
+        ValueError,
+    ) as err:
         print(f"gen_shell_itf_corpus: {err}", file=sys.stderr)
         return 1
     return 0

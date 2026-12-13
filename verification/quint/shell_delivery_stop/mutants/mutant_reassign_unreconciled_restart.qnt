@@ -56,4 +56,14 @@ module mutant_reassign_unreconciled_restart {
   }
 
   val targetInv: bool = S::noNewGenBeforeReconcileOrWhileOldAliveInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::restartBeforeDbCommit(true))
+      .then(buggyAllowReassignWhileUnreconciledRestart)
+      .then(S::beginTaskList(2))
+      .then(S::requestStart(2))
+      .expect(not(targetInv))
 }

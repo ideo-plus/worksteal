@@ -52,4 +52,11 @@ module mutant_missing_stop_recheck {
   }
 
   val targetInv: bool = S::noStartAfterStopDuringTaskListInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStop)
+      .then(buggyRequestStartIgnoringStop(1))
+      .expect(not(targetInv))
 }

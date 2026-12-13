@@ -1,0 +1,1 @@
+{"steps":[{"action":"beginTaskList","args":["1"],"expect_fail":false},{"action":"requestStart","args":["1"],"expect_fail":false},{"action":"resolveExternalStart","args":["1"],"expect_fail":false},{"action":"buggyRestartAfterOutcomeDoubleCount","args":[],"expect_fail":false}],"test":"mutant_double_count_start_after_outcome_restart"}

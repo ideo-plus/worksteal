@@ -49,4 +49,10 @@ module mutant_unknown_as_not_started {
   }
 
   val targetInv: bool = S::noNewGenBeforeReconcileOrWhileOldAliveInv
+
+  run counterexampleTest =
+    init
+      .then(S::seedUnknownOldLaunch(S::ExtRunning))
+      .then(buggyStartWhileUnknown)
+      .expect(not(targetInv))
 }

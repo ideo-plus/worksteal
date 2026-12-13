@@ -1,7 +1,7 @@
 //! Shell 専用 ITF リプレイ試験：
-//! - 正常系 11 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
-//! - 負対照 8 本：実 `quint run --mbt --out-itf` 反例出力（`verification/quint/shell_delivery_stop/traces/mutants/`）を無改変ドライバへ再生し不一致を検出する。
-//! - 実ランタイム負対照 1 本：シナリオ 4 実 ITF に対し `SkipStopRecheckAfterTaskList` で停止再確認欠落を検出する。
+//! - 正常系 13 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
+//! - 負対照 9 本：実 `quint test --match=counterexampleTest --out-itf` 反例出力（`verification/quint/shell_delivery_stop/traces/mutants/`）を無改変ドライバへ再生し不一致を検出する。
+//! - 実ランタイム負対照 1 本：シナリオ 4 実 ITF に対し同一停止条件のまま停止再確認だけを除去する `SkipStopRecheckAfterTaskList` で失敗を検出する。
 //! - 不正 ITF 入力ユニット試験：未対応アクション・必須欠落・重複マップキー・必須観測欠落・余剰世代キーを検証する（これらのみ最小手書き JSON を使用）。
 
 use std::collections::BTreeMap;
@@ -21,33 +21,30 @@ fn traces_root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/quint/shell_delivery_stop/traces")
 }
 
-fn load_scenario(test_name: &str) -> (ItfTrace, StepTable) {
-  let dir = traces_root().join("scenarios");
-  let trace = ItfTrace::load(&dir.join(format!("{test_name}.itf.json"))).expect("load scenario ITF");
-  let raw_steps = std::fs::read_to_string(dir.join(format!("{test_name}.steps.json"))).expect("read steps.json");
+fn load_pair(subdir: &str, name: &str) -> (ItfTrace, StepTable) {
+  let dir = traces_root().join(subdir);
+  let trace = ItfTrace::load(&dir.join(format!("{name}.itf.json"))).expect("load ITF");
+  let raw_steps = std::fs::read_to_string(dir.join(format!("{name}.steps.json"))).expect("read steps.json");
   let table: StepTable = serde_json::from_str(&raw_steps).expect("parse steps.json");
   (trace, table)
 }
 
-fn load_mutant(mutant_name: &str) -> ItfTrace {
-  let path = traces_root().join("mutants").join(format!("{mutant_name}.itf.json"));
-  ItfTrace::load(&path).expect("load mutant counterexample ITF")
-}
-
 fn replay_scenario_ok(test_name: &str) -> usize {
-  let (trace, table) = load_scenario(test_name);
+  let (trace, table) = load_pair("scenarios", test_name);
   let mut driver = ShellItfReplayDriver::new(ShellFaultMode::None).expect("driver");
   driver.replay_with_steps(test_name, &trace, &table.steps).expect("scenario replay")
 }
 
 fn replay_mutant_must_fail(mutant_name: &str) -> String {
-  let trace = load_mutant(mutant_name);
+  let (trace, table) = load_pair("mutants", mutant_name);
   let mut driver = ShellItfReplayDriver::new(ShellFaultMode::None).expect("driver");
-  driver.replay(mutant_name, &trace).expect_err("real Quint mutant counterexample ITF must fail replay")
+  driver
+    .replay_with_steps(mutant_name, &trace, &table.steps)
+    .expect_err("real Quint mutant counterexample ITF must fail replay")
 }
 
 // =============================================================================
-// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 11 シナリオ
+// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 13 シナリオ
 // =============================================================================
 
 #[test]
@@ -68,6 +65,11 @@ fn sc_012_shell_itf_scenario2a_reassign_after_not_started_and_rejects_late_old_r
 #[test]
 fn sc_012_shell_itf_scenario2b_reassign_after_exited_and_rejects_late_old_result() {
   assert_eq!(replay_scenario_ok("sc012And035ShellScenario2ReassignAfterExitedTest"), 8);
+}
+
+#[test]
+fn sc_035_shell_itf_scenario2c_reassign_after_pre_commit_restart_reconcile() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest"), 9);
 }
 
 #[test]
@@ -105,8 +107,13 @@ fn sc_035_shell_itf_scenario5b_stop_preserving_unconfirmed_reconciles_same_key()
   assert_eq!(replay_scenario_ok("sc035ShellScenario5StopPreservingUnconfirmedAndReconcileTest"), 7);
 }
 
+#[test]
+fn sc_035_shell_itf_scenario5d_invisible_marker_hold_and_restop_preserves_key() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario5dInvisibleMarkerHoldAndReStopPreservesKeyTest"), 11);
+}
+
 // =============================================================================
-// 負対照：実 Quint ミュータント反例 ITF 8 本＋実ランタイム停止同期点変異 1 本
+// 負対照：実 Quint ミュータント反例 ITF 9 本＋実ランタイム停止同期点変異 1 本
 // =============================================================================
 
 #[test]
@@ -135,7 +142,7 @@ fn sc_035_negative_control_mutant4_missing_stop_recheck_itf_fails() {
 
 #[test]
 fn sc_035_negative_control_scenario4_runtime_missing_stop_recheck_fails() {
-  let (trace, table) = load_scenario("sc035ShellScenario4StopDuringTaskListTest");
+  let (trace, table) = load_pair("scenarios", "sc035ShellScenario4StopDuringTaskListTest");
   let mut driver = ShellItfReplayDriver::new(ShellFaultMode::SkipStopRecheckAfterTaskList).expect("driver");
   let err = driver
     .replay_with_steps("neg4_runtime", &trace, &table.steps)
@@ -167,13 +174,19 @@ fn sc_035_negative_control_mutant8_stop_discards_unconfirmed_fails() {
   assert!(err.contains("persisted_unconfirmed_key"), "{err}");
 }
 
+#[test]
+fn sc_035_negative_control_mutant9_stop_known_outcome_keeps_key_only_fails() {
+  let err = replay_mutant_must_fail("mutant_stop_known_outcome_keeps_key_only");
+  assert!(err.contains("db_committed_gen"), "{err}");
+}
+
 // =============================================================================
 // 厳格失敗条件（不正入力ユニット試験：未対応アクション・欠落・重複キー・観測欠落・余剰キー）
 // =============================================================================
 
 #[test]
 fn unsupported_action_fails_replay() {
-  let (mut trace, _) = load_scenario("sc035ShellScenario4StopDuringTaskListTest");
+  let (mut trace, _) = load_pair("scenarios", "sc035ShellScenario4StopDuringTaskListTest");
   if let crate::itf_state::ItfState::Enabled { action, .. } = &mut trace.states[1] {
     *action = Some("nonExistentShellAction".to_string());
   }
@@ -196,7 +209,7 @@ fn missing_expected_itf_field_fails_replay() {
 
 #[test]
 fn duplicate_map_key_in_itf_fails_parsing() {
-  let (mut trace, _) = load_scenario("sc035ShellScenario4StopDuringTaskListTest");
+  let (mut trace, _) = load_pair("scenarios", "sc035ShellScenario4StopDuringTaskListTest");
   if let crate::itf_state::ItfState::Enabled { vars, .. } = &mut trace.states[0] {
     vars.insert(
       "requests_by_gen".to_string(),
@@ -213,13 +226,16 @@ fn duplicate_map_key_in_itf_fails_parsing() {
 
 #[test]
 fn missing_observation_and_extra_generation_key_fail_comparison() {
-  let (trace, _) = load_scenario("sc035ShellScenario4StopDuringTaskListTest");
+  let (trace, _) = load_pair("scenarios", "sc035ShellScenario4StopDuringTaskListTest");
   let expected = ShellExpectedState::from_itf(&trace.states[0]).expect("expected");
   let rec = ItfValue::parse(&json!({"gen": {"#bigint": "1"}})).expect("record");
   assert_eq!(read_record_field(&rec, "gen").and_then(ItfValue::uint), Ok(1));
 
   let missing_sqlite = ShellObservation {
     observed_old_run_knowledge: ShellKnowledge::NotStarted,
+    stop_requested: false,
+    unconfirmed_delivery_key: None,
+    unconfirmed_retryable: false,
     requests_by_gen: BTreeMap::from([(1, 0), (2, 0)]),
     actual_starts_by_gen: BTreeMap::from([(1, 0), (2, 0)]),
     unregistered_orca_requests: 0,

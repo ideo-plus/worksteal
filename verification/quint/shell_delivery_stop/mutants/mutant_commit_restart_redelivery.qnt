@@ -53,4 +53,13 @@ module mutant_commit_restart_redelivery {
   }
 
   val targetInv: bool = S::restartCommitConsistencyInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::resolveExternalStart(1))
+      .then(S::commitDeliveryToDb(1))
+      .then(buggyRedeliverAfterCommit)
+      .expect(not(targetInv))
 }

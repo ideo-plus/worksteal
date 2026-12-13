@@ -56,4 +56,12 @@ module mutant_double_count_start_after_outcome_restart {
   }
 
   val targetInv: bool = S::restartCommitConsistencyInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::resolveExternalStart(1))
+      .then(buggyRestartAfterOutcomeDoubleCount)
+      .expect(not(targetInv))
 }

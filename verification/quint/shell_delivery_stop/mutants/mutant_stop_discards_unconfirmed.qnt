@@ -54,4 +54,12 @@ module mutant_stop_discards_unconfirmed {
   }
 
   val targetInv: bool = S::startedWorkPersistedOnStopInv
+
+  run counterexampleTest =
+    init
+      .then(S::beginTaskList(1))
+      .then(S::requestStart(1))
+      .then(S::requestStop)
+      .then(buggyStopDiscardingUnconfirmed)
+      .expect(not(targetInv))
 }

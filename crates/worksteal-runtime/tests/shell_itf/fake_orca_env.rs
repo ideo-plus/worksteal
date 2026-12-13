@@ -9,34 +9,130 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, OrcaWorkerStatus, Permille, TimestampSecs};
 use worksteal_runtime::{
-  AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree,
-  FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation, OrcaCaller, OrcaCliAdapter,
-  OrcaPort, OrcaStatusSample, PortBundle, ReadOnlySnapshot, RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput,
-  SqliteStore, StartGateClient, StartupOutcome, StoreError, SyncDriver, TaskUlid, WorkerLookup, WorktreePath,
+  AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, DispatchId, EnvSnapshot, FakeClock, FakeGitHub,
+  FakeGitWorktree, FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation, OrcaCaller,
+  OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, ReadOnlySnapshot, RepoDisplayNames,
+  RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartGateVerdict, StartReceipt, StartupOutcome,
+  StoreError, SyncDriver, TaskUlid, WorkerLaunch, WorkerLookup, WorktreePath,
 };
 
 use crate::expected_state::ShellKnowledge;
+use crate::fault_injection::ShellFaultMode;
 
 pub const ALPHA: &str = "acme/alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
 const GATE_COMMAND: &str = "/usr/local/bin/claude-start-gate";
 const EMPTY_LISTING: &str = r#"{"runId":"run_clock","count":0,"tasks":[]}"#;
+const SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 同一 `SyncDriver::drive_until` ラウンド内の `worker-start` を決定論的 FIFO 同期点で一時停止するハンドル。
-/// 実時間 `sleep` を一切使わず、`requestStart` / `requestStop` / `resolveExternalStart` / `commitDeliveryToDb`
-/// を同一実行ラウンドのままステップ同期する。
+/// バックグラウンド `SyncDriver::drive_until` からの同期イベント。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEvent {
+  /// 偽 Orca FIFO からの到達通知（`task-list-entered` / `requested`）。
+  Fifo(String),
+  /// `OrcaCliAdapter::start_worker_until` が成功応答（dispatch ID）を返し、`record_start` 境界へ到達した。
+  OutcomeReceived,
+  /// バックグラウンドスレッドが正常終了または panic で終了した。
+  ThreadExited,
+}
+
+/// `SyncPointOrcaPort::record_start` への継続コマンド。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordCmd {
+  /// `record-start` を通常実行して SQLite 確定へ進める。
+  Commit,
+  /// 結果受信後・DB 配送確定前の障害（`LaunchedUnrecorded`）を再現する。
+  FailGate,
+}
+
+struct ExitNotifier(Sender<SyncEvent>);
+
+impl Drop for ExitNotifier {
+  fn drop(&mut self) {
+    let _ = self.0.send(SyncEvent::ThreadExited);
+  }
+}
+
+struct SyncPointOrcaPort {
+  inner: OrcaCliAdapter,
+  events_tx: Sender<SyncEvent>,
+  record_cmd_rx: Receiver<RecordCmd>,
+  skip_stop_recheck_after_task_list: bool,
+}
+
+impl OrcaPort for SyncPointOrcaPort {
+  fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
+    self.inner.check_start_gate(repo)
+  }
+
+  fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError> {
+    if self.skip_stop_recheck_after_task_list {
+      return self.inner.record_start(repo);
+    }
+    let _ = self.events_tx.send(SyncEvent::OutcomeReceived);
+    match self.record_cmd_rx.recv_timeout(SYNC_WAIT_TIMEOUT) {
+      | Ok(RecordCmd::Commit) => self.inner.record_start(repo),
+      | Ok(RecordCmd::FailGate) => {
+        Err(PortError::new(PortErrorKind::Unavailable, "simulated crash after outcome before DB delivery commit"))
+      },
+      | Err(_) => Err(PortError::new(PortErrorKind::Unavailable, "record_start sync channel closed")),
+    }
+  }
+
+  fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
+    self.inner.start_worker(launch)
+  }
+
+  fn start_worker_until(
+    &mut self,
+    launch: &WorkerLaunch,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    if self.skip_stop_recheck_after_task_list {
+      self.inner.start_worker_until(launch, &mut || false)
+    } else {
+      self.inner.start_worker_until(launch, stop)
+    }
+  }
+
+  fn lookup_worker(
+    &mut self,
+    key: &IdempotencyKey,
+    run: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<WorkerLookup, PortError> {
+    self.inner.lookup_worker(key, run, stop)
+  }
+
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.inner.worker_status(dispatch)
+  }
+
+  fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
+    self.inner.stop_worker(dispatch)
+  }
+}
+
+/// 同一 `SyncDriver::drive_until` ラウンド内の `task-list` / `worker-start` / `record_start` を
+/// 決定論的同期点で一時停止するハンドル（実時間 `sleep` 0・panic 時も期限付きで即時検知）。
 pub struct InflightLaunchRound {
+  pub generation: u64,
   stop_flag: Arc<AtomicBool>,
   pause_in: File,
-  pause_out: BufReader<File>,
+  pause_out_unblock: File,
+  events_rx: Receiver<SyncEvent>,
+  record_cmd_tx: Sender<RecordCmd>,
   handle: Option<JoinHandle<InflightOutcome>>,
+  reader_handle: Option<JoinHandle<()>>,
 }
 
 struct InflightOutcome {
@@ -55,23 +151,26 @@ impl InflightLaunchRound {
   }
 
   /// 偽 Orca の FIFO 同期点へ 1 行コマンドを送信する。
-  pub fn send_cmd(&mut self, cmd: &str) -> Result<(), String> {
+  pub fn send_fifo_cmd(&mut self, cmd: &str) -> Result<(), String> {
     writeln!(self.pause_in, "{cmd}").map_err(|e| format!("write pause-in ({cmd}): {e}"))?;
     self.pause_in.flush().map_err(|e| format!("flush pause-in ({cmd}): {e}"))
   }
 
-  /// 偽 Orca の FIFO 同期点から期待する到達通知（`requested` / `resolved`）を受信する。
-  pub fn wait_for(&mut self, expected: &str) -> Result<(), String> {
-    let mut line = String::new();
-    let n = self.pause_out.read_line(&mut line).map_err(|e| format!("read pause-out: {e}"))?;
-    if n == 0 {
-      return Err(format!("pause-out closed before `{expected}`"));
+  /// `SyncPointOrcaPort::record_start` へ継続コマンドを送る。
+  pub fn send_record_cmd(&self, cmd: RecordCmd) -> Result<(), String> {
+    self.record_cmd_tx.send(cmd).map_err(|e| format!("send record cmd ({cmd:?}): {e}"))
+  }
+
+  /// 期待する同期イベントを受信する。スレッド異常終了（panic 含む）やタイムアウト時は無期限待機せず即エラーを返す。
+  pub fn wait_event(&self, expected: &SyncEvent) -> Result<(), String> {
+    match self.events_rx.recv_timeout(SYNC_WAIT_TIMEOUT) {
+      | Ok(ev) if &ev == expected => Ok(()),
+      | Ok(SyncEvent::ThreadExited) => {
+        Err(format!("background SyncDriver thread exited before expected event {expected:?}"))
+      },
+      | Ok(other) => Err(format!("expected sync event {expected:?}, got {other:?}")),
+      | Err(err) => Err(format!("timed out waiting for sync event {expected:?}: {err}")),
     }
-    let got = line.trim();
-    if got != expected {
-      return Err(format!("expected sync point `{expected}`, got `{got}`"));
-    }
-    Ok(())
   }
 }
 
@@ -82,7 +181,13 @@ impl Drop for InflightLaunchRound {
       let _ = writeln!(self.pause_in, "abort");
       let _ = writeln!(self.pause_in, "abort");
       let _ = self.pause_in.flush();
+      let _ = self.record_cmd_tx.send(RecordCmd::FailGate);
       let _ = handle.join();
+    }
+    if let Some(reader) = self.reader_handle.take() {
+      let _ = writeln!(self.pause_out_unblock, "__reader_stop__");
+      let _ = self.pause_out_unblock.flush();
+      let _ = reader.join();
     }
   }
 }
@@ -216,6 +321,30 @@ impl FakeOrcaSyncEnv {
       .map_err(|e| format!("write old-verdict: {e}"))
   }
 
+  /// 通常経路と同じ `dispatch-seq` 採番で一意の `ctx_clock_<seq>` を発行し、`issued-dispatches` と
+  /// `latest-dispatch` に記録する（既に当該マーカーへ発行済みなら既存 ID を返す）。
+  pub fn allocate_dispatch_id(&self, marker: &str) -> Result<String, String> {
+    let existing = self.read_issued_dispatches()?;
+    if let Some(did) = existing.get(marker) {
+      fs::write(self.dir.path().join("latest-dispatch"), format!("{did}\n"))
+        .map_err(|e| format!("write latest-dispatch: {e}"))?;
+      return Ok(did.clone());
+    }
+    let seq_path = self.dir.path().join("dispatch-seq");
+    let current =
+      fs::read_to_string(&seq_path).map_err(|e| format!("read dispatch-seq: {e}"))?.trim().parse::<u64>().unwrap_or(0);
+    let next = current.saturating_add(1);
+    fs::write(&seq_path, format!("{next}\n")).map_err(|e| format!("write dispatch-seq: {e}"))?;
+    let did = format!("ctx_clock_{next}");
+    let issued_path = self.dir.path().join("issued-dispatches");
+    let mut text = fs::read_to_string(&issued_path).map_err(|e| format!("read issued-dispatches: {e}"))?;
+    text.push_str(&format!("{did}\t{marker}\n"));
+    fs::write(&issued_path, text).map_err(|e| format!("write issued-dispatches: {e}"))?;
+    fs::write(self.dir.path().join("latest-dispatch"), format!("{did}\n"))
+      .map_err(|e| format!("write latest-dispatch: {e}"))?;
+    Ok(did)
+  }
+
   /// 実 `OrcaCliAdapter::reconcile_worker` および `OrcaPort` を通じて旧 Run の照合結果を観測する。
   pub fn reconcile_old_run_via_adapter(&self, key: &IdempotencyKey) -> Result<ShellKnowledge, String> {
     let fake = write_fake_orca_script(self.dir.path())?;
@@ -319,9 +448,15 @@ impl FakeOrcaSyncEnv {
     self.drive(RuntimeInput::Restarted, stop_at_sim_secs)
   }
 
-  /// `SyncDriver::drive_until` をバックグラウンドスレッドで起動し、`worker-start` の FIFO 同期点
-  /// （`requested`）まで進めて一時停止する。
-  pub fn start_inflight_launch(&mut self, input: RuntimeInput) -> Result<InflightLaunchRound, String> {
+  /// `SyncDriver::drive_until` をバックグラウンドスレッドで起動し、指定の同期点（`task-list-entered`
+  /// または `requested`）まで進めて一時停止する。
+  pub fn start_inflight_launch(
+    &mut self,
+    generation: u64,
+    input: RuntimeInput,
+    pause_task_list: bool,
+    fault: ShellFaultMode,
+  ) -> Result<InflightLaunchRound, String> {
     let in_path = self.dir.path().join("pause-in");
     let out_path = self.dir.path().join("pause-out");
     for path in [&in_path, &out_path] {
@@ -338,9 +473,29 @@ impl FakeOrcaSyncEnv {
       OpenOptions::new().read(true).write(true).open(&in_path).map_err(|e| format!("open pause-in: {e}"))?;
     let pause_out_file =
       OpenOptions::new().read(true).write(true).open(&out_path).map_err(|e| format!("open pause-out: {e}"))?;
-    let mut exit_notify = pause_out_file.try_clone().map_err(|e| format!("clone pause-out: {e}"))?;
+    let pause_out_unblock = pause_out_file.try_clone().map_err(|e| format!("clone pause-out: {e}"))?;
 
+    self.set_flag("pause-task-list", pause_task_list)?;
     self.set_flag("pause-worker-start", true)?;
+
+    let (events_tx, events_rx) = mpsc::channel();
+    let (record_cmd_tx, record_cmd_rx) = mpsc::channel();
+    let reader_tx = events_tx.clone();
+    let reader_handle = thread::spawn(move || {
+      let mut reader = BufReader::new(pause_out_file);
+      let mut line = String::new();
+      while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+        let token = line.trim().to_string();
+        line.clear();
+        if token == "__reader_stop__" {
+          break;
+        }
+        if !token.is_empty() && reader_tx.send(SyncEvent::Fifo(token)).is_err() {
+          break;
+        }
+      }
+    });
+
     let mut core = self.core.take().ok_or_else(|| "RuntimeCore is not booted".to_string())?;
     let dummy_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
     let dummy_sample = HostBudgetSample {
@@ -359,10 +514,15 @@ impl FakeOrcaSyncEnv {
     let now = self.now;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
+    let skip_recheck = fault == ShellFaultMode::SkipStopRecheckAfterTaskList;
 
     let handle = thread::spawn(move || {
+      // panic 時も Drop が確実に発火して ThreadExited を通知し、読み手が無期限停止しないようにする。
+      let _exit_guard = ExitNotifier(events_tx.clone());
       let result = match build_clocked_orca(&root, &run_id) {
-        | Ok(mut orca) => {
+        | Ok(inner) => {
+          let mut orca =
+            SyncPointOrcaPort { inner, events_tx, record_cmd_rx, skip_stop_recheck_after_task_list: skip_recheck };
           let driver = SyncDriver::new(config_path, Self::env_snapshot());
           let mut ports = PortBundle {
             github: &mut github,
@@ -382,14 +542,21 @@ impl FakeOrcaSyncEnv {
         },
         | Err(err) => Err(err),
       };
-      let _ = writeln!(exit_notify, "thread-exit");
-      let _ = exit_notify.flush();
       InflightOutcome { core, github, git, host, notifier, result }
     });
 
-    let mut round =
-      InflightLaunchRound { stop_flag, pause_in, pause_out: BufReader::new(pause_out_file), handle: Some(handle) };
-    if let Err(err) = round.wait_for("requested") {
+    let round = InflightLaunchRound {
+      generation,
+      stop_flag,
+      pause_in,
+      pause_out_unblock,
+      events_rx,
+      record_cmd_tx,
+      handle: Some(handle),
+      reader_handle: Some(reader_handle),
+    };
+    let expected = if pause_task_list { "task-list-entered" } else { "requested" };
+    if let Err(err) = round.wait_event(&SyncEvent::Fifo(expected.to_string())) {
       let thread_res = self.restore_inflight(round);
       let calls = self.read_calls().unwrap_or_default();
       return Err(format!("{err}; thread_result={thread_res:?}; calls={calls:?}"));
@@ -397,9 +564,15 @@ impl FakeOrcaSyncEnv {
     Ok(round)
   }
 
-  /// 一時停止中の `InflightLaunchRound` へ最終コマンドを送り、同一 `drive_until` ラウンドを完了して状態を復元する。
-  pub fn finish_inflight_launch(&mut self, mut round: InflightLaunchRound, cmd: &str) -> Result<bool, String> {
-    round.send_cmd(cmd)?;
+  /// 一時停止中の `InflightLaunchRound` へ FIFO コマンドを送り、同一 `drive_until` ラウンドを完了して状態を復元する。
+  pub fn finish_inflight_via_fifo(&mut self, mut round: InflightLaunchRound, cmd: &str) -> Result<bool, String> {
+    round.send_fifo_cmd(cmd)?;
+    self.restore_inflight(round)
+  }
+
+  /// `record_start` 境界で一時停止中の `InflightLaunchRound` へ `RecordCmd` を送り、ラウンドを完了して状態を復元する。
+  pub fn finish_inflight_via_record(&mut self, round: InflightLaunchRound, cmd: RecordCmd) -> Result<bool, String> {
+    round.send_record_cmd(cmd)?;
     self.restore_inflight(round)
   }
 
@@ -410,11 +583,17 @@ impl FakeOrcaSyncEnv {
       .ok_or_else(|| "inflight round already joined".to_string())?
       .join()
       .map_err(|_| "inflight SyncDriver thread panicked".to_string())?;
+    if let Some(reader) = round.reader_handle.take() {
+      let _ = writeln!(round.pause_out_unblock, "__reader_stop__");
+      let _ = round.pause_out_unblock.flush();
+      let _ = reader.join();
+    }
     self.core = Some(outcome.core);
     self.github = outcome.github;
     self.git = outcome.git;
     self.host = outcome.host;
     self.notifier = outcome.notifier;
+    self.set_flag("pause-task-list", false)?;
     self.set_flag("pause-worker-start", false)?;
     outcome.result
   }
@@ -487,10 +666,42 @@ impl FakeOrcaSyncEnv {
   }
 
   /// 実 SQLite を読み取り専用で再オープンし、全 dispatch 行＋outbox 行＋旧 Run 承認有無を独立に読み取る。
+  /// 対応する `worker_dispatches` 行が存在しない `delivered` の `SpawnWorker` outbox 行は読み取りエラーとする。
   pub fn read_sqlite_committed(&self, task: &TaskUlid) -> Result<Vec<SqliteDispatchRow>, String> {
     let _ = ReadOnlySnapshot::load(&self.db_path()).map_err(|e| format!("ReadOnlySnapshot::load: {e:?}"))?;
     let db = Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
       .map_err(|e| format!("open sqlite ro: {e}"))?;
+    let orphan: Option<(i64, String)> = db
+      .query_row(
+        "SELECT o.epoch, o.idempotency_key
+         FROM outbox_entries o
+         WHERE o.repo_id = ?1
+           AND o.task_key = ?2
+           AND o.effect_type = 'SpawnWorker'
+           AND o.status = 'delivered'
+           AND NOT EXISTS (
+             SELECT 1 FROM worker_dispatches d
+             WHERE d.repo_id = o.repo_id AND d.task_key = o.task_key AND d.epoch = o.epoch
+           )
+         LIMIT 1",
+        rusqlite::params![ALPHA, task.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .map_or_else(
+        |err| {
+          if matches!(err, rusqlite::Error::QueryReturnedNoRows) {
+            Ok(None)
+          } else {
+            Err(format!("orphan check: {err}"))
+          }
+        },
+        |hit| Ok(Some(hit)),
+      )?;
+    if let Some((epoch, key)) = orphan {
+      return Err(format!(
+        "delivered SpawnWorker outbox row (epoch={epoch}, key={key}) has no matching worker_dispatches row"
+      ));
+    }
     let mut stmt = db
       .prepare(
         "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status, o.last_error_code,
@@ -589,6 +800,14 @@ case "$1:$2" in
       echo list-unavailable >> calls
       exit 1
     fi
+    if [ -f pause-task-list ] && [ -p pause-in ] && [ -p pause-out ]; then
+      rm -f pause-task-list
+      printf 'task-list-entered\n' > pause-out
+      read -r tl_cmd < pause-in || tl_cmd=abort
+      if [ "$tl_cmd" = abort ]; then
+        exit 1
+      fi
+    fi
     req_run="run_clock"
     for arg do
       case "$arg" in
@@ -642,12 +861,7 @@ case "$1:$2" in
           printf '%s\n' "$did" > latest-dispatch
           echo "$title" >> starts
           touch marked
-          printf 'resolved\n' > pause-out
-          read -r cmd2 < pause-in || cmd2=abort
-          case "$cmd2" in
-            commit) result="{\"dispatchId\":\"$did\"}" ;;
-            *) result='{}' ;;
-          esac
+          result="{\"dispatchId\":\"$did\"}"
           ;;
         lose-started)
           read -r seq < dispatch-seq || seq=0

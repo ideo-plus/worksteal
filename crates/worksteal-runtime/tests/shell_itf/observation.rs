@@ -2,13 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::expected_state::{ShellExpectedState, ShellKnowledge};
+use crate::expected_state::{ShellExpectedState, ShellKnowledge, ShellPhase};
 
 /// 偽 Orca と実 SQLite から独立に採取した実測値。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellObservation {
-  /// 偽 Orca の旧 Run 照合（`task-list`＋`worker-show`）から実際に得た判定。
+  /// 偽 Orca の旧 Run 照合（`OrcaCliAdapter::reconcile_worker`＋`OrcaPort`）から実際に得た判定。
   pub observed_old_run_knowledge: ShellKnowledge,
+  /// 停止要求（`requestStop`）を実際に受信・伝達したか。
+  pub stop_requested: bool,
+  /// 実 SQLite 上の未確定 `SpawnWorker` outbox 行の論理配送キー（`failed_retry` / `in_flight` 等）。
+  pub unconfirmed_delivery_key: Option<u64>,
+  /// 実 SQLite 上の未確定 `SpawnWorker` outbox 行が再試行可能（`in_flight` / `failed_retry`、非 `dead_letter`）か。
+  pub unconfirmed_retryable: bool,
   /// 世代別の外部起動要求回数（偽 Orca 履歴から取得）。
   pub requests_by_gen: BTreeMap<u64, u64>,
   /// 世代別の外部実起動回数（偽 Orca 履歴から取得）。
@@ -56,9 +62,11 @@ pub fn compare_expected_observed(
   check_observation_health(step_label, observed)?;
   let mut diffs = Vec::new();
   check_eq("old_run_knowledge", &expected.old_run_knowledge, &observed.observed_old_run_knowledge, &mut diffs);
+  check_eq("stop_requested", &expected.stop_requested, &observed.stop_requested, &mut diffs);
   check_map("requests_by_gen", &expected.requests_by_gen, &observed.requests_by_gen, &mut diffs);
   check_map("actual_starts_by_gen", &expected.actual_starts_by_gen, &observed.actual_starts_by_gen, &mut diffs);
   check_commit_fields(expected, observed, &mut diffs);
+  check_held_unconfirmed(expected, observed, &mut diffs);
   check_counters(expected, observed, &mut diffs);
   if diffs.is_empty() {
     Ok(())
@@ -100,6 +108,18 @@ fn check_commit_fields(expected: &ShellExpectedState, observed: &ShellObservatio
   check_eq("reopened_db_gen", &expected.reopened_db_gen, &observed.reopened_db_gen, diffs);
   check_eq("reopened_db_dispatch", &expected.reopened_db_dispatch, &observed.reopened_db_dispatch, diffs);
   check_eq("reopened_db_key", &expected.reopened_db_key, &observed.reopened_db_key, diffs);
+}
+
+fn check_held_unconfirmed(expected: &ShellExpectedState, observed: &ShellObservation, diffs: &mut Vec<String>) {
+  if expected.phase == ShellPhase::Held && expected.db_committed_gen.is_none() {
+    check_eq(
+      "sqlite_unconfirmed_delivery_key",
+      &Some(expected.pending_delivery_key),
+      &observed.unconfirmed_delivery_key,
+      diffs,
+    );
+    check_eq("sqlite_unconfirmed_retryable", &true, &observed.unconfirmed_retryable, diffs);
+  }
 }
 
 fn check_counters(expected: &ShellExpectedState, observed: &ShellObservation, diffs: &mut Vec<String>) {

@@ -1,0 +1,1 @@
+{"steps":[{"action":"beginTaskList","args":["1"],"expect_fail":false},{"action":"requestStart","args":["1"],"expect_fail":false},{"action":"requestStop","args":[],"expect_fail":false},{"action":"buggyStopDiscardingUnconfirmed","args":[],"expect_fail":false}],"test":"mutant_stop_discards_unconfirmed"}
