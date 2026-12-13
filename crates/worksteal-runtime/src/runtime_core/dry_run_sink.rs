@@ -78,6 +78,13 @@ impl CommitSink for DryRunSink {
     Ok(super::InterruptState::Pending)
   }
 
+  fn dead_letter_interrupt(
+    &self,
+    _key: &crate::IdempotencyKey,
+  ) -> Result<Option<crate::OutboxRecord>, crate::StoreError> {
+    Ok(None)
+  }
+
   /// dry-run は確定した行を持たない（核の未完了の行だけが数えられる）。
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
     Ok(Vec::new())

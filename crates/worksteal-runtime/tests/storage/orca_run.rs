@@ -282,6 +282,8 @@ fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
   for (status, code, dispatch, path, expected) in [
     ("superseded", "HandoverRejectedBeforeStart", None, None, 1),
     ("superseded", "HandoverRejectedBeforeStart", None, Some("/prepared"), 1),
+    ("failed_retry", "StoppedBeforeStart", None, Some("/prepared"), 1),
+    ("failed_retry", "OrcaSendMayHaveStarted", None, Some("/prepared"), 2),
     ("superseded", "Unavailable", None, None, 2),
     ("failed_retry", "OrcaStartUnconfirmed", None, Some("/new"), 2),
     ("superseded", "HandoverRejectedBeforeStart", Some("ctx_started"), Some("/new"), 2),

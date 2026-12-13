@@ -120,6 +120,13 @@ impl CommitSink for CrashingSink {
     self.inner.interrupt_state(key)
   }
 
+  fn dead_letter_interrupt(
+    &self,
+    key: &worksteal_runtime::IdempotencyKey,
+  ) -> Result<Option<worksteal_runtime::OutboxRecord>, worksteal_runtime::StoreError> {
+    self.inner.dead_letter_interrupt(key)
+  }
+
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
     self.inner.outbox_counts()
   }

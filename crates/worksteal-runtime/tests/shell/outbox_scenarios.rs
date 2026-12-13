@@ -111,8 +111,10 @@ fn handover_waits_for_the_old_interrupt_through_restart() {
   assert_eq!(world.outbox_status(&notice), ["delivered"]);
 }
 
-/// PRRT_kwDOWNkIuc7DZZsD：引き継ぎ時の旧担当停止命令が再試行上限で `dead_letter` になったとき、
+/// PRRT_kwDOWNkIuc7DZZsD・PRRT_kwDOWNkIuc7Daa2I：引き継ぎ時の旧担当停止命令が再試行上限で `dead_letter` になったとき、
 /// 新起動を送信せず（安全性維持）、新起動・引き継ぎ通知を `superseded` にしてタスクを回復可能な `Escalated` へ移す。
+/// さらに `RecoverEscalated` で明示回復すると、保存済み宛先と冪等キーを保ったまま旧停止命令を再試行し、
+/// 停止障害の解消後に新起動と引き継ぎ通知が完了する。
 #[test]
 fn handover_interrupt_dead_letter_escalates_task_and_supersedes_launch() {
   let max_attempts = usize::try_from(RetrySchedule::MAX_ATTEMPTS).unwrap();
@@ -131,8 +133,267 @@ fn handover_interrupt_dead_letter_escalates_task_and_supersedes_launch() {
   let repo_key = view.interns().repo_key(&repo(ALPHA)).expect("repo key");
   let index = view.scheduler().find_pool_index(repo_key).expect("pool");
   assert_eq!(view.scheduler().pools[index].busy_count(), 0, "worker slot must be released back to Idle");
+
+  // 停止障害が解消した後に明示回復すると、旧停止命令（同一キー・保存済み宛先）が再試行されて delivered になり、
+  // 次の割当で新起動と引き継ぎ通知まで完了する。
   world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued, "operator must be able to recover the escalated task");
+  assert_eq!(world.outbox_status(&interrupt), ["delivered"], "reopened interrupt must complete once stop recovers");
+  let (target_bot, channel): (String, String) = world
+    .raw()
+    .query_row(
+      "SELECT json_extract(payload_json, '$.target_bot'), json_extract(payload_json, '$.channel')
+       FROM outbox_entries WHERE idempotency_key=?1",
+      [&interrupt],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("interrupt payload preserved");
+  assert_eq!((target_bot.as_str(), channel.as_str()), ("lieutenant", "orca-mail"));
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).expect("path");
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  let recovered_epoch = world.lease_epoch(ALPHA, &task).expect("reassigned after recovery");
+  let recovered_spawn = format!("spawn:{ALPHA}:{task}:{}", recovered_epoch.get());
+  let recovered_notice = format!("handover:{ALPHA}:{task}:{}", recovered_epoch.get());
+  assert_eq!(world.orca.distinct_starts(), 2, "new launch must complete after old stop is confirmed");
+  assert_eq!(world.outbox_status(&recovered_spawn), ["delivered"]);
+  assert_eq!(world.outbox_status(&recovered_notice), ["delivered"]);
+}
+
+/// PRRT_kwDOWNkIuc7Daa2M：dispatch 未記録の旧担当を照合で見つけた後に停止が失敗（`LocatedStopFailed`）した場合も、
+/// 停止未確認の間は新起動を送信せず、未送信の新起動・引き継ぎ通知を `superseded` にしてタスクを `Escalated`、
+/// ワーカー枠を `Idle` へ解放する。停止が成功した後に明示回復すると新起動へ進める。
+#[test]
+fn handover_located_stop_failed_escalates_and_frees_worker_slot_until_stopped() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  worksteal_runtime::SqliteStore::open(&world.db_path(), 1000).unwrap().bind_orca_run("original").unwrap();
+  let task = world.enqueue(ALPHA, &[19]);
+  world.timer(TimerInput::ScheduleRound);
+  let worker = world.task_worker(ALPHA, &task);
+  let first_epoch = world.lease_epoch(ALPHA, &task).expect("first lease");
+  // 旧担当の dispatch_id 記録が欠けている状態を作る（Orca 側には起動済みワーカーが残っている）。
+  world
+    .raw()
+    .execute("UPDATE worker_dispatches SET dispatch_id = NULL WHERE epoch = ?1", [first_epoch.get() as i64])
+    .unwrap();
+  world.boot();
+  world.orca.set_lookup_unavailable(true);
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
+    repo: repo(ALPHA),
+    worker: worker.clone(),
+    epoch: first_epoch,
+    status: OrcaStatusSample::Known(OrcaWorkerStatus::Errored),
+    activity: WorktreeActivity::default(),
+  }));
+  world.control(ControlInput::Pool(worksteal_runtime::PoolControl::RecoverWorker { repo: repo(ALPHA), worker }));
+  world.advance(3600);
+  world.timer(TimerInput::CooldownSweep);
+  world.orca.set_lookup_unavailable(false);
+  world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, "stop refused"));
+  let path = worksteal_runtime::WorktreePath::parse(&world.dir.path().join("worktrees/child-1")).expect("path");
+  world.git.set_inspection(
+    path.clone(),
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  let interrupt = format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get());
+  let second_epoch = first_epoch.get() + 1;
+  let spawn = format!("spawn:{ALPHA}:{task}:{second_epoch}");
+  let notice = format!("handover:{ALPHA}:{task}:{second_epoch}");
+
+  assert_eq!(world.orca.distinct_starts(), 1, "new launch must never be sent while located stop failed");
+  assert_eq!(world.outbox_status(&interrupt), ["failed_retry"], "located stop keeps retrying");
+  assert_eq!(world.outbox_status(&spawn), ["superseded"], "pending launch must be superseded on LocatedStopFailed");
+  assert_eq!(world.outbox_status(&notice), ["superseded"], "handover notice must be superseded on LocatedStopFailed");
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated, "task must enter recoverable Escalated state");
+  let view = world.core().view();
+  let repo_key = view.interns().repo_key(&repo(ALPHA)).expect("repo key");
+  let index = view.scheduler().find_pool_index(repo_key).expect("pool");
+  assert_eq!(view.scheduler().pools[index].busy_count(), 0, "worker slot must be released back to Idle");
+
+  // 停止リトライが成功すると interrupt が delivered になり、明示回復後に新起動が完了する。
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&interrupt), ["delivered"]);
+  world.git.set_inspection(
+    path,
+    worksteal_runtime::WorktreeInspection {
+      state: worksteal_domain::WorktreeState::NoPrWithUnpushedLocalDiff,
+      unpushed_safe: true,
+      inspected_at: worksteal_domain::TimestampSecs::new(world.now),
+      pushed_branch: None,
+    },
+  );
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  assert_eq!(world.orca.distinct_starts(), 2);
+}
+
+/// PRRT_kwDOWNkIuc7Daa2N：保存済み agent の再認可は `allowed_agents` への所属で判定する。
+/// `[claude, antigravity]` → `[antigravity, claude]` の並べ替えでは引き続き許可し、削除時は送信も試行消費も行わない。
+#[test]
+fn reordering_allowed_agents_keeps_permitted_agent_while_removal_blocks_send() {
+  for keep_claude in [true, false] {
+    let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], false);
+    let initial = crate::support::config_yaml(&world.db_path(), &[RepoSpec::claude(ALPHA, 1)], false)
+      .replace("allowed_agents: [claude]", "allowed_agents: [claude, antigravity]");
+    world.rewrite_config(&initial);
+    world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    let task = world.enqueue(ALPHA, &[55]);
+    world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare temporarily unavailable"));
+    world.timer(TimerInput::ScheduleRound);
+    let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+    let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+    assert_eq!(world.orca.distinct_starts(), 0);
+
+    let updated_agents = if keep_claude { "[antigravity, claude]" } else { "[antigravity]" };
+    let reloaded =
+      initial.replace("allowed_agents: [claude, antigravity]", &format!("allowed_agents: {updated_agents}"));
+    world.rewrite_config(&reloaded);
+    world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+
+    let attempts: i64 = world
+      .raw()
+      .query_row("SELECT attempt FROM outbox_entries WHERE idempotency_key=?1", [&spawn], |r| r.get(0))
+      .unwrap();
+    if keep_claude {
+      assert_eq!(world.orca.distinct_starts(), 1, "reordered allowed_agents still permits saved agent");
+      assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+    } else {
+      assert_eq!(world.orca.distinct_starts(), 0, "removed agent must not be sent");
+      assert_eq!(attempts, 0, "removed agent must not consume launch attempts");
+    }
+  }
+}
+
+/// PRRT_kwDOWNkIuc7Daa2T：`lookup_worker` が `Absent` を返した直後に停止シグナルが立っていれば
+/// `check_start_gate` を呼ばずに中断する。一方 `Found` の場合は停止後も既存担当の確定とゲート記録を継続する。
+#[test]
+fn absent_lookup_skips_start_gate_when_stop_signal_arrives() {
+  use std::cell::Cell;
+  use worksteal_runtime::{
+    DispatchId, FakeOrca, IdempotencyKey, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortRequest, RepoId,
+    RuntimeEnvelope, StartGateVerdict, SyncDriver, WorkerLaunch, WorkerLookup,
+  };
+
+  struct StopOnLookupOrca<'a> {
+    inner: FakeOrca,
+    stop_flag: &'a Cell<bool>,
+    gate_calls: usize,
+    record_calls: usize,
+    found_dispatch: Option<DispatchId>,
+  }
+  impl OrcaPort for StopOnLookupOrca<'_> {
+    fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict {
+      self.gate_calls += 1;
+      self.inner.check_start_gate(repo)
+    }
+    fn record_start(&mut self, repo: &RepoId) -> Result<(), PortError> {
+      self.record_calls += 1;
+      self.inner.record_start(repo)
+    }
+    fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
+      self.inner.start_worker(launch)
+    }
+    fn lookup_worker(
+      &mut self,
+      _key: &IdempotencyKey,
+      _run: Option<&str>,
+      _stop: &mut dyn FnMut() -> bool,
+    ) -> Result<WorkerLookup, PortError> {
+      self.stop_flag.set(true);
+      Ok(match &self.found_dispatch {
+        | Some(id) => WorkerLookup::Found(id.clone()),
+        | None => WorkerLookup::Absent,
+      })
+    }
+    fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+      self.inner.worker_status(dispatch)
+    }
+    fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
+      self.inner.stop_worker(dispatch)
+    }
+  }
+
+  for found in [false, true] {
+    let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], true);
+    let task = world.enqueue(ALPHA, &[66]);
+    let now = worksteal_domain::TimestampSecs::new(world.now);
+    let gate_req = world
+      .core
+      .as_mut()
+      .unwrap()
+      .handle(RuntimeEnvelope { now, input: RuntimeInput::Timer(TimerInput::ScheduleRound) });
+    let driver = SyncDriver::new(world.config_path(), crate::support::env());
+    let gate_input = {
+      let mut ports = PortBundle {
+        github: &mut world.github,
+        orca: &mut world.orca,
+        git: &mut world.git,
+        host: &mut world.host,
+        notifier: &mut world.notifier,
+      };
+      driver.execute(&mut ports, gate_req.requests.into_iter().next().expect("gate request"))
+    };
+    let deliver_req = world.core.as_mut().unwrap().handle(RuntimeEnvelope { now, input: gate_input });
+    let deliver_req = deliver_req.requests.into_iter().next().expect("deliver request");
+    assert!(matches!(deliver_req, PortRequest::Deliver { .. }));
+
+    let stop_flag = Cell::new(false);
+    let mut orca = StopOnLookupOrca {
+      inner: FakeOrca::new(),
+      stop_flag: &stop_flag,
+      gate_calls: 0,
+      record_calls: 0,
+      found_dispatch: found.then(|| DispatchId::parse("ctx_existing").expect("dispatch")),
+    };
+    let report = {
+      let mut ports = PortBundle {
+        github: &mut world.github,
+        orca: &mut orca,
+        git: &mut world.git,
+        host: &mut world.host,
+        notifier: &mut world.notifier,
+      };
+      driver.resume_until(
+        world.core.as_mut().unwrap(),
+        &mut ports,
+        &worksteal_runtime::FakeClock::new(now),
+        vec![deliver_req],
+        &mut || stop_flag.get(),
+      )
+    };
+    assert!(report.fatal.is_none(), "{report:?}");
+    let epoch = world.lease_epoch(ALPHA, &task).expect("leased");
+    let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+    if found {
+      assert_eq!(orca.record_calls, 1, "found dispatch must still complete record_start despite stop");
+      assert_eq!(world.outbox_status(&spawn), ["delivered"]);
+    } else {
+      assert_eq!(orca.gate_calls, 0, "absent lookup with stop signal must skip check_start_gate");
+      assert_eq!(world.outbox_status(&spawn), ["failed_retry"]);
+    }
+  }
 }
 
 #[test]

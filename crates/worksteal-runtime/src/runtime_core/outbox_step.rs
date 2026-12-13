@@ -606,8 +606,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         !pool.paused && pool.tasks.iter().any(|task| task.key == launch.task.to_key() && !task.is_excluded())
       })
       && settings.orca_repo_id == launch.orca_repo_id
-      && order.agent.is_some()
-      && settings.allowed_agents.first() == order.agent.as_ref()
+      && order.agent.as_ref().is_some_and(|agent| settings.allowed_agents.iter().any(|allowed| allowed == agent))
       && settings.allowed_models.iter().any(|m| m == launch.model.as_str())
       && !settings.forbidden_models.iter().any(|m| m.matches(launch.model.as_str()))
       && order.record_start == self.is_gated(&launch.repo)

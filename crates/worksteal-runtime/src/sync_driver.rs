@@ -416,6 +416,9 @@ fn start_in_worktree(
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
     | Ok(crate::WorkerLookup::Absent) => {},
   }
+  if stop() {
+    return Some((DeliveryOutcome::Interrupted, "orca"));
+  }
   let permitted = !order.record_start || ports.orca.check_start_gate(&launch.repo) == crate::StartGateVerdict::Allowed;
   Some((DeliveryOutcome::Prepared { worktree, permitted }, "orca"))
 }

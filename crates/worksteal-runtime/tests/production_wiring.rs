@@ -622,6 +622,7 @@ fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload
     };
 
     // 4. record-start 障害を解消し、alpha の記録完了と gamma のゲート起動再開を検証する。
+    let before_recovery = fs::read_to_string(bin.path().join("gate.log")).unwrap_or_default().len();
     fs::remove_file(bin.path().join("fail-record")).expect("recover gate");
     now += RetrySchedule::MAX_BACKOFF_SECS;
     drive(
@@ -637,7 +638,20 @@ fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload
     let still_open = core.view().outbox().iter().any(|r| r.repo == alpha && r.is_launch());
     assert!(!still_open, "restart={restart_after_reload}: alpha record_start must complete after repo removal");
     let gate_log = fs::read_to_string(bin.path().join("gate.log")).expect("gate.log");
-    assert!(gate_log.contains("record-start --repo alpha"), "restart={restart_after_reload}: {gate_log}");
+    let after_recovery = &gate_log[before_recovery..];
+    assert!(
+      after_recovery.contains("record-start --repo alpha"),
+      "restart={restart_after_reload}: post-recovery gate.log must record alpha: {after_recovery}"
+    );
+    let db = rusqlite::Connection::open(dir.path().join("s/worksteal.db")).expect("open sqlite");
+    let status: String = db
+      .query_row(
+        "SELECT status FROM outbox_entries WHERE repo_id = 'acme/alpha' AND effect_type = 'SpawnWorker'",
+        [],
+        |row| row.get(0),
+      )
+      .expect("alpha launch row");
+    assert_eq!(status, "delivered", "restart={restart_after_reload}: alpha launch row must be delivered");
 
     drive(
       &mut core,

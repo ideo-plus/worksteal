@@ -45,7 +45,10 @@ impl<S: CommitSink> RuntimeCore<S> {
           return;
         },
       },
-      | TaskControl::RecoverEscalated { repo, task } => (repo, TaskCommand::RecoverEscalated { task: task.to_key() }),
+      | TaskControl::RecoverEscalated { repo, task } => {
+        self.recover_escalated_task(repo, task, now, out);
+        return;
+      },
       | TaskControl::RequestRestricted { repo, task, action } => match check_action_authority(action) {
         | AuthorityDecision::Permitted => {
           out.replies.push(ControlReply::Accepted);
@@ -64,6 +67,44 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// Q16：閉じ漏れの後の完了は `complete_awaiting_task_manually`、`Escalated` の完了は `complete_escalated_task`。
+  fn recover_escalated_task(&mut self, repo: RepoId, task: TaskUlid, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let mut batch = crate::CommitBatch::default();
+    let mut reopened = None;
+    if let Some(prior) = self.dispatches.get(&(repo.clone(), task.clone()))
+      && let Ok(key) = crate::outbox::interrupt_key(&repo, &task, prior.epoch)
+    {
+      match self.sink.dead_letter_interrupt(&key) {
+        | Ok(Some(mut row)) => {
+          let transition = crate::OutboxTransition {
+            key,
+            status: crate::OutboxStatus::Pending,
+            attempts: 0,
+            last_error: Some("InterruptRecovered".into()),
+            located_dispatch: None,
+          };
+          row.status = crate::OutboxStatus::Pending;
+          row.attempts = 0;
+          row.last_error = Some("InterruptRecovered".into());
+          batch.transitions.push(transition);
+          reopened = Some(row);
+        },
+        | Ok(None) => {},
+        | Err(error) => {
+          out.fatal = Some(super::FatalError::Store(error));
+          return;
+        },
+      }
+    }
+    let command = GatewayCommand::task(repo, TaskCommand::RecoverEscalated { task: task.to_key() });
+    if self.apply_command_with(command, batch, None, now, out).is_some() {
+      if let Some(row) = reopened {
+        self.outbox.insert(row);
+        self.dispatch_due(now, out);
+      }
+      out.replies.push(ControlReply::Accepted);
+    }
+  }
+
   fn completion_command(&self, repo: &RepoId, task: &TaskUlid) -> Result<TaskCommand, GatewayError> {
     let key = task.to_key();
     let state = self
