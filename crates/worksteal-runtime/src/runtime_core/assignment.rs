@@ -1,5 +1,5 @@
 //! 1 本割当：前の担当があるタスクは作業ツリー検査の結果が来るまで確定せず（D3）、確定と同じトランザクションで
-//! 旧担当への中断と担当中将への引き継ぎ通知を積む（Q13）。
+//! 旧担当への中断と担当 Orca Bot への引き継ぎ通知を積む（Q13）。
 
 use serde_json::json;
 use worksteal_domain::{
@@ -251,6 +251,8 @@ impl<S: CommitSink> RuntimeCore<S> {
     let interrupt = InterruptOrder {
       lookup_run: prior.lookup_run.clone(),
       repo: prior.repo.clone(),
+      channel: Some(settings.escalation.channel),
+      target_bot: Some(settings.escalation.target_bot.clone()),
       worker: prior.worker.clone(),
       dispatch: prior.dispatch.clone(),
       task: prior.task.clone(),

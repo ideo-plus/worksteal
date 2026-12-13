@@ -9,6 +9,10 @@ use crate::{DispatchId, RepoId, TaskUlid, WorkerId};
 pub struct InterruptOrder {
   /// 元の起動キーのリポジトリ。
   pub repo: RepoId,
+  /// 命令作成時に確定した失敗通知経路。
+  pub channel: Option<crate::EscalationChannel>,
+  /// 命令確定時の通知先。古い行では欠落する。
+  pub target_bot: Option<String>,
   /// 旧担当ワーカー。
   pub worker: WorkerId,
   /// 旧担当の dispatch（起動を確認できていなければ `None`）。

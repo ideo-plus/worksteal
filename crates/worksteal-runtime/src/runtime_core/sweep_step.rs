@@ -22,7 +22,7 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   /// `AwaitingIssueClose` のタスクの Issue を取り直す。閉じ確認は取り直した結果（`TaskSnapshotFetched`）で行う。
-  /// 取り直しの `Malformed` が上限まで続いたタスクは外す（担当中将へ知らせ済み。手動の完了は Q16）。
+  /// 取り直しの `Malformed` が上限まで続いたタスクは外す（担当 Orca Bot へ知らせ済み。手動の完了は Q16）。
   pub(super) fn sweep_issue_closures(&mut self, out: &mut RuntimeOutputs) {
     for repo in self.configured_repos() {
       let Some(pool) = self.pool(&repo) else { continue };
@@ -31,8 +31,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         if self.fetch_given_up(&repo, &ulid) {
           continue;
         }
-        let request =
-          TaskSnapshotRequest { repo: repo.clone(), issues: task.linked_issues.clone(), pr: task.pr_number };
+        let request = TaskSnapshotRequest { repo: repo.clone(), issues: task.linked_issues.clone(), pr: None };
         Self::request(out, PortRequest::FetchTaskSnapshot { task: Some(ulid), request });
       }
     }

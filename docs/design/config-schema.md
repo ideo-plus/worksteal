@@ -30,6 +30,7 @@
 | `daemon.log_level` | string | 任意 | `"info"` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` \| `"trace"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"`。段 3e のデーモンは JSON 1 行に固定で、`"pretty"` は検証を通るが無視する | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`。CLI の `--dry-run` と論理和を取り、どちらかが真なら dry-run で起動する（`orca.caller_handle` などの本番の前提を求めない） | 非真偽値 | `REQ-WS-002` |
+| `daemon.operations_bot` | string | 任意 | なし | 宛先を欠く停止命令の失敗通知を受ける運用先 | 空文字列、文字列以外 | `REQ-WS-020` |
 | `daemon.tick_interval_sec` | integer | 任意 | `10` | `1..=300` | `0` 以下、`301` 以上、非整数 | `REQ-WS-001` |
 
 注：停止（`SIGTERM`、`daemon.mode: foreground` の `SIGINT`）の期限は、シグナルを受けた時刻から 25 秒。シグナルのスレッドはまず共有の停止の印を立て、ループの受け口が満杯でもループは原子的な読み取り 1 回で気づく。停止を受けた後は、期限の残りに関係なく、次の段・次の配送・起動命令の未開始の段（子作業ツリーの作成・防護の設置・`start_worker`）を始めない。期限切れ（残り 0）はこれに含まれる。`start_worker` が起動を返した後の記録（`record_start`）と、実行済みの配送の結果を核へ通す確定は打ち切らない（応答を失った起動命令を作らないため）。停止を見た後の最終確定の段では `hold_dispatch` を立て、その確定で期限の来た行は `pending` のまま残す（RRR46-002）。停止の直前の段で `dispatch_due` がすでに `InFlight` にした未実行の行だけは `InFlight` のまま残り、再起動の復旧（`FailedRetry`）で出し直す（試行を 1 回使う。REV47-009）。Orca の冪等印を調べる `task-list` の後、`worker-start` を呼ぶ直前にも停止を確認する。複数ページの照合は次のページを取る前に打ち切れる。照合中の停止では配送回数を消費しない。起動要求送信後に応答を失った配送は最終試行でも打ち切らず、再起動後は新規の起動より先に同じ印を調べる。起動済みの操作については、起動応答（最大 60 秒）とゲート記録（30 秒）を続けて処理し、次の外部操作の前に SQLite へ結果を確定する。生成 plist の `ExitTimeOut` は 330 秒。停止確認を挟まない書き込み段の最長は Git 防護の設置（8 呼び出し × 30 秒）で、これに SQLite のロック待ち上限 60 秒、停止計画 25 秒、余裕 5 秒を加える。この計算は配送の副作用とその確定を対象とする。GitHub の読取ページングやディスク自体の応答停止までに必ず正常終了する時間を表すものではない。
@@ -121,7 +122,7 @@
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス（本番モードのデーモン起動時は絶対パスであること。相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
+| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当 Orca Bot 識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`）。段 3e のデーモンは 1 つのエージェントで起動するので、本番モードでは全リポジトリの先頭要素が同じであること（違えば起動時・再読込時とも `CFG_INCONSISTENT`） | 空配列、空要素 | `REQ-WS-005` |
 | `repositories[].allowed_models` | string[] | 必須 | なし | 1〜64 件、各要素 256 バイト以下、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`）、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |

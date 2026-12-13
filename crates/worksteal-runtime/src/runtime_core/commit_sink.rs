@@ -37,6 +37,9 @@ pub trait CommitSink {
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError>;
 
+  /// 元担当の停止命令が配送済みか。
+  fn interrupt_delivered(&self, key: &IdempotencyKey) -> Result<bool, StoreError>;
+
   /// Outbox の行数を状態の列の値（`pending` など）ごとに返す（`worksteal_outbox_entries`）。
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError>;
 }
@@ -74,6 +77,10 @@ impl CommitSink for SqliteStore {
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError> {
     SqliteStore::launch_confirmed(self, repo, task, epoch)
+  }
+
+  fn interrupt_delivered(&self, key: &crate::IdempotencyKey) -> Result<bool, crate::StoreError> {
+    SqliteStore::interrupt_delivered(self, key)
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {

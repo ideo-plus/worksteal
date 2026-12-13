@@ -8,12 +8,15 @@ use super::yaml_prescan::prescan;
 use super::{ConfigErrorCode, DaemonMode, FieldPath, LogFormat, LogLevel};
 use crate::{EnvSnapshot, SocketPath};
 
-const KEYS: &[&str] = &["mode", "work_dir", "log_level", "log_format", "dry_run", "tick_interval_sec"];
+const KEYS: &[&str] =
+  &["mode", "work_dir", "log_level", "log_format", "dry_run", "tick_interval_sec", "operations_bot"];
 
 /// デーモンの常駐形態・作業ディレクトリ・ログ・周期の設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DaemonSettings {
+  /// 宛先を欠く停止命令の明示運用先。
+  pub operations_bot: Option<String>,
   /// 常駐形態（再読込不可）。
   pub mode: DaemonMode,
   /// ソケット・ロック・ログの置き場（再読込不可）。
@@ -49,6 +52,7 @@ impl DaemonSettings {
     let dry_run = section.boolean(ctx, "dry_run", false);
     let tick = section.integer(ctx, "tick_interval_sec", IntSpec { min: 1, max: 300, default: Some(10) });
     Some(Self {
+      operations_bot: section.optional_text(ctx, "operations_bot", false)?,
       mode: mode?,
       work_dir: work_dir?,
       log_level: log_level?,

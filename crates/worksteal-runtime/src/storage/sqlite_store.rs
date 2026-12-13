@@ -76,6 +76,10 @@ impl SqliteStore {
     )?)
   }
 
+  pub(crate) fn interrupt_delivered(&self, key: &crate::IdempotencyKey) -> Result<bool, StoreError> {
+    Ok(self.connection.query_row("SELECT EXISTS(SELECT 1 FROM outbox_entries WHERE idempotency_key=?1 AND effect_type='InterruptWorker' AND status='delivered')", [key.as_str()], |row| row.get(0))?)
+  }
+
   /// 書き込み接続の `synchronous`・`foreign_keys`・`trusted_schema` の実値（診断用、読み取りのみ）。
   pub fn connection_pragmas(&self) -> Result<[(&'static str, i64); 3], StoreError> {
     let mut out = [("synchronous", 0), ("foreign_keys", 0), ("trusted_schema", 0)];
@@ -132,7 +136,7 @@ impl SqliteStore {
   ) -> Result<PrunedRows, StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let webhooks = tx.execute(
-      "DELETE FROM webhook_dedup WHERE received_at < ?1",
+      "DELETE FROM webhook_dedup WHERE received_at < ?1 AND delivery_id NOT IN (SELECT delivery_id FROM webhook_refetch)",
       [to_sql_int(webhook_before.get(), "received_at")?],
     )?;
     let audits = tx.execute(

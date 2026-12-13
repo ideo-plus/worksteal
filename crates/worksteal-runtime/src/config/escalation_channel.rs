@@ -1,7 +1,8 @@
-//! 担当中将への通知経路（`escalation.channel`）。
+//! 担当 Orca Bot への通知経路（`escalation.channel`）。
 
-/// 担当中将への通知経路（`escalation.channel`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 担当 Orca Bot への通知経路（`escalation.channel`）。
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum EscalationChannel {
   /// Orca のメールで通知する。
   OrcaMail,

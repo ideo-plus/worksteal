@@ -4,6 +4,7 @@ mod assignment_scenarios;
 mod config_scenarios;
 mod control_scenarios;
 mod dry_run_scenarios;
+mod issue43_itf;
 mod observation_scenarios;
 mod outbox_scenarios;
 mod review_r2_scenarios;

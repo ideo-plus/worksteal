@@ -249,8 +249,8 @@ fn sc_035_direct_receipt_holds_a_new_epoch_of_the_same_task_and_a_gated_sibling(
   tx.execute("UPDATE leases SET epoch=3 WHERE repo_id=?1", [ALPHA]).unwrap();
   tx.execute("INSERT INTO outbox_entries(idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,created_at)
     SELECT 'spawn:'||repo_id||':'||task_key||':3',commit_seq,(SELECT MAX(effect_index)+1 FROM outbox_entries),repo_id,task_key,3,effect_type,
-      json_set(payload_json,'$.epoch',3,'$.record_start',json('false')),'pending',0,created_at FROM outbox_entries WHERE repo_id=?1 AND effect_type='SpawnWorker'",[ALPHA]).unwrap();
-  tx.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.record_start',json('true')) WHERE repo_id=?1 AND effect_type='SpawnWorker'",[BETA]).unwrap();
+      json_set(payload_json,'$.epoch',3,'$.agent','antigravity','$.record_start',json('false')),'pending',0,created_at FROM outbox_entries WHERE repo_id=?1 AND effect_type='SpawnWorker'",[ALPHA]).unwrap();
+  tx.execute("UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.agent','claude','$.record_start',json('true')) WHERE repo_id=?1 AND effect_type='SpawnWorker'",[BETA]).unwrap();
   tx.commit().unwrap();
   let drive = |core: &mut _, ports: &mut _, now, input| {
     let report = driver.drive(core, ports, &clock(now), input);

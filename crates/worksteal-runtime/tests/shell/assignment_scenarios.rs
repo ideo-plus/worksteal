@@ -105,7 +105,7 @@ fn sc_043_manual_completion_after_close_leak() {
   assert_eq!(world.state(ALPHA, &task), TaskState::Completed, "Q16: manual completion after the leak warning");
 }
 
-/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当中将へ引き継ぎ通知が出る。
+/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当 Orca Bot へ引き継ぎ通知が出る。
 #[test]
 fn sc_014_handover_interrupts_previous_worker() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
@@ -147,7 +147,17 @@ fn sc_014_handover_interrupts_previous_worker() {
     })
     .collect();
   assert_eq!(handovers, vec![(first_epoch, second_epoch)]);
-  assert_eq!(world.outbox_status(&format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get())), vec!["delivered"]);
+  let interrupt = format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get());
+  assert_eq!(world.outbox_status(&interrupt), vec!["delivered"]);
+  let target: String = world
+    .raw()
+    .query_row(
+      "SELECT json_extract(payload_json, '$.target_bot') FROM outbox_entries WHERE idempotency_key=?1",
+      [interrupt],
+      |row| row.get(0),
+    )
+    .expect("handover interrupt retains its notification target");
+  assert_eq!(target, "lieutenant");
 }
 
 #[test]
@@ -246,18 +256,18 @@ fn gate_and_start_calls(world: &World, from: usize) -> (usize, usize) {
 
 /// REV37-001：ゲート対象の起動命令が未完了（再試行待ち）の間はゲートを問い直さない（120 秒間隔を破らない）。
 #[test]
-fn gate_is_not_reasked_while_a_gated_launch_is_unfinished() {
+fn unfinished_launch_only_rechecks_its_own_gate() {
   let mut world = World::start(&[RepoSpec::claude(ALPHA, 2)], true);
   world.enqueue(ALPHA, &[1]);
   world.enqueue(ALPHA, &[2]);
   world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is busy"));
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, 0), (1, 1));
+  assert_eq!(gate_and_start_calls(&world, 0), (2, 1));
   world.advance(30);
   let from = world.orca.calls().len();
   world.timer(TimerInput::ScheduleRound);
   let (gates, starts) = gate_and_start_calls(&world, from);
-  assert_eq!(gates, 0, "no gate inquiry while the first gated launch is unfinished");
+  assert_eq!(gates, 1, "one final gate check for the retry of the first launch");
   assert!(starts <= 1, "at most one Claude start in the second round, got {starts}");
 }
 
@@ -268,10 +278,10 @@ fn gate_inquiries_are_serialized_across_gated_pools() {
   world.enqueue(ALPHA, &[1]);
   world.enqueue("acme/beta", &[2]);
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, 0), (1, 1), "one gated start per round across pools");
+  assert_eq!(gate_and_start_calls(&world, 0), (2, 1), "one gated start per round across pools");
   let from = world.orca.calls().len();
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, from), (1, 1), "the next pool is asked once the first launch is recorded");
+  assert_eq!(gate_and_start_calls(&world, from), (2, 1), "the next pool is asked once the first launch is recorded");
 }
 
 /// REV37-006：旧担当の終了は、その世代の標本でだけ判定する。同じワーカーが別の世代で `Completed` を報告しても、
@@ -607,7 +617,8 @@ fn gated_recheck_finishes_once_with_the_synchronous_driver() {
   let from = world.orca.calls().len();
   let before = world.next_epoch();
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, from), (2, 1));
+  // 割当・再検査後の許可・送信直前の許可を得て一度だけ送る。
+  assert_eq!(gate_and_start_calls(&world, from), (3, 1));
   assert_eq!(world.lease_epoch(ALPHA, &task).unwrap().get(), before);
 }
 
@@ -862,4 +873,111 @@ fn expired_inspection_request_cannot_assign_even_with_a_new_success_timestamp() 
   handle(&mut world, success);
   assert_eq!(world.state(ALPHA, &task), TaskState::Queued);
   assert_eq!(world.next_epoch(), before);
+}
+
+#[test]
+fn waiting_for_merged_closures_with_another_tasks_issue() {
+  let mut w = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let main = w.enqueue(ALPHA, &[261, 262]);
+  w.timer(TimerInput::ScheduleRound);
+  link_pr(&mut w, &main, 360);
+  webhook(&mut w, 90, 360, ObservedGitHubState::InMergeQueue);
+  let other = w.enqueue(ALPHA, &[999]);
+  let snapshot = |at, last_closed| RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: TimestampSecs::new(at),
+    issues: [(261, true), (262, last_closed), (999, false)]
+      .into_iter()
+      .map(|(n, closed)| IssueSnapshot {
+        number: issue(n),
+        closed,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: TimestampSecs::new(at),
+      })
+      .collect(),
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(360),
+      state: ObservedGitHubState::Merged,
+      closing_issues: vec![issue(261), issue(262)],
+      head_ref_name: None,
+      updated_at: TimestampSecs::new(at),
+    }],
+  };
+  w.github.put_repo(snapshot(w.now, false));
+  webhook(&mut w, 91, 360, ObservedGitHubState::Merged);
+  assert_eq!(w.state(ALPHA, &main), TaskState::AwaitingIssueClose);
+  w.advance(1);
+  w.github.put_repo(snapshot(w.now, true));
+  let notification = RuntimeInput::Observation(ObservationInput::WebhookReceived(WebhookDelivery {
+    delivery_id_hash: 92,
+    received_at: TimestampSecs::new(w.now),
+    event: WebhookEvent::Reconcile {
+      repo: repo(ALPHA),
+      pr: Some(pr(360)),
+      issues: vec![issue(261), issue(262), issue(999)],
+    },
+  }));
+  w.drive(notification.clone());
+  assert_eq!(w.state(ALPHA, &main), TaskState::Completed);
+  assert_eq!(w.task(ALPHA, &other).last_github_updated_at, Some(TimestampSecs::new(w.now)));
+  let calls = w.github.calls().len();
+  w.boot();
+  w.drive(notification);
+  assert_eq!(w.github.calls().len(), calls);
+  assert_eq!(w.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn issue_closure_requires_a_merge_for_a_task_still_in_the_queue() {
+  let mut w = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let task = w.enqueue(ALPHA, &[7]);
+  w.timer(TimerInput::ScheduleRound);
+  link_pr(&mut w, &task, 42);
+  webhook(&mut w, 81, 42, ObservedGitHubState::InMergeQueue);
+  w.advance(1);
+  let at = TimestampSecs::new(w.now);
+  let snapshot = RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: at,
+    issues: vec![IssueSnapshot {
+      number: issue(7),
+      closed: true,
+      updated_at: at,
+      parent: None,
+      blocked_by: vec![],
+      excluded_by_label: false,
+      is_bug: false,
+    }],
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(42),
+      closing_issues: vec![issue(7)],
+      state: ObservedGitHubState::Open,
+      updated_at: at,
+      head_ref_name: None,
+    }],
+  };
+  w.github.put_repo(snapshot.clone());
+  w.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(snapshot)));
+  assert_eq!(w.state(ALPHA, &task), TaskState::InMergeQueue);
+  w.advance(1);
+  w.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: TimestampSecs::new(w.now),
+    issues: vec![IssueSnapshot {
+      number: issue(7),
+      closed: true,
+      updated_at: at,
+      parent: None,
+      blocked_by: vec![],
+      excluded_by_label: false,
+      is_bug: false,
+    }],
+    pull_requests: vec![],
+  });
+  webhook(&mut w, 82, 42, ObservedGitHubState::Merged);
+  w.boot();
+  assert_eq!(w.state(ALPHA, &task), TaskState::Completed);
 }

@@ -18,6 +18,12 @@ use crate::{
   RuntimeCore, RuntimeEnvelope, RuntimeInput, WorkerLaunch, WorktreeAssignment, WorktreePath, read_config_bounded,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum DriveCheck {
+  Stop,
+  AuthorizationPending,
+}
+
 /// 設定ファイルの場所を知っている同期ドライバ。
 #[derive(Debug, Clone)]
 pub struct SyncDriver {
@@ -64,8 +70,8 @@ impl SyncDriver {
   }
 
   /// `drive` と同じ。ただし要求を 1 つ実行する前ごと（起動命令は段の間ごと）に `stop` を問う。真になった後は
-  /// 新しい要求を実行しない（`interrupted`。実行しなかった配送の行は `InFlight` のまま残り、再起動の復旧で出し
-  /// 直す）。ただし実行済みの要求の結果は捨てずに最後まで核へ通して確定する（RR46-002）。
+  /// 新しい要求を実行しない（`interrupted`）。最終認可後、送信要求を実行する前に止まった場合は未送信を確定する。
+  /// 初段の未実行配送は再起動で復旧する。実行済みの要求の結果は最後まで核へ通して確定する（RR46-002）。
   pub fn drive_until<S: CommitSink>(
     &self,
     core: &mut RuntimeCore<S>,
@@ -81,7 +87,14 @@ impl SyncDriver {
       report.fatal = outputs.fatal;
       return report;
     }
-    self.run_requests(core, ports, clock, outputs.requests, stop, report)
+    self.run_requests(
+      core,
+      ports,
+      clock,
+      outputs.requests,
+      &mut |check| matches!(check, DriveCheck::Stop) && stop(),
+      report,
+    )
   }
 
   /// 核がすでに出した要求（`RuntimeCore::handle` の `requests`）から駆動を続ける。制御要求の応答を先に返して
@@ -94,38 +107,51 @@ impl SyncDriver {
     requests: Vec<PortRequest>,
     stop: &mut dyn FnMut() -> bool,
   ) -> DriveReport {
-    self.run_requests(core, ports, clock, requests, stop, DriveReport::default())
+    self.run_requests(
+      core,
+      ports,
+      clock,
+      requests,
+      &mut |check| matches!(check, DriveCheck::Stop) && stop(),
+      DriveReport::default(),
+    )
   }
 
-  fn run_requests<S: CommitSink>(
+  pub(crate) fn run_requests<S: CommitSink>(
     &self,
     core: &mut RuntimeCore<S>,
     ports: &mut PortBundle<'_>,
     clock: &dyn ClockPort,
     requests: Vec<PortRequest>,
-    stop: &mut dyn FnMut() -> bool,
+    check: &mut dyn FnMut(DriveCheck) -> bool,
     mut report: DriveReport,
   ) -> DriveReport {
     let mut pending = VecDeque::from(requests);
     while let Some(request) = pending.pop_front() {
-      if stop() {
-        report.interrupted = true;
+      if check(DriveCheck::Stop) {
+        stop_before_request(core, request, clock, &mut report);
         break;
       }
       if report.steps >= self.step_limit {
         report.fatal = Some(FatalError::StepLimitExceeded { pending: pending.len().saturating_add(1) });
         break;
       }
-      let (input, failure) = self.execute_traced(ports, request, stop);
+      let (input, failure) = self.execute_traced(ports, request, &mut || check(DriveCheck::Stop));
       report.failures.extend(failure);
-      let Some(input) = input else {
+      let Some(mut input) = input else {
         report.interrupted = true;
         break;
       };
       report.steps += 1;
-      if stop() {
+      if check(DriveCheck::Stop) {
         core.hold_dispatch();
         report.interrupted = true;
+      }
+      if let RuntimeInput::Delivery(DeliveryInput { outcome: DeliveryOutcome::Prepared { permitted, .. }, .. }) =
+        &mut input
+        && check(DriveCheck::AuthorizationPending)
+      {
+        *permitted = false;
       }
       // 次の外部操作を始める前に、この操作の結果を永続化する。
       let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
@@ -134,7 +160,13 @@ impl SyncDriver {
       if report.fatal.is_some() || report.interrupted {
         break;
       }
-      pending.extend(outputs.requests);
+      for next in outputs.requests {
+        if matches!(next, PortRequest::StartPrepared { .. }) {
+          pending.push_front(next);
+        } else {
+          pending.push_back(next);
+        }
+      }
     }
     report
   }
@@ -157,7 +189,14 @@ impl SyncDriver {
     request: PortRequest,
     stop: &mut dyn FnMut() -> bool,
   ) -> (Option<RuntimeInput>, Option<PortFailure>) {
+    let started = Instant::now();
     let (key, payload) = match request {
+      | PortRequest::StartPrepared { order, worktree } => {
+        let outcome = send_prepared(ports, &order, worktree, stop);
+        let target = (Some(order.launch.task.clone()), Some(order.launch.epoch.get()));
+        let failure = delivery_failure(&outcome, "orca", target, started);
+        return (Some(RuntimeInput::Delivery(DeliveryInput { key: order.launch.idempotency_key, outcome })), failure);
+      },
       | PortRequest::Deliver { key, payload } => (key, payload),
       | PortRequest::ReconcileStart { key, repo, worktree, record_start } => {
         let outcome = lookup_start(ports, &key, &repo, worktree, record_start, stop);
@@ -165,25 +204,17 @@ impl SyncDriver {
       },
       | other => return (Some(self.execute_other(ports, other)), None),
     };
-    let started = Instant::now();
     let Some((outcome, port)) = deliver_from(ports, &payload, stop) else { return (None, None) };
-    let failure = match &outcome {
-      | DeliveryOutcome::Failed(error)
-      | DeliveryOutcome::LocatedStopFailed { error, .. }
-      | DeliveryOutcome::HandoverLookupFailed(error)
-      | DeliveryOutcome::HandoverUnsafe(error)
-      | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
-        let (task, epoch) = payload_target(&payload);
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Some(PortFailure { port, kind: error.kind(), task, epoch, duration_ms })
-      },
-      | _ => None,
-    };
+    let failure = delivery_failure(&outcome, port, payload_target(&payload), started);
     (Some(RuntimeInput::Delivery(DeliveryInput { key, outcome })), failure)
   }
 
   fn execute_other(&self, ports: &mut PortBundle<'_>, request: PortRequest) -> RuntimeInput {
     match request {
+      | PortRequest::StartPrepared { order, worktree } => {
+        let outcome = send_prepared(ports, &order, worktree, &mut || false);
+        RuntimeInput::Delivery(DeliveryInput { key: order.launch.idempotency_key, outcome })
+      },
       | PortRequest::Deliver { key, payload } => {
         RuntimeInput::Delivery(DeliveryInput { key, outcome: deliver(ports, &payload) })
       },
@@ -206,6 +237,7 @@ impl SyncDriver {
         let result = ports.git.inspect_worktree(&worktree);
         RuntimeInput::Gate(GateInput::WorktreeInspected { seq, repo, task, worktree, result })
       },
+      | PortRequest::Refetch(order) => refetch(ports, order),
       | PortRequest::FetchTaskSnapshot { task, request } => match ports.github.fetch_task_snapshot(&request) {
         | Ok(snapshot) => {
           RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo: request.repo, task, snapshot })
@@ -215,6 +247,24 @@ impl SyncDriver {
       | PortRequest::ReadConfig => RuntimeInput::Config(self.read_config()),
     }
   }
+}
+
+fn refetch(ports: &mut PortBundle<'_>, order: crate::RefetchOrder) -> RuntimeInput {
+  RuntimeInput::Observation(ObservationInput::Refetched {
+    delivery: order.delivery,
+    generation: order.generation,
+    received_seq: order.received_seq,
+    result: if order.request.pr.is_none() && order.request.issues.is_empty() {
+      ports.github.fetch_repo_snapshot(&order.request.repo)
+    } else {
+      ports.github.fetch_task_snapshot(&order.request).map(|snapshot| crate::RepoSnapshot {
+        repo: order.request.repo,
+        fetch_started_at: snapshot.fetch_started_at,
+        issues: snapshot.issues,
+        pull_requests: snapshot.pull_request.into_iter().collect(),
+      })
+    },
+  })
 }
 
 /// 1 行の配送。どこかで失敗したら配送全体を失敗として返す（各段は冪等なので再配送で最初からやり直せる）。
@@ -243,6 +293,45 @@ fn deliver_from(
   match result {
     | Ok(()) => Some((DeliveryOutcome::Completed, port)),
     | Err(error) => Some((DeliveryOutcome::Failed(error), port)),
+  }
+}
+
+fn stop_before_request<S: CommitSink>(
+  core: &mut RuntimeCore<S>,
+  request: PortRequest,
+  clock: &dyn ClockPort,
+  report: &mut DriveReport,
+) {
+  report.interrupted = true;
+  if let PortRequest::StartPrepared { order, .. } = request {
+    // この呼び出しは外部ポートに渡していない。未送信を確定する間は次の配送を出さない。
+    core.hold_dispatch();
+    let input = RuntimeInput::Delivery(DeliveryInput {
+      key: order.launch.idempotency_key,
+      outcome: DeliveryOutcome::Interrupted,
+    });
+    let outputs = core.handle(RuntimeEnvelope { now: clock.now_secs(), input });
+    report.steps += 1;
+    report.fatal = outputs.fatal;
+  }
+}
+
+fn delivery_failure(
+  outcome: &DeliveryOutcome,
+  port: &'static str,
+  (task, epoch): (Option<crate::TaskUlid>, Option<u64>),
+  started: Instant,
+) -> Option<PortFailure> {
+  match outcome {
+    | DeliveryOutcome::Failed(error)
+    | DeliveryOutcome::LocatedStopFailed { error, .. }
+    | DeliveryOutcome::HandoverLookupFailed(error)
+    | DeliveryOutcome::HandoverUnsafe(error)
+    | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
+      let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+      Some(PortFailure { port, kind: error.kind(), task, epoch, duration_ms })
+    },
+    | _ => None,
   }
 }
 
@@ -321,16 +410,49 @@ fn start_in_worktree(
   if stop() {
     return None;
   }
-  let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
-  let receipt = match ports.orca.start_worker_until(&started, stop) {
-    | Ok(Some(receipt)) => receipt,
-    | Ok(None) => return Some((DeliveryOutcome::Interrupted, "orca")),
-    | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
-      return Some((DeliveryOutcome::StartUnconfirmed(worktree), "orca"));
-    },
-    | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
+  let prepared = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
+  let Some(agent) = order.agent.as_deref() else {
+    return Some((
+      DeliveryOutcome::Failed(PortError::new(crate::PortErrorKind::Rejected, "missing launch agent")),
+      "orca",
+    ));
   };
-  Some((finish_start(ports, &launch.repo, order.record_start, receipt, worktree), "orca"))
+  if let Err(error) = ports.orca.validate_prepared(&prepared, agent) {
+    return Some((DeliveryOutcome::Failed(error), "orca"));
+  }
+  match ports.orca.lookup_worker(&launch.idempotency_key, None, stop) {
+    | Ok(crate::WorkerLookup::Found(dispatch)) => {
+      let receipt = crate::StartReceipt::found_before_start(dispatch, stop());
+      return Some((finish_start(ports, &launch.repo, order.record_start, receipt, worktree), "orca"));
+    },
+    | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
+    | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
+    | Ok(crate::WorkerLookup::Absent) => {},
+  }
+  let permitted = !order.record_start || ports.orca.check_start_gate(&launch.repo) == crate::StartGateVerdict::Allowed;
+  Some((DeliveryOutcome::Prepared { worktree, permitted }, "orca"))
+}
+
+fn send_prepared(
+  ports: &mut PortBundle<'_>,
+  order: &LaunchOrder,
+  worktree: WorktreePath,
+  stop: &mut dyn FnMut() -> bool,
+) -> DeliveryOutcome {
+  let launch = &order.launch;
+  let started = WorkerLaunch { worktree: WorktreeAssignment::Existing(worktree.clone()), ..launch.clone() };
+  let Some(agent) = order.agent.as_deref() else {
+    return DeliveryOutcome::Failed(PortError::new(crate::PortErrorKind::Rejected, "missing launch agent"));
+  };
+  let receipt = match ports.orca.start_authorized(&started, agent, stop) {
+    | Ok(Some(receipt)) => receipt,
+    | Ok(None) => return DeliveryOutcome::Interrupted,
+    | Err(error) if error.kind() == crate::PortErrorKind::StartUnconfirmed => {
+      return DeliveryOutcome::StartUnconfirmed(worktree);
+    },
+    | Err(error) => return DeliveryOutcome::Failed(error),
+  };
+  finish_start(ports, &launch.repo, order.record_start, receipt, worktree)
 }
 
 fn lookup_start(
@@ -346,7 +468,7 @@ fn lookup_start(
       finish_start(ports, repo, record, crate::StartReceipt::Located(dispatch), worktree)
     },
     | Ok(crate::WorkerLookup::Absent) | Err(_) => DeliveryOutcome::StartStillUnconfirmed,
-    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::Interrupted,
+    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::StartStillUnconfirmed,
   }
 }
 

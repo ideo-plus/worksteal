@@ -20,6 +20,8 @@ pub(crate) fn read_shell(connection: &Connection) -> Result<ShellRecords, StoreE
     |row| row.get(0),
   )?;
   Ok(ShellRecords {
+    issue_observations: super::IssueObservation::read(connection)?,
+    refetch: super::RefetchOrder::read(connection)?,
     outbox: read_open_outbox(connection)?,
     dispatches: read_latest_dispatches(connection)?,
     webhook_deliveries: read_webhooks(connection)?,
@@ -65,10 +67,10 @@ const OWNERS: &str = "WITH owners AS (
        SELECT d.*, (SELECT json_extract(o.payload_json,'$.lookup_run') FROM outbox_entries o
          WHERE o.repo_id=d.repo_id AND o.task_key=d.task_key AND o.epoch=d.epoch
            AND o.effect_type IN ('SpawnWorker','ResumeWorker')) AS lookup_run
-       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
+       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR NOT EXISTS (
          SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
            AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
-           AND ((o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+           AND ((d.worktree_path IS NULL AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
              OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart'))
        )
      )";
@@ -142,7 +144,7 @@ fn dispatch_record(
   })
 }
 
-fn read_webhooks(connection: &Connection) -> Result<Vec<(u64, TimestampSecs)>, StoreError> {
+fn read_webhooks(connection: &Connection) -> Result<Vec<(super::WebhookKey, TimestampSecs)>, StoreError> {
   let mut statement = connection.prepare("SELECT delivery_id, received_at FROM webhook_dedup ORDER BY delivery_id")?;
   let rows = statement
     .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
@@ -150,7 +152,7 @@ fn read_webhooks(connection: &Connection) -> Result<Vec<(u64, TimestampSecs)>, S
   rows
     .into_iter()
     .map(|(id, at)| {
-      let hash = u64::from_str_radix(&id, 16).map_err(|_| corrupt("webhook_dedup.delivery_id", &id))?;
+      let hash = super::WebhookKey::decode(&id)?;
       Ok((hash, TimestampSecs::new(from_sql_int(at, "webhook_dedup.received_at")?)))
     })
     .collect()

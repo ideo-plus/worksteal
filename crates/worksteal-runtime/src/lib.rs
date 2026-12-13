@@ -87,7 +87,7 @@ pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
   AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey,
-  LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, ReadOnlySnapshot, ShellRecords,
-  SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord,
+  IssueObservation, LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, ReadOnlySnapshot,
+  RefetchOrder, ShellRecords, SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord, WebhookKey,
 };
 pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

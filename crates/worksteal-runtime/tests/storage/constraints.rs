@@ -213,3 +213,72 @@ fn version_one_database_is_rejected_at_startup() {
     Err(StoreError::ForeignDatabase { user_version: 1, .. })
   ));
 }
+
+#[test]
+fn populated_version_six_is_rejected_before_initialization() {
+  let fixture = Fixture::new();
+  let path = fixture.path();
+  drop(fixture.store);
+  let db = Connection::open(&path).unwrap();
+  // 版6→7で変わった唯一の表を版6のDDLで構成し、実際に未完了の配送を保存する。
+  db.execute_batch(
+    "PRAGMA journal_mode=DELETE; BEGIN; DROP TABLE webhook_refetch;
+CREATE TABLE webhook_refetch (
+  delivery_id TEXT PRIMARY KEY REFERENCES webhook_dedup(delivery_id),
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  received_seq INTEGER NOT NULL CHECK (received_seq > 0 AND received_seq <= generation),
+  required_at INTEGER NOT NULL,
+  repo TEXT NOT NULL,
+  task TEXT,
+  pr INTEGER,
+  issues TEXT NOT NULL,
+  covered_issues TEXT NOT NULL,
+  covered_pr INTEGER NOT NULL CHECK (covered_pr IN (0,1)),
+  issue_required_at TEXT NOT NULL
+) STRICT;
+  PRAGMA user_version=6;
+  INSERT INTO webhook_dedup VALUES ('acme/alpha:0000000000000002',80,'fixture');
+  UPDATE scheduler_meta SET commit_seq=41;
+  ",
+  )
+  .unwrap();
+  insert_repo(&db, "acme/alpha", 1);
+  insert_task(&db, "acme/alpha", TASK_A, 0, "Queued", Some(42)).unwrap();
+  insert_issue(&db, "acme/alpha", TASK_A, 7, true).unwrap();
+  db.execute("INSERT INTO webhook_refetch VALUES ('acme/alpha:0000000000000002',1,1,80,'acme/alpha',?1,42,'[7]','[7]',1,'[[80,70]]')",[TASK_A]).unwrap();
+  db.execute_batch("COMMIT").unwrap();
+  drop(db);
+  assert!(matches!(
+    SqliteStore::open(&path, 1000),
+    Err(StoreError::ForeignDatabase { application_id: 0x57535431, user_version: 6 })
+  ));
+  assert!(matches!(
+    worksteal_runtime::ReadOnlySnapshot::load(&path),
+    Err(StoreError::ForeignDatabase { user_version: 6, .. })
+  ));
+  let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+  let stored: (i64,String,i64,String,i64)=db.query_row("SELECT (SELECT user_version FROM pragma_user_version), (SELECT journal_mode FROM pragma_journal_mode), (SELECT commit_seq FROM scheduler_meta), task, covered_pr FROM webhook_refetch",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+  assert_eq!(stored, (6, "delete".into(), 41, TASK_A.into(), 1));
+}
+
+#[test]
+fn version_seven_pending_receipt_without_transfer_history_is_rejected() {
+  let fixture = Fixture::new();
+  let path = fixture.path();
+  drop(fixture.store);
+  let db = Connection::open(&path).unwrap();
+  db.execute_batch("BEGIN;
+    ALTER TABLE webhook_refetch DROP COLUMN reassigned_issues;
+    PRAGMA user_version=7;
+    INSERT INTO webhook_dedup VALUES ('acme/alpha:0000000000000002',80,'fixture');
+    INSERT INTO webhook_refetch VALUES ('acme/alpha:0000000000000002',1,1,80,'acme/alpha',NULL,NULL,'[7]','[]',NULL,'[[80,0]]','[null]');
+    COMMIT;").unwrap();
+  drop(db);
+  assert!(matches!(SqliteStore::open(&path, 1000), Err(StoreError::ForeignDatabase { user_version: 7, .. })));
+  assert!(matches!(
+    worksteal_runtime::ReadOnlySnapshot::load(&path),
+    Err(StoreError::ForeignDatabase { user_version: 7, .. })
+  ));
+  let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+  assert_eq!(db.query_row("SELECT issues FROM webhook_refetch", [], |r| r.get::<_, String>(0)).unwrap(), "[7]");
+}

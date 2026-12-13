@@ -286,7 +286,7 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
   let failed_launch = failure.is_some();
   if let Some(failure) = failure {
-    orca.fail_next_start(failure);
+    git.fail_next_prepare(failure);
   }
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(config.to_path_buf(), env);

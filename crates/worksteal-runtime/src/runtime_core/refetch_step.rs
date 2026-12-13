@@ -1,0 +1,357 @@
+//! Webhook の受領、対象の取得、観測適用を配送キーで結ぶ。
+
+use std::collections::BTreeSet;
+use worksteal_domain::{DomainEvent, IssueNumber, ObservationSource, PrNumber, TaskKey, TaskState, TimestampSecs};
+
+use super::observation_mapping::{Fetch, closed_issues, label_exclusions, owning_task, snapshot_observations};
+use super::{CommitSink, PortRequest, RuntimeCore, RuntimeOutputs};
+use crate::{CommitBatch, GatewayCommand, ObservationCommand, PortError, RepoId, RepoSnapshot, TaskCommand};
+
+impl<S: CommitSink> RuntimeCore<S> {
+  pub(super) fn queue_refetch(
+    &mut self,
+    mut batch: CommitBatch,
+    repo: &RepoId,
+    pr: Option<PrNumber>,
+    issues: &[IssueNumber],
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let delivery = self.add_refetch(&mut batch, repo, pr, issues, now, false);
+    if self.record_side(batch, now, out)
+      && let Some(delivery) = delivery
+    {
+      self.issue_fetch(delivery, now, out);
+    }
+  }
+
+  pub(super) fn retry_fetches(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let mut due: Vec<_> = self
+      .refetch
+      .keys()
+      .filter(|id| self.settings(&self.refetch[*id].request.repo).is_some())
+      .map(|id| (self.fetch_deadlines.get(id).copied(), id.clone()))
+      .filter(|(deadline, _)| deadline.is_none_or(|deadline| deadline <= now))
+      .collect();
+    // 未取得、次いで期限の古いものから進める。各駆動で応答入力のための余裕を残す。
+    due.sort_unstable();
+    for (_, delivery) in due.into_iter().take(128) {
+      self.issue_fetch(delivery, now, out);
+    }
+  }
+
+  pub(super) fn issue_fetch(&mut self, delivery: crate::WebhookKey, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    if let Some(order) = self.refetch.get(&delivery)
+      && self.settings(&order.request.repo).is_some()
+    {
+      self
+        .issued_fetches
+        .entry(delivery.clone())
+        .or_default()
+        .entry(order.generation)
+        .or_insert(self.observation_revision);
+      self.fetch_deadlines.insert(delivery, TimestampSecs::new(now.get().saturating_add(5)));
+      Self::request(out, PortRequest::Refetch(order.clone()));
+    }
+  }
+
+  pub(super) fn on_refetched(
+    &mut self,
+    delivery: crate::WebhookKey,
+    generation: u64,
+    received_seq: u64,
+    result: Result<RepoSnapshot, PortError>,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let Some(mut order) = self.refetch.get(&delivery).cloned() else { return };
+    if order.received_seq != received_seq {
+      return;
+    }
+    let Some(revision) = self.issued_fetches.get_mut(&delivery).and_then(|issued| issued.remove(&generation)) else {
+      return;
+    };
+    let covered = self.has_refetch_evidence(&order, &[]);
+    let apply_current =
+      generation == order.generation && result.as_ref().is_ok_and(|s| self.has_current_input(&order, s, revision));
+    if (generation != order.generation || (covered && apply_current))
+      && !self.record_response_floor(&mut order, result.as_ref().ok(), now, out)
+    {
+      return;
+    }
+    if covered && !apply_current && self.has_refetch_evidence(&order, &[]) {
+      self.record_side(CommitBatch { refetch_done: Some(delivery), ..CommitBatch::default() }, now, out);
+      return;
+    }
+    if order.generation != generation {
+      return;
+    }
+    let snapshot = match result {
+      | Ok(s) => s,
+      | Err(error) => return self.on_fetch_failed(order.request.repo.clone(), order.task, &error, now, out),
+    };
+    self.apply_refetch_response(order, snapshot, revision, now, out);
+  }
+
+  fn apply_refetch_response(
+    &mut self,
+    order: crate::RefetchOrder,
+    mut snapshot: RepoSnapshot,
+    revision: u64,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    if snapshot.repo != order.request.repo || snapshot.fetch_started_at < order.required_at {
+      return;
+    }
+    let count = snapshot.issues.len();
+    let successors = self.filter_reassigned_issues(&order, &mut snapshot);
+    snapshot.issues.retain(|issue| {
+      let key = (snapshot.repo.clone(), issue.number);
+      let ordered = self.issue_revisions.get(&key).is_none_or(|observed| *observed <= revision);
+      issue.updated_at >= order.source_floor(issue.number)
+        && self.issue_observations.get(&key).is_none_or(|fact| fact.accepts(issue, snapshot.fetch_started_at, ordered))
+    });
+    let mut complete = successors.is_empty()
+      && count == snapshot.issues.len()
+      && order.request.issues.iter().all(|n| snapshot.issues.iter().any(|i| i.number == *n))
+      && order.request.pr.is_none_or(|n| snapshot.pull_requests.iter().any(|pr| pr.number == n));
+    let groups = self.refetch_groups(&order.request, snapshot, order.task.as_ref());
+    let last = groups.len().saturating_sub(1);
+    let mut current = order;
+    for (index, group) in groups.iter().enumerate() {
+      let applied = self.apply_refetch_group(&mut current, group, &successors, complete && index == last, now, out);
+      complete &= applied;
+      if out.fatal.is_some() {
+        break;
+      }
+    }
+  }
+
+  fn apply_refetch_group(
+    &mut self,
+    order: &mut crate::RefetchOrder,
+    snapshot: &RepoSnapshot,
+    successors: &BTreeSet<TaskKey>,
+    may_finish: bool,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> bool {
+    let repo = &snapshot.repo;
+    if self.blocked_by_later_delivery(order, snapshot) {
+      return false;
+    }
+    let original = if snapshot.pull_requests.is_empty() {
+      snapshot.issues.first().and_then(|i| order.issue_owner(i.number))
+    } else {
+      order.task.as_ref()
+    };
+    let Some((step, mut batch)) = self.prepare_observed(snapshot, original, successors, now, out) else {
+      return false;
+    };
+    let facts = &batch.issue_observations;
+    if !facts.iter().all(|fact| order.accepts_issue_owner(fact)) {
+      return false;
+    }
+    let pr = snapshot.pull_requests.first().map(|p| p.number);
+    let pr_task = pr.and_then(|n| self.applied_pr_owner(n, snapshot, &step, original));
+    let applied_pr = pr.zip(pr_task.as_ref());
+    if pr.is_some() && order.task.is_some() && pr_task != order.task {
+      return false;
+    }
+    let refetch = self.covered_by(order, facts, applied_pr);
+
+    order.cover(facts, applied_pr);
+    let wide = order.request.issues.is_empty() && order.request.pr.is_none();
+    let done = may_finish && (wide || self.has_refetch_evidence(order, &batch.issue_observations));
+    batch.refetch = refetch;
+    batch.refetch_done = done.then(|| order.delivery.clone());
+    if self.commit_step(step, batch, out).is_none() {
+      return false;
+    }
+    self.remember_pr_heads(repo, &snapshot.pull_requests);
+    if let Some(task) = &order.task {
+      self.malformed_fetches.remove(&(repo.clone(), task.clone()));
+    }
+    true
+  }
+
+  fn blocked_by_later_delivery(&self, order: &crate::RefetchOrder, snapshot: &RepoSnapshot) -> bool {
+    let delivered = crate::TaskSnapshotRequest {
+      repo: snapshot.repo.clone(),
+      pr: snapshot.pull_requests.first().map(|p| p.number),
+      issues: snapshot.issues.iter().map(|i| i.number).collect(),
+    };
+    self.refetch.values().any(|newer| newer.received_seq > order.received_seq && newer.overlaps(&delivered))
+      && !(delivered.pr.is_none()
+        && !delivered.issues.is_empty()
+        && delivered.issues.iter().all(|n| order.source_floor(*n).get() > 0 && order.covered_issues.contains(n)))
+  }
+
+  fn applied_pr_owner(
+    &self,
+    pr: PrNumber,
+    snapshot: &RepoSnapshot,
+    step: &crate::PreparedStep,
+    original: Option<&crate::TaskUlid>,
+  ) -> Option<crate::TaskUlid> {
+    if let Some(key) = step.events().iter().find_map(|event| match event {
+      | DomainEvent::PrLinked { task_key, pr_number } if *pr_number == pr => Some(*task_key),
+      | _ => None,
+    }) {
+      return Some(crate::TaskUlid::from_key(key));
+    }
+    let before = self.pool(&snapshot.repo);
+    let after = step.pools().first().or(before);
+    owning_task(after, Some(pr), &[])
+      .or_else(|| owning_task(before, Some(pr), &[]))
+      .or_else(|| self.completed_refetch_owner(original, snapshot))
+      .map(|t| crate::TaskUlid::from_key(t.key))
+  }
+
+  pub(super) fn prepare_observed(
+    &mut self,
+    snapshot: &RepoSnapshot,
+    original: Option<&crate::TaskUlid>,
+    successors: &BTreeSet<TaskKey>,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Option<(crate::PreparedStep, CommitBatch)> {
+    let repo = &snapshot.repo;
+    let completed = self.completed_refetch_owner(original, snapshot);
+    let completed_key = completed.map(|t| t.key);
+    let commands = if let Some(task) = completed {
+      if !matches_task_snapshot(task, snapshot) || self.has_successor_issue_owner(task.key, snapshot) {
+        return None;
+      }
+      Vec::new()
+    } else {
+      self.refetch_commands(snapshot, successors, now)?
+    };
+    let step = match self.gateway.prepare_batch(commands, now) {
+      | Ok(step) => step,
+      | Err(error) => {
+        self.reject_command(CommitBatch::default(), error, now, out);
+        return None;
+      },
+    };
+    if step.events().iter().any(|event| matches!(event, DomainEvent::ObservationIgnored { .. })) {
+      return None;
+    }
+    let rows = self.render_effects(&step, super::outbox_rendering::RenderHints::default(), out)?;
+    let before = self.pool(repo);
+    let after = step.pools().first().or(before);
+    let just_completed = step.events().iter().find_map(|event| match event {
+      | DomainEvent::TaskStateChanged { task_key, to: TaskState::Completed, .. } => {
+        after?.tasks.iter().find(|t| t.key == *task_key)
+      },
+      | _ => None,
+    });
+    let issue_observations: Vec<_> = snapshot
+      .issues
+      .iter()
+      .map(|i| crate::IssueObservation {
+        repo: repo.clone(),
+        number: i.number,
+        closed: i.closed,
+        updated_at: i.updated_at,
+        fetch_started_at: snapshot.fetch_started_at,
+        task: owning_task(after, None, &[i.number])
+          .or_else(|| just_completed.filter(|task| task.linked_issues.contains(&i.number)))
+          .or_else(|| owning_task(before, None, &[i.number]))
+          .map(|t| t.key)
+          .or(completed_key)
+          .map(crate::TaskUlid::from_key),
+      })
+      .collect();
+    Some((step, CommitBatch { issue_observations, outbox: rows, ..CommitBatch::default() }))
+  }
+
+  fn refetch_commands(
+    &mut self,
+    snapshot: &RepoSnapshot,
+    successors: &BTreeSet<TaskKey>,
+    now: TimestampSecs,
+  ) -> Option<Vec<GatewayCommand>> {
+    let repo = &snapshot.repo;
+    let settings = self.settings(repo)?;
+    let grace = settings.issue_close_verify_grace_sec;
+    let retry_policy = settings.retry.clone();
+    let mut commands = Vec::new();
+    if let Some(task) = owning_task(
+      self.pool(repo),
+      snapshot.pull_requests.first().map(|pr| pr.number),
+      &snapshot.issues.iter().map(|i| i.number).collect::<Vec<_>>(),
+    )
+    .filter(|task| task.state == TaskState::AwaitingIssueClose)
+    {
+      if !successors.contains(&task.key) {
+        let closed = self.verified_closures(task, snapshot)?;
+        commands.push(GatewayCommand::task(
+          repo.clone(),
+          TaskCommand::VerifyMergedIssueClosures { task: task.key, closed_issues: closed, grace },
+        ));
+      }
+    } else {
+      let fetch = Fetch { source: ObservationSource::GraphQlPoll, started_at: snapshot.fetch_started_at };
+      for observation in snapshot_observations(self.pool(repo), &snapshot.issues, &snapshot.pull_requests, fetch) {
+        // Issueだけの取得はキュー在籍中のPRの状態を観測していない。
+        // 依存に差分があれば核での適用成功を引き続き要求する。
+        if observation.pr_number.is_none()
+          && self.pool(repo).is_some_and(|pool| {
+            pool.tasks.iter().any(|task| {
+              Some(task.key) == observation.task_key
+                && task.state == TaskState::InMergeQueue
+                && task.blocked_by_issues == observation.blocked_by_issues
+                && task.last_webhook_observed_at.is_none_or(|t| t <= snapshot.fetch_started_at)
+            })
+          })
+        {
+          continue;
+        }
+        let new_task_key = self.fresh_task_key(now).ok()?;
+        commands.push(GatewayCommand::Observation {
+          repo: repo.clone(),
+          command: ObservationCommand::Apply { new_task_key, observation, retry_policy: retry_policy.clone(), grace },
+        });
+      }
+    }
+    for (task, excluded) in label_exclusions(self.pool(repo), &snapshot.issues) {
+      let command = if excluded {
+        TaskCommand::Exclude { task, by_label: true }
+      } else {
+        TaskCommand::Unexclude { task, by_label: true }
+      };
+      commands.push(GatewayCommand::task(repo.clone(), command));
+    }
+    Some(commands)
+  }
+  fn verified_closures(&self, task: &worksteal_domain::Task, snapshot: &RepoSnapshot) -> Option<Vec<IssueNumber>> {
+    let repo = &snapshot.repo;
+    if !matches_task_snapshot(task, snapshot) {
+      return None;
+    }
+    let mut closed = closed_issues(&snapshot.issues);
+    for number in task.linked_issues.iter().filter(|n| !snapshot.issues.iter().any(|i| i.number == **n)) {
+      let fact = self.issue_observations.get(&(repo.clone(), *number))?;
+      if fact.task.as_ref().is_none_or(|id| id.to_key() != task.key)
+        || task.pr_merged_at.is_some_and(|merged| fact.fetch_started_at < merged)
+      {
+        return None;
+      }
+      if fact.closed {
+        closed.push(*number);
+      }
+    }
+    Some(closed)
+  }
+}
+
+fn matches_task_snapshot(task: &worksteal_domain::Task, snapshot: &RepoSnapshot) -> bool {
+  snapshot.issues.iter().all(|issue| task.linked_issues.contains(&issue.number))
+    && task.last_webhook_observed_at.is_none_or(|at| snapshot.fetch_started_at >= at)
+    && snapshot
+      .pull_requests
+      .iter()
+      .all(|pr| Some(pr.number) == task.pr_number && task.last_github_updated_at.is_none_or(|at| pr.updated_at >= at))
+}

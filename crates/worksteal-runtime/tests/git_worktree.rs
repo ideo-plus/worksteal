@@ -628,7 +628,8 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
   assert!(initial.unpushed_safe);
   let lock = sandbox.git_path(&child, "index.lock");
   fs::write(&lock, "held").unwrap();
-  let order = OutboxPayload::Launch(LaunchOrder {
+  let order = LaunchOrder {
+    agent: Some("claude".into()),
     launch: WorkerLaunch {
       repo: RepoId::parse("o/r").unwrap(),
       orca_repo_id: "repo-1".into(),
@@ -643,7 +644,8 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
       idempotency_key: IdempotencyKey::parse(&format!("spawn:o/r:{TASK}:2")).unwrap(),
     },
     record_start: false,
-  });
+  };
+  let payload = OutboxPayload::Launch(order.clone());
   let mut orca = FakeOrca::new();
   let mut github = FakeGitHub::new();
   let mut host = FakeHostBudget::new(HostBudgetSample {
@@ -661,7 +663,7 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
         host: &mut host,
         notifier: &mut notifier,
       },
-      &order,
+      &payload,
     )
   };
   let blocked = attempt(&mut sandbox, &mut orca);
@@ -669,7 +671,27 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
   assert!(!sandbox.root.join("work/guards").join(format!("{TASK}-e2")).exists());
   assert_eq!(fs::read_to_string(&lock).unwrap(), "held");
   fs::remove_file(lock).unwrap();
-  assert!(matches!(attempt(&mut sandbox, &mut orca), DeliveryOutcome::Launched { .. }));
+  let DeliveryOutcome::Prepared { worktree, permitted: true } = attempt(&mut sandbox, &mut orca) else {
+    panic!("safe existing worktree must be prepared")
+  };
+  assert_eq!(orca.distinct_starts(), 0);
+  let result = worksteal_runtime::SyncDriver::new(sandbox.root.join("config.yaml"), crate::support::env()).execute(
+    &mut PortBundle {
+      github: &mut github,
+      git: &mut sandbox.adapter,
+      orca: &mut orca,
+      host: &mut host,
+      notifier: &mut notifier,
+    },
+    worksteal_runtime::PortRequest::StartPrepared { order: Box::new(order), worktree },
+  );
+  assert!(matches!(
+    result,
+    worksteal_runtime::RuntimeInput::Delivery(worksteal_runtime::DeliveryInput {
+      outcome: DeliveryOutcome::Launched { .. },
+      ..
+    })
+  ));
   assert_eq!(orca.distinct_starts(), 1);
   assert_eq!(sandbox.git(&child, &["rev-parse", "HEAD"]), head);
   assert_eq!(fs::read(child.join("README.md")).unwrap(), b"modified");

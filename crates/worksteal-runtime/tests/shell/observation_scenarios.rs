@@ -111,7 +111,7 @@ fn awaiting_issue_close(world: &mut World) -> TaskUlid {
   task
 }
 
-/// REV37-013：Issue を引けない（`Malformed`）取得が続くタスクは、上限の回数で取り直しを止めて担当中将へ 1 回知らせる。
+/// REV37-013：Issue を引けない（`Malformed`）取得が続くタスクは、上限の回数で取り直しを止めて担当 Orca Bot へ 1 回知らせる。
 #[test]
 fn repeatedly_malformed_fetch_stops_and_notifies_once() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
@@ -152,4 +152,91 @@ fn malformed_fetch_falls_back_to_the_pull_request_alone() {
   let last = fetches.last().expect("a fallback fetch");
   assert_eq!(fetches.len(), 4, "three failures and one fallback: {fetches:?}");
   assert!(last.issues.is_empty() && last.pr == Some(pr(400)), "the fallback asks for the PR alone: {last:?}");
+}
+
+#[test]
+fn issue43_reconcile_survives_restart_after_dedup_commit() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let event = WebhookEvent::Reconcile { repo: repo(ALPHA), pr: Some(pr(43)), issues: vec![issue(7)] };
+  let now = TimestampSecs::new(world.now);
+  let delivery = WebhookDelivery { delivery_id_hash: 43, received_at: now, event: event.clone() };
+  let input = RuntimeInput::Observation(ObservationInput::WebhookReceived(delivery));
+  let out = world.core.as_mut().unwrap().handle(worksteal_runtime::RuntimeEnvelope { now, input });
+  assert!(out.fatal.is_none());
+  assert!(!out.requests.is_empty());
+  // 取引確定後、ドライバが取得を実行する直前に停止する。
+  drop(out);
+  world.boot();
+  deliver(&mut world, 43, event);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.core().view().counters().duplicate_webhooks, 1);
+  let expected = worksteal_runtime::TaskSnapshotRequest { repo: repo(ALPHA), issues: vec![issue(7)], pr: Some(pr(43)) };
+  assert_eq!(task_fetches(&world), [expected]);
+}
+
+#[test]
+fn sc_046_issue43_old_response_leaves_new_receipt_recoverable() {
+  assert_eq!(fetches_after_response_and_restart(true), 1);
+}
+
+#[test]
+fn issue43_completed_receipt_stays_complete_after_restart() {
+  assert_eq!(fetches_after_response_and_restart(false), 0);
+}
+
+fn fetches_after_response_and_restart(receive_new: bool) -> usize {
+  use worksteal_runtime::{PortBundle, RuntimeEnvelope, SyncDriver};
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  let early = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: early,
+    pull_requests: vec![],
+    issues: [7, 8]
+      .map(|n| IssueSnapshot {
+        number: issue(n),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: early,
+      })
+      .to_vec(),
+  });
+  let receipt = |id, now, issues| RuntimeEnvelope {
+    now,
+    input: RuntimeInput::Observation(ObservationInput::WebhookReceived(WebhookDelivery {
+      delivery_id_hash: id,
+      received_at: now,
+      event: WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues },
+    })),
+  };
+  let first = world.core.as_mut().unwrap().handle(receipt(2, early, vec![issue(7)]));
+  let [request] = first.requests.try_into().expect("one request for E2");
+  let driver = SyncDriver::new(world.config_path(), crate::support::env());
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let response = driver.execute(&mut ports, request);
+  if receive_new {
+    world.advance(1);
+    let pending =
+      world.core.as_mut().unwrap().handle(receipt(3, TimestampSecs::new(world.now), vec![issue(7), issue(8)]));
+    assert!(pending.fatal.is_none());
+  }
+  let applied =
+    world.core.as_mut().unwrap().handle(RuntimeEnvelope { now: TimestampSecs::new(world.now), input: response });
+  assert!(applied.fatal.is_none());
+  let before = task_fetches(&world).len();
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  task_fetches(&world)[before..]
+    .iter()
+    .filter(|r| r.repo == repo(ALPHA) && r.issues.contains(&issue(if receive_new { 8 } else { 7 })))
+    .count()
 }
