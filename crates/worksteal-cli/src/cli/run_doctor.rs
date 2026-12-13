@@ -278,9 +278,10 @@ fn binding_check(meta: &StoredMeta, current_run: &str) -> DoctorCheck {
       "orca_run_id",
       CheckLevel::Fail,
       format!(
-        "the run changed while {} worker launches are open; run worksteal acknowledge-orca-run after stopping the \
-         service",
-        meta.open_launches
+        "the run changed while {} worker launches are open, {} worker stops wait for the recorded run and {} \
+         identified worker stops of a previous run still hold new launches; run worksteal acknowledge-orca-run after \
+         stopping the service",
+        meta.open_launches, meta.open_interrupts, meta.identified_stops
       ),
     ),
   }

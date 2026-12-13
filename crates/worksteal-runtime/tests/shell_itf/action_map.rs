@@ -32,12 +32,15 @@ impl ExternalFact {
   }
 }
 
-/// Shell 境界 Quint モデルのアクション（全 19 種）。
+/// Shell 境界 Quint モデルのアクション（全 22 種）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellAction {
   SeedUnknownOldLaunch(ExternalFact),
   HoldUnknownStart,
   ReconcileOldRun,
+  OperatorConfirmNotStarted,
+  ObserveStopUnknown,
+  MonitorStopUnknown(bool),
   AllowReassign,
   BeginTaskList(u64),
   RequestStart(u64),
@@ -89,6 +92,9 @@ fn decode_step_delivery(name: &str, args: &[String]) -> Result<Option<ShellActio
     | "seedUnknownOldLaunch" => ShellAction::SeedUnknownOldLaunch(ExternalFact::from_tag(req_arg(args, 0)?)?),
     | "holdUnknownStart" => ShellAction::HoldUnknownStart,
     | "reconcileOldRun" => ShellAction::ReconcileOldRun,
+    | "operatorConfirmNotStarted" => ShellAction::OperatorConfirmNotStarted,
+    | "observeStopUnknown" => ShellAction::ObserveStopUnknown,
+    | "monitorStopUnknown" => ShellAction::MonitorStopUnknown(parse_bool_arg(args, 0)?),
     | "allowReassign" => ShellAction::AllowReassign,
     | "beginTaskList" => ShellAction::BeginTaskList(parse_u64_arg(args, 0)?),
     | "requestStart" => ShellAction::RequestStart(parse_u64_arg(args, 0)?),
@@ -223,6 +229,9 @@ fn decode_delivery_action(
     },
     | "holdUnknownStart" => ShellAction::HoldUnknownStart,
     | "reconcileOldRun" => ShellAction::ReconcileOldRun,
+    | "operatorConfirmNotStarted" => ShellAction::OperatorConfirmNotStarted,
+    | "observeStopUnknown" => ShellAction::ObserveStopUnknown,
+    | "monitorStopUnknown" => ShellAction::MonitorStopUnknown(picks.flag_or("exitedNow", false)?),
     | "allowReassign" => ShellAction::AllowReassign,
     | "beginTaskList" => ShellAction::BeginTaskList(picks.uint_or("gen", current_gen)?),
     | "requestStart" => ShellAction::RequestStart(picks.uint_or("gen", current_gen)?),
@@ -259,10 +268,12 @@ fn decode_lifecycle_action(
   Ok(Some(action))
 }
 
-/// 9 本の Quint ミュータント反例 ITF に現れる `buggy*` 遷移を、対応する正規 Shell 操作へ写像する。
+/// 11 本の Quint ミュータント反例 ITF に現れる `buggy*` 遷移を、対応する正規 Shell 操作へ写像する。
 fn decode_mutant_action(name: &str) -> Option<ShellAction> {
   let action = match name {
     | "buggyStartWhileUnknown" => ShellAction::HoldUnknownStart,
+    | "buggyAutoReconcileNotStarted" => ShellAction::ReconcileOldRun,
+    | "buggyRepeatStopAfterUnknown" => ShellAction::MonitorStopUnknown(false),
     | "buggyAcceptLateOldResult" => ShellAction::DeliverLateOldResult(1),
     | "buggyRedeliverAfterCommit" => ShellAction::RestartAfterDbCommit,
     | "buggyRequestStartIgnoringStop" => ShellAction::AbortBeforeWorkerStart,

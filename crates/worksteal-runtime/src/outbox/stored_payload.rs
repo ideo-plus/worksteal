@@ -89,6 +89,16 @@ enum StoredNotice {
     task_ulid: String,
     dispatch_id: String,
   },
+  StopRetryPending {
+    task_ulid: String,
+    dispatch_id: String,
+  },
+  LookupHeld {
+    held_key: String,
+    task_ulid: Option<String>,
+    stop: bool,
+    cause: String,
+  },
   DeliveryAbandoned {
     abandoned_key: String,
     task_ulid: Option<String>,
@@ -270,6 +280,15 @@ fn stored_notice(notice: &LieutenantNotice) -> StoredNotice {
     | LieutenantNotice::StopUnconfirmed { task, dispatch } => {
       StoredNotice::StopUnconfirmed { task_ulid: task.to_string(), dispatch_id: dispatch.to_string() }
     },
+    | LieutenantNotice::StopRetryPending { task, dispatch } => {
+      StoredNotice::StopRetryPending { task_ulid: task.to_string(), dispatch_id: dispatch.to_string() }
+    },
+    | LieutenantNotice::LookupHeld { held_key, task, stop, cause } => StoredNotice::LookupHeld {
+      held_key: held_key.as_str().to_string(),
+      task_ulid: task.as_ref().map(|t| t.as_str().to_string()),
+      stop: *stop,
+      cause: cause.name().to_string(),
+    },
     | LieutenantNotice::DeliveryAbandoned { abandoned_key, task, detail } => StoredNotice::DeliveryAbandoned {
       abandoned_key: abandoned_key.as_str().to_string(),
       task_ulid: task.as_ref().map(|t| t.as_str().to_string()),
@@ -294,9 +313,25 @@ fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
     | StoredNotice::ReloadFailed { attempted_hash, active_hash, violations } => {
       decode_reload_failed(attempted_hash, &active_hash, violations)
     },
-    | StoredNotice::StopUnconfirmed { task_ulid, dispatch_id } => Ok(LieutenantNotice::StopUnconfirmed {
-      task: ulid(&task_ulid)?,
-      dispatch: DispatchId::parse(&dispatch_id).map_err(|_| corrupt(&dispatch_id))?,
+    | other => decode_operational_notice(other),
+  }
+}
+
+fn decode_operational_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
+  match stored {
+    | StoredNotice::StopUnconfirmed { task_ulid, dispatch_id } => {
+      let (task, dispatch) = decode_stop_target(&task_ulid, &dispatch_id)?;
+      Ok(LieutenantNotice::StopUnconfirmed { task, dispatch })
+    },
+    | StoredNotice::StopRetryPending { task_ulid, dispatch_id } => {
+      let (task, dispatch) = decode_stop_target(&task_ulid, &dispatch_id)?;
+      Ok(LieutenantNotice::StopRetryPending { task, dispatch })
+    },
+    | StoredNotice::LookupHeld { held_key, task_ulid, stop, cause } => Ok(LieutenantNotice::LookupHeld {
+      held_key: IdempotencyKey::parse(&held_key).map_err(|_| corrupt(&held_key))?,
+      task: task_ulid.map(|t| ulid(&t)).transpose()?,
+      stop,
+      cause: crate::LookupCause::parse(&cause).ok_or_else(|| corrupt(&cause))?,
     }),
     | StoredNotice::DeliveryAbandoned { abandoned_key, task_ulid, detail } => Ok(LieutenantNotice::DeliveryAbandoned {
       abandoned_key: IdempotencyKey::parse(&abandoned_key).map_err(|_| corrupt(&abandoned_key))?,
@@ -306,7 +341,16 @@ fn decode_notice(stored: StoredNotice) -> Result<LieutenantNotice, StoreError> {
     | StoredNotice::SnapshotUnavailable { task_ulid, failures, detail } => {
       Ok(LieutenantNotice::SnapshotUnavailable { task: ulid(&task_ulid)?, failures, detail })
     },
+    | StoredNotice::Escalated { .. } | StoredNotice::Handover { .. } | StoredNotice::ReloadFailed { .. } => {
+      Err(StoreError::SchemaMismatch)
+    },
   }
+}
+
+fn decode_stop_target(task_ulid: &str, dispatch_id: &str) -> Result<(TaskUlid, DispatchId), StoreError> {
+  let task = ulid(task_ulid)?;
+  let dispatch = DispatchId::parse(dispatch_id).map_err(|_| corrupt(dispatch_id))?;
+  Ok((task, dispatch))
 }
 
 fn decode_handover(

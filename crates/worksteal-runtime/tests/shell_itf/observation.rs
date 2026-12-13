@@ -51,8 +51,22 @@ pub struct ShellObservation {
   pub sqlite_readable: bool,
   /// SQLite 観測で未対応 epoch・未登録キー・dispatch ID 不一致等を検出した場合のエラー詳細。
   pub sqlite_error: Option<String>,
-  /// 偽 Orca の履歴が取得できたか（欠落検出用）。
+  /// モック Orca の履歴が取得できたか（欠落検出用）。
   pub fake_orca_readable: bool,
+  /// 運用者が `confirm-not-started` を実行したか（SQLite 実測）。
+  pub operator_confirmed_not_started: bool,
+  /// `stop_unknown` 監視が継続中か（SQLite 実測）。
+  pub stop_unknown_active: bool,
+  /// `stop_unknown` 通知（`StopUnconfirmed`）が担当 Orca Bot へ実配送された件数。
+  pub stop_unknown_notice_count: usize,
+  /// `stop_unknown` 通知（`StopUnconfirmed`）が 1 回だけ実配送されたか。
+  pub stop_unknown_notified: bool,
+  /// `stop_unknown` 後に `worker-stop` を再実行した回数（モック Orca `calls` ログから独立集計、0 必須）。
+  pub stop_worker_calls_after_unknown: u64,
+  /// `stop_unknown` 後の `worker-show` 監視回数（モック Orca `calls` ログから独立集計）。
+  pub stop_show_checks: u64,
+  /// `stop_unknown` 後の `worker-show` 監視で終了を確認したか（SQLite 実測）。
+  pub stop_confirmed_exited: bool,
 }
 
 /// 期待値（ITF）と実測値（偽 Orca・実 SQLite）を厳格に比較する。
@@ -115,7 +129,10 @@ fn check_commit_fields(expected: &ShellExpectedState, observed: &ShellObservatio
 }
 
 fn check_held_unconfirmed(expected: &ShellExpectedState, observed: &ShellObservation, diffs: &mut Vec<String>) {
-  if expected.phase == ShellPhase::Held && expected.db_committed_gen.is_none() {
+  if expected.phase == ShellPhase::Held
+    && expected.db_committed_gen.is_none()
+    && !expected.operator_confirmed_not_started
+  {
     check_eq(
       "sqlite_unconfirmed_delivery_key",
       &Some(expected.pending_delivery_key),
@@ -132,6 +149,28 @@ fn check_held_unconfirmed(expected: &ShellExpectedState, observed: &ShellObserva
 
 fn check_counters(expected: &ShellExpectedState, observed: &ShellObservation, diffs: &mut Vec<String>) {
   check_eq("late_old_rejected_count", &expected.late_old_rejected_count, &observed.late_old_rejected_count, diffs);
+  check_eq(
+    "operator_confirmed_not_started",
+    &expected.operator_confirmed_not_started,
+    &observed.operator_confirmed_not_started,
+    diffs,
+  );
+  check_eq("stop_unknown_active", &expected.stop_unknown_active, &observed.stop_unknown_active, diffs);
+  check_eq("stop_unknown_notified", &expected.stop_unknown_notified, &observed.stop_unknown_notified, diffs);
+  check_eq(
+    "stop_unknown_notice_count",
+    &usize::from(expected.stop_unknown_notified),
+    &observed.stop_unknown_notice_count,
+    diffs,
+  );
+  check_eq(
+    "stop_worker_calls_after_unknown",
+    &expected.stop_worker_calls_after_unknown,
+    &observed.stop_worker_calls_after_unknown,
+    diffs,
+  );
+  check_eq("stop_show_checks", &expected.stop_show_checks, &observed.stop_show_checks, diffs);
+  check_eq("stop_confirmed_exited", &expected.stop_confirmed_exited, &observed.stop_confirmed_exited, diffs);
   check_eq(
     "redelivery_before_commit_count",
     &expected.redelivery_before_commit_count,

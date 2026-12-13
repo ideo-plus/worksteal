@@ -22,6 +22,7 @@ validate-config --config <path> [--json] [--production]
 doctor          --config <path> [--json]
 launchd-plist   --config <path> --binary <abs path> --path <PATH>
 acknowledge-orca-run --config <path> [--json]
+confirm-not-started  --config <path> --key <idempotency-key> [--dry-run] [--json]
 
 Commands that talk to the daemon find its control socket from --socket <path>,
 then WORKSTEAL_SOCKET, then daemon.work_dir of --config <path>.

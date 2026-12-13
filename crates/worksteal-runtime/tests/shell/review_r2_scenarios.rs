@@ -477,19 +477,27 @@ fn a_run_change_preserves_record_start_before_another_repository_passes_the_gate
     let mut store = SqliteStore::open(&world.db_path(), 1000).expect("offline store");
     let hash = store.load_shell().unwrap().config_hash;
     let (_, rows) = store
-      .acknowledge_orca_run(("new_run", &hash), TimestampSecs::new(world.now), |old, _, prior| {
-        assert_eq!(old, Some("old_run"));
-        Ok(LaunchReconciliation::Exited {
-          dispatch: prior.dispatch.clone().expect("confirmed old worker"),
-          worktree: prior.worktree.clone().expect("known tree"),
-        })
-      })
+      .acknowledge_orca_run(
+        ("new_run", &hash),
+        TimestampSecs::new(world.now),
+        |old, _, prior| {
+          assert_eq!(old, Some("old_run"));
+          Ok(LaunchReconciliation::Exited {
+            dispatch: prior.dispatch.clone().expect("confirmed old worker"),
+            worktree: prior.worktree.clone().expect("known tree"),
+          })
+        },
+        &mut |_, _, _| Ok(worksteal_runtime::StopReconciliation::Absent),
+      )
       .expect("acknowledged");
     assert!(rows[0].record_start_pending);
     let (_, rows) = store
-      .acknowledge_orca_run(("third_run", &hash), TimestampSecs::new(world.now), |_, _, _| {
-        Err(worksteal_runtime::StoreError::RecoveryHeld("the intermediate run has no worker".into()))
-      })
+      .acknowledge_orca_run(
+        ("third_run", &hash),
+        TimestampSecs::new(world.now),
+        |_, _, _| Err(worksteal_runtime::StoreError::RecoveryHeld("the intermediate run has no worker".into())),
+        &mut |_, _, _| Ok(worksteal_runtime::StopReconciliation::Absent),
+      )
       .expect("already verified exit, only gate record remains");
     assert!(rows[0].record_start_pending);
   }

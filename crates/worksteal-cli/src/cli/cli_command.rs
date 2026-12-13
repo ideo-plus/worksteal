@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use worksteal_runtime::{ControlCommand, RepoId};
+use worksteal_runtime::{ControlCommand, IdempotencyKey, RepoId};
 
 use super::ControlTarget;
 
@@ -65,6 +65,17 @@ pub enum CliCommand {
   AcknowledgeOrcaRun {
     /// 設定ファイル。
     config: PathBuf,
+    /// JSON 1 行で出す。
+    json: bool,
+  },
+  /// `confirm-not-started --config <path> --key <idempotency-key> [--dry-run] [--json]`（Issue #73 案 1a）。
+  ConfirmNotStarted {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// 1 件明示指定の冪等キー。
+    key: IdempotencyKey,
+    /// 副作用 0 の事前確認。
+    dry_run: bool,
     /// JSON 1 行で出す。
     json: bool,
   },

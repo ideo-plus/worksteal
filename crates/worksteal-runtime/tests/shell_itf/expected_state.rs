@@ -57,7 +57,7 @@ impl ShellKnowledge {
   }
 }
 
-/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 31 状態変数）。
+/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 38 状態変数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellExpectedState {
   pub phase: ShellPhase,
@@ -91,6 +91,13 @@ pub struct ShellExpectedState {
   pub redelivery_count_at_last_restart: u64,
   pub last_restart_found_running: bool,
   pub redelivery_after_commit_count: u64,
+  pub old_run_seeded: bool,
+  pub operator_confirmed_not_started: bool,
+  pub stop_unknown_active: bool,
+  pub stop_worker_calls_after_unknown: u64,
+  pub stop_unknown_notified: bool,
+  pub stop_show_checks: u64,
+  pub stop_confirmed_exited: bool,
 }
 
 impl ShellExpectedState {
@@ -132,6 +139,13 @@ impl ShellExpectedState {
       redelivery_count_at_last_restart: reader.uint("redelivery_count_at_last_restart")?,
       last_restart_found_running: reader.flag("last_restart_found_running")?,
       redelivery_after_commit_count: reader.uint("redelivery_after_commit_count")?,
+      old_run_seeded: reader.flag("old_run_seeded")?,
+      operator_confirmed_not_started: reader.flag("operator_confirmed_not_started")?,
+      stop_unknown_active: reader.flag("stop_unknown_active")?,
+      stop_worker_calls_after_unknown: reader.uint("stop_worker_calls_after_unknown")?,
+      stop_unknown_notified: reader.flag("stop_unknown_notified")?,
+      stop_show_checks: reader.uint("stop_show_checks")?,
+      stop_confirmed_exited: reader.flag("stop_confirmed_exited")?,
     })
   }
 
@@ -158,6 +172,7 @@ impl ShellExpectedState {
       self.restarts_before_commit,
       self.restarts_after_commit,
       self.redelivery_count_at_last_restart,
+      self.old_run_seeded,
       self.last_restart_found_running,
     );
     Ok(())

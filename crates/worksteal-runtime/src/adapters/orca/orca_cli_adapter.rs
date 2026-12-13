@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use super::super::git::ChildWorktreeLayout;
 use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
 use crate::{
-  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, SocketPath,
-  StartGateVerdict, StartReceipt, WorkerLaunch, WorkerLookup, WorktreeAssignment, WorktreePath,
+  DispatchId, IdempotencyKey, LookupCause, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, SocketPath,
+  StartGateVerdict, StartReceipt, StopReconciliation, WorkerLaunch, WorkerLookup, WorktreeAssignment, WorktreePath,
 };
 
 const MARKER_PREFIX: &str = "ws-idem:";
@@ -83,6 +83,7 @@ impl OrcaCliAdapter {
   }
 
   /// 旧 Run の印と既知の dispatch を照合し、存在するワーカーは終了の観測がある場合だけ返す。
+  /// Orca 1.4.309 契約①により、一覧に印が無い場合は未起動確定（`None`）にせず `LookupHeld(Unconfirmed)` で保留する。
   pub fn reconcile_worker(
     caller: &OrcaCaller,
     key: &IdempotencyKey,
@@ -91,22 +92,55 @@ impl OrcaCliAdapter {
     if caller.run_id().is_none() {
       return Err(unavailable("previous run is unknown"));
     }
-    let found = match find_marked_dispatch(caller, &Self::idempotency_marker(key), &mut || false)? {
-      | WorkerLookup::Found(id) => Some(id),
-      | WorkerLookup::Absent => None,
+    let found = match find_marked_dispatch(caller, &Self::idempotency_marker(key), &mut || false).map_err(as_held)? {
+      | WorkerLookup::Found(id) => {
+        if known.is_some_and(|k| k != &id) {
+          return Err(held(LookupCause::Ambiguous, "the recorded dispatch differs from the previous run's listing"));
+        }
+        Some(id)
+      },
+      | WorkerLookup::Unconfirmed => match known {
+        | Some(known) => Some(known.clone()),
+        | None => {
+          return Err(held(
+            LookupCause::Unconfirmed,
+            "the previous run's listing cannot confirm that this launch never started",
+          ));
+        },
+      },
+      | WorkerLookup::Absent => match known {
+        | Some(_) => {
+          return Err(held(LookupCause::Ambiguous, "the recorded dispatch is missing from the previous run"));
+        },
+        | None => None,
+      },
       | WorkerLookup::Interrupted => return Err(unavailable("old run lookup interrupted")),
     };
-    if known.is_some() && known != found.as_ref() {
-      return Err(unavailable("the recorded dispatch is missing from the previous run"));
-    }
-    if let Some(dispatch) = &found {
-      let args = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
-      let show = caller.orchestration(OrcaVerb::WorkerShow, args, None)?;
-      if show.pointer("/projection/liveness/verdict").and_then(Value::as_str) != Some("exited") {
-        return Err(unavailable("the previous worker has no confirmed exit"));
-      }
+    if let Some(dispatch) = &found
+      && !exited(caller, dispatch)?
+    {
+      return Err(unavailable("the previous worker has no confirmed exit"));
     }
     Ok(found)
+  }
+
+  /// 旧 Run の dispatch 不明の停止について、元の Run の一覧で停止の対象を特定する（B2・Issue #73）。
+  pub fn reconcile_stop(caller: &OrcaCaller, key: &IdempotencyKey) -> Result<StopReconciliation, PortError> {
+    if caller.run_id().is_none() {
+      return Err(unavailable("previous run is unknown"));
+    }
+    match find_marked_dispatch(caller, &Self::idempotency_marker(key), &mut || false).map_err(as_held)? {
+      | WorkerLookup::Found(dispatch) => Ok(if exited(caller, &dispatch)? {
+        StopReconciliation::Exited(dispatch)
+      } else {
+        StopReconciliation::Identified(dispatch)
+      }),
+      | WorkerLookup::Absent => Ok(StopReconciliation::Absent),
+      | WorkerLookup::Unconfirmed => {
+        Err(held(LookupCause::Unconfirmed, "the previous run's listing cannot identify the worker to stop"))
+      },
+      | WorkerLookup::Interrupted => Err(unavailable("old run lookup interrupted")),
+    }
   }
 
   fn worktree_path(&self, launch: &WorkerLaunch) -> Result<WorktreePath, PortError> {
@@ -214,12 +248,15 @@ fn find_marked_dispatch(
   if stop() {
     return Ok(WorkerLookup::Interrupted);
   }
-  let tasks = tasks?;
-  if tasks.is_empty() {
-    return Ok(WorkerLookup::Absent);
+  let (tasks, partial) = tasks?;
+  if tasks.len() > 1 {
+    return Err(held(LookupCause::Ambiguous, "more than one task carries the same idempotency marker"));
   }
-  if tasks.len() != 1 {
-    return Err(unavailable("more than one task carries the same idempotency marker"));
+  if partial {
+    return Err(held(LookupCause::Unconfirmed, "task-list has unread pages or incomplete count"));
+  }
+  if tasks.is_empty() {
+    return Ok(WorkerLookup::Unconfirmed);
   }
   match dispatches_of(caller, &tasks, stop) {
     | Err(_) if stop() => Ok(WorkerLookup::Interrupted),
@@ -227,17 +264,20 @@ fn find_marked_dispatch(
   }
 }
 
-fn marked_task_ids(caller: &OrcaCaller, marker: &str) -> Result<BTreeSet<String>, PortError> {
+fn marked_task_ids(caller: &OrcaCaller, marker: &str) -> Result<(BTreeSet<String>, bool), PortError> {
   let result = caller.orchestration(OrcaVerb::TaskList, Vec::new(), None)?;
   let Some(tasks) = result.get("tasks").and_then(Value::as_array) else {
     return Err(malformed("task-list without tasks[]"));
   };
-  if result.get("runId").and_then(Value::as_str) != caller.run_id()
-    || has_continuation(&result)
+  if result.get("runId").and_then(Value::as_str).is_none_or(|run| Some(run) != caller.run_id()) {
+    return Err(held(LookupCause::OtherRun, "task-list is not for the requested run"));
+  }
+  let listed = u64::try_from(tasks.len()).unwrap_or(u64::MAX);
+  let partial = has_continuation(&result)
     || result.get("page").is_some_and(has_continuation)
-    || result.get("count").and_then(Value::as_u64) != u64::try_from(tasks.len()).ok()
-  {
-    return Err(malformed("task-list did not confirm the complete requested run"));
+    || result.get("count").is_some_and(|count| count.as_u64().is_none_or(|count| count > listed));
+  if result.get("count").and_then(Value::as_u64).is_some_and(|count| count < listed) {
+    return Err(malformed("task-list lists more tasks than its count"));
   }
   let mut ids = BTreeSet::new();
   for task in tasks {
@@ -251,7 +291,13 @@ fn marked_task_ids(caller: &OrcaCaller, marker: &str) -> Result<BTreeSet<String>
       }
     }
   }
-  Ok(ids)
+  Ok((ids, partial))
+}
+
+fn exited(caller: &OrcaCaller, dispatch: &DispatchId) -> Result<bool, PortError> {
+  let args = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
+  let show = caller.orchestration(OrcaVerb::WorkerShow, args, None)?;
+  Ok(show.pointer("/projection/liveness/verdict").and_then(Value::as_str) == Some("exited"))
 }
 
 fn has_continuation(page: &Value) -> bool {
@@ -277,7 +323,13 @@ fn dispatches_of(
     let Some(workers) = page.get("workers").and_then(Value::as_array) else {
       return Err(malformed("worker-list without workers[]"));
     };
+    if page.pointer("/scope/run").and_then(Value::as_str).is_some_and(|run| Some(run) != caller.run_id()) {
+      return Err(held(LookupCause::OtherRun, "worker-list is not scoped to the requested run"));
+    }
     for worker in workers {
+      if worker.get("runId").and_then(Value::as_str).is_some_and(|run| Some(run) != caller.run_id()) {
+        return Err(held(LookupCause::OtherRun, "worker row is not for the requested run"));
+      }
       let (Some(task), Some(dispatch)) =
         (worker.get("taskId").and_then(Value::as_str), worker.get("dispatchId").and_then(Value::as_str))
       else {
@@ -285,7 +337,7 @@ fn dispatches_of(
       };
       if tasks.contains(task) {
         if found.is_some() {
-          return Err(unavailable("more than one dispatch carries the same idempotency marker"));
+          return Err(held(LookupCause::Ambiguous, "more than one dispatch carries the same idempotency marker"));
         }
         found = Some(DispatchId::parse(dispatch).map_err(|e| malformed(&e.to_string()))?);
       }
@@ -295,11 +347,11 @@ fn dispatches_of(
       | None => {
         return found
           .map(WorkerLookup::Found)
-          .ok_or_else(|| unavailable("a marked task exists but its dispatch is not listed yet"));
+          .ok_or_else(|| held(LookupCause::Ambiguous, "a marked task exists but its dispatch is not listed yet"));
       },
     }
   }
-  Err(unavailable("worker-list did not end within the page limit"))
+  Err(held(LookupCause::Unconfirmed, "worker-list did not end within the page limit"))
 }
 
 /// 明示された `hasMore=false` だけを最後のページとし、`hasMore=true` なら空でない cursor を求める。
@@ -308,7 +360,8 @@ fn next_cursor(page: &Value) -> Result<Option<String>, PortError> {
   match (page.pointer("/page/hasMore").and_then(Value::as_bool), cursor) {
     | (Some(false), _) => Ok(None),
     | (Some(true), Some(next)) => Ok(Some(next.to_string())),
-    | _ => Err(unavailable("worker-list page does not say how to continue")),
+    | (Some(true), None) => Err(held(LookupCause::Unconfirmed, "worker-list hasMore=true without nextCursor")),
+    | (None, _) => Err(malformed("worker-list page missing boolean hasMore")),
   }
 }
 
@@ -332,9 +385,16 @@ fn unavailable(why: &str) -> PortError {
   PortError::new(PortErrorKind::Unavailable, &format!("orca: {why}"))
 }
 
-/// 照合の失敗はどれも「判別不能」なので、起動せずに再試行できる `Unavailable` にそろえる。
-fn undecidable(error: PortError) -> PortError {
-  if error.kind() == PortErrorKind::Unavailable { error } else { unavailable(error.detail()) }
+fn held(cause: LookupCause, why: &str) -> PortError {
+  PortError::new(PortErrorKind::LookupHeld(cause), &format!("orca: {why}"))
+}
+
+fn as_held(error: PortError) -> PortError {
+  if matches!(error.kind(), PortErrorKind::LookupHeld(_)) {
+    error
+  } else {
+    PortError::new(PortErrorKind::LookupHeld(LookupCause::of(error.kind())), error.detail())
+  }
 }
 
 impl OrcaPort for OrcaCliAdapter {
@@ -366,6 +426,9 @@ impl OrcaPort for OrcaCliAdapter {
     match self.lookup_worker(&launch.idempotency_key, None, stop)? {
       | WorkerLookup::Found(dispatch) => return Ok(Some(StartReceipt::found_before_start(dispatch, stop()))),
       | WorkerLookup::Interrupted => return Ok(None),
+      | WorkerLookup::Unconfirmed => {
+        return Err(held(LookupCause::Unconfirmed, "no listed start; absence unconfirmed"));
+      },
       | WorkerLookup::Absent => {},
     }
     self.send_start(launch, args, stop)
@@ -401,7 +464,7 @@ impl OrcaPort for OrcaCliAdapter {
     } else {
       &self.caller
     };
-    find_marked_dispatch(caller, &Self::idempotency_marker(key), stop).map_err(undecidable)
+    find_marked_dispatch(caller, &Self::idempotency_marker(key), stop).map_err(as_held)
   }
 
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
@@ -410,21 +473,23 @@ impl OrcaPort for OrcaCliAdapter {
     Ok(map_worker_show(&result))
   }
 
+  fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {
+    exited(&self.caller, dispatch)
+  }
+
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     let args = vec![OsString::from(format!("--dispatch={dispatch}"))];
     let stopped = self.caller.orchestration(OrcaVerb::WorkerStop, args, None);
-    let unproven =
-      stopped.as_ref().is_ok_and(|r| r.get("processAction").and_then(Value::as_str) == Some("stop_unknown"));
+    let stop_unknown =
+      stopped.as_ref().is_ok_and(|r| r.get("processAction").and_then(Value::as_str) == Some("stop_unknown"))
+        || stopped.as_ref().is_err_and(|e| e.detail().contains("stop_unknown"));
     match stopped {
-      | Ok(_) if !unproven => Ok(()),
+      | Ok(_) if !stop_unknown => Ok(()),
       | outcome => {
-        let show = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
-        let exited = self
-          .caller
-          .orchestration(OrcaVerb::WorkerShow, show, None)
-          .is_ok_and(|r| r.pointer("/projection/liveness/verdict").and_then(Value::as_str) == Some("exited"));
-        if exited {
+        if exited(&self.caller, dispatch).unwrap_or(false) {
           Ok(())
+        } else if stop_unknown {
+          Err(PortError::new(PortErrorKind::StopUnknown, "worker-stop returned stop_unknown; monitor with worker-show"))
         } else {
           Err(outcome.err().unwrap_or_else(|| unavailable("worker-stop could not prove the agent exited")))
         }

@@ -43,6 +43,13 @@ module mutant_missing_stop_recheck {
     S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
     S::last_restart_found_running' = S::last_restart_found_running,
     S::redelivery_after_commit_count' = S::redelivery_after_commit_count,
+    S::old_run_seeded' = S::old_run_seeded,
+    S::operator_confirmed_not_started' = S::operator_confirmed_not_started,
+    S::stop_unknown_active' = S::stop_unknown_active,
+    S::stop_worker_calls_after_unknown' = S::stop_worker_calls_after_unknown,
+    S::stop_unknown_notified' = S::stop_unknown_notified,
+    S::stop_show_checks' = S::stop_show_checks,
+    S::stop_confirmed_exited' = S::stop_confirmed_exited,
   }
 
   action step: bool = any {

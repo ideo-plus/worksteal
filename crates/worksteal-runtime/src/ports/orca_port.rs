@@ -67,6 +67,16 @@ pub trait OrcaPort {
   /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError>;
 
+  /// `stop_unknown` 発生後の監視用：`worker-show --full` でプロセス終了（`exited`）が証明できたか。
+  fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {
+    Ok(matches!(
+      self.worker_status(dispatch)?,
+      OrcaStatusSample::Known(
+        worksteal_domain::OrcaWorkerStatus::Completed | worksteal_domain::OrcaWorkerStatus::Errored
+      )
+    ))
+  }
+
   /// 停止する。停止済みなら `Ok`。
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError>;
 }

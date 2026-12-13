@@ -203,6 +203,12 @@ impl OrcaCaller {
     };
     match (envelope.get("ok").and_then(Value::as_bool), output.code) {
       | (Some(true), 0) => Ok(envelope.get("result").cloned().unwrap_or(Value::Null)),
+      | (Some(true), _)
+        if what == OrcaVerb::WorkerStop.name()
+          && envelope.pointer("/result/processAction").and_then(Value::as_str) == Some("stop_unknown") =>
+      {
+        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+      },
       | (Some(true), code) => Err(error(PortErrorKind::Unavailable, what, &format!("ok with exit code {code}"))),
       | (Some(false), _) => {
         // worker-start のエラー応答には未起動を証明する項目がない。

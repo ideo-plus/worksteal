@@ -704,6 +704,8 @@ const fn kind_name(kind: PortErrorKind) -> &'static str {
   match kind {
     | PortErrorKind::Unavailable => "unavailable",
     | PortErrorKind::StartUnconfirmed => "start_unconfirmed",
+    | PortErrorKind::LookupHeld(cause) => cause.code(),
+    | PortErrorKind::StopUnknown => "stop_unknown",
     | PortErrorKind::RateLimited => "rate_limited",
     | PortErrorKind::Malformed => "malformed",
     | PortErrorKind::Rejected => "rejected",

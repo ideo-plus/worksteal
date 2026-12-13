@@ -34,10 +34,25 @@ impl OutboxRecord {
   pub(crate) const DIRECT_GATE: &'static str = "GateRecordPendingDirect";
   pub(crate) const LOCATED_GATE: &'static str = "GateRecordPendingLocated";
   pub(crate) const EXITED_DIRECT: &'static str = "OrcaRunExitedDirect";
+  pub(crate) const STOP_UNKNOWN: &'static str = "StopUnknown";
+  pub(crate) const STOP_SEND_MARKER: &'static str = "OrcaStopMayHaveBeenSent";
+  pub(crate) const LOCATED_STOP_SEND_MARKER: &'static str = "LocatedStopMayHaveBeenSent";
+  pub(crate) const LOCATED_STOP_PENDING: &'static str = "LocatedStopPending";
 
   /// 起動の応答が不明で印の照合を待っている。
   pub fn start_unconfirmed(&self) -> bool {
     matches!(self.last_error.as_deref(), Some(Self::START_UNCONFIRMED | Self::SEND_MARKER))
+  }
+
+  /// `worker-stop` が `stop_unknown` を返し、`worker-show` による終了確認監視中である。
+  pub fn stop_unknown(&self) -> bool {
+    matches!(self.payload, OutboxPayload::Interrupt(_)) && self.last_error.as_deref() == Some(Self::STOP_UNKNOWN)
+  }
+
+  /// 既知 dispatch への `worker-stop` 送信開始マーカーが付いたまま未完了か。
+  pub fn stop_send_in_flight(&self) -> bool {
+    matches!(self.payload, OutboxPayload::Interrupt(ref order) if order.dispatch.is_some())
+      && matches!(self.last_error.as_deref(), Some(Self::STOP_SEND_MARKER | Self::LOCATED_STOP_SEND_MARKER))
   }
 
   pub(crate) fn direct_gate(&self) -> bool {
@@ -93,9 +108,12 @@ fn notice_task(message: &crate::LieutenantMessage) -> Option<TaskUlid> {
   match &message.body {
     | crate::LieutenantNotice::Escalated { task, .. }
     | crate::LieutenantNotice::StopUnconfirmed { task, .. }
+    | crate::LieutenantNotice::StopRetryPending { task, .. }
     | crate::LieutenantNotice::Handover { task, .. }
     | crate::LieutenantNotice::SnapshotUnavailable { task, .. } => Some(task.clone()),
-    | crate::LieutenantNotice::DeliveryAbandoned { task, .. } => task.clone(),
+    | crate::LieutenantNotice::DeliveryAbandoned { task, .. } | crate::LieutenantNotice::LookupHeld { task, .. } => {
+      task.clone()
+    },
     | crate::LieutenantNotice::ReloadFailed { .. } => None,
   }
 }

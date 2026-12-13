@@ -6,6 +6,7 @@ use lexopt::{Arg, Parser};
 
 use super::parse_acknowledge_orca_run::parse_acknowledge_orca_run;
 use super::parse_complete_task::parse_complete_task;
+use super::parse_confirm_not_started::parse_confirm_not_started;
 use super::parse_daemon::parse_daemon;
 use super::parse_doctor::parse_doctor;
 use super::parse_enqueue::parse_enqueue;
@@ -26,7 +27,7 @@ use super::{CliCommand, UsageError};
 
 type SubcommandParser = fn(&mut Parser) -> Result<CliCommand, UsageError>;
 
-const SUBCOMMANDS: [(&str, SubcommandParser); 18] = [
+const SUBCOMMANDS: [(&str, SubcommandParser); 19] = [
   ("daemon", parse_daemon),
   ("enqueue", parse_enqueue),
   ("exclude", parse_exclude),
@@ -45,6 +46,7 @@ const SUBCOMMANDS: [(&str, SubcommandParser); 18] = [
   ("doctor", parse_doctor),
   ("launchd-plist", parse_launchd_plist),
   ("acknowledge-orca-run", parse_acknowledge_orca_run),
+  ("confirm-not-started", parse_confirm_not_started),
 ];
 
 /// 引数（プログラム名を除く）を解析する。

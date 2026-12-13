@@ -88,6 +88,7 @@ const OWNERS: &str = "WITH owners AS (
          SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
            AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
            AND ((d.worktree_path IS NULL AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+             OR (d.worktree_path IS NULL AND o.status = 'dead_letter' AND o.last_error_code = 'operator_confirmed_not_started')
              OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart')
              OR o.last_error_code = 'StoppedBeforeStart')
        )

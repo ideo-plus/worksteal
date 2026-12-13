@@ -2,9 +2,19 @@
 
 use rusqlite::params;
 use worksteal_domain::TimestampSecs;
-use worksteal_runtime::{LaunchReconciliation, OrcaRunBinding, ReadOnlySnapshot, SqliteStore, StoreError, StoredMeta};
+use worksteal_runtime::{
+  LaunchReconciliation, OrcaRunBinding, ReadOnlySnapshot, SqliteStore, StopReconciliation, StoreError, StoredMeta,
+};
 
 use crate::support::Fixture;
+
+fn no_stops(
+  _: &str,
+  _: (&worksteal_runtime::IdempotencyKey, &worksteal_runtime::IdempotencyKey),
+  _: &worksteal_runtime::InterruptOrder,
+) -> Result<StopReconciliation, StoreError> {
+  panic!("no open stop")
+}
 
 const TASK: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
@@ -37,7 +47,10 @@ fn meta(fixture: &Fixture) -> StoredMeta {
 #[test]
 fn the_first_run_is_recorded_and_a_repeat_is_unchanged() {
   let mut fixture = Fixture::new();
-  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: None, open_launches: 0 });
+  assert_eq!(
+    meta(&fixture),
+    StoredMeta { orca_run_id: None, open_launches: 0, open_interrupts: 0, identified_stops: 0 }
+  );
   assert_eq!(fixture.store.bind_orca_run("run_1").expect("bind"), OrcaRunBinding::Recorded);
   assert_eq!(fixture.store.bind_orca_run("run_1").expect("bind"), OrcaRunBinding::Unchanged);
   assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_1"));
@@ -52,13 +65,20 @@ fn a_changed_run_with_open_launches_is_refused_without_writing() {
   insert_launch(&fixture, "c", "SpawnWorker", "delivered");
   insert_launch(&fixture, "d", "NotifyLieutenant", "pending");
   insert_launch(&fixture, "e", "SpawnWorker", "pending");
-  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: Some("run_1".into()), open_launches: 2 });
+  assert_eq!(
+    meta(&fixture),
+    StoredMeta { orca_run_id: Some("run_1".into()), open_launches: 2, open_interrupts: 0, identified_stops: 0 }
+  );
   assert_eq!(fixture.store.bind_orca_run("run_2").expect("bind"), OrcaRunBinding::Refused);
   assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_1"), "a refusal writes nothing");
   assert_eq!(fixture.store.bind_orca_run("run_1").expect("bind"), OrcaRunBinding::Unchanged);
   fixture.raw().execute("UPDATE outbox_entries SET status = 'delivered'", []).expect("settle");
-  assert_eq!(fixture.store.bind_orca_run("run_2").expect("bind"), OrcaRunBinding::Recorded);
-  assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_2"));
+  assert_eq!(
+    fixture.store.bind_orca_run("run_2").expect("bind"),
+    OrcaRunBinding::Refused,
+    "a changed run still requires explicit acknowledgement even after open launches settle"
+  );
+  assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_1"));
 }
 
 #[test]
@@ -71,13 +91,19 @@ fn inspect_rejects_a_drifted_schema() {
 }
 
 #[test]
-fn launches_that_were_never_delivered_do_not_block_a_changed_run() {
+fn a_changed_run_with_only_pending_launches_still_requires_explicit_acknowledgement() {
   let mut fixture = Fixture::new();
   assert_eq!(fixture.store.bind_orca_run("run_1").expect("bind"), OrcaRunBinding::Recorded);
   insert_launch(&fixture, "a", "SpawnWorker", "pending");
   insert_launch(&fixture, "b", "ResumeWorker", "pending");
   assert_eq!(meta(&fixture).open_launches, 0, "pending launches carry no idempotency mark in the old run");
-  assert_eq!(fixture.store.bind_orca_run("run_2").expect("bind"), OrcaRunBinding::Recorded);
+  assert_eq!(fixture.store.bind_orca_run("run_2").expect("bind"), OrcaRunBinding::Refused);
+  assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_1"));
+  let (binding, launches) = fixture
+    .store
+    .acknowledge_orca_run(("run_2", ""), TimestampSecs::new(10), |_, _, _| panic!("no started launch"), &mut no_stops)
+    .expect("explicit acknowledge");
+  assert_eq!((binding, launches.len()), (OrcaRunBinding::Refused, 0));
   assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_2"));
   let pending: i64 = fixture
     .raw()
@@ -115,10 +141,15 @@ fn acknowledging_a_changed_run_dead_letters_started_launches_audits_them_and_rec
   insert_launch(&fixture, "d", "NotifyLieutenant", "failed_retry");
   let (binding, acknowledged) = fixture
     .store
-    .acknowledge_orca_run(("run_2", ""), at, |old, _, _| {
-      assert_eq!(old, Some("run_1"));
-      Ok(LaunchReconciliation::NotStarted(None))
-    })
+    .acknowledge_orca_run(
+      ("run_2", ""),
+      at,
+      |old, _, _| {
+        assert_eq!(old, Some("run_1"));
+        Ok(LaunchReconciliation::NotStarted(None))
+      },
+      &mut no_stops,
+    )
     .expect("acknowledge");
   assert_eq!(binding, OrcaRunBinding::Refused);
   assert_eq!(acknowledged.len(), 2);
@@ -140,11 +171,17 @@ fn acknowledging_a_changed_run_dead_letters_started_launches_audits_them_and_rec
   for needle in ["\"from\":\"failed_retry\"", "\"previous_orca_run_id\":\"run_1\"", "\"orca_run_id\":\"run_2\""] {
     assert!(rows[1].1.contains(needle), "{needle} in {}", rows[1].1);
   }
-  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: Some("run_2".into()), open_launches: 0 });
+  assert_eq!(
+    meta(&fixture),
+    StoredMeta { orca_run_id: Some("run_2".into()), open_launches: 0, open_interrupts: 0, identified_stops: 0 }
+  );
 
   let before = statuses(&fixture);
   assert_eq!(
-    fixture.store.acknowledge_orca_run(("run_2", ""), at, |_, _, _| panic!("no previous launch")).expect("again"),
+    fixture
+      .store
+      .acknowledge_orca_run(("run_2", ""), at, |_, _, _| panic!("no previous launch"), &mut no_stops)
+      .expect("again"),
     (OrcaRunBinding::Unchanged, Vec::new())
   );
   assert_eq!((statuses(&fixture), audits(&fixture).len()), (before, 2), "a repeat changes nothing");
@@ -156,12 +193,18 @@ fn acknowledging_the_same_run_keeps_its_retries_and_an_unrecorded_run_is_recorde
   let mut fixture = Fixture::new();
   let at = TimestampSecs::new(1_800_000_000);
   assert_eq!(
-    fixture.store.acknowledge_orca_run(("run_1", ""), at, |_, _, _| panic!("no previous launch")).expect("first"),
+    fixture
+      .store
+      .acknowledge_orca_run(("run_1", ""), at, |_, _, _| panic!("no previous launch"), &mut no_stops)
+      .expect("first"),
     (OrcaRunBinding::Recorded, Vec::new())
   );
   insert_launch(&fixture, "a", "SpawnWorker", "failed_retry");
   assert_eq!(
-    fixture.store.acknowledge_orca_run(("run_1", ""), at, |_, _, _| panic!("no previous launch")).expect("same"),
+    fixture
+      .store
+      .acknowledge_orca_run(("run_1", ""), at, |_, _, _| panic!("no previous launch"), &mut no_stops)
+      .expect("same"),
     (OrcaRunBinding::Unchanged, Vec::new())
   );
   assert_eq!(statuses(&fixture)[0].1, "failed_retry", "a retry within the same run is not abandoned");
@@ -175,18 +218,26 @@ fn an_unidentified_run_or_worker_leaves_all_launches_and_audits_untouched() {
   insert_launch(&fixture, "a", "SpawnWorker", "in_flight");
   insert_launch(&fixture, "b", "ResumeWorker", "failed_retry");
   let before = statuses(&fixture);
-  let result = fixture.store.acknowledge_orca_run(("run_1", ""), TimestampSecs::new(10), |old, order, _| {
-    assert_eq!(old, None);
-    if order.launch.resume {
-      Err(StoreError::RecoveryHeld("unknown worker".into()))
-    } else {
-      Ok(LaunchReconciliation::NotStarted(None))
-    }
-  });
+  let result = fixture.store.acknowledge_orca_run(
+    ("run_1", ""),
+    TimestampSecs::new(10),
+    |old, order, _| {
+      assert_eq!(old, None);
+      if order.launch.resume {
+        Err(StoreError::RecoveryHeld("unknown worker".into()))
+      } else {
+        Ok(LaunchReconciliation::NotStarted(None))
+      }
+    },
+    &mut no_stops,
+  );
   assert!(matches!(result, Err(StoreError::RecoveryHeld(_))));
   assert_eq!(statuses(&fixture), before);
   assert!(audits(&fixture).is_empty());
-  assert_eq!(meta(&fixture), StoredMeta { orca_run_id: None, open_launches: 2 });
+  assert_eq!(
+    meta(&fixture),
+    StoredMeta { orca_run_id: None, open_launches: 2, open_interrupts: 0, identified_stops: 0 }
+  );
 }
 
 #[test]
@@ -202,9 +253,12 @@ fn a_confirmed_prior_start_keeps_its_gate_receipt_pending_across_a_run_change() 
   let tree = worksteal_runtime::WorktreePath::parse(&fixture.path().with_extension("tree")).expect("tree");
   let (_, launches) = fixture
     .store
-    .acknowledge_orca_run(("run_after", ""), TimestampSecs::new(300), |_, _, _| {
-      Ok(LaunchReconciliation::Exited { dispatch: found.clone(), worktree: tree.clone() })
-    })
+    .acknowledge_orca_run(
+      ("run_after", ""),
+      TimestampSecs::new(300),
+      |_, _, _| Ok(LaunchReconciliation::Exited { dispatch: found.clone(), worktree: tree.clone() }),
+      &mut no_stops,
+    )
     .expect("confirmed exit");
   assert!(launches[0].record_start_pending);
   assert_eq!(meta(&fixture).open_launches, 1);
@@ -231,16 +285,26 @@ fn two_run_changes_preserve_whether_the_original_response_supplied_the_dispatch(
     db.execute("UPDATE worker_dispatches SET dispatch_id='ctx_old',worktree_path='/old/tree'", []).unwrap();
     fixture
       .store
-      .acknowledge_orca_run(("run_b", ""), TimestampSecs::new(300), |_, _, prior| {
-        Ok(LaunchReconciliation::Exited {
-          dispatch: prior.dispatch.clone().unwrap(),
-          worktree: prior.worktree.clone().unwrap(),
-        })
-      })
+      .acknowledge_orca_run(
+        ("run_b", ""),
+        TimestampSecs::new(300),
+        |_, _, prior| {
+          Ok(LaunchReconciliation::Exited {
+            dispatch: prior.dispatch.clone().unwrap(),
+            worktree: prior.worktree.clone().unwrap(),
+          })
+        },
+        &mut no_stops,
+      )
       .unwrap();
     fixture
       .store
-      .acknowledge_orca_run(("run_c", ""), TimestampSecs::new(301), |_, _, _| panic!("already reconciled"))
+      .acknowledge_orca_run(
+        ("run_c", ""),
+        TimestampSecs::new(301),
+        |_, _, _| panic!("already reconciled"),
+        &mut no_stops,
+      )
       .unwrap();
     let (_, shell) = ReadOnlySnapshot::load(&fixture.path()).unwrap();
     assert_eq!(shell.outbox[0].last_error.as_deref(), Some(expected));
@@ -263,10 +327,15 @@ fn a_verified_empty_attempt_preserves_the_previous_owner_and_both_history_rows()
     .expect("earlier owner");
   fixture
     .store
-    .acknowledge_orca_run(("run_after", ""), TimestampSecs::new(500), |_, _, prior| {
-      assert_eq!(prior.epoch.get(), 2);
-      Ok(LaunchReconciliation::NotStarted(None))
-    })
+    .acknowledge_orca_run(
+      ("run_after", ""),
+      TimestampSecs::new(500),
+      |_, _, prior| {
+        assert_eq!(prior.epoch.get(), 2);
+        Ok(LaunchReconciliation::NotStarted(None))
+      },
+      &mut no_stops,
+    )
     .expect("absent");
   let shell = fixture.store.load_shell().expect("hydrate");
   let [owner] = shell.dispatches.as_slice() else { panic!("one earlier owner") };
@@ -278,10 +347,90 @@ fn a_verified_empty_attempt_preserves_the_previous_owner_and_both_history_rows()
 }
 
 #[test]
+fn acknowledge_orca_run_rolls_back_all_stops_when_one_cannot_be_identified() {
+  let mut fixture = Fixture::new();
+  fixture.store.bind_orca_run("run_1").expect("bind");
+  let db = fixture.raw();
+  for (i, key) in ["stop_1", "stop_2"].into_iter().enumerate() {
+    let epoch = i64::try_from(i + 1).expect("epoch");
+    let task = format!("{}{:02}", &TASK[..24], epoch);
+    let payload = serde_json::json!({
+      "type": "Interrupt",
+      "channel": null,
+      "target_bot": null,
+      "worker_id": "w-1",
+      "task_ulid": task,
+      "stale_epoch": epoch,
+      "dispatch_id": null,
+      "lookup_run": "run_1"
+    });
+    db.execute(
+      "INSERT INTO outbox_entries (idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,next_at,created_at)
+       VALUES (?1,0,?2,'o/r',?3,?4,'InterruptWorker',?5,'pending',0,NULL,0)",
+      params![key, epoch, task, epoch, payload.to_string()],
+    )
+    .expect("interrupt row");
+  }
+  assert_eq!(meta(&fixture).open_interrupts, 2);
+  let before = statuses(&fixture);
+  let mut seen = 0_u32;
+  let err = fixture
+    .store
+    .acknowledge_orca_run(
+      ("run_2", ""),
+      TimestampSecs::new(100),
+      |_, _, _| panic!("no open launch"),
+      &mut |run, _, _| {
+        assert_eq!(run, "run_1");
+        seen += 1;
+        if seen == 1 {
+          Ok(StopReconciliation::Identified(worksteal_runtime::DispatchId::parse("ctx_1").expect("d")))
+        } else {
+          Err(StoreError::RecoveryHeld("second stop unconfirmed".into()))
+        }
+      },
+    )
+    .expect_err("must roll back");
+  assert!(matches!(err, StoreError::RecoveryHeld(_)));
+  assert_eq!(statuses(&fixture), before);
+  assert_eq!(meta(&fixture).orca_run_id.as_deref(), Some("run_1"));
+  assert_eq!(meta(&fixture).open_interrupts, 2);
+  assert_eq!(meta(&fixture).identified_stops, 0);
+}
+
+#[test]
+fn confirm_not_started_is_idempotent_has_dry_run_and_rejects_recorded_dispatch() {
+  let mut fixture = Fixture::new();
+  insert_launch(&fixture, "a", "SpawnWorker", "failed_retry");
+  let key = worksteal_runtime::IdempotencyKey::parse("a").expect("key");
+  let preview = ReadOnlySnapshot::preview_confirm_not_started(&fixture.path(), &key).expect("preview");
+  assert!(preview.dry_run && !preview.already_confirmed);
+  assert_eq!(statuses(&fixture)[0].1, "failed_retry");
+
+  let first = fixture.store.confirm_not_started(&key, TimestampSecs::new(50)).expect("confirm");
+  assert!(!first.dry_run && !first.already_confirmed);
+  assert_eq!(statuses(&fixture)[0].1, "dead_letter");
+  assert_eq!(statuses(&fixture)[0].2.as_deref(), Some(worksteal_runtime::OPERATOR_CONFIRMED_NOT_STARTED));
+
+  let second = fixture.store.confirm_not_started(&key, TimestampSecs::new(51)).expect("idempotent");
+  assert!(second.already_confirmed);
+
+  insert_launch(&fixture, "b", "SpawnWorker", "failed_retry");
+  fixture.raw().execute("UPDATE worker_dispatches SET dispatch_id = 'ctx_known' WHERE epoch = 2", []).expect("known");
+  let key_b = worksteal_runtime::IdempotencyKey::parse("b").expect("key b");
+  assert!(matches!(
+    fixture.store.confirm_not_started(&key_b, TimestampSecs::new(52)),
+    Err(StoreError::RecoveryHeld(_))
+  ));
+}
+
+#[test]
 fn handover_rejection_excludes_only_a_confirmed_empty_reservation() {
   for (status, code, dispatch, path, expected) in [
     ("superseded", "HandoverRejectedBeforeStart", None, None, 1),
     ("superseded", "HandoverRejectedBeforeStart", None, Some("/prepared"), 1),
+    ("dead_letter", "operator_confirmed_not_started", None, None, 1),
+    ("dead_letter", "operator_confirmed_not_started", None, Some("/prepared"), 2),
     ("failed_retry", "StoppedBeforeStart", None, Some("/prepared"), 1),
     ("failed_retry", "OrcaSendMayHaveStarted", None, Some("/prepared"), 2),
     ("superseded", "Unavailable", None, None, 2),
@@ -331,4 +480,30 @@ fn missing_owner_index_is_refused_without_modifying_the_database() {
   assert!(matches!(ReadOnlySnapshot::load(&path), Err(StoreError::SchemaMismatch)));
   assert!(matches!(SqliteStore::open(&path, 1000), Err(StoreError::SchemaMismatch)));
   assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn acknowledge_orca_run_rejects_mismatched_config_hash_when_only_open_interrupts_exist() {
+  let mut fixture = Fixture::new();
+  let db = fixture.raw();
+  db.execute("UPDATE scheduler_meta SET orca_run_id = 'run_old', config_hash = 'expected_hash' WHERE id = 1", [])
+    .unwrap();
+  db.execute(
+    "INSERT INTO outbox_entries (idempotency_key,commit_seq,effect_index,repo_id,task_key,epoch,effect_type,payload_json,status,attempt,next_at,created_at)
+     VALUES ('interrupt:acme/alpha:01ARZ3NDEKTSV4RRFFQ69G5FAV:1',0,0,'acme/alpha','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'InterruptWorker',
+             json_object('type','Interrupt','worker_id','w-1','task_ulid','01ARZ3NDEKTSV4RRFFQ69G5FAV','stale_epoch',1,'dispatch_id',null,'lookup_run',null),
+             'pending',0,0,0)",
+    [],
+  )
+  .unwrap();
+  let err = fixture
+    .store
+    .acknowledge_orca_run(
+      ("run_new", "wrong_hash"),
+      TimestampSecs::new(100),
+      |_, _, _| Err(StoreError::RecoveryHeld("no open launches".into())),
+      &mut no_stops,
+    )
+    .expect_err("must reject mismatched config hash when open interrupts exist");
+  assert!(matches!(err, StoreError::RecoveryHeld(_)), "{err:?}");
 }
