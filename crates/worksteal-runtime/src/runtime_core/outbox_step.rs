@@ -600,8 +600,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     let launch = &order.launch;
     let Some(settings) = self.settings(&launch.repo) else { return false };
     let scheduler = self.gateway.scheduler();
+    let limits = self.config.current().global_limits();
+    let current_budget = worksteal_domain::GlobalHostBudget {
+      max_kern_num_files_permille: limits.max_kern_num_files_ratio,
+      max_lean_builds: u16::from(limits.max_concurrent_lean_builds),
+      max_apalache_runs: u16::from(limits.max_concurrent_apalache_runs),
+      ..scheduler.host_budget
+    };
     !scheduler.global_paused
       && scheduler.host_budget.allows_dispatch()
+      && current_budget.allows_dispatch()
       && self.pool(&launch.repo).is_some_and(|pool| {
         !pool.paused && pool.tasks.iter().any(|task| task.key == launch.task.to_key() && !task.is_excluded())
       })

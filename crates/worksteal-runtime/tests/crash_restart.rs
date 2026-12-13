@@ -628,7 +628,13 @@ impl Harness {
       assert!(notice_keys.contains(row.key.as_str()), "R4: delivered notice {} reached the notifier", row.key);
     }
     let handovers = rows.iter().filter(|r| r.key.starts_with("handover:")).count();
-    Finished { crash_points: std::mem::take(&mut self.crash_points), handovers, excluded: excluded.len() }
+    let reconciled_lost = self.lost_deliveries.intersection(&delivered).count();
+    Finished {
+      crash_points: std::mem::take(&mut self.crash_points),
+      handovers,
+      excluded: excluded.len(),
+      reconciled_lost,
+    }
   }
 }
 
@@ -637,6 +643,7 @@ struct Finished {
   crash_points: BTreeSet<&'static str>,
   handovers: usize,
   excluded: usize,
+  reconciled_lost: usize,
 }
 
 fn env() -> EnvSnapshot {
@@ -765,7 +772,7 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
     CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery: true },
     CrashPoint::PersistSide,
   ];
-  let (mut handovers, mut excluded) = (0, 0);
+  let (mut handovers, mut excluded, mut reconciled_lost) = (0, 0, 0);
   for point in points {
     let ops = [
       Op::Enqueue,
@@ -786,9 +793,11 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
     assert_eq!(finished.crash_points, BTreeSet::from([point.name()]), "{point:?} fired with work in flight");
     handovers += finished.handovers;
     excluded += finished.excluded;
+    reconciled_lost += finished.reconciled_lost;
   }
   assert!(handovers > 0, "a reassignment with Q13 rows happened between crashes");
   assert_eq!(excluded, 0, "every lost start was reconciled");
+  assert!(reconciled_lost > 0, "at least one launch with a lost start response was reconciled to delivered");
 }
 
 /// Issue #44 の最小反例：2 度目のクラッシュが通知の配送で起きても、再配送の失敗は応答を失った起動命令にだけ積む。

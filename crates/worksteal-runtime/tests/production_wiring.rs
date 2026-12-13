@@ -680,5 +680,19 @@ fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload
       &mut notifier,
     );
     assert_eq!(busy_count(&core, &gamma), 1, "restart={restart_after_reload}: gamma must resume gated launch");
+    let gamma_status: String = db
+      .query_row(
+        "SELECT status FROM outbox_entries WHERE repo_id = 'acme/gamma' AND effect_type = 'SpawnWorker'",
+        [],
+        |row| row.get(0),
+      )
+      .expect("gamma launch row");
+    assert_eq!(gamma_status, "delivered", "restart={restart_after_reload}: gamma launch row must be delivered");
+    let gate_log_after_gamma = fs::read_to_string(bin.path().join("gate.log")).expect("gate.log");
+    assert!(
+      gate_log_after_gamma[before_recovery..].contains("record-start --repo gamma"),
+      "restart={restart_after_reload}: gate.log must record gamma start: {}",
+      &gate_log_after_gamma[before_recovery..]
+    );
   }
 }

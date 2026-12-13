@@ -96,12 +96,21 @@ impl<S: CommitSink> RuntimeCore<S> {
       }
     }
     let command = GatewayCommand::task(repo, TaskCommand::RecoverEscalated { task: task.to_key() });
-    if self.apply_command_with(command, batch, None, now, out).is_some() {
-      if let Some(row) = reopened {
-        self.outbox.insert(row);
-        self.dispatch_due(now, out);
-      }
-      out.replies.push(ControlReply::Accepted);
+    match self.gateway.prepare(command, now) {
+      | Ok(step) => {
+        let Some(rows) = self.render_effects(&step, super::outbox_rendering::RenderHints::default(), out) else {
+          return;
+        };
+        batch.outbox.splice(0..0, rows);
+        if self.commit_step(step, batch, out).is_some() {
+          if let Some(row) = reopened {
+            self.outbox.insert(row);
+            self.dispatch_due(now, out);
+          }
+          out.replies.push(ControlReply::Accepted);
+        }
+      },
+      | Err(error) => self.reject_command(crate::CommitBatch::default(), error, now, out),
     }
   }
 

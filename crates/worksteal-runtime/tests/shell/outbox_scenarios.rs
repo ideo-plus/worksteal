@@ -247,7 +247,7 @@ fn handover_located_stop_failed_escalates_and_frees_worker_slot_until_stopped() 
   assert_eq!(world.orca.distinct_starts(), 2);
 }
 
-/// PRRT_kwDOWNkIuc7Daa2N：保存済み agent の再認可は `allowed_agents` への所属で判定する。
+/// PRRT_kwDOWNkIuc7Daa2N・PRRT_kwDOWNkIuc7Daofv：保存済み agent の再認可は `allowed_agents` への所属で判定する。
 /// `[claude, antigravity]` → `[antigravity, claude]` の並べ替えでは引き続き許可し、削除時は送信も試行消費も行わない。
 #[test]
 fn reordering_allowed_agents_keeps_permitted_agent_while_removal_blocks_send() {
@@ -256,7 +256,13 @@ fn reordering_allowed_agents_keeps_permitted_agent_while_removal_blocks_send() {
     let initial = crate::support::config_yaml(&world.db_path(), &[RepoSpec::claude(ALPHA, 1)], false)
       .replace("allowed_agents: [claude]", "allowed_agents: [claude, antigravity]");
     world.rewrite_config(&initial);
-    world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    let first_reload = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    assert!(
+      matches!(first_reload.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]),
+      "initial reload must succeed: {:?}",
+      first_reload.replies
+    );
+    assert_eq!(world.core().view().config().repositories()[0].allowed_agents, vec!["claude", "antigravity"]);
     let task = world.enqueue(ALPHA, &[55]);
     world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare temporarily unavailable"));
     world.timer(TimerInput::ScheduleRound);
@@ -264,11 +270,21 @@ fn reordering_allowed_agents_keeps_permitted_agent_while_removal_blocks_send() {
     let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
     assert_eq!(world.orca.distinct_starts(), 0);
 
-    let updated_agents = if keep_claude { "[antigravity, claude]" } else { "[antigravity]" };
+    let (updated_agents, expected_order) = if keep_claude {
+      ("[antigravity, claude]", vec!["antigravity", "claude"])
+    } else {
+      ("[antigravity]", vec!["antigravity"])
+    };
     let reloaded =
       initial.replace("allowed_agents: [claude, antigravity]", &format!("allowed_agents: {updated_agents}"));
     world.rewrite_config(&reloaded);
-    world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    let second_reload = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+    assert!(
+      matches!(second_reload.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]),
+      "second reload must succeed: {:?}",
+      second_reload.replies
+    );
+    assert_eq!(world.core().view().config().repositories()[0].allowed_agents, expected_order);
     world.advance(RetrySchedule::MAX_BACKOFF_SECS);
     world.timer(TimerInput::OutboxDue);
 
@@ -284,6 +300,84 @@ fn reordering_allowed_agents_keeps_permitted_agent_while_removal_blocks_send() {
       assert_eq!(attempts, 0, "removed agent must not consume launch attempts");
     }
   }
+}
+
+/// PRRT_kwDOWNkIuc7Daofn：タスク完了後など `RecoverEscalated` がドメインで拒否された場合は、
+/// 監査記録のみを残し `dead_letter` 状態の旧停止命令を `Pending` へ戻さない（再起動後も再配送されない）。
+#[test]
+fn rejected_recover_escalated_does_not_reopen_dead_letter_interrupt() {
+  let max_attempts = usize::try_from(RetrySchedule::MAX_ATTEMPTS).unwrap();
+  let (mut world, task, _, _, _) = handover_with_stop_failures(max_attempts);
+  let interrupt = format!("interrupt:{ALPHA}:{task}:1");
+  for _ in 0..max_attempts {
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+  }
+  assert_eq!(world.outbox_status(&interrupt), ["dead_letter"]);
+  assert_eq!(world.state(ALPHA, &task), TaskState::Escalated);
+
+  world.control(ControlInput::Task(TaskControl::CompleteTask { repo: repo(ALPHA), task: task.clone() }));
+  assert_eq!(world.state(ALPHA, &task), TaskState::Completed);
+
+  let stops_before =
+    world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
+  let rejected = world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task }));
+  assert!(
+    matches!(rejected.replies.as_slice(), [worksteal_runtime::ControlReply::Rejected(_)]),
+    "RecoverEscalated on Completed task must be rejected: {:?}",
+    rejected.replies
+  );
+  assert_eq!(
+    world.outbox_status(&interrupt),
+    ["dead_letter"],
+    "rejected recovery must not reopen dead_letter interrupt"
+  );
+  world.boot();
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&interrupt), ["dead_letter"]);
+  let stops_after =
+    world.orca.calls().iter().filter(|call| matches!(call, worksteal_runtime::OrcaCall::Stop(_))).count();
+  assert_eq!(stops_after, stops_before, "rejected recovery must never trigger stop redelivery after restart");
+}
+
+/// PRRT_kwDOWNkIuc7Daofp（SC-044）：再読込でホスト資源上限（`max_concurrent_lean_builds` 3 → 2）を下げた直後、
+/// 次のホスト標本より先に配送しても、直近標本（active_lean_builds=2）を現上限 2 と比較して起動を抑止し、
+/// 送信も試行消費も 0 回に保つ。
+#[test]
+fn sc_044_lowered_host_budget_limit_blocks_launch_before_next_sample() {
+  let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], false);
+  let base_yaml = crate::support::config_yaml(&world.db_path(), &[RepoSpec::claude(ALPHA, 1)], false);
+  let limit_3 = format!("{base_yaml}global_limits:\n  max_concurrent_lean_builds: 3\n");
+  world.rewrite_config(&limit_3);
+  let r1 = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+  assert!(matches!(r1.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]));
+
+  world.drive(RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(worksteal_runtime::HostBudgetSample {
+    kern_num_files_ratio: worksteal_domain::Permille::new(100).unwrap(),
+    active_lean_builds: 2,
+    active_apalache_runs: 0,
+  }))));
+  let task = world.enqueue(ALPHA, &[88]);
+  world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare temporarily unavailable"));
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased under limit 3");
+  let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
+  assert_eq!(world.orca.distinct_starts(), 0);
+
+  let limit_2 = format!("{base_yaml}global_limits:\n  max_concurrent_lean_builds: 2\n");
+  world.rewrite_config(&limit_2);
+  let r2 = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
+  assert!(matches!(r2.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]));
+
+  // 次のホスト標本が来る前に OutboxDue で配送を試みても、2 < 2 が偽で送信・試行消費 0 回。
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  let attempts: i64 = world
+    .raw()
+    .query_row("SELECT attempt FROM outbox_entries WHERE idempotency_key=?1", [&spawn], |r| r.get(0))
+    .unwrap();
+  assert_eq!(world.orca.distinct_starts(), 0, "lowered lean build limit must block launch before next sample");
+  assert_eq!(attempts, 0, "blocked launch must not consume attempts");
 }
 
 /// PRRT_kwDOWNkIuc7Daa2T：`lookup_worker` が `Absent` を返した直後に停止シグナルが立っていれば
