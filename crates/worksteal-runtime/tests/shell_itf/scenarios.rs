@@ -294,3 +294,40 @@ fn reconcile_pending_commit_requires_explicit_marker_visible_pick() {
   let decoded = decode_action(&explicit_false, 1, ExternalFact::Running, true).expect("explicit false must decode");
   assert_eq!(decoded, ShellAction::ReconcilePendingCommit(false));
 }
+
+#[test]
+fn seed_unknown_not_started_stop_preserves_unconfirmed_key_via_sync_point() {
+  use crate::action_map::StepEntry;
+  use crate::itf_state::ItfState;
+
+  let (base_trace, _) = load_pair("scenarios", "sc035ShellScenario1UnknownHeldTest");
+  let s0 = base_trace.states[0].clone();
+  let s1 = base_trace.states[1].clone();
+  let mut s2 = s1.clone();
+  if let ItfState::Enabled { vars, .. } = &mut s2 {
+    vars.insert("stop_requested".to_string(), ItfValue::Bool(true));
+  }
+  let mut s3 = s2.clone();
+  if let ItfState::Enabled { vars, .. } = &mut s3 {
+    vars.insert("phase".to_string(), ItfValue::Variant("PhaseStopped".to_string(), Box::new(ItfValue::Tuple(vec![]))));
+    vars.insert(
+      "persisted_unconfirmed_key".to_string(),
+      ItfValue::Variant("Some".to_string(), Box::new(ItfValue::Int(1))),
+    );
+  }
+  let trace = ItfTrace { states: vec![s0, s1, s2, s3] };
+  let steps = vec![
+    StepEntry {
+      action: "seedUnknownOldLaunch".to_string(),
+      args: vec!["ExtNotStarted".to_string()],
+      expect_fail: false,
+    },
+    StepEntry { action: "requestStop".to_string(), args: vec![], expect_fail: false },
+    StepEntry { action: "finishStopPreservingUnconfirmed".to_string(), args: vec![], expect_fail: false },
+  ];
+  let mut driver = ShellItfReplayDriver::new(ShellFaultMode::None).expect("driver");
+  let count = driver
+    .replay_with_steps("seed_unknown_not_started_stop", &trace, &steps)
+    .expect("seedUnknownOldLaunch(ExtNotStarted) -> requestStop -> finishStopPreservingUnconfirmed must succeed");
+  assert_eq!(count, 3);
+}

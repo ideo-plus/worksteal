@@ -590,6 +590,11 @@ impl ShellItfReplayDriver {
     self.reopen_db_after_stop()
   }
 
+  fn has_pending_unconfirmed_delivery(&self) -> bool {
+    let sql = self.observe_sqlite();
+    sql.readable && sql.error.is_none() && sql.unconfirmed_key == Some(self.active_gen) && sql.unconfirmed_retryable
+  }
+
   fn request_stop(&mut self) -> Result<(), String> {
     self.stop_requested = true;
     if let Some(round) = &self.inflight {
@@ -599,8 +604,8 @@ impl ShellItfReplayDriver {
       }
       return Ok(());
     }
-    if !self.gen_to_epoch.is_empty() && self.pre_commit_restart_started.is_some() {
-      // PhaseHeld（印不可視保留中・未照合再起動直後）の停止要求も、実 SyncDriver::drive_until の
+    if !self.gen_to_epoch.is_empty() && self.has_pending_unconfirmed_delivery() {
+      // PhaseHeld（印不可視保留中・未照合旧 Run 保留中）の停止要求も、実 SyncDriver::drive_until の
       // task-list 同期点を開いて同一ラウンド内で stop_flag を立てる。
       let input = if self.env.core.is_none() {
         let core = StartupOutcome::boot(
@@ -673,11 +678,12 @@ impl ShellItfReplayDriver {
     let preserved = rows.iter().rev().find(|r| {
       !r.acknowledged_old_run
         && self.idempotency_key_to_gen(r.idempotency_key.as_deref()) == Some(self.active_gen)
-        && r.outbox_status.as_deref() == Some("failed_retry")
-        && r.last_error_code.as_deref() == Some("OrcaStartUnconfirmed")
+        && matches!(r.outbox_status.as_deref(), Some("in_flight" | "failed_retry"))
+        && matches!(r.last_error_code.as_deref(), Some("OrcaStartUnconfirmed" | "Unavailable"))
+        && r.dispatch_id.is_none()
     });
     if preserved.is_none() {
-      return Err(format!("missing persisted OrcaStartUnconfirmed row on stop for gen={}", self.active_gen));
+      return Err(format!("missing persisted unconfirmed row on stop for gen={}", self.active_gen));
     }
     self.unconfirmed_stop_preserved = true;
     Ok(())

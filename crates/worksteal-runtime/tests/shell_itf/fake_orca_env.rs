@@ -88,8 +88,29 @@ impl OrcaPort for SyncPointOrcaPort {
     }
   }
 
+  fn record_start_for(&mut self, repo: &RepoId, _orca_repo_id: &str) -> Result<(), PortError> {
+    self.record_start(repo)
+  }
+
   fn start_worker(&mut self, launch: &WorkerLaunch) -> Result<DispatchId, PortError> {
     self.inner.start_worker(launch)
+  }
+
+  fn validate_prepared(&self, launch: &WorkerLaunch, agent: &str) -> Result<(), PortError> {
+    self.inner.validate_prepared(launch, agent)
+  }
+
+  fn start_authorized(
+    &mut self,
+    launch: &WorkerLaunch,
+    agent: &str,
+    stop: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<StartReceipt>, PortError> {
+    if self.skip_stop_recheck_after_task_list {
+      self.inner.start_authorized(launch, agent, &mut || false)
+    } else {
+      self.inner.start_authorized(launch, agent, stop)
+    }
   }
 
   fn start_worker_until(
@@ -522,8 +543,11 @@ impl FakeOrcaSyncEnv {
             notifier: &mut notifier,
           };
           let clock = FakeClock::new(TimestampSecs::new(now));
-          let report =
-            driver.drive_until(&mut core, &mut ports, &clock, input, &mut || thread_stop.load(Ordering::Acquire));
+          let report = if skip_recheck {
+            driver.drive(&mut core, &mut ports, &clock, input)
+          } else {
+            driver.drive_until(&mut core, &mut ports, &clock, input, &mut || thread_stop.load(Ordering::Acquire))
+          };
           if let Some(fatal) = report.fatal {
             Err(format!("fatal runtime error: {fatal:?}"))
           } else {
@@ -790,10 +814,6 @@ cd @QUOTED_ROOT@ || exit 1
 case "$1:$2" in
   check:*) echo 'OK: 0/8'; exit 0 ;;
   orchestration:task-list)
-    if [ -f old-run-unreconciled ]; then
-      echo list-unavailable >> calls
-      exit 1
-    fi
     if [ -f pause-task-list ] && [ -p pause-in ] && [ -p pause-out ]; then
       rm -f pause-task-list
       printf 'task-list-entered\n' > pause-out
@@ -801,6 +821,10 @@ case "$1:$2" in
       if [ "$tl_cmd" = abort ]; then
         exit 1
       fi
+    fi
+    if [ -f old-run-unreconciled ]; then
+      echo list-unavailable >> calls
+      exit 1
     fi
     req_run="run_clock"
     for arg do
