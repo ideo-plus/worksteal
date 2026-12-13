@@ -65,10 +65,10 @@ const OWNERS: &str = "WITH owners AS (
        SELECT d.*, (SELECT json_extract(o.payload_json,'$.lookup_run') FROM outbox_entries o
          WHERE o.repo_id=d.repo_id AND o.task_key=d.task_key AND o.epoch=d.epoch
            AND o.effect_type IN ('SpawnWorker','ResumeWorker')) AS lookup_run
-       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
+       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR NOT EXISTS (
          SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
            AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
-           AND ((o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+           AND ((d.worktree_path IS NULL AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
              OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart'))
        )
      )";
