@@ -15,6 +15,8 @@ pub struct ShellObservation {
   pub unconfirmed_delivery_key: Option<u64>,
   /// 実 SQLite 上の未確定 `SpawnWorker` outbox 行が再試行可能（`in_flight` / `failed_retry`、非 `dead_letter`）か。
   pub unconfirmed_retryable: bool,
+  /// 不可視印の保留照合（`reconcilePendingCommit(false)`）前後で消費した SQLite `attempts` 増分（`REQ-WS-033`：0 必須）。
+  pub unconfirmed_attempt_delta_on_hold: u64,
   /// 世代別の外部起動要求回数（偽 Orca 履歴から取得）。
   pub requests_by_gen: BTreeMap<u64, u64>,
   /// 世代別の外部実起動回数（偽 Orca 履歴から取得）。
@@ -119,6 +121,7 @@ fn check_held_unconfirmed(expected: &ShellExpectedState, observed: &ShellObserva
       diffs,
     );
     check_eq("sqlite_unconfirmed_retryable", &true, &observed.unconfirmed_retryable, diffs);
+    check_eq("sqlite_unconfirmed_attempt_delta_on_hold", &0_u64, &observed.unconfirmed_attempt_delta_on_hold, diffs);
   }
 }
 

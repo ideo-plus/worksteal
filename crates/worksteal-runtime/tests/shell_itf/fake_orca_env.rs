@@ -419,21 +419,6 @@ impl FakeOrcaSyncEnv {
     fs::write(self.dir.path().join("listing"), body).map_err(|e| format!("write listing: {e}"))
   }
 
-  /// DB 確定前クラッシュ（未起動）の `InFlight` 永続化状態（`status='in_flight', last_error_code=NULL`）を再現する。
-  pub fn simulate_in_flight_crash(&self, idempotency_key: &str) -> Result<(), String> {
-    let db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
-    let updated = db
-      .execute(
-        "UPDATE outbox_entries SET status = 'in_flight', last_error_code = NULL WHERE idempotency_key = ?1",
-        [idempotency_key],
-      )
-      .map_err(|e| format!("update in_flight: {e}"))?;
-    if updated != 1 {
-      return Err(format!("simulate_in_flight_crash expected 1 row for {idempotency_key}, updated {updated}"));
-    }
-    Ok(())
-  }
-
   /// 同じ設定と SQLite から再起動する（`Restarted` 入力を流す）。
   pub fn boot_and_restart(&mut self) -> Result<bool, String> {
     self.boot_and_restart_until(None)
@@ -457,6 +442,16 @@ impl FakeOrcaSyncEnv {
     pause_task_list: bool,
     fault: ShellFaultMode,
   ) -> Result<InflightLaunchRound, String> {
+    // FIFO の変更やリーダースレッド起動より前に、RuntimeCore 起動有無と全準備を完了する。
+    if self.core.is_none() {
+      return Err("RuntimeCore is not booted".to_string());
+    }
+    let dummy_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
+    let dummy_sample = HostBudgetSample {
+      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
+      active_lean_builds: 0,
+      active_apalache_runs: 0,
+    };
     let in_path = self.dir.path().join("pause-in");
     let out_path = self.dir.path().join("pause-out");
     for path in [&in_path, &out_path] {
@@ -478,6 +473,8 @@ impl FakeOrcaSyncEnv {
     self.set_flag("pause-task-list", pause_task_list)?;
     self.set_flag("pause-worker-start", true)?;
 
+    // これ以降は失敗経路がないため、リーダースレッドと SyncDriver スレッドが確実に InflightLaunchRound に所有される。
+    let mut core = self.core.take().ok_or_else(|| "RuntimeCore is not booted".to_string())?;
     let (events_tx, events_rx) = mpsc::channel();
     let (record_cmd_tx, record_cmd_rx) = mpsc::channel();
     let reader_tx = events_tx.clone();
@@ -496,13 +493,6 @@ impl FakeOrcaSyncEnv {
       }
     });
 
-    let mut core = self.core.take().ok_or_else(|| "RuntimeCore is not booted".to_string())?;
-    let dummy_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
-    let dummy_sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
     let mut github = std::mem::replace(&mut self.github, FakeGitHub::new());
     let mut git = std::mem::replace(&mut self.git, FakeGitWorktree::new(dummy_root));
     let mut host = std::mem::replace(&mut self.host, FakeHostBudget::new(dummy_sample));
@@ -711,7 +701,8 @@ impl FakeOrcaSyncEnv {
                     AND a.repo_id = d.repo_id
                     AND a.task_key = d.task_key
                     AND a.epoch = d.epoch
-                ) AS acked
+                ) AS acked,
+                COALESCE(o.attempt, 0) AS attempts
          FROM worker_dispatches d
          LEFT JOIN outbox_entries o
            ON o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch AND o.effect_type = 'SpawnWorker'
@@ -724,6 +715,7 @@ impl FakeOrcaSyncEnv {
         let raw_epoch = row.get::<_, i64>(0)?;
         let epoch = u64::try_from(raw_epoch).unwrap_or(0);
         let acked: i64 = row.get(5)?;
+        let raw_attempts: i64 = row.get(6)?;
         Ok(SqliteDispatchRow {
           epoch,
           dispatch_id: row.get(1)?,
@@ -731,6 +723,7 @@ impl FakeOrcaSyncEnv {
           outbox_status: row.get(3)?,
           last_error_code: row.get(4)?,
           acknowledged_old_run: acked != 0,
+          attempts: u64::try_from(raw_attempts).unwrap_or(0),
         })
       })
       .map_err(|e| format!("query sqlite: {e}"))?
@@ -757,6 +750,7 @@ pub struct SqliteDispatchRow {
   pub outbox_status: Option<String>,
   pub last_error_code: Option<String>,
   pub acknowledged_old_run: bool,
+  pub attempts: u64,
 }
 
 fn match_gen_by_marker(line: &str, gen_to_marker: &BTreeMap<u64, String>) -> Option<u64> {

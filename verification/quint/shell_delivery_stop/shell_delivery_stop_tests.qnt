@@ -94,25 +94,33 @@ module shell_delivery_stop_tests {
       )
 
   // シナリオ 2c（SC-035 / REQ-WS-033）：
-  // 確定前再起動（外部未起動）の照合完了後、未照合フラグが解消されて世代 2 へ再割当し 1 回だけ起動・確定する。
+  // 確定前再起動後に一覧に印が見えない（reconcilePendingCommit(false)）間は未確定保留を維持し、世代 2 再割当を禁止する。
   run sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest =
     init
       .then(beginTaskList(1))
       .then(requestStart(1))
       .then(restartBeforeDbCommit(false))
       .then(reconcilePendingCommit(false))
-      .then(allowReassign)
-      .then(beginTaskList(2))
-      .then(requestStart(2))
-      .then(resolveExternalStart(2))
-      .then(commitDeliveryToDb(2))
       .expect(
         inv
-          and requests_by_gen.get(2) == 1
-          and actual_starts_by_gen.get(2) == 1
-          and db_committed_gen == Some(2)
-          and db_committed_dispatch == Some(2)
+          and phase == PhaseHeld
+          and knowledge == KnowUnknown
+          and gen1_restart_unreconciled
+          and requests_by_gen.get(1) == 1
+          and requests_by_gen.get(2) == 0
+          and actual_starts_by_gen.get(2) == 0
+          and db_committed_dispatch == None
       )
+
+  // シナリオ 2c ガード否定（SC-035 / REQ-WS-033）：
+  // 確定前再起動後の不可視照合（空一覧）のみでは allowReassign は拒否される。
+  run sc035ShellScenario2cInvisibleReconcileReassignFailTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(false))
+      .then(reconcilePendingCommit(false))
+      .then(allowReassign.fail())
 
   // シナリオ 3a（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
   // DB 確定前の再起動（外部起動済み）→照合で既存 dispatch を特定し再要求 0 で確定、確定後再起動も再要求 0。
@@ -136,26 +144,24 @@ module shell_delivery_stop_tests {
       )
 
   // シナリオ 3b（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
-  // DB 確定前の再起動（外部未起動）→照合後に同一配送識別子で 1 回再配送して確定、確定後再起動は再要求 0。
+  // DB 確定前の再起動後に一覧に印が見えない（reconcilePendingCommit(false)）間は、
+  // 複数回照合しても同一配送キーで保留を続け、起動再送も再割当も行わない。
   run sc014And035ShellScenario3RestartBeforeCommitNotStartedTest =
     init
       .then(beginTaskList(1))
       .then(requestStart(1))
       .then(restartBeforeDbCommit(false))
       .then(reconcilePendingCommit(false))
-      .then(requestStart(1))
-      .then(resolveExternalStart(1))
-      .then(commitDeliveryToDb(1))
-      .then(restartAfterDbCommit)
+      .then(reconcilePendingCommit(false))
       .expect(
         inv
-          and requests_by_gen.get(1) == 2
-          and actual_starts_by_gen.get(1) == 1
-          and redelivery_before_commit_count == 1
+          and phase == PhaseHeld
+          and knowledge == KnowUnknown
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 0
+          and redelivery_before_commit_count == 0
           and redelivery_after_commit_count == 0
-          and db_committed_dispatch == Some(1)
-          and db_committed_key == Some(1)
-          and reopened_db_key == Some(1)
+          and db_committed_dispatch == None
       )
 
   // シナリオ 3c（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
@@ -275,6 +281,30 @@ module shell_delivery_stop_tests {
       .then(requestStop)
       .then(finishStopPreservingUnconfirmed)
       .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit(false))
+      .then(requestStop)
+      .then(finishStopPreservingUnconfirmed)
+      .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit(true))
+      .then(commitDeliveryToDb(1))
+      .expect(
+        inv
+          and phase == PhaseCommitted
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and db_committed_key == Some(1)
+          and persisted_unconfirmed_key == None
+      )
+  // シナリオ 5e（SC-035 / REQ-WS-033）：
+  // 異常終了（restartBeforeDbCommit）後の不可視照合中に停止要求を受けた場合も、
+  // 最初の永続保持前であっても同じ配送識別子を永続保持して停止し、再起動後に照合・確定する。
+  run sc035ShellScenario5eCrashRestartInvisibleStopPreservesKeyTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(true))
       .then(reconcilePendingCommit(false))
       .then(requestStop)
       .then(finishStopPreservingUnconfirmed)

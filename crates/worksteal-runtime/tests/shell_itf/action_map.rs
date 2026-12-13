@@ -162,6 +162,10 @@ impl<'a> PickMap<'a> {
     }
   }
 
+  fn req_flag(&self, name: &str) -> Result<bool, String> {
+    self.chosen.get(name).copied().ok_or_else(|| format!("missing required nondetPick `{name}`"))?.bool()
+  }
+
   fn flag_or(&self, name: &str, fallback: bool) -> Result<bool, String> {
     match self.chosen.get(name).copied() {
       | Some(v) => v.bool(),
@@ -240,9 +244,7 @@ fn decode_lifecycle_action(
       ShellAction::RestartBeforeDbCommit(picks.flag_or("extAlreadyStarted", last_restart_found_running)?)
     },
     | "restartAfterExternalOutcomeBeforeDbCommit" => ShellAction::RestartAfterExternalOutcomeBeforeDbCommit,
-    | "reconcilePendingCommit" => {
-      ShellAction::ReconcilePendingCommit(picks.flag_or("markerVisible", last_restart_found_running)?)
-    },
+    | "reconcilePendingCommit" => ShellAction::ReconcilePendingCommit(picks.req_flag("markerVisible")?),
     | "restartAfterDbCommit" => ShellAction::RestartAfterDbCommit,
     | "requestStop" => ShellAction::RequestStop,
     | "abortBeforeWorkerStart" => ShellAction::AbortBeforeWorkerStart,
@@ -257,7 +259,7 @@ fn decode_lifecycle_action(
   Ok(Some(action))
 }
 
-/// 8 本の Quint ミュータント反例 ITF に現れる `buggy*` 遷移を、対応する正規 Shell 操作へ写像する。
+/// 9 本の Quint ミュータント反例 ITF に現れる `buggy*` 遷移を、対応する正規 Shell 操作へ写像する。
 fn decode_mutant_action(name: &str) -> Option<ShellAction> {
   let action = match name {
     | "buggyStartWhileUnknown" => ShellAction::HoldUnknownStart,

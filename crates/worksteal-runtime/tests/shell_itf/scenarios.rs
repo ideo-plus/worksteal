@@ -1,5 +1,5 @@
 //! Shell 専用 ITF リプレイ試験：
-//! - 正常系 13 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
+//! - 正常系 14 シナリオ：実 `quint test --out-itf` 出力（`verification/quint/shell_delivery_stop/traces/scenarios/`）を直接読み込んで再生する。
 //! - 負対照 9 本：実 `quint test --match=counterexampleTest --out-itf` 反例出力（`verification/quint/shell_delivery_stop/traces/mutants/`）を無改変ドライバへ再生し不一致を検出する。
 //! - 実ランタイム負対照 1 本：シナリオ 4 実 ITF に対し同一停止条件のまま停止再確認だけを除去する `SkipStopRecheckAfterTaskList` で失敗を検出する。
 //! - 不正 ITF 入力ユニット試験：未対応アクション・必須欠落・重複マップキー・必須観測欠落・余剰世代キーを検証する（これらのみ最小手書き JSON を使用）。
@@ -44,7 +44,7 @@ fn replay_mutant_must_fail(mutant_name: &str) -> String {
 }
 
 // =============================================================================
-// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 13 シナリオ
+// 正例：実 Quint 出力 ITF（verification/quint/shell_delivery_stop/traces/scenarios/）全 14 シナリオ
 // =============================================================================
 
 #[test]
@@ -69,7 +69,7 @@ fn sc_012_shell_itf_scenario2b_reassign_after_exited_and_rejects_late_old_result
 
 #[test]
 fn sc_035_shell_itf_scenario2c_reassign_after_pre_commit_restart_reconcile() {
-  assert_eq!(replay_scenario_ok("sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest"), 9);
+  assert_eq!(replay_scenario_ok("sc035ShellScenario2cReassignAfterPreCommitRestartReconcileTest"), 4);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn sc_014_shell_itf_scenario3a_restart_before_commit_already_started_preserves_c
 
 #[test]
 fn sc_014_shell_itf_scenario3b_restart_before_commit_not_started_redelivers_once() {
-  assert_eq!(replay_scenario_ok("sc014And035ShellScenario3RestartBeforeCommitNotStartedTest"), 8);
+  assert_eq!(replay_scenario_ok("sc014And035ShellScenario3RestartBeforeCommitNotStartedTest"), 5);
 }
 
 #[test]
@@ -110,6 +110,11 @@ fn sc_035_shell_itf_scenario5b_stop_preserving_unconfirmed_reconciles_same_key()
 #[test]
 fn sc_035_shell_itf_scenario5d_invisible_marker_hold_and_restop_preserves_key() {
   assert_eq!(replay_scenario_ok("sc035ShellScenario5dInvisibleMarkerHoldAndReStopPreservesKeyTest"), 11);
+}
+
+#[test]
+fn sc_035_shell_itf_scenario5e_crash_restart_invisible_stop_preserves_key() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario5eCrashRestartInvisibleStopPreservesKeyTest"), 9);
 }
 
 // =============================================================================
@@ -236,6 +241,7 @@ fn missing_observation_and_extra_generation_key_fail_comparison() {
     stop_requested: false,
     unconfirmed_delivery_key: None,
     unconfirmed_retryable: false,
+    unconfirmed_attempt_delta_on_hold: 0,
     requests_by_gen: BTreeMap::from([(1, 0), (2, 0)]),
     actual_starts_by_gen: BTreeMap::from([(1, 0), (2, 0)]),
     unregistered_orca_requests: 0,
@@ -262,4 +268,29 @@ fn missing_observation_and_extra_generation_key_fail_comparison() {
   extra_gen.requests_by_gen.insert(3, 1);
   let err = compare_expected_observed("obs_extra_gen", &expected, &extra_gen).expect_err("extra gen key must fail");
   assert!(err.contains("requests_by_gen[gen=3]"), "{err}");
+}
+
+#[test]
+fn reconcile_pending_commit_requires_explicit_marker_visible_pick() {
+  use crate::action_map::{ExternalFact, ShellAction, decode_action};
+  use crate::itf_state::ItfState;
+
+  let missing = ItfState::Enabled {
+    vars: BTreeMap::new(),
+    action: Some("reconcilePendingCommit".to_string()),
+    picks: Some(ItfValue::Record(BTreeMap::new())),
+  };
+  let err = decode_action(&missing, 1, ExternalFact::Running, true).expect_err("missing markerVisible must fail");
+  assert!(err.contains("missing required nondetPick `markerVisible`"), "{err}");
+
+  let explicit_false = ItfState::Enabled {
+    vars: BTreeMap::new(),
+    action: Some("reconcilePendingCommit".to_string()),
+    picks: Some(ItfValue::Record(BTreeMap::from([(
+      "markerVisible".to_string(),
+      ItfValue::Variant("Some".to_string(), Box::new(ItfValue::Bool(false))),
+    )]))),
+  };
+  let decoded = decode_action(&explicit_false, 1, ExternalFact::Running, true).expect("explicit false must decode");
+  assert_eq!(decoded, ShellAction::ReconcilePendingCommit(false));
 }

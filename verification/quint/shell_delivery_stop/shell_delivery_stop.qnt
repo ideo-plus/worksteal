@@ -565,43 +565,29 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 3a/3b/3c/5b：DB 確定前の再起動後に外部一覧の印を照合する（REQ-WS-033）。
-  // markerVisible は外部実起動状態（external_fact）と分離された一覧上の可視性であり、
-  // 起動済みでも印がまだ見えない場合は配送キー・起動要求数を保ったまま PhaseHeld を維持する。
+  // シナリオ 3a/3b/3c/5b/5d/5e：DB 確定前の再起動後に外部一覧の印を照合する（REQ-WS-033）。
+  // 観測可能な markerVisible のみで分岐する（markerVisible => external_fact == ExtRunning）。
+  // 印が見えない（markerVisible == false）間は外部の実起動状態によらず PhaseHeld のまま保留し、
+  // 同一配送キー・起動要求数 0 増・再割当禁止を維持する。
   action reconcilePendingCommit(markerVisible: bool): bool = all {
     phase == PhaseHeld,
     knowledge == KnowUnknown,
     restarts_before_commit > 0,
     markerVisible implies (external_fact == ExtRunning),
-    phase' = if (external_fact == ExtRunning)
-      (if (markerVisible) PhaseStartOutcomeKnown else PhaseHeld)
-    else
-      PhaseTaskListing,
+    phase' = if (markerVisible) PhaseStartOutcomeKnown else PhaseHeld,
     current_gen' = current_gen,
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
-    knowledge' = if (external_fact == ExtRunning)
-      (if (markerVisible) KnowStarted else KnowUnknown)
-    else
-      KnowNotStarted,
-    old_run_knowledge' = if (current_gen == 1)
-      (if (external_fact == ExtRunning)
-        (if (markerVisible) KnowAlive else old_run_knowledge)
-      else
-        KnowNotStarted)
-    else
-      old_run_knowledge,
-    gen1_restart_unreconciled' = if (current_gen == 1 and (markerVisible or external_fact == ExtNotStarted))
-      false
-    else
-      gen1_restart_unreconciled,
+    knowledge' = if (markerVisible) KnowStarted else KnowUnknown,
+    old_run_knowledge' = if (current_gen == 1 and markerVisible) KnowAlive else old_run_knowledge,
+    gen1_restart_unreconciled' = if (current_gen == 1 and markerVisible) false else gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
     requests_at_stop' = requests_at_stop,
     actual_starts_at_stop' = actual_starts_at_stop,
-    external_dispatch' = if (external_fact == ExtRunning and markerVisible) Some(current_gen) else None,
+    external_dispatch' = if (markerVisible) Some(current_gen) else None,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
@@ -658,12 +644,12 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 4/5：task-list 中・worker-start 中・外部結果判明後（DB 確定前）・未確定保持再起動後の照合前に停止要求を受信する。
+  // シナリオ 4/5：task-list 中・worker-start 中・外部結果判明後（DB 確定前）・未確定配送の保留中に停止要求を受信する。
   action requestStop: bool = all {
     phase == PhaseTaskListing
       or phase == PhaseWorkerStarting
       or phase == PhaseStartOutcomeKnown
-      or (phase == PhaseHeld and persisted_unconfirmed_key != None),
+      or (phase == PhaseHeld and db_committed_dispatch == None and requests_by_gen.get(current_gen) > 0),
     not(stop_requested),
     phase' = phase,
     current_gen' = current_gen,
@@ -679,7 +665,7 @@ module shell_delivery_stop {
       stop_during_worker_start
         or (phase == PhaseWorkerStarting)
         or (phase == PhaseStartOutcomeKnown)
-        or (phase == PhaseHeld and persisted_unconfirmed_key != None)
+        or (phase == PhaseHeld and db_committed_dispatch == None and requests_by_gen.get(current_gen) > 0)
     ),
     requests_at_stop' = requests_by_gen.get(current_gen),
     actual_starts_at_stop' = actual_starts_by_gen.get(current_gen),
@@ -778,10 +764,11 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 5b：worker-start 開始後または未確定保持再起動後の停止要求で成否が不明なまま停止する場合、
+  // シナリオ 5b/5d/5e：worker-start 開始後または未確定配送の保留中に停止要求を受け成否が不明なまま停止する場合、
   // 次回照合に必要な配送識別子（pending_delivery_key）を SQLite へ永続保持して停止する（REQ-WS-033）。
   action finishStopPreservingUnconfirmed: bool = all {
-    (phase == PhaseWorkerStarting) or (phase == PhaseHeld and persisted_unconfirmed_key != None),
+    (phase == PhaseWorkerStarting)
+      or (phase == PhaseHeld and db_committed_dispatch == None and requests_by_gen.get(current_gen) > 0),
     stop_requested,
     db_committed_dispatch == None,
     external_dispatch == None,
