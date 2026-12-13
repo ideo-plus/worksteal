@@ -2,10 +2,11 @@
 
 use worksteal_domain::DurationSecs;
 
+use super::escalation_settings::ADDRESSABLE;
 use super::mapping_reader::{IntSpec, MappingReader};
 use super::validation_context::ValidationContext;
 use super::yaml_prescan::prescan;
-use super::{ConfigErrorCode, DaemonMode, FieldPath, LogFormat, LogLevel};
+use super::{ConfigErrorCode, DaemonMode, EscalationSettings, FieldPath, LogFormat, LogLevel};
 use crate::{EnvSnapshot, SocketPath};
 
 const KEYS: &[&str] =
@@ -51,8 +52,15 @@ impl DaemonSettings {
     let log_format = section.choice(ctx, "log_format", LogFormat::Json, LogFormat::CHOICES);
     let dry_run = section.boolean(ctx, "dry_run", false);
     let tick = section.integer(ctx, "tick_interval_sec", IntSpec { min: 1, max: 300, default: Some(10) });
+    let operations_bot = section.optional_text(ctx, "operations_bot", false).filter(|value| match value {
+      | Some(name) if !EscalationSettings::is_addressable_bot(name) => {
+        ctx.reject(ConfigErrorCode::InvalidFormat, section.path("operations_bot"), ADDRESSABLE);
+        false
+      },
+      | _ => true,
+    });
     Some(Self {
-      operations_bot: section.optional_text(ctx, "operations_bot", false)?,
+      operations_bot: operations_bot?,
       mode: mode?,
       work_dir: work_dir?,
       log_level: log_level?,
@@ -89,6 +97,7 @@ impl DaemonSettings {
 #[cfg(test)]
 mod tests {
   use super::DaemonSettings;
+  use crate::{ConfigErrorCode, EnvSnapshot, ValidatedConfig};
 
   #[test]
   fn work_dir_is_read_without_validating_the_rest() {
@@ -101,5 +110,31 @@ mod tests {
     }
     let long = format!("daemon:\n  work_dir: /{}\n", "a".repeat(120));
     assert_eq!(DaemonSettings::work_dir_from_yaml(long.as_bytes()), None);
+  }
+
+  #[test]
+  fn operations_bot_rejects_unaddressable_bot_names_fail_first() {
+    let env = EnvSnapshot::from_names(["WORKSTEAL_WEBHOOK_SECRET"]);
+    let render = |name: &str| {
+      format!(
+        "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\n  operations_bot: {}\n\
+         storage:\n  sqlite_path: /var/lib/worksteal/s.db\nwebhook:\n  secret_env: WORKSTEAL_WEBHOOK_SECRET\n\
+         repositories:\n  - repo: o/r\n    orca_repo_id: 00000000-0000-4000-8000-000000000000\n    \
+         local_clone_path: /srv/repos/r0\n    lieutenant_bot: lieutenant\n    max_workers: 1\n    \
+         allowed_agents: [antigravity]\n    allowed_models: [gemini-4-neon-medium]\n    \
+         forbidden_models: [\"*high*\"]\n",
+        serde_json::to_string(name).expect("yaml string")
+      )
+    };
+    let max_ok = "a".repeat(64);
+    for valid in ["worksteal-ops", "Orca-Bot_1", "運用ボット", max_ok.as_str()] {
+      let config = ValidatedConfig::from_yaml(render(valid).as_bytes(), &env).expect("valid operations_bot");
+      assert_eq!(config.daemon().operations_bot.as_deref(), Some(valid));
+    }
+    let too_long = "a".repeat(65);
+    for invalid in ["-ops", "ops bot", "tab\tbot", "line\nbot", "\u{7f}bot", too_long.as_str()] {
+      let report = ValidatedConfig::from_yaml(render(invalid).as_bytes(), &env).expect_err("invalid operations_bot");
+      assert!(report.contains(ConfigErrorCode::InvalidFormat, "daemon.operations_bot"), "{invalid:?}: {report}");
+    }
   }
 }
