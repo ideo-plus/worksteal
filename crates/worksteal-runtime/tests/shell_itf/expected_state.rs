@@ -57,7 +57,7 @@ impl ShellKnowledge {
   }
 }
 
-/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 31 状態変数）。
+/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 38 状態変数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellExpectedState {
   pub phase: ShellPhase,
@@ -173,10 +173,6 @@ impl ShellExpectedState {
       self.restarts_after_commit,
       self.redelivery_count_at_last_restart,
       self.old_run_seeded,
-      self.stop_unknown_active,
-      self.stop_unknown_notified,
-      self.stop_show_checks,
-      self.stop_confirmed_exited,
       self.last_restart_found_running,
     );
     Ok(())

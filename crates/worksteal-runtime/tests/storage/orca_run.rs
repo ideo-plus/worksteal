@@ -10,7 +10,7 @@ use crate::support::Fixture;
 
 fn no_stops(
   _: &str,
-  _: &worksteal_runtime::IdempotencyKey,
+  _: (&worksteal_runtime::IdempotencyKey, &worksteal_runtime::IdempotencyKey),
   _: &worksteal_runtime::InterruptOrder,
 ) -> Result<StopReconciliation, StoreError> {
   panic!("no open stop")

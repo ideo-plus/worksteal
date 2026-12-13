@@ -19,10 +19,11 @@ use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, OrcaWorkerStatus, Permille, TimestampSecs};
 use worksteal_runtime::{
   AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, DispatchId, EnvSnapshot, FakeClock, FakeGitHub,
-  FakeGitWorktree, FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation, OrcaCaller,
-  OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, ReadOnlySnapshot, RepoDisplayNames,
-  RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartGateVerdict, StartReceipt, StartupOutcome,
-  StoreError, SyncDriver, TaskUlid, WorkerLaunch, WorkerLookup, WorktreePath,
+  FakeGitWorktree, FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation,
+  LieutenantNotice, OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind,
+  ReadOnlySnapshot, RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient,
+  StartGateVerdict, StartReceipt, StartupOutcome, StoreError, SyncDriver, TaskUlid, WorkerLaunch, WorkerLookup,
+  WorktreePath,
 };
 
 use crate::expected_state::ShellKnowledge;
@@ -152,6 +153,10 @@ impl OrcaPort for SyncPointOrcaPort {
 
   fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
     self.inner.worker_status(dispatch)
+  }
+
+  fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {
+    self.inner.is_worker_exited(dispatch)
   }
 
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
@@ -794,6 +799,71 @@ impl FakeOrcaSyncEnv {
       .map_err(|e| format!("collect sqlite: {e}"))?;
     Ok(rows)
   }
+
+  /// 実 SQLite から運用者未起動確認および `stop_unknown` 関連の状態を独立に実測する。
+  pub fn read_sqlite_shell_flags(&self, task: &TaskUlid) -> Result<SqliteShellFlags, String> {
+    let db = Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+      .map_err(|e| format!("open sqlite ro: {e}"))?;
+    let (confirmed, active, exited, notice_count): (i64, i64, i64, i64) = db
+      .query_row(
+        "SELECT
+           (EXISTS (
+              SELECT 1 FROM outbox_entries
+              WHERE repo_id = ?1 AND task_key = ?2
+                AND status = 'dead_letter'
+                AND last_error_code = 'operator_confirmed_not_started'
+            ) AND EXISTS (
+              SELECT 1 FROM audit_events
+              WHERE repo_id = ?1 AND task_key = ?2
+                AND event_type = 'OperatorConfirmedNotStarted'
+            )),
+           EXISTS (
+             SELECT 1 FROM outbox_entries
+             WHERE repo_id = ?1 AND task_key = ?2
+               AND effect_type = 'InterruptWorker'
+               AND status IN ('in_flight', 'failed_retry')
+               AND last_error_code = 'StopUnknown'
+           ),
+           (EXISTS (
+              SELECT 1 FROM outbox_entries
+              WHERE repo_id = ?1 AND task_key = ?2
+                AND effect_type = 'InterruptWorker'
+                AND status = 'delivered'
+            ) AND EXISTS (
+              SELECT 1 FROM audit_events
+              WHERE repo_id = ?1 AND task_key = ?2
+                AND event_type = 'StopUnknownEntered'
+            )),
+           (SELECT COUNT(*) FROM outbox_entries
+            WHERE repo_id = ?1 AND task_key = ?2
+              AND effect_type = 'NotifyLieutenant'
+              AND idempotency_key LIKE 'stop-unconfirmed:%'
+              AND status = 'delivered')",
+        rusqlite::params![ALPHA, task.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+      )
+      .map_err(|e| format!("query shell flags: {e}"))?;
+    Ok(SqliteShellFlags {
+      operator_confirmed_not_started: confirmed != 0,
+      stop_unknown_active: active != 0,
+      stop_confirmed_exited: exited != 0,
+      stop_unconfirmed_delivered_count: usize::try_from(notice_count).unwrap_or(0),
+    })
+  }
+
+  /// 担当 Orca Bot モックへ実配送された `StopUnconfirmed` 通知の件数を返す。
+  pub fn stop_unconfirmed_notice_count(&self) -> usize {
+    self.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
+  }
+}
+
+/// 実 SQLite から独立実測した運用者確認・`stop_unknown` フラグ。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SqliteShellFlags {
+  pub operator_confirmed_not_started: bool,
+  pub stop_unknown_active: bool,
+  pub stop_confirmed_exited: bool,
+  pub stop_unconfirmed_delivered_count: usize,
 }
 
 /// 偽 Orca の履歴集計。
@@ -897,7 +967,12 @@ case "$1:$2" in
     esac
     ;;
   orchestration:worker-stop)
-    verb=stop; seconds=1; result='{}'
+    verb=stop; seconds=1
+    if [ -f stop-unknown ]; then
+      result='{"processAction":"stop_unknown"}'
+    else
+      result='{}'
+    fi
     ;;
   orchestration:worker-start)
     title=""

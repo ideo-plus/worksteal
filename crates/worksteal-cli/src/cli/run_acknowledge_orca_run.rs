@@ -71,7 +71,7 @@ fn acknowledge(path: &Path, context: &CliContext<'_>) -> Result<(OrcaRunBinding,
       (&current, &config.config_hash().to_hex()),
       SystemClock.now_secs(),
       |previous, order, prior| reconcile(&caller, previous, (&config, context), order, prior),
-      &mut |run, key, order| reconcile_stop(&caller, run, key, order),
+      &mut |run, keys, order| reconcile_stop(&caller, run, keys, order),
     )
     .map_err(|err| match err {
       | StoreError::RecoveryHeld(reason) => failure(CliExit::Environment, &reason),
@@ -135,14 +135,14 @@ fn reconcile(
 fn reconcile_stop(
   caller: &OrcaCaller,
   run: &str,
-  key: &IdempotencyKey,
+  (spawn_key, interrupt_key): (&IdempotencyKey, &IdempotencyKey),
   order: &InterruptOrder,
 ) -> Result<StopReconciliation, StoreError> {
-  let marker = OrcaCliAdapter::idempotency_marker(key);
+  let marker = OrcaCliAdapter::idempotency_marker(spawn_key);
   let held = |why: &str| {
     StoreError::RecoveryHeld(format!(
       "recovery held: {why}; stop repo={} task_id={} epoch={} marker={marker}; identify the previous worker in run \
-       {run}, stop it or confirm with `worksteal confirm-not-started --config <path> --key <idempotency-key>`, then \
+       {run}, stop it or confirm with `worksteal confirm-not-started --config <path> --key {interrupt_key}`, then \
        run acknowledge-orca-run again",
       order.repo,
       order.task,
@@ -150,7 +150,7 @@ fn reconcile_stop(
     ))
   };
   let old = caller.clone().with_run(run).map_err(|_| held("invalid previous run"))?;
-  OrcaCliAdapter::reconcile_stop(&old, key).map_err(|error| {
+  OrcaCliAdapter::reconcile_stop(&old, spawn_key).map_err(|error| {
     let cause = match error.kind() {
       | PortErrorKind::LookupHeld(cause) => cause.name(),
       | _ => "unavailable",
@@ -251,9 +251,15 @@ fn render(binding: OrcaRunBinding, launches: &[AcknowledgedLaunch], json: bool) 
 
 #[cfg(test)]
 mod tests {
-  use worksteal_runtime::{AcknowledgedLaunch, OrcaRunBinding};
+  use std::path::Path;
 
-  use super::render;
+  use worksteal_domain::FencingEpoch;
+  use worksteal_runtime::{
+    AbsoluteProgram, AcknowledgedLaunch, IdempotencyKey, InterruptOrder, OrcaCaller, OrcaRunBinding, RepoId, TaskUlid,
+    WorkerId,
+  };
+
+  use super::{reconcile_stop, render};
 
   fn launch() -> AcknowledgedLaunch {
     AcknowledgedLaunch {
@@ -287,5 +293,28 @@ mod tests {
       render(OrcaRunBinding::Recorded, &[], true),
       "{\"orca_run\":\"recorded\",\"dead_lettered\":0,\"launches\":[]}\n"
     );
+  }
+
+  #[test]
+  fn reconcile_stop_held_message_embeds_actual_interrupt_key() {
+    let caller =
+      OrcaCaller::new(AbsoluteProgram::new(Path::new("/nonexistent/orca")).expect("prog"), "bot", Vec::new())
+        .expect("caller");
+    let spawn = IdempotencyKey::parse("spawn:o/r:01ARZ3NDEKTSV4RRFFQ69G5FAV:3").expect("spawn");
+    let interrupt = IdempotencyKey::parse("interrupt:o/r:01ARZ3NDEKTSV4RRFFQ69G5FAV:3").expect("interrupt");
+    let order = InterruptOrder {
+      channel: None,
+      target_bot: None,
+      repo: RepoId::parse("o/r").expect("repo"),
+      worker: WorkerId::parse("w-1").expect("worker"),
+      task: TaskUlid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("task"),
+      stale_epoch: FencingEpoch::new(3).expect("epoch"),
+      dispatch: None,
+      lookup_run: Some("run_old".into()),
+    };
+    let err = reconcile_stop(&caller, "run_old", (&spawn, &interrupt), &order).expect_err("must hold");
+    let text = err.to_string();
+    assert!(text.contains("--key interrupt:o/r:01ARZ3NDEKTSV4RRFFQ69G5FAV:3"), "{text}");
+    assert!(!text.contains("<idempotency-key>"), "{text}");
   }
 }

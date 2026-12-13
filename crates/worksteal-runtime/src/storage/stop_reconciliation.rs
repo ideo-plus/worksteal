@@ -7,9 +7,9 @@ use worksteal_domain::TimestampSecs;
 use super::{AuditRecord, CommitBatch, StoreError};
 use crate::{DispatchId, IdempotencyKey, InterruptOrder, OutboxPayload, OutboxStatus, OutboxTransition, RepoId};
 
-/// 旧 Run の停止を照合する呼び出し：旧 Run・旧担当の配送キー・停止命令から、停止の対象を特定する。
+/// 旧 Run の停止を照合する呼び出し：旧 Run・`(起動キー, 停止キー)`・停止命令から、停止の対象を特定する。
 pub type StopReconciler<'a> =
-  dyn FnMut(&str, &IdempotencyKey, &InterruptOrder) -> Result<StopReconciliation, StoreError> + 'a;
+  dyn FnMut(&str, (&IdempotencyKey, &IdempotencyKey), &InterruptOrder) -> Result<StopReconciliation, StoreError> + 'a;
 
 /// 旧 Run の一覧で、停止の対象を特定した結果。特定できなければこの値を作らず、Run の受け入れを保留する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub(super) fn reconcile_open_stops(
     };
     let spawn = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
       .map_err(|_| StoreError::RecoveryHeld("the stop has no valid launch key".into()))?;
-    let resolution = reconcile_stop(run, &spawn, &order)?;
+    let resolution = reconcile_stop(run, (&spawn, &key), &order)?;
     if matches!(resolution, StopReconciliation::Identified(_)) {
       tx.execute(
         "UPDATE outbox_entries SET payload_json=json_set(payload_json,'$.lookup_run',?2) WHERE idempotency_key=?1",
