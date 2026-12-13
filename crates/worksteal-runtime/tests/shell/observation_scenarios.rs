@@ -917,3 +917,147 @@ fn cr_r1_arch1_issue_only_refetch_recovers_missed_merge_of_linked_pr() {
     "Architecture #1: issue-only refetch must also recover missed merge of the task's linked PR"
   );
 }
+
+#[test]
+fn cr_r2_major1_multi_task_issue_only_refetch_recovers_all_linked_pr_merges() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
+  let task_a = world.enqueue(ALPHA, &[7]);
+  let task_b = world.enqueue(ALPHA, &[8]);
+  world.timer(TimerInput::ScheduleRound);
+  link_pr(&mut world, &task_a, 42);
+  link_pr(&mut world, &task_b, 43);
+  let t0 = TimestampSecs::new(world.now);
+  deliver(
+    &mut world,
+    961,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(42), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  deliver(
+    &mut world,
+    962,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(43), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  assert_eq!(world.state(ALPHA, &task_a), TaskState::InMergeQueue);
+  assert_eq!(world.state(ALPHA, &task_b), TaskState::InMergeQueue);
+
+  // Both merge webhooks are missed; a single multi-issue Reconcile arrives for [7, 8].
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+    ],
+    pull_requests: vec![
+      PullRequestSnapshot {
+        number: pr(42),
+        closing_issues: vec![issue(7)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+      PullRequestSnapshot {
+        number: pr(43),
+        closing_issues: vec![issue(8)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+    ],
+  });
+  deliver(&mut world, 963, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
+  assert_eq!(
+    world.state(ALPHA, &task_a),
+    TaskState::Completed,
+    "PRRT_kwDOWNkIuc7DeaS0: first task PR #42 merge must be recovered"
+  );
+  assert_eq!(
+    world.state(ALPHA, &task_b),
+    TaskState::Completed,
+    "PRRT_kwDOWNkIuc7DeaS0: second task PR #43 merge must also be recovered"
+  );
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 0, "issue-only delivery must complete");
+}
+
+#[test]
+fn cr_r2_major1_multi_task_pr_fetch_failure_isolates_other_task_and_issues() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
+  let task_a = world.enqueue(ALPHA, &[7]);
+  let task_b = world.enqueue(ALPHA, &[8]);
+  world.timer(TimerInput::ScheduleRound);
+  link_pr(&mut world, &task_a, 42);
+  link_pr(&mut world, &task_b, 43);
+  let t0 = TimestampSecs::new(world.now);
+  deliver(
+    &mut world,
+    971,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(42), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  deliver(
+    &mut world,
+    972,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(43), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  // PR #43 is unavailable on GitHub while PR #42 is Merged and both issues [7, 8] are closed.
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+    ],
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(42),
+      closing_issues: vec![issue(7)],
+      state: ObservedGitHubState::Merged,
+      updated_at: t1,
+      head_ref_name: None,
+    }],
+  });
+  deliver(&mut world, 973, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
+  assert_eq!(world.state(ALPHA, &task_a), TaskState::Completed, "task A PR #42 must still complete");
+  assert_eq!(world.state(ALPHA, &task_b), TaskState::InMergeQueue, "task B stays InMergeQueue until PR #43 is seen");
+  let saved_8: i64 = world
+    .raw()
+    .query_row("SELECT updated_at FROM issue_observations WHERE repo=?1 AND number=8", [ALPHA], |r| r.get(0))
+    .unwrap();
+  assert_eq!(saved_8, i64::try_from(t1.get()).unwrap(), "issue #8 observation must still be persisted");
+}

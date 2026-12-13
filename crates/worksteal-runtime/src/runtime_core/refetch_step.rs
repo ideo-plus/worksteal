@@ -87,25 +87,31 @@ impl<S: CommitSink> RuntimeCore<S> {
         .or_insert(self.observation_revision);
       self.fetch_deadlines.insert(delivery, TimestampSecs::new(now.get().saturating_add(5)));
       let mut outgoing = order.clone();
-      self.expand_issue_only_fetch(&mut outgoing);
+      let extra_prs = self.expand_issue_only_fetch(&mut outgoing);
       Self::request(out, PortRequest::Refetch(outgoing));
+      for (task, request) in extra_prs {
+        Self::request(out, PortRequest::FetchTaskSnapshot { task: Some(task), request });
+      }
     }
   }
 
-  fn expand_issue_only_fetch(&self, outgoing: &mut crate::RefetchOrder) {
+  fn expand_issue_only_fetch(
+    &self,
+    outgoing: &mut crate::RefetchOrder,
+  ) -> Vec<(crate::TaskUlid, crate::TaskSnapshotRequest)> {
     if outgoing.request.pr.is_some() || outgoing.request.issues.is_empty() {
-      return;
+      return Vec::new();
     }
-    let Some(pool) = self.pool(&outgoing.request.repo) else { return };
+    let Some(pool) = self.pool(&outgoing.request.repo) else { return Vec::new() };
     let mut expanded = outgoing.request.issues.clone();
-    let mut linked_prs = BTreeSet::new();
+    let mut linked_prs = std::collections::BTreeMap::new();
     for n in &outgoing.request.issues {
       if let Some(task) = owning_task(Some(pool), None, &[*n]) {
         expanded.extend(task.linked_issues.iter().copied());
         if task.state != TaskState::AwaitingIssueClose
           && let Some(pr) = task.pr_number
         {
-          linked_prs.insert(pr);
+          linked_prs.entry(pr).or_insert_with(|| (crate::TaskUlid::from_key(task.key), task.linked_issues.clone()));
         }
       }
     }
@@ -113,8 +119,15 @@ impl<S: CommitSink> RuntimeCore<S> {
     expanded.dedup();
     outgoing.request.issues = expanded;
     if linked_prs.len() == 1 {
-      outgoing.request.pr = linked_prs.into_iter().next();
+      outgoing.request.pr = linked_prs.keys().next().copied();
+      return Vec::new();
     }
+    linked_prs
+      .into_iter()
+      .map(|(pr, (task, issues))| {
+        (task, crate::TaskSnapshotRequest { repo: outgoing.request.repo.clone(), issues, pr: Some(pr) })
+      })
+      .collect()
   }
 
   pub(super) fn on_refetched(
