@@ -35,6 +35,8 @@ pub enum DeliveryOutcome {
   StartHeld(PortError),
   /// 元の Run で起動印の不在を確認し、再検査した作業ツリーを安全に引き継げなかった。
   HandoverUnsafe(PortError),
+  /// 照合で停止対象の dispatch を特定した。`worker-stop` 実行前に SQLite へ `dispatch` と送信開始マーカーを永続化する。
+  StopTargetLocated { dispatch: crate::DispatchId },
   /// 照合で特定した担当の停止・終了を確認できなかった。
   LocatedStopFailed { dispatch: crate::DispatchId, error: PortError },
   /// `worker-stop` が `stop_unknown` を返した。再停止せず `worker-show` による監視へ切り替える。

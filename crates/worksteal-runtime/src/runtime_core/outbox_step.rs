@@ -304,11 +304,21 @@ impl<S: CommitSink> RuntimeCore<S> {
       | DeliveryOutcome::Prepared { worktree, permitted } => {
         self.authorize_prepared(&row, worktree, permitted, now, out);
       },
+      | DeliveryOutcome::StopTargetLocated { dispatch } => {
+        self.authorize_located_stop(&row, attempt, dispatch, now, out);
+      },
       | DeliveryOutcome::StopUnknown { dispatch, .. } => {
         self.enter_stop_unknown(&row, attempt, dispatch, now, out);
       },
       | DeliveryOutcome::LocatedStopFailed { dispatch, .. } => {
         self.retry_located_stop(&row, attempt, dispatch, now, out);
+      },
+      | DeliveryOutcome::Failed(_) if row.last_error.as_deref() == Some(OutboxRecord::LOCATED_STOP_SEND_MARKER) => {
+        if let OutboxPayload::Interrupt(order) = &row.payload
+          && let Some(dispatch) = order.dispatch.clone()
+        {
+          self.retry_located_stop(&row, attempt, dispatch, now, out);
+        }
       },
       | DeliveryOutcome::HandoverUnsafe(error) => self.reject_handover(&row, &error, now, out),
       | other => {
@@ -368,6 +378,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.fail_delivery(row, attempt, &error, now, batch);
       },
       | DeliveryOutcome::Prepared { .. }
+      | DeliveryOutcome::StopTargetLocated { .. }
       | DeliveryOutcome::StopUnknown { .. }
       | DeliveryOutcome::LocatedStopFailed { .. }
       | DeliveryOutcome::HandoverUnsafe(_) => {},
@@ -390,6 +401,29 @@ impl<S: CommitSink> RuntimeCore<S> {
     let stop = matches!(row.payload, OutboxPayload::Interrupt(_));
     let body = LieutenantNotice::LookupHeld { held_key: row.key.clone(), task: row.task.clone(), stop, cause };
     self.delivery_notice(row, key, body)
+  }
+
+  fn authorize_located_stop(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    dispatch: DispatchId,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let OutboxPayload::Interrupt(mut order) = row.payload.clone() else { return };
+    order.dispatch = Some(dispatch.clone());
+    let mut batch = CommitBatch::default();
+    let mut mark =
+      transition(row, OutboxStatus::InFlight { attempt }, attempt, Some(OutboxRecord::LOCATED_STOP_SEND_MARKER.into()));
+    mark.located_dispatch = Some(dispatch);
+    batch.transitions.push(mark);
+    if self.record_side(batch, now, out) {
+      Self::request(
+        out,
+        PortRequest::Deliver { key: row.key.clone(), payload: Box::new(OutboxPayload::Interrupt(order)) },
+      );
+    }
   }
 
   fn enter_stop_unknown(
@@ -745,11 +779,12 @@ fn in_flight_attempt_and_code(row: &OutboxRecord, attempt: u32) -> (u32, Option<
     return (row.attempts, Some(code));
   }
   if matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_some()) {
-    let marker = if row.last_error.as_deref() == Some(LOCATED_STOP_FAILED) {
-      OutboxRecord::LOCATED_STOP_SEND_MARKER
-    } else {
-      OutboxRecord::STOP_SEND_MARKER
-    };
+    let marker =
+      if matches!(row.last_error.as_deref(), Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_SEND_MARKER)) {
+        OutboxRecord::LOCATED_STOP_SEND_MARKER
+      } else {
+        OutboxRecord::STOP_SEND_MARKER
+      };
     return (attempt, Some(marker.into()));
   }
   (attempt, None)

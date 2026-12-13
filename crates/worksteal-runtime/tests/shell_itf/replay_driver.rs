@@ -82,6 +82,8 @@ pub struct ShellItfReplayDriver {
   calls_len_at_stop_unknown: Option<usize>,
   /// `stop_unknown` 監視で終了確認が完了した時点のモック Orca `calls` 行数（以降の Run 照合 `show` を除外する終端）。
   calls_len_at_stop_exited: Option<usize>,
+  /// `seedUnknownOldLaunch` により旧 Run 切替シナリオへ入ったか（`false` のときは同一 Run のまま再割当する）。
+  old_run_seeded: bool,
 }
 
 impl ShellItfReplayDriver {
@@ -112,6 +114,7 @@ impl ShellItfReplayDriver {
       cumulative_late_old_rejected: 0,
       calls_len_at_stop_unknown: None,
       calls_len_at_stop_exited: None,
+      old_run_seeded: false,
     })
   }
 
@@ -267,6 +270,7 @@ impl ShellItfReplayDriver {
   }
 
   fn seed_unknown_old_launch(&mut self, fact: ExternalFact) -> Result<(), String> {
+    self.old_run_seeded = true;
     let task = self.ensure_task_enqueued()?;
     self.active_gen = 1;
     self.stop_requested = false;
@@ -370,9 +374,16 @@ impl ShellItfReplayDriver {
     let task = self.ensure_task_enqueued()?;
     self.env.set_flag("stop-unknown", false)?;
     self.env.set_flag("hidden", false)?;
-    // ドライバ側のフラグ自己判定は行わず、実 `SqliteStore::acknowledge_orca_run` と
-    // `OrcaCliAdapter::reconcile_worker` 自身の照合・拒否判定を通す。
-    let acknowledged = self.env.acknowledge_old_run_via_store("run_clock_2")?;
+    // 旧 Run シナリオのみ `acknowledge_orca_run` による Run 切替（`run_clock` → `run_clock_2`）を通し、
+    // 同一 Run 再起動シナリオ（例: 2d）では Run を変更せず `run_clock` のまま再割当する。
+    let acknowledged = if self.old_run_seeded {
+      self.env.acknowledge_old_run_via_store("run_clock_2")?
+    } else {
+      if self.env.current_run != "run_clock" {
+        return Err(format!("same-run allow_reassign expected run_clock, got {}", self.env.current_run));
+      }
+      Vec::new()
+    };
     let _ = self.env.boot_and_restart()?;
     if acknowledged.iter().any(|row| row.record_start_pending) {
       self.env.set_flag("gate-down", false)?;

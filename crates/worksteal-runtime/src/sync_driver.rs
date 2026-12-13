@@ -557,13 +557,7 @@ fn interrupt_by_lookup(
   let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
     .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
   match ports.orca.lookup_worker(&key, order.lookup_run.as_deref(), stop)? {
-    | crate::WorkerLookup::Found(dispatch) => Ok(match ports.orca.stop_worker(&dispatch) {
-      | Ok(()) => DeliveryOutcome::Completed,
-      | Err(error) if error.kind() == crate::PortErrorKind::StopUnknown => {
-        DeliveryOutcome::StopUnknown { dispatch, error }
-      },
-      | Err(error) => DeliveryOutcome::LocatedStopFailed { dispatch, error },
-    }),
+    | crate::WorkerLookup::Found(dispatch) => Ok(DeliveryOutcome::StopTargetLocated { dispatch }),
     | crate::WorkerLookup::Absent => Ok(DeliveryOutcome::Completed),
     | crate::WorkerLookup::Unconfirmed => Err(PortError::new(
       crate::PortErrorKind::LookupHeld(crate::LookupCause::Unconfirmed),

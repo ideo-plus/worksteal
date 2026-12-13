@@ -185,7 +185,7 @@ fn sc_035_negative_control_mutant5_stop_drops_commit_fails() {
 #[test]
 fn sc_035_negative_control_mutant6_reassign_unreconciled_restart_fails() {
   let err = replay_mutant_must_fail("mutant_reassign_unreconciled_restart");
-  assert!(err.contains("RecoveryHeld"), "{err}");
+  assert!(err.contains("db_committed_gen"), "{err}");
 }
 
 #[test]

@@ -502,3 +502,127 @@ fn start_held_preserves_prior_attempts_without_decrementing() {
     .expect("read attempt");
   assert!(attempt >= 2, "StartHeld must never decrement prior attempt count (got {attempt})");
 }
+
+#[test]
+fn same_run_located_stop_retries_past_three_consecutive_rejections_and_delivers_on_fourth() {
+  use worksteal_domain::{RequestedAction, RestrictedAction};
+  use worksteal_runtime::{
+    ControlInput, IdempotencyKey, LieutenantNotice, OrcaCall, PortError, PortErrorKind, RetrySchedule, TaskControl,
+  };
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[142]);
+  world.orca.lose_next_start_response();
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("epoch");
+  let spawn_key = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+  let dispatch = world.orca.dispatch_for(&spawn_key).cloned().expect("started in orca");
+  let stop_key = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+
+  // 1 回目〜3 回目の連続 Rejected でも DeadLetter に落ちず再試行を継続する。
+  world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, "refused-1"));
+  world.control(ControlInput::Task(TaskControl::RequestRestricted {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+  }));
+  assert_eq!(world.outbox_status(&stop_key), ["failed_retry"]);
+
+  for reason in ["refused-2", "refused-3"] {
+    world.orca.fail_next_stop(PortError::new(PortErrorKind::Rejected, reason));
+    world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+    world.timer(TimerInput::OutboxDue);
+    assert_eq!(world.outbox_status(&stop_key), ["failed_retry"], "must not dead-letter on {reason}");
+  }
+
+  // 4 回目で成功し Delivered になる。
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(world.outbox_status(&stop_key), ["delivered"]);
+  assert!(world.orca.is_stopped(&dispatch));
+  let stops = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stops, 4);
+  let retry_notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopRetryPending { .. })).count();
+  assert_eq!(retry_notices, 1, "StopRetryPending notice is sent once and deduplicated");
+}
+
+#[test]
+fn unidentified_stop_persists_located_dispatch_and_marker_before_calling_worker_stop() {
+  use worksteal_domain::{OrcaWorkerStatus, RequestedAction, RestrictedAction};
+  use worksteal_runtime::{
+    ControlInput, DeliveryInput, DeliveryOutcome, IdempotencyKey, LieutenantNotice, OrcaCall, OrcaStatusSample,
+    PortRequest, RetrySchedule, RuntimeEnvelope, RuntimeInput, TaskControl,
+  };
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[143]);
+  world.orca.lose_next_start_response();
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("epoch");
+  let spawn_key = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+  let dispatch = world.orca.dispatch_for(&spawn_key).cloned().expect("started in orca");
+  world.orca.set_status(dispatch.clone(), OrcaStatusSample::Known(OrcaWorkerStatus::Working));
+
+  // dispatch 未記録の InterruptWorker を発行し、lookup 結果 StopTargetLocated を RuntimeCore へ渡した時点で
+  // worker-stop 呼び出しより前に SQLite へ dispatch_id と LocatedStopMayHaveBeenSent が永続化されていることを確認する。
+  let stop_key = IdempotencyKey::parse(&format!("interrupt:{ALPHA}:{task}:{}", epoch.get())).expect("stop key");
+  let core = world.core.as_mut().expect("core");
+  let out1 = core.handle(RuntimeEnvelope {
+    now: TimestampSecs::new(world.now),
+    input: RuntimeInput::Control(ControlInput::Task(TaskControl::RequestRestricted {
+      repo: repo(ALPHA),
+      task: task.clone(),
+      action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+    })),
+  });
+  assert!(out1.requests.iter().any(|r| matches!(r, PortRequest::Deliver { key, .. } if key == &stop_key)));
+
+  let out2 = core.handle(RuntimeEnvelope {
+    now: TimestampSecs::new(world.now),
+    input: RuntimeInput::Delivery(DeliveryInput {
+      key: stop_key.clone(),
+      outcome: DeliveryOutcome::StopTargetLocated { dispatch: dispatch.clone() },
+    }),
+  });
+  assert!(
+    out2.requests.iter().any(|r| matches!(
+      r,
+      PortRequest::Deliver { key, payload }
+        if key == &stop_key && matches!(payload.as_ref(), worksteal_runtime::OutboxPayload::Interrupt(o) if o.dispatch.as_ref() == Some(&dispatch))
+    )),
+    "must release known-dispatch Deliver request after persisting marker"
+  );
+
+  // worker-stop を実行中にクラッシュした想定（out2 の Deliver 結果を返さずに再起動）。
+  let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+  let (status, error_code, stored_dispatch): (String, Option<String>, Option<String>) = db
+    .query_row(
+      "SELECT status, last_error_code, json_extract(payload_json, '$.dispatch_id') FROM outbox_entries WHERE idempotency_key = ?1",
+      [stop_key.as_str()],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .expect("read stop row");
+  drop(db);
+  assert_eq!(status, "in_flight");
+  assert_eq!(error_code.as_deref(), Some("LocatedStopMayHaveBeenSent"));
+  assert_eq!(stored_dispatch.as_deref(), Some(dispatch.as_str()));
+
+  let stop_calls_before_crash = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  world.boot();
+  let stop_calls_after_boot = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stop_calls_after_boot, stop_calls_before_crash, "must NOT resend worker-stop after crash");
+  let stop_notices =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count();
+  assert_eq!(stop_notices, 1, "must notify Orca Bot once on crash recovery into StopUnknown");
+
+  // worker-show で終了を確認したら worker-stop なしで完了へ収束する。
+  world.orca.set_status(dispatch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed));
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  let stop_calls_final = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stop_calls_final, stop_calls_before_crash, "still 0 worker-stop resends");
+  assert_eq!(world.outbox_status(stop_key.as_str()), ["delivered"]);
+}
