@@ -17,10 +17,13 @@ module mutant_missing_stop_recheck {
     S::pending_delivery_key' = S::pending_delivery_key,
     S::external_fact' = S::external_fact,
     S::knowledge' = S::knowledge,
+    S::old_run_knowledge' = S::old_run_knowledge,
     S::reassign_allowed' = S::reassign_allowed,
     S::stop_requested' = S::stop_requested,
     S::stop_during_task_list' = S::stop_during_task_list,
     S::stop_during_worker_start' = S::stop_during_worker_start,
+    S::requests_at_stop' = S::requests_at_stop,
+    S::actual_starts_at_stop' = S::actual_starts_at_stop,
     S::external_dispatch' = S::external_dispatch,
     S::db_committed_gen' = S::db_committed_gen,
     S::db_committed_dispatch' = S::db_committed_dispatch,
@@ -35,6 +38,7 @@ module mutant_missing_stop_recheck {
     S::restarts_before_commit' = S::restarts_before_commit,
     S::restarts_after_commit' = S::restarts_after_commit,
     S::redelivery_before_commit_count' = S::redelivery_before_commit_count,
+    S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
     S::redelivery_after_commit_count' = S::redelivery_after_commit_count,
   }
 

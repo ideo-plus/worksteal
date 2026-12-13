@@ -51,10 +51,15 @@ module shell_delivery_stop {
   var pending_delivery_key: DeliveryKey
   var external_fact: ExternalFact
   var knowledge: Knowledge
+  // 旧 Run（gen=1）の照合知識（gen=2 の確定前再起動と分離して保持する）
+  var old_run_knowledge: Knowledge
   var reassign_allowed: bool
   var stop_requested: bool
   var stop_during_task_list: bool
   var stop_during_worker_start: bool
+  // 停止要求を受信した時点の現世代要求数・実起動数のスナップショット
+  var requests_at_stop: int
+  var actual_starts_at_stop: int
   var external_dispatch: OptInt
   var db_committed_gen: OptInt
   var db_committed_dispatch: OptInt
@@ -69,6 +74,8 @@ module shell_delivery_stop {
   var restarts_before_commit: int
   var restarts_after_commit: int
   var redelivery_before_commit_count: int
+  // 直前の DB 確定前再起動時点における redelivery_before_commit_count のスナップショット
+  var redelivery_count_at_last_restart: int
   var redelivery_after_commit_count: int
 
   // ===========================================================================
@@ -80,10 +87,13 @@ module shell_delivery_stop {
     pending_delivery_key' = 1,
     external_fact' = ExtNotStarted,
     knowledge' = KnowNotStarted,
+    old_run_knowledge' = KnowNotStarted,
     reassign_allowed' = false,
     stop_requested' = false,
     stop_during_task_list' = false,
     stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
     external_dispatch' = None,
     db_committed_gen' = None,
     db_committed_dispatch' = None,
@@ -98,6 +108,7 @@ module shell_delivery_stop {
     restarts_before_commit' = 0,
     restarts_after_commit' = 0,
     redelivery_before_commit_count' = 0,
+    redelivery_count_at_last_restart' = 0,
     redelivery_after_commit_count' = 0,
   }
 
@@ -106,7 +117,7 @@ module shell_delivery_stop {
   // ===========================================================================
 
   // シナリオ 1/2 の前提：旧世代（gen=1）の起動要求を送ったが成否不明のまま Run 切替または応答喪失した状態。
-  // external_fact（ExtNotStarted / ExtRunning / ExtExited）は照合まで Shell から区別不可（knowledge = KnowUnknown）。
+  // external_fact（ExtNotStarted / ExtRunning / ExtExited）は照合まで Shell から区別不可（old_run_knowledge = KnowUnknown）。
   action seedUnknownOldLaunch(extFact: ExternalFact): bool = all {
     phase == PhaseIdle,
     current_gen == 1,
@@ -116,10 +127,13 @@ module shell_delivery_stop {
     pending_delivery_key' = 1,
     external_fact' = extFact,
     knowledge' = KnowUnknown,
+    old_run_knowledge' = KnowUnknown,
     reassign_allowed' = false,
     stop_requested' = false,
     stop_during_task_list' = false,
     stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
     external_dispatch' = if (extFact == ExtNotStarted) None else Some(1),
     db_committed_gen' = None,
     db_committed_dispatch' = None,
@@ -134,22 +148,26 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
   // シナリオ 1：旧起動の照合が未完了（Orca 照合不可）なら保留を維持する。
   action holdUnknownStart: bool = all {
     phase == PhaseHeld,
-    knowledge == KnowUnknown,
+    old_run_knowledge == KnowUnknown,
     phase' = PhaseHeld,
     current_gen' = current_gen,
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = KnowUnknown,
+    old_run_knowledge' = KnowUnknown,
     reassign_allowed' = false,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -164,58 +182,69 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
   // シナリオ 1/2：旧 Run を照合し、外部の真実（未起動・生存・終了）を Shell 知識へ反映する。
-  action reconcileOldRun: bool = all {
-    phase == PhaseHeld,
-    knowledge == KnowUnknown,
-    restarts_before_commit == 0,
-    phase' = PhaseHeld,
-    current_gen' = current_gen,
-    pending_delivery_key' = pending_delivery_key,
-    external_fact' = external_fact,
-    knowledge' = match external_fact {
+  action reconcileOldRun: bool = {
+    val resolved = match external_fact {
       | ExtNotStarted => KnowNotStarted
       | ExtRunning => KnowAlive
       | ExtExited => KnowExited
-    },
-    reassign_allowed' = false,
-    stop_requested' = stop_requested,
-    stop_during_task_list' = stop_during_task_list,
-    stop_during_worker_start' = stop_during_worker_start,
-    external_dispatch' = external_dispatch,
-    db_committed_gen' = db_committed_gen,
-    db_committed_dispatch' = db_committed_dispatch,
-    db_committed_key' = db_committed_key,
-    reopened_db_gen' = reopened_db_gen,
-    reopened_db_dispatch' = reopened_db_dispatch,
-    reopened_db_key' = reopened_db_key,
-    committed_gens' = committed_gens,
-    requests_by_gen' = requests_by_gen,
-    actual_starts_by_gen' = actual_starts_by_gen,
-    late_old_rejected_count' = late_old_rejected_count,
-    restarts_before_commit' = restarts_before_commit,
-    restarts_after_commit' = restarts_after_commit,
-    redelivery_before_commit_count' = redelivery_before_commit_count,
-    redelivery_after_commit_count' = redelivery_after_commit_count,
+    }
+    all {
+      phase == PhaseHeld,
+      old_run_knowledge == KnowUnknown,
+      restarts_before_commit == 0,
+      phase' = PhaseHeld,
+      current_gen' = current_gen,
+      pending_delivery_key' = pending_delivery_key,
+      external_fact' = external_fact,
+      knowledge' = resolved,
+      old_run_knowledge' = resolved,
+      reassign_allowed' = false,
+      stop_requested' = stop_requested,
+      stop_during_task_list' = stop_during_task_list,
+      stop_during_worker_start' = stop_during_worker_start,
+      requests_at_stop' = requests_at_stop,
+      actual_starts_at_stop' = actual_starts_at_stop,
+      external_dispatch' = external_dispatch,
+      db_committed_gen' = db_committed_gen,
+      db_committed_dispatch' = db_committed_dispatch,
+      db_committed_key' = db_committed_key,
+      reopened_db_gen' = reopened_db_gen,
+      reopened_db_dispatch' = reopened_db_dispatch,
+      reopened_db_key' = reopened_db_key,
+      committed_gens' = committed_gens,
+      requests_by_gen' = requests_by_gen,
+      actual_starts_by_gen' = actual_starts_by_gen,
+      late_old_rejected_count' = late_old_rejected_count,
+      restarts_before_commit' = restarts_before_commit,
+      restarts_after_commit' = restarts_after_commit,
+      redelivery_before_commit_count' = redelivery_before_commit_count,
+      redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+      redelivery_after_commit_count' = redelivery_after_commit_count,
+    }
   }
 
   // シナリオ 2：旧担当の未起動または停止を確認済みの場合のみ、新世代（gen=2）への再割当を許可する。
   action allowReassign: bool = all {
     phase == PhaseHeld,
-    knowledge == KnowNotStarted or knowledge == KnowExited,
+    old_run_knowledge == KnowNotStarted or old_run_knowledge == KnowExited,
     current_gen == 1,
     phase' = PhaseIdle,
     current_gen' = 2,
     pending_delivery_key' = 2,
     external_fact' = ExtNotStarted,
-    knowledge' = knowledge,
+    knowledge' = old_run_knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = true,
     stop_requested' = false,
     stop_during_task_list' = false,
     stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
     external_dispatch' = None,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -230,6 +259,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -244,10 +274,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -262,10 +295,12 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
   // 遷移 1/3（外部起動要求）：task-list 完了後、停止要求がなければ worker-start を送信する。
+  // DB 確定前の再起動（未起動確認後）からの再配送であれば、実際の再送信時点で redelivery_before_commit_count を +1 する。
   action requestStart(gen: Gen): bool = all {
     phase == PhaseTaskListing,
     gen == current_gen,
@@ -277,10 +312,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -294,7 +332,11 @@ module shell_delivery_stop {
     late_old_rejected_count' = late_old_rejected_count,
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
-    redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_before_commit_count' = if (restarts_before_commit > 0 and requests_by_gen.get(gen) > 0)
+      redelivery_before_commit_count + 1
+    else
+      redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -307,10 +349,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = ExtRunning,
     knowledge' = KnowStarted,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = Some(gen),
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -325,6 +370,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -338,10 +384,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = Some(gen),
     db_committed_dispatch' = Some(gen),
@@ -356,6 +405,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -369,10 +419,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -387,6 +440,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -399,10 +453,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = if (extAlreadyStarted) ExtRunning else ExtNotStarted,
     knowledge' = KnowUnknown,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = false,
     stop_during_task_list' = false,
     stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
     external_dispatch' = if (extAlreadyStarted) Some(current_gen) else None,
     db_committed_gen' = None,
     db_committed_dispatch' = None,
@@ -420,10 +477,11 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit + 1,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_before_commit_count,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 3a：DB 確定前の再起動後に外部を照合し、起動済みなら再要求せず確定へ進み、未起動なら同じ配送識別子で再配送する。
+  // シナリオ 3a：DB 確定前の再起動後に外部を照合し、起動済みなら再要求せず確定へ進み、未起動なら再配送段階へ戻す。
   action reconcilePendingCommit: bool = all {
     phase == PhaseHeld,
     knowledge == KnowUnknown,
@@ -433,10 +491,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = if (external_fact == ExtRunning) KnowStarted else KnowNotStarted,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = if (external_fact == ExtRunning) Some(current_gen) else None,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -450,10 +511,8 @@ module shell_delivery_stop {
     late_old_rejected_count' = late_old_rejected_count,
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
-    redelivery_before_commit_count' = if (external_fact == ExtRunning)
-      redelivery_before_commit_count
-    else
-      redelivery_before_commit_count + 1,
+    redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -466,10 +525,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = false,
     stop_during_task_list' = false,
     stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -484,6 +546,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit + 1,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -496,10 +559,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = true,
     stop_during_task_list' = stop_during_task_list or (phase == PhaseTaskListing),
     stop_during_worker_start' = stop_during_worker_start or (phase == PhaseWorkerStarting),
+    requests_at_stop' = requests_by_gen.get(current_gen),
+    actual_starts_at_stop' = actual_starts_by_gen.get(current_gen),
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -514,6 +580,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -526,10 +593,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -544,6 +614,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -557,10 +628,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -575,6 +649,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -587,10 +662,13 @@ module shell_delivery_stop {
     pending_delivery_key' = pending_delivery_key,
     external_fact' = external_fact,
     knowledge' = knowledge,
+    old_run_knowledge' = old_run_knowledge,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
     stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
     external_dispatch' = external_dispatch,
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
@@ -605,6 +683,7 @@ module shell_delivery_stop {
     restarts_before_commit' = restarts_before_commit,
     restarts_after_commit' = restarts_after_commit,
     redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
@@ -655,9 +734,9 @@ module shell_delivery_stop {
   // 6. 安全性不変条件（Veil 規則に従い `invariant` ではなく `inv` / `*Inv` を使用）
   // ===========================================================================
 
-  // シナリオ 1：照合前（KnowUnknown）および旧担当生存確認後（KnowAlive）は新世代（gen=2）の要求・実起動が 0。
+  // シナリオ 1：旧 Run の照合前（KnowUnknown）および旧担当生存確認後（KnowAlive）は新世代（gen=2）の要求・実起動が 0。
   val noNewGenBeforeReconcileOrWhileOldAliveInv: bool =
-    (knowledge == KnowUnknown or knowledge == KnowAlive) implies (
+    (old_run_knowledge == KnowUnknown or old_run_knowledge == KnowAlive) implies (
       requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0
     )
 
@@ -669,30 +748,32 @@ module shell_delivery_stop {
         and db_committed_key == Some(2)
     )
 
-  // シナリオ 3：DB 確定後の再要求 0、確定済み配送の配送識別子一致、外部実起動済みの再起動での再配送 0、同一世代実起動上限 1。
+  // シナリオ 3：DB 確定後の再要求 0、確定済み配送の配送識別子一致、外部実起動済みの再起動での追加再配送 0、同一世代実起動上限 1。
   val restartCommitConsistencyInv: bool = and {
     redelivery_after_commit_count == 0,
     (db_committed_dispatch != None) implies (db_committed_key == Some(pending_delivery_key)),
-    (restarts_before_commit > 0 and external_fact == ExtRunning) implies (redelivery_before_commit_count == 0),
+    (restarts_before_commit > 0 and external_fact == ExtRunning) implies (
+      redelivery_before_commit_count == redelivery_count_at_last_restart
+    ),
     actual_starts_by_gen.get(1) <= 1,
     actual_starts_by_gen.get(2) <= 1,
   }
 
-  // シナリオ 4：task-list 中の停止要求後は現世代の起動要求・実起動 0、DB に新規起動確定なし。
+  // シナリオ 4：task-list 中の停止要求後は現世代の新規要求・実起動が増えず（差分 0）、DB に新規起動確定なし。
   val noStartAfterStopDuringTaskListInv: bool =
     stop_during_task_list implies (
-      requests_by_gen.get(current_gen) == 0
-        and actual_starts_by_gen.get(current_gen) == 0
+      requests_by_gen.get(current_gen) == requests_at_stop
+        and actual_starts_by_gen.get(current_gen) == actual_starts_at_stop
         and db_committed_dispatch == None
     )
 
-  // シナリオ 5：worker-start 開始後の停止要求では DB 確定済みで停止し、新規起動要求が増えない。
+  // シナリオ 5：worker-start 開始後の停止要求では DB 確定済みで停止し、停止時点以降に新規起動要求が増えない（差分 0）。
   val startedWorkPersistedOnStopInv: bool =
     (stop_during_worker_start and phase == PhaseStopped) implies (
       db_committed_dispatch != None
         and db_committed_gen == Some(current_gen)
         and db_committed_key == Some(pending_delivery_key)
-        and requests_by_gen.get(current_gen) == 1
+        and requests_by_gen.get(current_gen) == requests_at_stop
     )
 
   val inv: bool = and {

@@ -57,7 +57,7 @@ impl ShellKnowledge {
   }
 }
 
-/// ITF 1 状態から抽出した期待値一式。
+/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 28 状態変数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellExpectedState {
   pub phase: ShellPhase,
@@ -65,10 +65,13 @@ pub struct ShellExpectedState {
   pub pending_delivery_key: u64,
   pub external_fact: ExternalFact,
   pub knowledge: ShellKnowledge,
+  pub old_run_knowledge: ShellKnowledge,
   pub reassign_allowed: bool,
   pub stop_requested: bool,
   pub stop_during_task_list: bool,
   pub stop_during_worker_start: bool,
+  pub requests_at_stop: u64,
+  pub actual_starts_at_stop: u64,
   pub external_dispatch: Option<u64>,
   pub db_committed_gen: Option<u64>,
   pub db_committed_dispatch: Option<u64>,
@@ -83,6 +86,7 @@ pub struct ShellExpectedState {
   pub restarts_before_commit: u64,
   pub restarts_after_commit: u64,
   pub redelivery_before_commit_count: u64,
+  pub redelivery_count_at_last_restart: u64,
   pub redelivery_after_commit_count: u64,
 }
 
@@ -99,10 +103,13 @@ impl ShellExpectedState {
       pending_delivery_key: reader.uint("pending_delivery_key")?,
       external_fact: ExternalFact::from_tag(reader.tag("external_fact")?)?,
       knowledge: ShellKnowledge::from_tag(reader.tag("knowledge")?)?,
+      old_run_knowledge: ShellKnowledge::from_tag(reader.tag("old_run_knowledge")?)?,
       reassign_allowed: reader.flag("reassign_allowed")?,
       stop_requested: reader.flag("stop_requested")?,
       stop_during_task_list: reader.flag("stop_during_task_list")?,
       stop_during_worker_start: reader.flag("stop_during_worker_start")?,
+      requests_at_stop: reader.uint("requests_at_stop")?,
+      actual_starts_at_stop: reader.uint("actual_starts_at_stop")?,
       external_dispatch: reader.opt_uint("external_dispatch")?,
       db_committed_gen: reader.opt_uint("db_committed_gen")?,
       db_committed_dispatch: reader.opt_uint("db_committed_dispatch")?,
@@ -117,9 +124,11 @@ impl ShellExpectedState {
       restarts_before_commit: reader.uint("restarts_before_commit")?,
       restarts_after_commit: reader.uint("restarts_after_commit")?,
       redelivery_before_commit_count: reader.uint("redelivery_before_commit_count")?,
+      redelivery_count_at_last_restart: reader.uint("redelivery_count_at_last_restart")?,
       redelivery_after_commit_count: reader.uint("redelivery_after_commit_count")?,
     })
   }
+
   /// 抽出済みの全 ITF 変数の基本整合を検証する（未読フィールドゼロ保証と壊れた ITF 検出を兼ねる）。
   pub fn verify_model_shape(&self) -> Result<(), String> {
     if self.current_gen == 0 || self.pending_delivery_key == 0 {
@@ -135,10 +144,14 @@ impl ShellExpectedState {
       self.phase,
       self.external_fact,
       self.knowledge,
+      self.old_run_knowledge,
       self.reassign_allowed,
+      self.requests_at_stop,
+      self.actual_starts_at_stop,
       self.external_dispatch,
       self.restarts_before_commit,
       self.restarts_after_commit,
+      self.redelivery_count_at_last_restart,
     );
     Ok(())
   }

@@ -1,6 +1,6 @@
 //! 偽 Orca の履歴と実 SQLite（再オープン含む）から独立に実測値を採取し、ITF の期待値と照合する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::expected_state::ShellExpectedState;
 
@@ -15,7 +15,7 @@ pub struct ShellObservation {
   pub db_committed_gen: Option<u64>,
   /// 実 SQLite に確定済みの dispatch ID に対応する論理世代（`dispatch_id IS NOT NULL`）。
   pub db_committed_dispatch: Option<u64>,
-  /// 実 SQLite に確定済みの配送識別子に対応する論理キー（`outbox_entries.idempotency_key`）。
+  /// 実 SQLite の `outbox_entries.idempotency_key` を照合して得た論理配送キー。
   pub db_committed_key: Option<u64>,
   /// 実 SQLite に確定済みの世代集合（昇順）。
   pub committed_gens: Vec<u64>,
@@ -23,13 +23,13 @@ pub struct ShellObservation {
   pub reopened_db_gen: Option<u64>,
   /// 停止／再起動後に SQLite を再オープンして読み出した dispatch ID に対応する論理世代。
   pub reopened_db_dispatch: Option<u64>,
-  /// 停止／再起動後に SQLite を再オープンして読み出した配送識別子に対応する論理キー。
+  /// 停止／再起動後に SQLite を再オープンして `outbox_entries.idempotency_key` から照合した論理配送キー。
   pub reopened_db_key: Option<u64>,
   /// 実 RuntimeCore が拒否した遅れた旧世代報告の累計件数（`stale_epoch_rejections`）。
   pub late_old_rejected_count: u64,
-  /// DB 確定前再起動後の再配送回数（偽 Orca 履歴から独立集計）。
+  /// DB 確定前再起動後の再配送回数（偽 Orca の `start-requests` 履歴から独立集計）。
   pub redelivery_before_commit_count: u64,
-  /// DB 確定後再起動後の再要求回数（偽 Orca 履歴から独立集計）。
+  /// DB 確定後再起動後の再要求回数（偽 Orca の `start-requests` 履歴から独立集計）。
   pub redelivery_after_commit_count: u64,
   /// 必須の実測観測が取得できたか（欠落検出用）。
   pub sqlite_readable: bool,
@@ -38,7 +38,7 @@ pub struct ShellObservation {
 }
 
 /// 期待値（ITF）と実測値（偽 Orca・実 SQLite）を厳格に比較する。
-/// 必須観測の欠落または 1 項目以上の差があれば `Err` を返す。
+/// 必須観測の欠落または 1 項目以上の差（余剰世代キー含む）があれば `Err` を返す。
 pub fn compare_expected_observed(
   step_label: &str,
   expected: &ShellExpectedState,
@@ -87,11 +87,14 @@ fn check_eq<T: PartialEq + std::fmt::Debug>(name: &str, expected: &T, observed: 
   }
 }
 
+/// 期待値マップと実測値マップを双方向（キー集合の和集合）で比較し、余剰世代キーも確実に検出する。
 fn check_map(name: &str, expected: &BTreeMap<u64, u64>, observed: &BTreeMap<u64, u64>, diffs: &mut Vec<String>) {
-  for (generation, exp_val) in expected {
-    let obs_val = observed.get(generation).copied();
-    if obs_val != Some(*exp_val) {
-      diffs.push(format!("{name}[gen={generation}]: expected {exp_val}, observed {obs_val:?}"));
+  let keys: BTreeSet<u64> = expected.keys().chain(observed.keys()).copied().collect();
+  for generation in keys {
+    let exp_val = expected.get(&generation).copied();
+    let obs_val = observed.get(&generation).copied();
+    if exp_val != obs_val {
+      diffs.push(format!("{name}[gen={generation}]: expected {exp_val:?}, observed {obs_val:?}"));
     }
   }
 }

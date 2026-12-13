@@ -1,18 +1,13 @@
-//! Shell ITF リプレイの負対照（旧経路・欠落変異で確実にリプレイが失敗することを確かめるための欠陥注入）。
+//! Shell ITF リプレイの実ランタイム負対照モード。
+//!
+//! 負対照 ①②③⑤ は Quint ミュータント反例 ITF を無改変の実ドライバ（`None`）へ流して実ランタイムとの
+//! 不一致を検出し、負対照 ④ は実 `SyncDriver::drive_until` の停止同期点を外した旧経路（`SkipStopRecheckAfterTaskList`）でも検証する。
 
-/// 負対照モード。本番経路は `None`。
+/// 実ランタイム側の停止同期点制御モード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellFaultMode {
   /// 正常な実装経路。
   None,
-  /// シナリオ 1 負対照：不明（`KnowUnknown`）を未起動扱いし、照合前に新世代を起動してしまう旧経路。
-  TreatUnknownAsNotStarted,
-  /// シナリオ 2 負対照：世代照合が抜けており、遅れた旧世代の結果で現行 DB 確定を上書きする変異。
-  DropGenerationCheckOnLateOldResult,
-  /// シナリオ 3 負対照：DB 確定後の再起動で確定済み配送を再要求する変異。
-  RedeliverAfterCommitOnRestart,
-  /// シナリオ 4 負対照：`task-list` 後の停止再確認を削除し、停止要求後も `worker-start` を開始する変異。
+  /// シナリオ 4 実ランタイム負対照：`task-list` 完了後の停止再確認を外し、実 `SyncDriver` が `worker-start` まで進む旧経路。
   SkipStopRecheckAfterTaskList,
-  /// シナリオ 5 負対照：`worker-start` 開始後の停止要求で即終了し、SQLite へ保存しない変異。
-  DropCommitOnStopDuringWorkerStart,
 }

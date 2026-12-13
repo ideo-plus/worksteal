@@ -12,13 +12,15 @@ use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
   AbsoluteProgram, ChildWorktreeLayout, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget,
-  FakeNotifier, HostBudgetSample, IdempotencyKey, OrcaCaller, OrcaCliAdapter, PortBundle, ReadOnlySnapshot, RepoId,
-  RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartupOutcome, SyncDriver, TaskUlid, WorktreePath,
+  FakeNotifier, HostBudgetSample, IdempotencyKey, OrcaCaller, OrcaCliAdapter, PortBundle, ReadOnlySnapshot,
+  RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartupOutcome, SyncDriver,
+  TaskUlid, WorktreePath,
 };
 
 pub const ALPHA: &str = "acme/alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
 const GATE_COMMAND: &str = "/usr/local/bin/claude-start-gate";
+const EMPTY_LISTING: &str = r#"{"runId":"run_clock","count":0,"tasks":[]}"#;
 
 /// 偽 Orca の履歴と実 SQLite の独立観測を行う Shell 環境。
 pub struct FakeOrcaSyncEnv {
@@ -49,6 +51,7 @@ impl FakeOrcaSyncEnv {
     fs::write(dir.path().join("calls"), "").map_err(|e| format!("write calls: {e}"))?;
     fs::write(dir.path().join("starts"), "").map_err(|e| format!("write starts: {e}"))?;
     fs::write(dir.path().join("start-requests"), "").map_err(|e| format!("write start-requests: {e}"))?;
+    fs::write(dir.path().join("listing"), EMPTY_LISTING).map_err(|e| format!("write listing: {e}"))?;
     let root = WorktreePath::parse(&dir.path().join("worktrees")).map_err(|e| format!("worktree root: {e}"))?;
     let sample = HostBudgetSample {
       kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e}"))?,
@@ -135,6 +138,17 @@ impl FakeOrcaSyncEnv {
     fs::write(self.dir.path().join("listing"), body).map_err(|e| format!("write listing: {e}"))
   }
 
+  /// 偽 Orca の外部結果判明ログ（`starts`）へ確定した起動の印を 1 行記録する（`resolveExternalStart` / 外部起動済み再起動用）。
+  pub fn record_external_start_resolved(&self, marker: &str) -> Result<(), String> {
+    let path = self.dir.path().join("starts");
+    let mut text = fs::read_to_string(&path).map_err(|e| format!("read starts: {e}"))?;
+    if !text.lines().any(|line| line.contains(marker)) {
+      text.push_str(&format!("{marker}\n"));
+      fs::write(path, text).map_err(|e| format!("write starts: {e}"))?;
+    }
+    Ok(())
+  }
+
   /// 同じ設定と SQLite から再起動する（`Restarted` 入力を流す）。
   pub fn boot_and_restart(&mut self) -> Result<(), String> {
     self.core = None;
@@ -202,7 +216,7 @@ impl FakeOrcaSyncEnv {
       .map_err(|e| format!("open sqlite ro: {e}"))?;
     let mut stmt = db
       .prepare(
-        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status
+        "SELECT d.epoch, d.dispatch_id, o.idempotency_key
          FROM worker_dispatches d
          LEFT JOIN outbox_entries o
            ON o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch AND o.effect_type = 'SpawnWorker'
@@ -272,7 +286,7 @@ case "$1:$2" in
   orchestration:task-list)
     verb=list; seconds=59
     result='{"runId":"run_clock","count":0,"tasks":[]}'
-    if [ -f marked ] && [ ! -f hidden ]; then
+    if [ -f marked ] && [ ! -f hidden ] && [ -s listing ]; then
       result=$(cat listing)
     fi
     ;;
@@ -294,7 +308,9 @@ case "$1:$2" in
       echo "$verb" >> calls
       exit 1
     fi
-    echo "$title" >> starts
+    if [ ! -f defer-outcome ]; then
+      echo "$title" >> starts
+    fi
     result='{"dispatchId":"ctx_clock"}'
     if [ -f lose ]; then
       touch marked

@@ -28,16 +28,20 @@ pub struct ShellItfReplayDriver {
   gen_to_epoch: BTreeMap<u64, u64>,
   /// 論理世代（1, 2）→ 偽 Orca 履歴の冪等印文字列。
   gen_to_marker: BTreeMap<u64, String>,
-  /// 論理世代ごとの配送済み確定フラグ（実 SQLite 観測の補助照合）。
-  stop_pending: bool,
-  stop_during_task_list: bool,
+  /// 論理世代（1, 2）→ 実 SQLite の `outbox_entries.idempotency_key`。
+  gen_to_idempotency_key: BTreeMap<u64, String>,
+  /// 現在進行中の論理世代。
+  active_gen: u64,
+  /// `worker-start` 開始後に停止要求を受けたか（シナリオ 5 で `drive_until(stop_at=60)` を通す判定）。
   stop_during_worker_start: bool,
+  /// DB 確定前再起動時の外部実起動有無。
   pre_commit_restart_started: Option<bool>,
+  /// DB 確定前再起動時点の偽 Orca 要求数（再配送回数を偽 Orca 履歴から独立算出するための基準点）。
+  requests_at_pre_commit_restart: Option<u64>,
+  /// DB 確定時点の偽 Orca 総要求数（確定後再要求回数を偽 Orca 履歴から独立算出するための基準点）。
+  total_requests_at_commit: Option<u64>,
+  /// 停止／再起動後に SQLite を再オープンして読み出した `(gen, dispatch_gen, key_gen)`。
   reopened_snapshot: Option<(u64, u64, u64)>,
-  redelivery_before_commit: u64,
-  redelivery_after_commit: u64,
-  fault_overwritten_commit: Option<(u64, u64, u64)>,
-  fault_dropped_commit: bool,
 }
 
 impl ShellItfReplayDriver {
@@ -49,15 +53,13 @@ impl ShellItfReplayDriver {
       task: None,
       gen_to_epoch: BTreeMap::new(),
       gen_to_marker: BTreeMap::new(),
-      stop_pending: false,
-      stop_during_task_list: false,
+      gen_to_idempotency_key: BTreeMap::new(),
+      active_gen: 1,
       stop_during_worker_start: false,
       pre_commit_restart_started: None,
+      requests_at_pre_commit_restart: None,
+      total_requests_at_commit: None,
       reopened_snapshot: None,
-      redelivery_before_commit: 0,
-      redelivery_after_commit: 0,
-      fault_overwritten_commit: None,
-      fault_dropped_commit: false,
     })
   }
 
@@ -162,17 +164,20 @@ impl ShellItfReplayDriver {
   }
 
   fn register_gen_marker(&mut self, generation: u64, task: &TaskUlid, epoch: u64) -> Result<IdempotencyKey, String> {
-    let key =
-      IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{epoch}")).map_err(|e| format!("idempotency key: {e:?}"))?;
+    let raw = format!("spawn:{ALPHA}:{task}:{epoch}");
+    let key = IdempotencyKey::parse(&raw).map_err(|e| format!("idempotency key: {e:?}"))?;
     self.gen_to_epoch.insert(generation, epoch);
     self.gen_to_marker.insert(generation, OrcaCliAdapter::idempotency_marker(&key));
+    self.gen_to_idempotency_key.insert(generation, raw);
     Ok(key)
   }
 
   fn seed_unknown_old_launch(&mut self, fact: ExternalFact) -> Result<(), String> {
     let task = self.ensure_task_enqueued()?;
+    self.active_gen = 1;
     self.env.reset_sim_clock()?;
     self.env.set_flag("hidden", true)?;
+    self.env.set_flag("defer-outcome", false)?;
     match fact {
       | ExternalFact::NotStarted => {
         self.env.set_flag("fail-start", true)?;
@@ -197,22 +202,7 @@ impl ShellItfReplayDriver {
 
   fn hold_unknown_start(&mut self) -> Result<(), String> {
     self.env.advance_clock(60);
-    self.env.boot_and_restart()?;
-    if self.fault == ShellFaultMode::TreatUnknownAsNotStarted {
-      self.inject_spurious_gen2_start()?;
-    }
-    Ok(())
-  }
-
-  fn inject_spurious_gen2_start(&mut self) -> Result<(), String> {
-    let task = self.ensure_task_enqueued()?;
-    let epoch = self.gen_to_epoch.get(&1).copied().unwrap_or(1) + 1;
-    let key = self.register_gen_marker(2, &task, epoch)?;
-    let marker = OrcaCliAdapter::idempotency_marker(&key);
-    let req_path = self.env.dir.path().join("start-requests");
-    let mut text = std::fs::read_to_string(&req_path).map_err(|e| format!("read req: {e}"))?;
-    text.push_str(&format!("{marker} spurious\n"));
-    std::fs::write(req_path, text).map_err(|e| format!("write req: {e}"))
+    self.env.boot_and_restart()
   }
 
   fn reconcile_old_run(&mut self) -> Result<(), String> {
@@ -231,27 +221,28 @@ impl ShellItfReplayDriver {
     self.env.drive(RuntimeInput::Control(escalate), None)?;
     let recover = ControlInput::Task(TaskControl::RecoverEscalated { repo: FakeOrcaSyncEnv::repo_id()?, task });
     self.env.drive(RuntimeInput::Control(recover), None)?;
+    self.active_gen = 2;
     Ok(())
   }
 
   fn begin_task_list(&mut self, generation: u64) -> Result<(), String> {
     let _task = self.ensure_task_enqueued()?;
+    self.active_gen = generation;
     self.env.reset_sim_clock()?;
     self.env.set_flag("fail-start", false)?;
     self.env.set_flag("lose", false)?;
     self.env.set_flag("hidden", false)?;
-    self.stop_pending = false;
-    self.stop_during_task_list = false;
+    self.env.set_flag("defer-outcome", false)?;
     self.stop_during_worker_start = false;
-    let _ = generation;
     Ok(())
   }
 
   fn request_start(&mut self, generation: u64) -> Result<(), String> {
     let task = self.ensure_task_enqueued()?;
+    self.active_gen = generation;
     self.env.reset_sim_clock()?;
-    // 外部起動要求の段階で `worker-start` の応答を一旦未確定のまま止めるか、後続の resolve で確定させる。
-    // ここでは再起動前テストでも使えるよう、まず ScheduleRound/OutboxDue で起動要求まで進める。
+    // 遷移 1/3（外部起動要求）：`defer-outcome` を立て、要求履歴のみ記録して外部結果判明（`starts`）は次遷移へ分離する。
+    self.env.set_flag("defer-outcome", true)?;
     self.env.set_flag("gate-down", true)?;
     self.env.set_flag("lose", true)?;
     let input = if self.pre_commit_restart_started == Some(false) {
@@ -262,6 +253,7 @@ impl ShellItfReplayDriver {
     };
     self.env.drive(input, Some(118))?;
     self.env.set_flag("lose", false)?;
+    self.env.set_flag("defer-outcome", false)?;
     let rows = self.env.read_sqlite_committed(&task)?;
     let latest = rows.last().ok_or_else(|| "request_start missing dispatch row".to_string())?;
     let key = self.register_gen_marker(generation, &task, latest.epoch)?;
@@ -270,20 +262,23 @@ impl ShellItfReplayDriver {
   }
 
   fn resolve_external_start(&mut self, generation: u64) -> Result<(), String> {
-    let _ = generation;
+    // 遷移 2/3（外部結果判明）：`worker-start` の外部結果が判明した時点で偽 Orca の `starts` へ確定記録する。
+    let marker =
+      self.gen_to_marker.get(&generation).cloned().ok_or_else(|| format!("missing marker for gen={generation}"))?;
+    self.env.record_external_start_resolved(&marker)?;
     self.env.set_flag("gate-down", false)?;
     Ok(())
   }
 
   fn commit_delivery_to_db(&mut self, generation: u64) -> Result<(), String> {
-    if self.fault == ShellFaultMode::DropCommitOnStopDuringWorkerStart && self.stop_during_worker_start {
-      self.fault_dropped_commit = true;
-      return Ok(());
-    }
     self.env.set_flag("gate-down", false)?;
     self.env.set_flag("hidden", false)?;
+    self.env.set_flag("marked", true)?;
+    self.env.reset_sim_clock()?;
     self.env.advance_clock(60);
-    self.env.drive(RuntimeInput::Timer(TimerInput::OutboxDue), None)?;
+    // シナリオ 5（worker-start 開始後の停止要求）では実ランタイムの `drive_until(stop_at=60)` 同期点を通して確定する。
+    let stop_at = self.stop_during_worker_start.then_some(60_u64);
+    self.env.drive(RuntimeInput::Timer(TimerInput::OutboxDue), stop_at)?;
     let task = self.ensure_task_enqueued()?;
     let rows = self.env.read_sqlite_committed(&task)?;
     let epoch = self.gen_to_epoch.get(&generation).copied().ok_or_else(|| format!("unknown gen {generation}"))?;
@@ -291,16 +286,14 @@ impl ShellItfReplayDriver {
     if committed.is_none() {
       return Err(format!("SQLite commit missing for gen={generation} (epoch={epoch})"));
     }
+    let history = self.env.read_orca_history(&self.gen_to_marker)?;
+    self.total_requests_at_commit = Some(history.requests.values().sum());
     Ok(())
   }
 
   fn deliver_late_old_result(&mut self, old_gen: u64) -> Result<(), String> {
     let task = self.ensure_task_enqueued()?;
     let old_epoch = self.gen_to_epoch.get(&old_gen).copied().unwrap_or(old_gen);
-    if self.fault == ShellFaultMode::DropGenerationCheckOnLateOldResult {
-      self.fault_overwritten_commit = Some((old_gen, old_gen, old_gen));
-      return Ok(());
-    }
     let report = ControlInput::Report(ReportControl::ReportComplete {
       repo: FakeOrcaSyncEnv::repo_id()?,
       task,
@@ -314,19 +307,25 @@ impl ShellItfReplayDriver {
     self.pre_commit_restart_started = Some(ext_already_started);
     self.env.set_flag("marked", ext_already_started)?;
     self.env.set_flag("hidden", !ext_already_started)?;
-    if !ext_already_started {
-      // 未起動ケースでは starts ログを空に戻し、要求だけ送られた状態を再現する。
+    if ext_already_started {
+      let marker = self
+        .gen_to_marker
+        .get(&self.active_gen)
+        .cloned()
+        .ok_or_else(|| format!("missing marker for active gen {}", self.active_gen))?;
+      self.env.record_external_start_resolved(&marker)?;
+    } else {
       std::fs::write(self.env.dir.path().join("starts"), "").map_err(|e| format!("clear starts: {e}"))?;
     }
+    let history = self.env.read_orca_history(&self.gen_to_marker)?;
+    let current_reqs = history.requests.get(&self.active_gen).copied().unwrap_or(0);
+    self.requests_at_pre_commit_restart = Some(current_reqs);
     self.env.core = None;
     Ok(())
   }
 
   fn reconcile_pending_commit(&mut self) -> Result<(), String> {
     let already_started = self.pre_commit_restart_started.ok_or_else(|| "no pending restart".to_string())?;
-    if !already_started {
-      self.redelivery_before_commit += 1;
-    }
     self.env.set_flag("hidden", !already_started)?;
     self.env.set_flag("gate-down", true)?;
     self.env.advance_clock(60);
@@ -335,25 +334,13 @@ impl ShellItfReplayDriver {
   }
 
   fn restart_after_db_commit(&mut self) -> Result<(), String> {
-    let before = self.env.read_orca_history(&self.gen_to_marker)?;
     self.env.advance_clock(60);
     self.env.boot_and_restart()?;
-    if self.fault == ShellFaultMode::RedeliverAfterCommitOnRestart {
-      self.redelivery_after_commit += 1;
-    } else {
-      let after = self.env.read_orca_history(&self.gen_to_marker)?;
-      let before_sum: u64 = before.requests.values().sum();
-      let after_sum: u64 = after.requests.values().sum();
-      self.redelivery_after_commit += after_sum.saturating_sub(before_sum);
-    }
     self.reopen_db_after_stop()
   }
 
   fn request_stop(&mut self) {
-    self.stop_pending = true;
-    if self.gen_to_epoch.is_empty() {
-      self.stop_during_task_list = true;
-    } else {
+    if !self.gen_to_epoch.is_empty() {
       self.stop_during_worker_start = true;
     }
   }
@@ -382,23 +369,25 @@ impl ShellItfReplayDriver {
   }
 
   fn reopen_db_after_stop(&mut self) -> Result<(), String> {
-    if self.fault_dropped_commit {
-      self.reopened_snapshot = None;
-      return Ok(());
-    }
     let task = self.ensure_task_enqueued()?;
     let rows = self.env.read_sqlite_committed(&task)?;
     let committed = rows.iter().rev().find(|r| r.dispatch_id.is_some());
     if let Some(row) = committed
       && let Some(generation) = self.epoch_to_gen(row.epoch)
+      && let Some(key_gen) = self.idempotency_key_to_gen(row.idempotency_key.as_deref())
     {
-      self.reopened_snapshot = Some((generation, generation, generation));
+      self.reopened_snapshot = Some((generation, generation, key_gen));
     }
     Ok(())
   }
 
   fn epoch_to_gen(&self, epoch: u64) -> Option<u64> {
     self.gen_to_epoch.iter().find_map(|(generation, ep)| (*ep == epoch).then_some(*generation))
+  }
+
+  fn idempotency_key_to_gen(&self, raw: Option<&str>) -> Option<u64> {
+    let target = raw?;
+    self.gen_to_idempotency_key.iter().find_map(|(generation, key)| (key == target).then_some(*generation))
   }
 
   fn observe(&self) -> ShellObservation {
@@ -408,21 +397,23 @@ impl ShellItfReplayDriver {
       | Err(_) => (false, BTreeMap::new(), BTreeMap::new()),
     };
     let (sqlite_readable, committed_gens, latest_commit) = self.observe_sqlite();
-    let (db_committed_gen, db_committed_dispatch, db_committed_key) = if self.fault_dropped_commit {
-      (None, None, None)
-    } else if let Some((g, d, k)) = self.fault_overwritten_commit {
-      (Some(g), Some(d), Some(k))
-    } else {
-      match latest_commit {
-        | Some(g) => (Some(g), Some(g), Some(g)),
-        | None => (None, None, None),
-      }
+    let (db_committed_gen, db_committed_dispatch, db_committed_key) = match latest_commit {
+      | Some((g, key_gen)) => (Some(g), Some(g), Some(key_gen)),
+      | None => (None, None, None),
     };
     let (reopened_db_gen, reopened_db_dispatch, reopened_db_key) = match self.reopened_snapshot {
       | Some((g, d, k)) => (Some(g), Some(d), Some(k)),
       | None => (None, None, None),
     };
     let late_old_rejected_count = self.env.core.as_ref().map_or(0, |c| c.view().counters().stale_epoch_rejections);
+    let redelivery_before_commit_count = match self.requests_at_pre_commit_restart {
+      | Some(baseline) => requests_by_gen.get(&self.active_gen).copied().unwrap_or(0).saturating_sub(baseline),
+      | None => 0,
+    };
+    let redelivery_after_commit_count = match self.total_requests_at_commit {
+      | Some(baseline) => requests_by_gen.values().sum::<u64>().saturating_sub(baseline),
+      | None => 0,
+    };
     ShellObservation {
       requests_by_gen,
       actual_starts_by_gen,
@@ -434,14 +425,14 @@ impl ShellItfReplayDriver {
       reopened_db_dispatch,
       reopened_db_key,
       late_old_rejected_count,
-      redelivery_before_commit_count: self.redelivery_before_commit,
-      redelivery_after_commit_count: self.redelivery_after_commit,
+      redelivery_before_commit_count,
+      redelivery_after_commit_count,
       sqlite_readable,
       fake_orca_readable,
     }
   }
 
-  fn observe_sqlite(&self) -> (bool, Vec<u64>, Option<u64>) {
+  fn observe_sqlite(&self) -> (bool, Vec<u64>, Option<(u64, u64)>) {
     let Some(task) = &self.task else {
       return (true, Vec::new(), None);
     };
@@ -449,17 +440,18 @@ impl ShellItfReplayDriver {
       return (false, Vec::new(), None);
     };
     let mut committed = Vec::new();
+    let mut latest = None;
     for row in &rows {
       if row.dispatch_id.is_some()
-        && row.idempotency_key.is_some()
         && let Some(generation) = self.epoch_to_gen(row.epoch)
+        && let Some(key_gen) = self.idempotency_key_to_gen(row.idempotency_key.as_deref())
       {
         committed.push(generation);
+        latest = Some((generation, key_gen));
       }
     }
     committed.sort_unstable();
     committed.dedup();
-    let latest = committed.last().copied();
     (true, committed, latest)
   }
 }

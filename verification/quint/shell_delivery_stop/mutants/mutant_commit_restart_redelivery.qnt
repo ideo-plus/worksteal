@@ -1,5 +1,5 @@
 // -*- mode: Quint; -*-
-// 負対照ミュータント 3：DB 確定前を未起動扱いして重複再配送するか、確定済み配送を再起動後に再要求してしまう欠陥。
+// 負対照ミュータント 3：DB 確定後の再起動で確定済み配送を再要求してしまう欠陥。
 // 破壊対象不変条件：restartCommitConsistencyInv
 
 module mutant_commit_restart_redelivery {
@@ -15,10 +15,13 @@ module mutant_commit_restart_redelivery {
     S::pending_delivery_key' = S::pending_delivery_key,
     S::external_fact' = S::external_fact,
     S::knowledge' = S::knowledge,
+    S::old_run_knowledge' = S::old_run_knowledge,
     S::reassign_allowed' = S::reassign_allowed,
     S::stop_requested' = false,
     S::stop_during_task_list' = false,
     S::stop_during_worker_start' = false,
+    S::requests_at_stop' = 0,
+    S::actual_starts_at_stop' = 0,
     S::external_dispatch' = S::external_dispatch,
     S::db_committed_gen' = S::db_committed_gen,
     S::db_committed_dispatch' = S::db_committed_dispatch,
@@ -34,6 +37,7 @@ module mutant_commit_restart_redelivery {
     S::restarts_before_commit' = S::restarts_before_commit,
     S::restarts_after_commit' = S::restarts_after_commit + 1,
     S::redelivery_before_commit_count' = S::redelivery_before_commit_count,
+    S::redelivery_count_at_last_restart' = S::redelivery_count_at_last_restart,
     S::redelivery_after_commit_count' = S::redelivery_after_commit_count + 1,
   }
 
