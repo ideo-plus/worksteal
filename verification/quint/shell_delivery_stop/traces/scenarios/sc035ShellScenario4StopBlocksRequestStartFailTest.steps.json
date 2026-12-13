@@ -1,0 +1,1 @@
+{"steps":[{"action":"beginTaskList","args":["1"],"expect_fail":false},{"action":"requestStop","args":[],"expect_fail":false},{"action":"requestStart","args":["1"],"expect_fail":true}],"test":"sc035ShellScenario4StopBlocksRequestStartFailTest"}

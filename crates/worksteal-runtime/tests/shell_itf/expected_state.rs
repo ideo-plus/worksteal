@@ -1,5 +1,5 @@
 //! ITF 状態から Shell 境界の期待値（`ShellExpectedState`）を厳格に読み取る。
-//! 必須フィールドの欠落や型不一致は即座にエラーとする。
+//! 必須フィールドの欠落・型不一致・マップの重複キーは即座にエラーとする。
 
 use std::collections::BTreeMap;
 
@@ -57,7 +57,7 @@ impl ShellKnowledge {
   }
 }
 
-/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 29 状態変数）。
+/// ITF 1 状態から抽出した期待値一式（`shell_delivery_stop.qnt` の全 31 状態変数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellExpectedState {
   pub phase: ShellPhase,
@@ -66,6 +66,7 @@ pub struct ShellExpectedState {
   pub external_fact: ExternalFact,
   pub knowledge: ShellKnowledge,
   pub old_run_knowledge: ShellKnowledge,
+  pub gen1_restart_unreconciled: bool,
   pub reassign_allowed: bool,
   pub stop_requested: bool,
   pub stop_during_task_list: bool,
@@ -76,6 +77,7 @@ pub struct ShellExpectedState {
   pub db_committed_gen: Option<u64>,
   pub db_committed_dispatch: Option<u64>,
   pub db_committed_key: Option<u64>,
+  pub persisted_unconfirmed_key: Option<u64>,
   pub reopened_db_gen: Option<u64>,
   pub reopened_db_dispatch: Option<u64>,
   pub reopened_db_key: Option<u64>,
@@ -92,7 +94,7 @@ pub struct ShellExpectedState {
 }
 
 impl ShellExpectedState {
-  /// `ItfState::Enabled` から全必須変数を読み取る。欠落・型不正はいずれも `Err`。
+  /// `ItfState::Enabled` から全必須変数を読み取る。欠落・型不正・重複キーはいずれも `Err`。
   pub fn from_itf(state: &ItfState) -> Result<Self, String> {
     let ItfState::Enabled { vars, .. } = state else {
       return Err("expected Enabled ITF state, got Disabled".to_string());
@@ -105,6 +107,7 @@ impl ShellExpectedState {
       external_fact: ExternalFact::from_tag(reader.tag("external_fact")?)?,
       knowledge: ShellKnowledge::from_tag(reader.tag("knowledge")?)?,
       old_run_knowledge: ShellKnowledge::from_tag(reader.tag("old_run_knowledge")?)?,
+      gen1_restart_unreconciled: reader.flag("gen1_restart_unreconciled")?,
       reassign_allowed: reader.flag("reassign_allowed")?,
       stop_requested: reader.flag("stop_requested")?,
       stop_during_task_list: reader.flag("stop_during_task_list")?,
@@ -115,6 +118,7 @@ impl ShellExpectedState {
       db_committed_gen: reader.opt_uint("db_committed_gen")?,
       db_committed_dispatch: reader.opt_uint("db_committed_dispatch")?,
       db_committed_key: reader.opt_uint("db_committed_key")?,
+      persisted_unconfirmed_key: reader.opt_uint("persisted_unconfirmed_key")?,
       reopened_db_gen: reader.opt_uint("reopened_db_gen")?,
       reopened_db_dispatch: reader.opt_uint("reopened_db_dispatch")?,
       reopened_db_key: reader.opt_uint("reopened_db_key")?,
@@ -146,7 +150,7 @@ impl ShellExpectedState {
       self.phase,
       self.external_fact,
       self.knowledge,
-      self.old_run_knowledge,
+      self.gen1_restart_unreconciled,
       self.reassign_allowed,
       self.requests_at_stop,
       self.actual_starts_at_stop,
@@ -196,13 +200,15 @@ impl<'a> VarReader<'a> {
     for (k, v) in entries {
       let key = k.uint().map_err(|e| format!("ITF `{name}` key: {e}"))?;
       let val = v.uint().map_err(|e| format!("ITF `{name}` val: {e}"))?;
-      out.insert(key, val);
+      if out.insert(key, val).is_some() {
+        return Err(format!("ITF `{name}` has duplicate map key {key}"));
+      }
     }
     Ok(out)
   }
 }
 
-/// `ItfValue::field` の利用保証を兼ねたレコード読み取り補助（`mbt::nondetPicks` の検証でも使用）。
+/// `ItfValue::field` の利用保証を兼ねたレコード読み取り補助。
 pub fn read_record_field<'a>(value: &'a ItfValue, name: &str) -> Result<&'a ItfValue, String> {
   value.field(name)
 }

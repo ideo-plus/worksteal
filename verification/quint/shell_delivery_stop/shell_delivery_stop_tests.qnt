@@ -1,5 +1,5 @@
 // -*- mode: Bluespec; -*-
-// Shell 境界 Quint モデル（shell_delivery_stop.qnt）の 5 シナリオ決定論的テスト
+// Shell 境界 Quint モデル（shell_delivery_stop.qnt）の 5 境界（10 シナリオ＋ガード否定 5 本）決定論テスト
 // すべてのテストは SRS（REQ-WS-018, 019, 020, 029, 033）および Gherkin（SC-012, SC-014, SC-035）に対応し、
 // すべてのアクションの到達性とガード否定（.fail()）を検証する。
 
@@ -41,6 +41,14 @@ module shell_delivery_stop_tests {
       .then(seedUnknownOldLaunch(ExtRunning))
       .then(holdUnknownStart)
       .then(reconcileOldRun)
+      .then(allowReassign.fail())
+
+  // シナリオ 1c ガード否定（REQ-WS-033）：確定前再起動の未照合配送から allowReassign は拒否される。
+  run sc035ShellScenario1UnreconciledRestartReassignFailTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(restartBeforeDbCommit(true))
       .then(allowReassign.fail())
 
   // シナリオ 2a（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：
@@ -129,6 +137,27 @@ module shell_delivery_stop_tests {
           and reopened_db_key == Some(1)
       )
 
+  // シナリオ 3c（SC-014, SC-035 / REQ-WS-020, REQ-WS-033）：
+  // 外部結果判明後・DB 確定前（PhaseStartOutcomeKnown）の再起動では実起動数を再加算せず照合・確定する。
+  run sc014And035ShellScenario3RestartAfterOutcomeBeforeDbCommitTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(resolveExternalStart(1))
+      .then(restartAfterExternalOutcomeBeforeDbCommit)
+      .then(reconcilePendingCommit)
+      .then(commitDeliveryToDb(1))
+      .then(restartAfterDbCommit)
+      .expect(
+        inv
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and redelivery_after_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and reopened_db_key == Some(1)
+      )
+
   // シナリオ 4（SC-035 / REQ-WS-033）：
   // task-list 中に停止要求を受けたら worker-start を開始せず停止し、DB に新規起動確定を残さない。
   run sc035ShellScenario4StopDuringTaskListTest =
@@ -151,7 +180,7 @@ module shell_delivery_stop_tests {
       .then(requestStop)
       .then(requestStart(1).fail())
 
-  // シナリオ 5（SC-035 / REQ-WS-033）：
+  // シナリオ 5a（SC-035 / REQ-WS-033）：
   // worker-start 開始後の停止要求では着手済みの結果を SQLite へ永続化し、再オープンで読める。
   run sc035ShellScenario5StopDuringWorkerStartPersistsTest =
     init
@@ -170,5 +199,26 @@ module shell_delivery_stop_tests {
           and db_committed_dispatch == Some(1)
           and reopened_db_dispatch == Some(1)
           and reopened_db_key == Some(1)
+      )
+
+  // シナリオ 5b（SC-035 / REQ-WS-033）：
+  // worker-start 開始後の停止要求で成否不明のまま停止しても配送識別子を永続保持し、再起動後に同一キーで照合・確定する。
+  run sc035ShellScenario5StopPreservingUnconfirmedAndReconcileTest =
+    init
+      .then(beginTaskList(1))
+      .then(requestStart(1))
+      .then(requestStop)
+      .then(finishStopPreservingUnconfirmed)
+      .then(restartFromStoppedUnconfirmed(true))
+      .then(reconcilePendingCommit)
+      .then(commitDeliveryToDb(1))
+      .expect(
+        inv
+          and phase == PhaseCommitted
+          and requests_by_gen.get(1) == 1
+          and actual_starts_by_gen.get(1) == 1
+          and redelivery_before_commit_count == 0
+          and db_committed_dispatch == Some(1)
+          and db_committed_key == Some(1)
       )
 }

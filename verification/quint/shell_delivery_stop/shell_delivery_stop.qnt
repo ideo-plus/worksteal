@@ -53,6 +53,8 @@ module shell_delivery_stop {
   var knowledge: Knowledge
   // 旧 Run（gen=1）の照合知識（gen=2 の確定前再起動と分離して保持する）
   var old_run_knowledge: Knowledge
+  // 世代 1 の確定前再起動が未照合のまま残っているか（reconcilePendingCommit まで gen=2 再割当を禁止）
+  var gen1_restart_unreconciled: bool
   var reassign_allowed: bool
   var stop_requested: bool
   var stop_during_task_list: bool
@@ -64,6 +66,8 @@ module shell_delivery_stop {
   var db_committed_gen: OptInt
   var db_committed_dispatch: OptInt
   var db_committed_key: OptInt
+  // worker-start 開始後の停止で成否不明のまま次回照合用に永続保持した配送識別子（REQ-WS-033）
+  var persisted_unconfirmed_key: OptInt
   var reopened_db_gen: OptInt
   var reopened_db_dispatch: OptInt
   var reopened_db_key: OptInt
@@ -90,6 +94,7 @@ module shell_delivery_stop {
     external_fact' = ExtNotStarted,
     knowledge' = KnowNotStarted,
     old_run_knowledge' = KnowNotStarted,
+    gen1_restart_unreconciled' = false,
     reassign_allowed' = false,
     stop_requested' = false,
     stop_during_task_list' = false,
@@ -100,6 +105,7 @@ module shell_delivery_stop {
     db_committed_gen' = None,
     db_committed_dispatch' = None,
     db_committed_key' = None,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = None,
     reopened_db_dispatch' = None,
     reopened_db_key' = None,
@@ -131,6 +137,7 @@ module shell_delivery_stop {
     external_fact' = extFact,
     knowledge' = KnowUnknown,
     old_run_knowledge' = KnowUnknown,
+    gen1_restart_unreconciled' = false,
     reassign_allowed' = false,
     stop_requested' = false,
     stop_during_task_list' = false,
@@ -141,6 +148,7 @@ module shell_delivery_stop {
     db_committed_gen' = None,
     db_committed_dispatch' = None,
     db_committed_key' = None,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = None,
     reopened_db_dispatch' = None,
     reopened_db_key' = None,
@@ -166,6 +174,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = KnowUnknown,
     old_run_knowledge' = KnowUnknown,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = false,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -176,6 +185,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -208,6 +218,7 @@ module shell_delivery_stop {
       external_fact' = external_fact,
       knowledge' = resolved,
       old_run_knowledge' = resolved,
+      gen1_restart_unreconciled' = gen1_restart_unreconciled,
       reassign_allowed' = false,
       stop_requested' = stop_requested,
       stop_during_task_list' = stop_during_task_list,
@@ -218,6 +229,7 @@ module shell_delivery_stop {
       db_committed_gen' = db_committed_gen,
       db_committed_dispatch' = db_committed_dispatch,
       db_committed_key' = db_committed_key,
+      persisted_unconfirmed_key' = persisted_unconfirmed_key,
       reopened_db_gen' = reopened_db_gen,
       reopened_db_dispatch' = reopened_db_dispatch,
       reopened_db_key' = reopened_db_key,
@@ -234,10 +246,13 @@ module shell_delivery_stop {
     }
   }
 
-  // シナリオ 2：旧担当の未起動または停止を確認済みの場合のみ、新世代（gen=2）への再割当を許可する。
+  // シナリオ 2：旧担当の未起動または停止を確認済みかつ再起動未照合配送がない場合のみ、新世代（gen=2）への再割当を許可する。
   action allowReassign: bool = all {
     phase == PhaseHeld,
     old_run_knowledge == KnowNotStarted or old_run_knowledge == KnowExited,
+    not(gen1_restart_unreconciled),
+    restarts_before_commit == 0,
+    knowledge != KnowUnknown,
     current_gen == 1,
     phase' = PhaseIdle,
     current_gen' = 2,
@@ -245,6 +260,7 @@ module shell_delivery_stop {
     external_fact' = ExtNotStarted,
     knowledge' = old_run_knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = false,
     reassign_allowed' = true,
     stop_requested' = false,
     stop_during_task_list' = false,
@@ -255,6 +271,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -282,6 +299,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -292,6 +310,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -321,6 +340,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -331,6 +351,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -359,6 +380,7 @@ module shell_delivery_stop {
     external_fact' = ExtRunning,
     knowledge' = KnowStarted,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -369,6 +391,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -395,6 +418,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -405,6 +429,7 @@ module shell_delivery_stop {
     db_committed_gen' = Some(gen),
     db_committed_dispatch' = Some(gen),
     db_committed_key' = Some(pending_delivery_key),
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -431,6 +456,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -441,6 +467,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -456,7 +483,7 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 3a：DB 確定前にプロセスが再起動する（外部で実起動済みか未起動かを extAlreadyStarted で表す）。
+  // シナリオ 3a：外部結果判明前・DB 確定前にプロセスが再起動する（外部で実起動済みか未起動かを extAlreadyStarted で表す）。
   action restartBeforeDbCommit(extAlreadyStarted: bool): bool = all {
     phase == PhaseWorkerStarting,
     db_committed_dispatch == None,
@@ -466,6 +493,7 @@ module shell_delivery_stop {
     external_fact' = if (extAlreadyStarted) ExtRunning else ExtNotStarted,
     knowledge' = KnowUnknown,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = (gen1_restart_unreconciled or (current_gen == 1)),
     reassign_allowed' = reassign_allowed,
     stop_requested' = false,
     stop_during_task_list' = false,
@@ -476,6 +504,7 @@ module shell_delivery_stop {
     db_committed_gen' = None,
     db_committed_dispatch' = None,
     db_committed_key' = None,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -494,7 +523,46 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 3a：DB 確定前の再起動後に外部を照合し、起動済みなら再要求せず確定へ進み、未起動なら再配送段階へ戻す。
+  // シナリオ 3c：外部結果判明後・DB 確定前（PhaseStartOutcomeKnown）に異常終了し再起動する。
+  // 外部実起動は既に resolveExternalStart で計上済みのため actual_starts_by_gen を再加算しない（REQ-WS-033）。
+  action restartAfterExternalOutcomeBeforeDbCommit: bool = all {
+    phase == PhaseStartOutcomeKnown,
+    db_committed_dispatch == None,
+    external_dispatch == Some(current_gen),
+    phase' = PhaseHeld,
+    current_gen' = current_gen,
+    pending_delivery_key' = pending_delivery_key,
+    external_fact' = ExtRunning,
+    knowledge' = KnowUnknown,
+    old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = (gen1_restart_unreconciled or (current_gen == 1)),
+    reassign_allowed' = reassign_allowed,
+    stop_requested' = false,
+    stop_during_task_list' = false,
+    stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
+    external_dispatch' = external_dispatch,
+    db_committed_gen' = None,
+    db_committed_dispatch' = None,
+    db_committed_key' = None,
+    persisted_unconfirmed_key' = None,
+    reopened_db_gen' = reopened_db_gen,
+    reopened_db_dispatch' = reopened_db_dispatch,
+    reopened_db_key' = reopened_db_key,
+    committed_gens' = committed_gens,
+    requests_by_gen' = requests_by_gen,
+    actual_starts_by_gen' = actual_starts_by_gen,
+    late_old_rejected_count' = late_old_rejected_count,
+    restarts_before_commit' = restarts_before_commit + 1,
+    restarts_after_commit' = restarts_after_commit,
+    redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_before_commit_count,
+    last_restart_found_running' = true,
+    redelivery_after_commit_count' = redelivery_after_commit_count,
+  }
+
+  // シナリオ 3a/3b/3c：DB 確定前の再起動後に外部を照合し、起動済みなら再要求せず確定へ進み、未起動なら再配送段階へ戻す。
   action reconcilePendingCommit: bool = all {
     phase == PhaseHeld,
     knowledge == KnowUnknown,
@@ -505,6 +573,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = if (external_fact == ExtRunning) KnowStarted else KnowNotStarted,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = if (current_gen == 1) false else gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -515,6 +584,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -540,6 +610,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = false,
     stop_during_task_list' = false,
@@ -550,6 +621,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = db_committed_gen,
     reopened_db_dispatch' = db_committed_dispatch,
     reopened_db_key' = db_committed_key,
@@ -575,6 +647,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = true,
     stop_during_task_list' = (stop_during_task_list or (phase == PhaseTaskListing)),
@@ -585,6 +658,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -610,6 +684,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -620,6 +695,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -635,7 +711,7 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 5：worker-start 開始後の停止要求では SQLite 確定完了後に停止する。
+  // シナリオ 5a：worker-start 開始後の停止要求で既知の結果を SQLite へ確定完了した後に停止する。
   action finishStopAfterCommit: bool = all {
     phase == PhaseCommitted,
     stop_requested,
@@ -646,6 +722,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -656,6 +733,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = None,
     reopened_db_gen' = reopened_db_gen,
     reopened_db_dispatch' = reopened_db_dispatch,
     reopened_db_key' = reopened_db_key,
@@ -671,7 +749,87 @@ module shell_delivery_stop {
     redelivery_after_commit_count' = redelivery_after_commit_count,
   }
 
-  // シナリオ 5：停止後に SQLite を再オープンして確定済みの結果・配送識別子を読み出す。
+  // シナリオ 5b：worker-start 開始後の停止要求で成否が不明なまま停止する場合、
+  // 次回照合に必要な配送識別子（pending_delivery_key）を SQLite へ永続保持して停止する（REQ-WS-033）。
+  action finishStopPreservingUnconfirmed: bool = all {
+    phase == PhaseWorkerStarting,
+    stop_requested,
+    db_committed_dispatch == None,
+    phase' = PhaseStopped,
+    current_gen' = current_gen,
+    pending_delivery_key' = pending_delivery_key,
+    external_fact' = external_fact,
+    knowledge' = KnowUnknown,
+    old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
+    reassign_allowed' = reassign_allowed,
+    stop_requested' = stop_requested,
+    stop_during_task_list' = stop_during_task_list,
+    stop_during_worker_start' = stop_during_worker_start,
+    requests_at_stop' = requests_at_stop,
+    actual_starts_at_stop' = actual_starts_at_stop,
+    external_dispatch' = external_dispatch,
+    db_committed_gen' = None,
+    db_committed_dispatch' = None,
+    db_committed_key' = None,
+    persisted_unconfirmed_key' = Some(pending_delivery_key),
+    reopened_db_gen' = reopened_db_gen,
+    reopened_db_dispatch' = reopened_db_dispatch,
+    reopened_db_key' = reopened_db_key,
+    committed_gens' = committed_gens,
+    requests_by_gen' = requests_by_gen,
+    actual_starts_by_gen' = actual_starts_by_gen,
+    late_old_rejected_count' = late_old_rejected_count,
+    restarts_before_commit' = restarts_before_commit,
+    restarts_after_commit' = restarts_after_commit,
+    redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_count_at_last_restart,
+    last_restart_found_running' = last_restart_found_running,
+    redelivery_after_commit_count' = redelivery_after_commit_count,
+  }
+
+  // シナリオ 5b：成否不明のまま永続保持して停止した配送を、再起動後に同一配送識別子で次回照合へ引き継ぐ（REQ-WS-033）。
+  action restartFromStoppedUnconfirmed(extAlreadyStarted: bool): bool = all {
+    phase == PhaseStopped,
+    persisted_unconfirmed_key == Some(pending_delivery_key),
+    db_committed_dispatch == None,
+    phase' = PhaseHeld,
+    current_gen' = current_gen,
+    pending_delivery_key' = pending_delivery_key,
+    external_fact' = if (extAlreadyStarted) ExtRunning else ExtNotStarted,
+    knowledge' = KnowUnknown,
+    old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = (gen1_restart_unreconciled or (current_gen == 1)),
+    reassign_allowed' = reassign_allowed,
+    stop_requested' = false,
+    stop_during_task_list' = false,
+    stop_during_worker_start' = false,
+    requests_at_stop' = 0,
+    actual_starts_at_stop' = 0,
+    external_dispatch' = if (extAlreadyStarted) Some(current_gen) else None,
+    db_committed_gen' = None,
+    db_committed_dispatch' = None,
+    db_committed_key' = None,
+    persisted_unconfirmed_key' = None,
+    reopened_db_gen' = reopened_db_gen,
+    reopened_db_dispatch' = reopened_db_dispatch,
+    reopened_db_key' = reopened_db_key,
+    committed_gens' = committed_gens,
+    requests_by_gen' = requests_by_gen,
+    actual_starts_by_gen' = if (extAlreadyStarted)
+      actual_starts_by_gen.put(current_gen, actual_starts_by_gen.get(current_gen) + 1)
+    else
+      actual_starts_by_gen,
+    late_old_rejected_count' = late_old_rejected_count,
+    restarts_before_commit' = restarts_before_commit + 1,
+    restarts_after_commit' = restarts_after_commit,
+    redelivery_before_commit_count' = redelivery_before_commit_count,
+    redelivery_count_at_last_restart' = redelivery_before_commit_count,
+    last_restart_found_running' = extAlreadyStarted,
+    redelivery_after_commit_count' = redelivery_after_commit_count,
+  }
+
+  // シナリオ 5a：停止後に SQLite を再オープンして確定済みの結果・配送識別子を読み出す。
   action reopenDbAfterStop: bool = all {
     phase == PhaseStopped,
     db_committed_dispatch != None,
@@ -681,6 +839,7 @@ module shell_delivery_stop {
     external_fact' = external_fact,
     knowledge' = knowledge,
     old_run_knowledge' = old_run_knowledge,
+    gen1_restart_unreconciled' = gen1_restart_unreconciled,
     reassign_allowed' = reassign_allowed,
     stop_requested' = stop_requested,
     stop_during_task_list' = stop_during_task_list,
@@ -691,6 +850,7 @@ module shell_delivery_stop {
     db_committed_gen' = db_committed_gen,
     db_committed_dispatch' = db_committed_dispatch,
     db_committed_key' = db_committed_key,
+    persisted_unconfirmed_key' = persisted_unconfirmed_key,
     reopened_db_gen' = db_committed_gen,
     reopened_db_dispatch' = db_committed_dispatch,
     reopened_db_key' = db_committed_key,
@@ -741,11 +901,17 @@ module shell_delivery_stop {
       nondet extAlreadyStarted = Set(true, false).oneOf()
       restartBeforeDbCommit(extAlreadyStarted)
     },
+    restartAfterExternalOutcomeBeforeDbCommit,
     reconcilePendingCommit,
     restartAfterDbCommit,
     requestStop,
     abortBeforeWorkerStart,
     finishStopAfterCommit,
+    finishStopPreservingUnconfirmed,
+    {
+      nondet extAlreadyStarted = Set(true, false).oneOf()
+      restartFromStoppedUnconfirmed(extAlreadyStarted)
+    },
     reopenDbAfterStop,
   }
 
@@ -753,13 +919,14 @@ module shell_delivery_stop {
   // 6. 安全性不変条件（Veil 規則に従い `invariant` ではなく `inv` / `*Inv` を使用）
   // ===========================================================================
 
-  // シナリオ 1：旧 Run の照合前（KnowUnknown）および旧担当生存確認後（KnowAlive）は新世代（gen=2）の要求・実起動が 0。
+  // シナリオ 1：旧 Run の照合前（KnowUnknown）・旧担当生存確認後（KnowAlive）・
+  // および世代 1 の確定前再起動が未照合の間（gen1_restart_unreconciled）は新世代（gen=2）の要求・実起動が 0（REQ-WS-033）。
   val noNewGenBeforeReconcileOrWhileOldAliveInv: bool =
-    (old_run_knowledge == KnowUnknown or old_run_knowledge == KnowAlive) implies (
+    (old_run_knowledge == KnowUnknown or old_run_knowledge == KnowAlive or gen1_restart_unreconciled) implies (
       requests_by_gen.get(2) == 0 and actual_starts_by_gen.get(2) == 0
     )
 
-  // シナリオ 2：新世代（gen=2）の DB 確定後、遅れた旧世代の結果で確定内容が上書きされない。
+  // シナリオ 2：新世代（gen=2）の DB 確定後、遅れた旧世代の結果で確定内容が上書きされない（REQ-WS-018, REQ-WS-019）。
   val lateOldResultNeverOverwritesCurrentCommitInv: bool =
     committed_gens.contains(2) implies (
       db_committed_gen == Some(2)
@@ -767,7 +934,7 @@ module shell_delivery_stop {
         and db_committed_key == Some(2)
     )
 
-  // シナリオ 3：DB 確定後の再要求 0、確定済み配送の配送識別子一致、外部実起動済みの再起動での追加再配送 0、同一世代実起動上限 1。
+  // シナリオ 3：DB 確定後の再要求 0、確定済み配送の配送識別子一致、外部実起動済みの再起動での追加再配送 0、同一世代実起動上限 1（REQ-WS-020, REQ-WS-033）。
   val restartCommitConsistencyInv: bool = and {
     redelivery_after_commit_count == 0,
     (db_committed_dispatch != None) implies (db_committed_key == Some(pending_delivery_key)),
@@ -778,7 +945,7 @@ module shell_delivery_stop {
     actual_starts_by_gen.get(2) <= 1,
   }
 
-  // シナリオ 4：task-list 中の停止要求後は現世代の新規要求・実起動が増えず（差分 0）、DB に新規起動確定なし。
+  // シナリオ 4：task-list 中の停止要求後は現世代の新規要求・実起動が増えず（差分 0）、DB に新規起動確定なし（REQ-WS-033）。
   val noStartAfterStopDuringTaskListInv: bool =
     stop_during_task_list implies (
       requests_by_gen.get(current_gen) == requests_at_stop
@@ -786,13 +953,17 @@ module shell_delivery_stop {
         and db_committed_dispatch == None
     )
 
-  // シナリオ 5：worker-start 開始後の停止要求では DB 確定済みで停止し、停止時点以降に新規起動要求が増えない（差分 0）。
+  // シナリオ 5：worker-start 開始後の停止要求で停止するとき、停止時点以降に新規起動要求が増えず、
+  // かつ「既知の結果を SQLite へ確定した停止」または「成否不明の配送を同一配送識別子で永続保持した停止」のいずれかを満たす（REQ-WS-033）。
   val startedWorkPersistedOnStopInv: bool =
     (stop_during_worker_start and phase == PhaseStopped) implies (
-      db_committed_dispatch != None
-        and db_committed_gen == Some(current_gen)
-        and db_committed_key == Some(pending_delivery_key)
-        and requests_by_gen.get(current_gen) == requests_at_stop
+      requests_by_gen.get(current_gen) == requests_at_stop
+        and (
+          (db_committed_dispatch != None
+            and db_committed_gen == Some(current_gen)
+            and db_committed_key == Some(pending_delivery_key))
+          or (persisted_unconfirmed_key == Some(pending_delivery_key))
+        )
     )
 
   val inv: bool = and {

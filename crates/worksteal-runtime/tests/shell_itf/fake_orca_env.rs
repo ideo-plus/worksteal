@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use rusqlite::{Connection, OpenFlags};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use worksteal_domain::{GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
@@ -16,6 +17,8 @@ use worksteal_runtime::{
   RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient, StartupOutcome, SyncDriver,
   TaskUlid, WorktreePath,
 };
+
+use crate::expected_state::ShellKnowledge;
 
 pub const ALPHA: &str = "acme/alpha";
 const SECRET_ENV: &str = "WORKSTEAL_WEBHOOK_SECRET";
@@ -47,11 +50,18 @@ impl FakeOrcaSyncEnv {
       db.display()
     );
     fs::write(dir.path().join("worksteal.yaml"), yaml).map_err(|e| format!("write config: {e}"))?;
-    fs::write(dir.path().join("clock"), "0\n").map_err(|e| format!("write clock: {e}"))?;
-    fs::write(dir.path().join("calls"), "").map_err(|e| format!("write calls: {e}"))?;
-    fs::write(dir.path().join("starts"), "").map_err(|e| format!("write starts: {e}"))?;
-    fs::write(dir.path().join("start-requests"), "").map_err(|e| format!("write start-requests: {e}"))?;
-    fs::write(dir.path().join("listing"), EMPTY_LISTING).map_err(|e| format!("write listing: {e}"))?;
+    for (name, content) in [
+      ("clock", "0\n"),
+      ("dispatch-seq", "0\n"),
+      ("calls", ""),
+      ("starts", ""),
+      ("start-requests", ""),
+      ("issued-dispatches", ""),
+      ("listing", EMPTY_LISTING),
+      ("old-verdict", "unknown\n"),
+    ] {
+      fs::write(dir.path().join(name), content).map_err(|e| format!("write {name}: {e}"))?;
+    }
     let root = WorktreePath::parse(&dir.path().join("worktrees")).map_err(|e| format!("worktree root: {e}"))?;
     let sample = HostBudgetSample {
       kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
@@ -67,7 +77,7 @@ impl FakeOrcaSyncEnv {
       notifier: FakeNotifier::new(),
       now: 1_000_000,
     };
-    env.boot_and_restart()?;
+    let _ = env.boot_and_restart()?;
     Ok(env)
   }
 
@@ -114,6 +124,11 @@ impl FakeOrcaSyncEnv {
     fs::write(self.dir.path().join("clock"), "0\n").map_err(|e| format!("reset clock: {e}"))
   }
 
+  /// 偽 Orca の呼び出しログ（`calls`）を読む。
+  pub fn read_calls(&self) -> Result<String, String> {
+    fs::read_to_string(self.dir.path().join("calls")).map_err(|e| format!("read calls: {e}"))
+  }
+
   /// 同期点フラグファイルを書く／消す。
   pub fn set_flag(&self, name: &str, enabled: bool) -> Result<(), String> {
     let path = self.dir.path().join(name);
@@ -123,6 +138,43 @@ impl FakeOrcaSyncEnv {
       fs::remove_file(path).map_err(|e| format!("clear flag {name}: {e}"))
     } else {
       Ok(())
+    }
+  }
+
+  /// 偽 Orca の旧 Run `worker-show` 応答（`unknown` / `live` / `exited`）を設定する。
+  pub fn set_old_worker_verdict(&self, verdict: &str) -> Result<(), String> {
+    fs::write(self.dir.path().join("old-verdict"), format!("{verdict}\n"))
+      .map_err(|e| format!("write old-verdict: {e}"))
+  }
+
+  /// 偽 Orca バイナリへ `task-list` および `worker-show` を実際に実行し、旧 Run の照合結果を観測する。
+  pub fn query_old_run_verdict(&self, marker: &str) -> Result<ShellKnowledge, String> {
+    let fake = write_fake_orca_script(self.dir.path())?;
+    let list_out = Command::new(fake.as_path())
+      .args(["orchestration", "task-list", "--run=run_clock"])
+      .output()
+      .map_err(|e| format!("run fake-orca task-list: {e}"))?;
+    if !list_out.status.success() {
+      return Ok(ShellKnowledge::Unknown);
+    }
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).map_err(|e| format!("parse task-list: {e}"))?;
+    let tasks = list_json["result"]["tasks"].as_array().ok_or_else(|| "task-list missing tasks array".to_string())?;
+    let found = tasks.iter().any(|t| t["title"].as_str().is_some_and(|title| title.contains(marker)));
+    if !found {
+      return Ok(ShellKnowledge::NotStarted);
+    }
+    let show_out = Command::new(fake.as_path())
+      .args(["orchestration", "worker-show", "--dispatch=ctx_old"])
+      .output()
+      .map_err(|e| format!("run fake-orca worker-show: {e}"))?;
+    if !show_out.status.success() {
+      return Ok(ShellKnowledge::Unknown);
+    }
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).map_err(|e| format!("parse worker-show: {e}"))?;
+    match show_json["result"]["projection"]["liveness"]["verdict"].as_str() {
+      | Some("live") => Ok(ShellKnowledge::Alive),
+      | Some("exited") => Ok(ShellKnowledge::Exited),
+      | _ => Ok(ShellKnowledge::Unknown),
     }
   }
 
@@ -138,7 +190,7 @@ impl FakeOrcaSyncEnv {
     fs::write(self.dir.path().join("listing"), body).map_err(|e| format!("write listing: {e}"))
   }
 
-  /// 偽 Orca の外部結果判明ログ（`starts`）へ確定した起動の印を 1 行記録する（`resolveExternalStart` / 外部起動済み再起動用）。
+  /// 偽 Orca の外部結果判明ログ（`starts`）へ確定した起動の印を 1 行記録する。
   pub fn record_external_start_resolved(&self, marker: &str) -> Result<(), String> {
     let path = self.dir.path().join("starts");
     let mut text = fs::read_to_string(&path).map_err(|e| format!("read starts: {e}"))?;
@@ -150,24 +202,31 @@ impl FakeOrcaSyncEnv {
   }
 
   /// 旧 Run 確認後の `acknowledge-orca-run` に相当する旧世代 Launch 行の `dead_letter` 化と
-  /// 確認済み作業ツリーパスの記録を SQLite へ反映する。
+  /// 確認済み作業ツリーパスの記録を、同一 SQLite トランザクション内で原子的に確定する。
   pub fn acknowledge_old_launch_dead_letter(
     &self,
     idempotency_key: &str,
     worktree: &WorktreePath,
   ) -> Result<(), String> {
-    let db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
-    db.execute(
-      "UPDATE outbox_entries SET status = 'dead_letter', last_error_code = 'OrcaRunAcknowledged' WHERE idempotency_key = ?1",
-      [idempotency_key],
-    )
-    .map_err(|e| format!("update dead_letter: {e}"))?;
-    db.execute(
+    let mut db = Connection::open(self.db_path()).map_err(|e| format!("open sqlite rw: {e}"))?;
+    let tx = db.transaction().map_err(|e| format!("begin tx: {e}"))?;
+    let updated = tx
+      .execute(
+        "UPDATE outbox_entries SET status = 'dead_letter', last_error_code = 'OrcaRunAcknowledged' WHERE idempotency_key = ?1",
+        [idempotency_key],
+      )
+      .map_err(|e| format!("update dead_letter: {e}"))?;
+    if updated != 1 {
+      return Err(format!(
+        "acknowledge_old_launch_dead_letter expected 1 row for {idempotency_key}, updated {updated}"
+      ));
+    }
+    tx.execute(
       "UPDATE worker_dispatches SET worktree_path = COALESCE(worktree_path, ?1) WHERE repo_id = ?2",
       rusqlite::params![worktree.as_path().display().to_string(), ALPHA],
     )
     .map_err(|e| format!("update worktree: {e}"))?;
-    Ok(())
+    tx.commit().map_err(|e| format!("commit tx: {e}"))
   }
 
   /// DB 確定前クラッシュ（未起動）の `InFlight` 永続化状態（`status='in_flight', last_error_code=NULL`）を再現する。
@@ -186,12 +245,12 @@ impl FakeOrcaSyncEnv {
   }
 
   /// 同じ設定と SQLite から再起動する（`Restarted` 入力を流す）。
-  pub fn boot_and_restart(&mut self) -> Result<(), String> {
+  pub fn boot_and_restart(&mut self) -> Result<bool, String> {
     self.boot_and_restart_until(None)
   }
 
-  /// 同じ設定と SQLite から再起動し、必要なら模擬時計の同期点で停止する。
-  pub fn boot_and_restart_until(&mut self, stop_at_sim_secs: Option<u64>) -> Result<(), String> {
+  /// 同じ設定と SQLite から再起動し、必要なら模擬時計の同期点で停止する。戻り値は `report.interrupted`。
+  pub fn boot_and_restart_until(&mut self, stop_at_sim_secs: Option<u64>) -> Result<bool, String> {
     self.core = None;
     let core = StartupOutcome::boot(&self.config_path(), &Self::env_snapshot(), Self::healthy_budget()?)
       .map_err(|e| format!("boot: {e:?}"))?;
@@ -199,8 +258,8 @@ impl FakeOrcaSyncEnv {
     self.drive(RuntimeInput::Restarted, stop_at_sim_secs)
   }
 
-  /// `SyncDriver` で入力を 1 ラウンド実行する。`stop_at_sim_secs` 指定時は模擬時計の同期点で停止要求を発生させる。
-  pub fn drive(&mut self, input: RuntimeInput, stop_at_sim_secs: Option<u64>) -> Result<(), String> {
+  /// `SyncDriver` で入力を 1 ラウンド実行し、`report.interrupted` を返す。
+  pub fn drive(&mut self, input: RuntimeInput, stop_at_sim_secs: Option<u64>) -> Result<bool, String> {
     let mut orca = build_clocked_orca(self.dir.path())?;
     let driver = SyncDriver::new(self.config_path(), Self::env_snapshot());
     let mut ports = PortBundle {
@@ -227,19 +286,22 @@ impl FakeOrcaSyncEnv {
     if let Some(fatal) = report.fatal {
       return Err(format!("fatal runtime error: {fatal:?}"));
     }
-    Ok(())
+    Ok(report.interrupted)
   }
 
-  /// 偽 Orca の履歴から、世代別の起動要求回数・実起動回数を独立に読み取る。
+  /// 偽 Orca の履歴から、世代別の起動要求回数・実起動回数・未登録マーカー要求数を独立に読み取る。
   pub fn read_orca_history(&self, gen_to_marker: &BTreeMap<u64, String>) -> Result<OrcaHistory, String> {
     let req_text =
       fs::read_to_string(self.dir.path().join("start-requests")).map_err(|e| format!("read start-requests: {e}"))?;
     let start_text = fs::read_to_string(self.dir.path().join("starts")).map_err(|e| format!("read starts: {e}"))?;
     let mut requests = BTreeMap::from([(1_u64, 0_u64), (2_u64, 0_u64)]);
     let mut actual_starts = BTreeMap::from([(1_u64, 0_u64), (2_u64, 0_u64)]);
+    let mut unregistered_requests = 0_u64;
     for line in req_text.lines().filter(|l| !l.is_empty()) {
       if let Some(generation) = match_gen_by_marker(line, gen_to_marker) {
         *requests.entry(generation).or_insert(0) += 1;
+      } else {
+        unregistered_requests += 1;
       }
     }
     for line in start_text.lines().filter(|l| !l.is_empty()) {
@@ -247,17 +309,30 @@ impl FakeOrcaSyncEnv {
         *actual_starts.entry(generation).or_insert(0) += 1;
       }
     }
-    Ok(OrcaHistory { requests, actual_starts })
+    Ok(OrcaHistory { requests, actual_starts, unregistered_requests })
   }
 
-  /// 実 SQLite を読み取り専用で再オープンし、確定済み dispatch 行を独立に読み取る。
+  /// 偽 Orca が実際に発行した `dispatch_id` の履歴（`marker -> dispatch_id`）を独立に読み取る。
+  pub fn read_issued_dispatches(&self) -> Result<BTreeMap<String, String>, String> {
+    let text = fs::read_to_string(self.dir.path().join("issued-dispatches"))
+      .map_err(|e| format!("read issued-dispatches: {e}"))?;
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+      if let Some((dispatch_id, marker)) = line.split_once('\t') {
+        out.insert(marker.to_string(), dispatch_id.to_string());
+      }
+    }
+    Ok(out)
+  }
+
+  /// 実 SQLite を読み取り専用で再オープンし、全 dispatch 行＋outbox 行を独立に読み取る。
   pub fn read_sqlite_committed(&self, task: &TaskUlid) -> Result<Vec<SqliteDispatchRow>, String> {
     let _ = ReadOnlySnapshot::load(&self.db_path()).map_err(|e| format!("ReadOnlySnapshot::load: {e:?}"))?;
     let db = Connection::open_with_flags(self.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
       .map_err(|e| format!("open sqlite ro: {e}"))?;
     let mut stmt = db
       .prepare(
-        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status
+        "SELECT d.epoch, d.dispatch_id, o.idempotency_key, o.status, o.last_error_code
          FROM worker_dispatches d
          LEFT JOIN outbox_entries o
            ON o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch AND o.effect_type = 'SpawnWorker'
@@ -274,6 +349,7 @@ impl FakeOrcaSyncEnv {
           dispatch_id: row.get(1)?,
           idempotency_key: row.get(2)?,
           outbox_status: row.get(3)?,
+          last_error_code: row.get(4)?,
         })
       })
       .map_err(|e| format!("query sqlite: {e}"))?
@@ -288,6 +364,7 @@ impl FakeOrcaSyncEnv {
 pub struct OrcaHistory {
   pub requests: BTreeMap<u64, u64>,
   pub actual_starts: BTreeMap<u64, u64>,
+  pub unregistered_requests: u64,
 }
 
 /// 実 SQLite の `worker_dispatches` + `outbox_entries` 行。
@@ -297,6 +374,7 @@ pub struct SqliteDispatchRow {
   pub dispatch_id: Option<String>,
   pub idempotency_key: Option<String>,
   pub outbox_status: Option<String>,
+  pub last_error_code: Option<String>,
 }
 
 fn match_gen_by_marker(line: &str, gen_to_marker: &BTreeMap<u64, String>) -> Option<u64> {
@@ -306,6 +384,10 @@ fn match_gen_by_marker(line: &str, gen_to_marker: &BTreeMap<u64, String>) -> Opt
     }
   }
   None
+}
+
+fn posix_single_quote(raw: &str) -> String {
+  format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
 fn build_clocked_orca(root: &Path) -> Result<OrcaCliAdapter, String> {
@@ -326,8 +408,9 @@ fn build_clocked_orca(root: &Path) -> Result<OrcaCliAdapter, String> {
 }
 
 fn write_fake_orca_script(root: &Path) -> Result<AbsoluteProgram, String> {
+  let quoted_root = posix_single_quote(&root.display().to_string());
   let script = r#"#!/bin/sh
-cd '@ROOT@' || exit 1
+cd @QUOTED_ROOT@ || exit 1
 case "$1:$2" in
   check:*) echo 'OK: 0/8'; exit 0 ;;
   orchestration:task-list)
@@ -336,6 +419,11 @@ case "$1:$2" in
     if [ -f marked ] && [ ! -f hidden ] && [ -s listing ]; then
       result=$(cat listing)
     fi
+    ;;
+  orchestration:worker-show)
+    verb=show; seconds=1
+    verdict=$(tr -d '\n' < old-verdict)
+    result="{\"projection\":{\"liveness\":{\"verdict\":\"$verdict\"}}}"
     ;;
   orchestration:worker-stop)
     verb=stop; seconds=1; result='{}'
@@ -355,10 +443,17 @@ case "$1:$2" in
       echo "$verb" >> calls
       exit 1
     fi
+    read -r seq < dispatch-seq || seq=0
+    seq=$((seq + 1))
+    echo "$seq" > dispatch-seq
+    did="ctx_clock_$seq"
+    marker=$(printf '%s' "$title" | awk '{print $1}')
+    printf '%s\t%s\n' "$did" "$marker" >> issued-dispatches
+    printf '%s\n' "$did" > latest-dispatch
     if [ ! -f defer-outcome ]; then
       echo "$title" >> starts
     fi
-    result='{"dispatchId":"ctx_clock"}'
+    result="{\"dispatchId\":\"$did\"}"
     if [ -f lose ]; then
       touch marked
       result='{}'
@@ -366,7 +461,11 @@ case "$1:$2" in
     ;;
   orchestration:worker-list)
     verb=workers; seconds=1
-    result='{"workers":[{"taskId":"old","dispatchId":"ctx_clock"}],"page":{"hasMore":false}}'
+    did="ctx_clock_1"
+    if [ -s latest-dispatch ]; then
+      did=$(tr -d '\n' < latest-dispatch)
+    fi
+    result="{\"workers\":[{\"taskId\":\"old\",\"dispatchId\":\"$did\"}],\"page\":{\"hasMore\":false}}"
     ;;
   record-start:*)
     if [ -f gate-down ]; then
@@ -383,8 +482,7 @@ echo "$verb" >> calls
 printf '{"ok":true,"result":%s}\n' "$result"
 "#;
   let path = root.join("fake-orca");
-  fs::write(&path, script.replace("@ROOT@", &root.display().to_string()))
-    .map_err(|e| format!("write fake-orca: {e}"))?;
+  fs::write(&path, script.replace("@QUOTED_ROOT@", &quoted_root)).map_err(|e| format!("write fake-orca: {e}"))?;
   fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod fake-orca: {e}"))?;
   AbsoluteProgram::new(&path).map_err(|e| format!("program: {e:?}"))
 }

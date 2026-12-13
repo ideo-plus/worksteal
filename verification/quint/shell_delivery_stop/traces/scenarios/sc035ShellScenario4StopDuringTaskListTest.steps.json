@@ -1,0 +1,1 @@
+{"steps":[{"action":"beginTaskList","args":["1"],"expect_fail":false},{"action":"requestStop","args":[],"expect_fail":false},{"action":"abortBeforeWorkerStart","args":[],"expect_fail":false}],"test":"sc035ShellScenario4StopDuringTaskListTest"}
