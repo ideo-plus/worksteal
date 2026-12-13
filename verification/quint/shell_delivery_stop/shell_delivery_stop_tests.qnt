@@ -51,12 +51,22 @@ module shell_delivery_stop_tests {
       .then(restartBeforeDbCommit(true))
       .then(allowReassign.fail())
 
+  // シナリオ 1d ガード否定（Issue #73 案 1）：一覧不在（ExtNotStarted）の自動照合のみでは KnowUnknown のままであり、
+  // 運用者の明示確認なしに allowReassign は拒否される。
+  run sc035ShellScenario1AutoNotStartedReassignFailTest =
+    init
+      .then(seedUnknownOldLaunch(ExtNotStarted))
+      .then(reconcileOldRun)
+      .then(allowReassign.fail())
+
   // シナリオ 2a（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：
-  // 旧起動が未起動であることを確認後に新世代で一度起動し確定。遅れた旧結果は現世代確定を変更しない。
+  // 自動照合では未確定のまま保留され、運用者の明示確認（operatorConfirmNotStarted）後に新世代で一度起動し確定。
+  // 遅れた旧結果は現世代確定を変更しない。
   run sc012And035ShellScenario2ReassignAfterNotStartedTest =
     init
       .then(seedUnknownOldLaunch(ExtNotStarted))
       .then(reconcileOldRun)
+      .then(operatorConfirmNotStarted)
       .then(allowReassign)
       .then(beginTaskList(2))
       .then(requestStart(2))
@@ -65,11 +75,37 @@ module shell_delivery_stop_tests {
       .then(deliverLateOldResult(1))
       .expect(
         inv
+          and operator_confirmed_not_started
           and requests_by_gen.get(2) == 1
           and actual_starts_by_gen.get(2) == 1
           and db_committed_gen == Some(2)
           and db_committed_dispatch == Some(2)
           and late_old_rejected_count == 1
+      )
+
+  // シナリオ 6（SC-035 / REQ-WS-033 / Issue #73 契約②）：
+  // stop_unknown 発生後は worker-stop を再実行せず worker-show で終了を確認し、終了確定後のみ新世代へ進める。
+  run sc035ShellScenario6StopUnknownMonitorUntilExitedTest =
+    init
+      .then(seedUnknownOldLaunch(ExtRunning))
+      .then(reconcileOldRun)
+      .then(observeStopUnknown)
+      .then(monitorStopUnknown(false))
+      .then(monitorStopUnknown(true))
+      .then(allowReassign)
+      .then(beginTaskList(2))
+      .then(requestStart(2))
+      .then(resolveExternalStart(2))
+      .then(commitDeliveryToDb(2))
+      .expect(
+        inv
+          and stop_worker_calls_after_unknown == 0
+          and stop_unknown_notified
+          and stop_show_checks == 2
+          and stop_confirmed_exited
+          and requests_by_gen.get(2) == 1
+          and actual_starts_by_gen.get(2) == 1
+          and db_committed_gen == Some(2)
       )
 
   // シナリオ 2b（SC-012, SC-035 / REQ-WS-018, REQ-WS-019, REQ-WS-033）：

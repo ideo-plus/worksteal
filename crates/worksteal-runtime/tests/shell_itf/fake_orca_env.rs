@@ -408,6 +408,16 @@ impl FakeOrcaSyncEnv {
     }
   }
 
+  /// 実 `SqliteStore::confirm_not_started` を実行して対象キーを未起動確認済みへ進める（Issue #73 案 1a）。
+  pub fn confirm_not_started_via_store(&mut self, key: &IdempotencyKey) -> Result<(), String> {
+    self.core = None;
+    let mut store = SqliteStore::open(&self.db_path(), 1000).map_err(|e| format!("open sqlite: {e:?}"))?;
+    let _ = store
+      .confirm_not_started(key, TimestampSecs::new(self.now))
+      .map_err(|e| format!("confirm_not_started failed: {e:?}"))?;
+    Ok(())
+  }
+
   /// 実 `SqliteStore::acknowledge_orca_run` と `OrcaCliAdapter::reconcile_worker` を通じて旧 Run を受け入れる。
   /// 旧担当の不在・終了が確認できない場合、実ランタイム自身が `StoreError::RecoveryHeld` で拒否する。
   pub fn acknowledge_old_run_via_store(&mut self, next_run: &str) -> Result<Vec<AcknowledgedLaunch>, String> {
@@ -419,26 +429,31 @@ impl FakeOrcaSyncEnv {
     let tree_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
     let layout = ChildWorktreeLayout::new(tree_root.clone(), tree_root, "ws").map_err(|e| format!("layout: {e:?}"))?;
     let (_, acknowledged) = store
-      .acknowledge_orca_run((next_run, &hash), TimestampSecs::new(self.now), |previous, order, prior| {
-        let old_run = previous.ok_or_else(|| StoreError::RecoveryHeld("previous run is unknown".into()))?;
-        let old_caller = base_caller
-          .clone()
-          .with_run(old_run)
-          .map_err(|e| StoreError::RecoveryHeld(format!("invalid previous run: {e:?}")))?;
-        let dispatch =
-          OrcaCliAdapter::reconcile_worker(&old_caller, &order.launch.idempotency_key, prior.dispatch.as_ref())
-            .map_err(|e| StoreError::RecoveryHeld(format!("old run reconciliation refused: {e:?}")))?;
-        let worktree =
-          prior.worktree.clone().or_else(|| layout.child_path(&order.launch.task, order.launch.epoch).ok());
-        match dispatch {
-          | None => Ok(LaunchReconciliation::NotStarted(worktree)),
-          | Some(dispatch) => {
-            let worktree =
-              worktree.ok_or_else(|| StoreError::RecoveryHeld("exited launch missing prior worktree".into()))?;
-            Ok(LaunchReconciliation::Exited { dispatch, worktree })
-          },
-        }
-      })
+      .acknowledge_orca_run(
+        (next_run, &hash),
+        TimestampSecs::new(self.now),
+        |previous, order, prior| {
+          let old_run = previous.ok_or_else(|| StoreError::RecoveryHeld("previous run is unknown".into()))?;
+          let old_caller = base_caller
+            .clone()
+            .with_run(old_run)
+            .map_err(|e| StoreError::RecoveryHeld(format!("invalid previous run: {e:?}")))?;
+          let dispatch =
+            OrcaCliAdapter::reconcile_worker(&old_caller, &order.launch.idempotency_key, prior.dispatch.as_ref())
+              .map_err(|e| StoreError::RecoveryHeld(format!("old run reconciliation refused: {e:?}")))?;
+          let worktree =
+            prior.worktree.clone().or_else(|| layout.child_path(&order.launch.task, order.launch.epoch).ok());
+          match dispatch {
+            | None => Ok(LaunchReconciliation::NotStarted(worktree)),
+            | Some(dispatch) => {
+              let worktree =
+                worktree.ok_or_else(|| StoreError::RecoveryHeld("exited launch missing prior worktree".into()))?;
+              Ok(LaunchReconciliation::Exited { dispatch, worktree })
+            },
+          }
+        },
+        &mut |_, _, _| Ok(worksteal_runtime::StopReconciliation::Absent),
+      )
       .map_err(|e| format!("acknowledge_orca_run failed: {e:?}"))?;
     self.current_run = next_run.to_string();
     Ok(acknowledged)

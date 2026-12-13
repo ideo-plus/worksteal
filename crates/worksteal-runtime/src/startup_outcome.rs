@@ -18,13 +18,15 @@ pub struct StartupOutcome {
   code: &'static str,
   violations: Vec<ConfigViolation>,
   database_created: bool,
+  stop_counts: Option<(u64, u64)>,
 }
 
-/// 起動の照合で Orca の Run が替わり、配送を始めた起動命令が残っていた（REV46-006）。
+/// 起動の照合で Orca の Run が替わっていた（REV46-006・REV31-003）。
 pub(crate) const ORCA_RUN_CHANGED: &str = "orca_run_changed";
 
-/// `orca_run_changed` の回復手順（REV47-001）。固定の文で、パスも値も入れない。
-const ORCA_RUN_CHANGED_REMEDY: &str = "stop the service (launchctl bootout), run worksteal acknowledge-orca-run \
+/// `orca_run_changed` の回復手順（REV47-001・REV31-003）。固定の文で、パスも値も入れない。
+const ORCA_RUN_CHANGED_REMEDY: &str = "worker stops of the recorded run stay suspended while the service is stopped; \
+                                       stop the service (launchctl bootout), run worksteal acknowledge-orca-run \
                                        --config <path>, then start it again (launchctl bootstrap)";
 
 impl StartupOutcome {
@@ -41,12 +43,44 @@ impl StartupOutcome {
       code,
       violations: violations.to_vec(),
       database_created: false,
+      stop_counts: None,
     }
   }
 
   /// 実行環境の異常で止めた（終了コード 3、固定の理由 1 行。`code` は構造化ログの固定の識別子。DB を作ったかを添える）。
   pub fn runtime_failure(code: &'static str, reason: &str, database_created: bool) -> Self {
-    Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), code, violations: Vec::new(), database_created }
+    Self {
+      exit_code: 3,
+      stderr: format!("worksteal: {reason}\n"),
+      code,
+      violations: Vec::new(),
+      database_created,
+      stop_counts: None,
+    }
+  }
+
+  /// 記録済みの Run と異なるため起動を止めた（REV46-006・REV31-003・D1）。
+  pub fn orca_run_changed(stop_counts: Option<(u64, u64)>) -> Self {
+    let reason = match stop_counts {
+      | Some((pending, identified)) => format!(
+        "the orca run changed; worker stops of the recorded run stay suspended while the service is stopped ({pending} \
+         worker stops wait for the recorded run, {identified} identified worker stops of a previous run still hold new \
+         launches); stop the service (launchctl bootout), run `worksteal acknowledge-orca-run --config <path>`, then \
+         start it again (launchctl bootstrap)"
+      ),
+      | None => "the orca run changed; worker stops of the recorded run stay suspended while the service is stopped \
+                 (an unknown number of worker stops); stop the service (launchctl bootout), run `worksteal \
+                 acknowledge-orca-run --config <path>`, then start it again (launchctl bootstrap)"
+        .to_string(),
+    };
+    Self {
+      exit_code: 3,
+      stderr: format!("worksteal: {reason}\n"),
+      code: ORCA_RUN_CHANGED,
+      violations: Vec::new(),
+      database_created: true,
+      stop_counts,
+    }
   }
 
   pub(crate) fn incomplete_wal() -> Self {
@@ -65,7 +99,13 @@ impl StartupOutcome {
     if self.violations.is_empty() {
       let failed = failed.with_code(self.code);
       return vec![match self.code {
-        | ORCA_RUN_CHANGED => failed.with_remedy(ORCA_RUN_CHANGED_REMEDY),
+        | ORCA_RUN_CHANGED => {
+          let record = failed.with_remedy(ORCA_RUN_CHANGED_REMEDY);
+          match self.stop_counts {
+            | Some((pending, identified)) => record.with_stop_counts(pending, identified),
+            | None => record,
+          }
+        },
         | _ => failed,
       }];
     }
@@ -142,6 +182,7 @@ fn store_failed(error: &StoreError) -> StartupOutcome {
     code: "store_failed",
     violations: Vec::new(),
     database_created: true,
+    stop_counts: None,
   }
 }
 
@@ -152,6 +193,7 @@ fn hydrate_failed(error: &HydrateError) -> StartupOutcome {
     code: "hydrate_failed",
     violations: Vec::new(),
     database_created: true,
+    stop_counts: None,
   }
 }
 

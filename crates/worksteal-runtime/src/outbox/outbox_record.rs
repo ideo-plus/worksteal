@@ -34,10 +34,16 @@ impl OutboxRecord {
   pub(crate) const DIRECT_GATE: &'static str = "GateRecordPendingDirect";
   pub(crate) const LOCATED_GATE: &'static str = "GateRecordPendingLocated";
   pub(crate) const EXITED_DIRECT: &'static str = "OrcaRunExitedDirect";
+  pub(crate) const STOP_UNKNOWN: &'static str = "StopUnknown";
 
   /// 起動の応答が不明で印の照合を待っている。
   pub fn start_unconfirmed(&self) -> bool {
     matches!(self.last_error.as_deref(), Some(Self::START_UNCONFIRMED | Self::SEND_MARKER))
+  }
+
+  /// `worker-stop` が `stop_unknown` を返し、`worker-show` による終了確認監視中である。
+  pub fn stop_unknown(&self) -> bool {
+    matches!(self.payload, OutboxPayload::Interrupt(_)) && self.last_error.as_deref() == Some(Self::STOP_UNKNOWN)
   }
 
   pub(crate) fn direct_gate(&self) -> bool {
@@ -95,7 +101,9 @@ fn notice_task(message: &crate::LieutenantMessage) -> Option<TaskUlid> {
     | crate::LieutenantNotice::StopUnconfirmed { task, .. }
     | crate::LieutenantNotice::Handover { task, .. }
     | crate::LieutenantNotice::SnapshotUnavailable { task, .. } => Some(task.clone()),
-    | crate::LieutenantNotice::DeliveryAbandoned { task, .. } => task.clone(),
+    | crate::LieutenantNotice::DeliveryAbandoned { task, .. } | crate::LieutenantNotice::LookupHeld { task, .. } => {
+      task.clone()
+    },
     | crate::LieutenantNotice::ReloadFailed { .. } => None,
   }
 }

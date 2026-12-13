@@ -1,6 +1,6 @@
 //! ドライバに実行させるポート呼び出し。
 
-use crate::{IdempotencyKey, OutboxPayload, RepoId, TaskSnapshotRequest, TaskUlid, WorktreePath};
+use crate::{DispatchId, IdempotencyKey, OutboxPayload, RepoId, TaskSnapshotRequest, TaskUlid, WorktreePath};
 
 /// 核が出す外部呼び出しの要求。結果は入力として核へ戻る。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +36,13 @@ pub enum PortRequest {
     repo: RepoId,
     /// ゲート表示名解決に使う Orca Repo ID。
     orca_repo_id: String,
+  },
+  /// `stop_unknown` 発生後の終了確認監視（`worker-stop` を再送せず `worker-show` のみ実行する）。
+  CheckStopStatus {
+    /// 停止命令の行の冪等キー。
+    key: IdempotencyKey,
+    /// 監視対象の dispatch。
+    dispatch: DispatchId,
   },
   /// 起動前ゲートを問う（世代の発行の前）。
   CheckStartGate {

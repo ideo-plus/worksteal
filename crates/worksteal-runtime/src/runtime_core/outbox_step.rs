@@ -52,7 +52,17 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   fn launch_blocked(&self, row: &OutboxRecord, launch_in_flight: bool) -> bool {
-    row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row))
+    row.is_launch()
+      && !self.needs_receipt(row)
+      && (launch_in_flight || self.previous_run_stops_open() || self.waits_for_prior_launch(row))
+  }
+
+  fn previous_run_stops_open(&self) -> bool {
+    self
+      .outbox
+      .rows()
+      .iter()
+      .any(|row| matches!(&row.payload, OutboxPayload::Interrupt(order) if order.lookup_run.is_some()))
   }
 
   fn release_delivery(&mut self, request: PortRequest, out: &mut RuntimeOutputs) {
@@ -221,6 +231,13 @@ impl<S: CommitSink> RuntimeCore<S> {
       // 配送行が要求する世代の dispatch を読み戻せない間は再起動しない。
       return None;
     }
+    if row.stop_unknown()
+      && let OutboxPayload::Interrupt(order) = &row.payload
+      && let Some(dispatch) = &order.dispatch
+    {
+      batch.transitions.push(transition(&row, OutboxStatus::InFlight { attempt: row.attempts }, row.attempts, None));
+      return Some(PortRequest::CheckStopStatus { key: row.key, dispatch: dispatch.clone() });
+    }
     if row.start_unconfirmed() {
       return self.plan_lookup(&row, batch);
     }
@@ -296,69 +313,137 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn on_delivery(&mut self, input: DeliveryInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     let Some(row) = self.outbox.get(&input.key).cloned() else { return };
     let OutboxStatus::InFlight { attempt } = row.status else { return };
-    let mut batch = CommitBatch::default();
     let attempt = settled_attempt(&row, attempt, &input.outcome);
     match input.outcome {
       | DeliveryOutcome::Prepared { worktree, permitted } => {
-        return self.authorize_prepared(&row, worktree, permitted, now, out);
+        self.authorize_prepared(&row, worktree, permitted, now, out);
       },
+      | DeliveryOutcome::StopUnknown { dispatch, .. } => {
+        self.enter_stop_unknown(&row, attempt, dispatch, now, out);
+      },
+      | DeliveryOutcome::LocatedStopFailed { dispatch, .. } => {
+        self.retry_located_stop(&row, attempt, dispatch, now, out);
+      },
+      | DeliveryOutcome::HandoverUnsafe(error) => self.reject_handover(&row, &error, now, out),
+      | other => {
+        let mut batch = CommitBatch::default();
+        self.apply_delivery_outcome(&row, attempt, other, now, &mut batch);
+        self.record_side(batch, now, out);
+      },
+    }
+  }
+
+  fn apply_delivery_outcome(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    outcome: DeliveryOutcome,
+    now: TimestampSecs,
+    batch: &mut CommitBatch,
+  ) {
+    match outcome {
       | DeliveryOutcome::Launched { receipt, worktree } => {
-        batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
-        batch.dispatches.extend(started(&row, Some(receipt.into_id()), worktree, now));
+        batch.transitions.push(transition(row, OutboxStatus::Delivered, attempt, None));
+        batch.dispatches.extend(started(row, Some(receipt.into_id()), worktree, now));
       },
       | DeliveryOutcome::LaunchedUnrecorded { receipt, worktree, error } => {
-        let code = match &receipt {
-          | crate::StartReceipt::Direct(_) => OutboxRecord::DIRECT_GATE,
-          | crate::StartReceipt::Located(_) | crate::StartReceipt::LocatedAtStop(_) => OutboxRecord::LOCATED_GATE,
-        };
-        let dispatch = receipt.into_id();
-        batch.dispatches.extend(started(&row, Some(dispatch.clone()), worktree, now));
-        batch.audits.push(AuditRecord {
-          event_type: "GateRecordStartFailed",
-          repo: Some(row.repo.clone()),
-          task: row.task.clone(),
-          epoch: row.epoch.map(|epoch| epoch.get()),
-          summary: json!({ "key": row.key.as_str(), "dispatch": dispatch.as_str(), "kind": format!("{:?}", error.kind()) }),
-        });
-        batch.transitions.push(defer(&row, attempt, now, Some(code.into())));
+        record_unrecorded_launch(row, attempt, receipt, worktree, &error, now, batch);
       },
       | DeliveryOutcome::Interrupted => {
         let used = row.attempts;
-        batch.transitions.push(transition(
-          &row,
-          OutboxStatus::FailedRetry { attempt: used, next_at: now },
-          used,
-          (row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)).then(|| "StoppedBeforeStart".into()),
-        ));
+        let code = (row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)).then(|| "StoppedBeforeStart".into());
+        batch.transitions.push(transition(row, OutboxStatus::FailedRetry { attempt: used, next_at: now }, used, code));
       },
       | DeliveryOutcome::StartUnconfirmed(worktree) => {
-        batch.dispatches.extend(started(&row, None, worktree, now));
-        batch.transitions.push(defer(&row, attempt, now, Some(OutboxRecord::START_UNCONFIRMED.into())));
+        batch.dispatches.extend(started(row, None, worktree, now));
+        batch.transitions.push(defer(row, attempt, now, Some(OutboxRecord::START_UNCONFIRMED.into())));
       },
-      | DeliveryOutcome::StartStillUnconfirmed | DeliveryOutcome::HandoverLookupFailed(_) => {
-        batch.transitions.push(defer(&row, attempt, now, None));
+      | DeliveryOutcome::StartStillUnconfirmed(error) => {
+        batch.transitions.push(defer(row, attempt, now, None));
+        if let Some(error) = error {
+          batch.outbox.extend(self.held_notice_for(row, &error));
+        }
       },
-      | DeliveryOutcome::LocatedStopFailed { dispatch, .. } => {
-        return self.retry_located_stop(&row, attempt, dispatch, now, out);
+      | DeliveryOutcome::HandoverLookupFailed(error) | DeliveryOutcome::StartHeld(error) => {
+        batch.transitions.push(retry_unresolved(row, attempt, now));
+        batch.outbox.extend(self.held_notice_for(row, &error));
       },
-      | DeliveryOutcome::Failed(_) if self.must_retry_delivery(&row) => {
-        batch.transitions.push(defer(&row, attempt, now, None));
+      | DeliveryOutcome::StopStillUnknown { .. } => {
+        batch.transitions.push(defer(row, row.attempts, now, Some(OutboxRecord::STOP_UNKNOWN.into())));
       },
-      | DeliveryOutcome::HandoverUnsafe(error) => return self.reject_handover(&row, &error, now, out),
+      | DeliveryOutcome::Failed(error) if self.must_retry_delivery(row) => {
+        batch.transitions.push(defer(row, attempt, now, None));
+        batch.outbox.extend(self.held_notice_for(row, &error));
+      },
       | DeliveryOutcome::Completed => {
-        batch.transitions.push(transition(&row, OutboxStatus::Delivered, attempt, None));
+        batch.transitions.push(transition(row, OutboxStatus::Delivered, attempt, None));
       },
       | DeliveryOutcome::Failed(error) => {
-        self.fail_delivery(&row, attempt, &error, now, &mut batch);
+        self.fail_delivery(row, attempt, &error, now, batch);
       },
+      | DeliveryOutcome::Prepared { .. }
+      | DeliveryOutcome::StopUnknown { .. }
+      | DeliveryOutcome::LocatedStopFailed { .. }
+      | DeliveryOutcome::HandoverUnsafe(_) => {},
     }
-    self.record_side(batch, now, out);
   }
 
   fn must_retry_delivery(&self, row: &OutboxRecord) -> bool {
     row.last_error.as_deref() == Some(LOCATED_STOP_FAILED)
+      || row.stop_unknown()
       || self.launched_unrecorded(row)
-      || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none())
+      || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none() || order.lookup_run.is_some())
+  }
+
+  fn held_notice_for(&self, row: &OutboxRecord, error: &PortError) -> Option<OutboxRecord> {
+    let crate::PortErrorKind::LookupHeld(cause) = error.kind() else { return None };
+    if cause == crate::LookupCause::Unavailable {
+      return None;
+    }
+    let key = crate::IdempotencyKey::parse(&format!("lookup-held:{}:{}", cause.name(), row.key)).ok()?;
+    let stop = matches!(row.payload, OutboxPayload::Interrupt(_));
+    let body = LieutenantNotice::LookupHeld { held_key: row.key.clone(), task: row.task.clone(), stop, cause };
+    self.delivery_notice(row, key, body)
+  }
+
+  fn enter_stop_unknown(
+    &mut self,
+    row: &OutboxRecord,
+    attempt: u32,
+    dispatch: DispatchId,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let mut batch = CommitBatch::default();
+    let mut retry = defer(row, attempt, now, Some(OutboxRecord::STOP_UNKNOWN.into()));
+    retry.located_dispatch = Some(dispatch.clone());
+    batch.transitions.push(retry);
+    batch.audits.push(AuditRecord {
+      event_type: "StopUnknownEntered",
+      repo: Some(row.repo.clone()),
+      task: row.task.clone(),
+      epoch: row.epoch.map(|e| e.get()),
+      summary: json!({"dispatch": dispatch.as_str()}),
+    });
+    if let Some(task) = row.task.clone() {
+      let Ok(key) = crate::IdempotencyKey::parse(&format!("stop-unconfirmed:{}", row.key)) else {
+        out.fatal = Some(super::FatalError::Inconsistent("invalid stop notification key".into()));
+        return;
+      };
+      let body = LieutenantNotice::StopUnconfirmed { task, dispatch };
+      if let Some(notification) = self.delivery_notice(row, key, body) {
+        batch.outbox.push(notification);
+      } else {
+        batch.audits.push(AuditRecord {
+          event_type: "InterruptTargetUnresolved",
+          repo: Some(row.repo.clone()),
+          task: row.task.clone(),
+          epoch: row.epoch.map(|e| e.get()),
+          summary: json!({"key": row.key.as_str()}),
+        });
+      }
+    }
+    self.record_side(batch, now, out);
   }
   fn retry_located_stop(
     &mut self,
@@ -638,7 +723,7 @@ impl<S: CommitSink> RuntimeCore<S> {
 
 fn settled_attempt(row: &OutboxRecord, attempt: u32, outcome: &DeliveryOutcome) -> u32 {
   if row.last_error.as_deref() == Some(OutboxRecord::SEND_MARKER)
-    && !matches!(outcome, DeliveryOutcome::StartStillUnconfirmed | DeliveryOutcome::Prepared { .. })
+    && !matches!(outcome, DeliveryOutcome::StartStillUnconfirmed(_) | DeliveryOutcome::Prepared { .. })
   {
     attempt.saturating_add(1)
   } else {
@@ -672,6 +757,37 @@ fn hold_disclosure(row: &OutboxRecord, attempt: u32, now: TimestampSecs) -> Outb
   let held = attempt.saturating_sub(1);
   let next_at = TimestampSecs::new(now.get().saturating_add(RetrySchedule::MAX_BACKOFF_SECS));
   transition(row, OutboxStatus::FailedRetry { attempt: held, next_at }, held, Some(DISCLOSURE_HELD.into()))
+}
+
+fn record_unrecorded_launch(
+  row: &OutboxRecord,
+  attempt: u32,
+  receipt: crate::StartReceipt,
+  worktree: WorktreePath,
+  error: &PortError,
+  now: TimestampSecs,
+  batch: &mut CommitBatch,
+) {
+  let code = match &receipt {
+    | crate::StartReceipt::Direct(_) => OutboxRecord::DIRECT_GATE,
+    | crate::StartReceipt::Located(_) | crate::StartReceipt::LocatedAtStop(_) => OutboxRecord::LOCATED_GATE,
+  };
+  let dispatch = receipt.into_id();
+  batch.dispatches.extend(started(row, Some(dispatch.clone()), worktree, now));
+  batch.audits.push(AuditRecord {
+    event_type: "GateRecordStartFailed",
+    repo: Some(row.repo.clone()),
+    task: row.task.clone(),
+    epoch: row.epoch.map(|epoch| epoch.get()),
+    summary: json!({ "key": row.key.as_str(), "dispatch": dispatch.as_str(), "kind": format!("{:?}", error.kind()) }),
+  });
+  batch.transitions.push(defer(row, attempt, now, Some(code.into())));
+}
+
+fn retry_unresolved(row: &OutboxRecord, attempt: u32, now: TimestampSecs) -> OutboxTransition {
+  let used = attempt.saturating_sub(1);
+  let next_at = TimestampSecs::new(now.get().saturating_add(RetrySchedule::MAX_BACKOFF_SECS));
+  transition(row, OutboxStatus::FailedRetry { attempt: used, next_at }, used, None)
 }
 
 fn defer(row: &OutboxRecord, attempt: u32, now: TimestampSecs, code: Option<String>) -> OutboxTransition {

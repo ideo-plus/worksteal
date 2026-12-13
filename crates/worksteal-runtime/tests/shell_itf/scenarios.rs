@@ -59,7 +59,12 @@ fn sc_035_shell_itf_scenario1b_old_alive_no_new_start() {
 
 #[test]
 fn sc_012_shell_itf_scenario2a_reassign_after_not_started_and_rejects_late_old_result() {
-  assert_eq!(replay_scenario_ok("sc012And035ShellScenario2ReassignAfterNotStartedTest"), 8);
+  assert_eq!(replay_scenario_ok("sc012And035ShellScenario2ReassignAfterNotStartedTest"), 9);
+}
+
+#[test]
+fn sc_035_shell_itf_scenario6_stop_unknown_monitors_with_worker_show_until_exited() {
+  assert_eq!(replay_scenario_ok("sc035ShellScenario6StopUnknownMonitorUntilExitedTest"), 10);
 }
 
 #[test]
@@ -196,6 +201,18 @@ fn sc_035_negative_control_mutant9_stop_known_outcome_keeps_key_only_fails() {
   assert!(err.contains("db_committed_gen"), "{err}");
 }
 
+#[test]
+fn sc_035_negative_control_mutant10_auto_reconcile_not_started_fails() {
+  let err = replay_mutant_must_fail("mutant_auto_reconcile_not_started");
+  assert!(err.contains("old_run_knowledge"), "{err}");
+}
+
+#[test]
+fn sc_035_negative_control_mutant11_repeat_stop_after_stop_unknown_fails() {
+  let err = replay_mutant_must_fail("mutant_repeat_stop_after_stop_unknown");
+  assert!(err.contains("stop_worker_calls_after_unknown"), "{err}");
+}
+
 // =============================================================================
 // 厳格失敗条件（不正入力ユニット試験：未対応アクション・欠落・重複キー・観測欠落・余剰キー）
 // =============================================================================
@@ -271,6 +288,9 @@ fn missing_observation_and_extra_generation_key_fail_comparison() {
     sqlite_readable: false,
     sqlite_error: None,
     fake_orca_readable: true,
+    operator_confirmed_not_started: false,
+    stop_worker_calls_after_unknown: 0,
+    stop_show_checks: 0,
   };
   let err = compare_expected_observed("obs_missing", &expected, &missing_sqlite).expect_err("missing sqlite must fail");
   assert!(err.contains("missing required SQLite observation"), "{err}");

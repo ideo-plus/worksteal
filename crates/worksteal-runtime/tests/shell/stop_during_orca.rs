@@ -305,8 +305,29 @@ fn sc_014_a_run_switch_stops_the_unidentified_worker_in_its_original_run() {
   world.timer(TimerInput::OutboxDue);
   assert_eq!(world.outbox_status(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())), ["superseded"]);
   world.core = None;
-  assert!(store.bind_orca_run("run_mid").unwrap().admits());
-  assert!(store.bind_orca_run("run_clock").unwrap().admits());
+  assert!(!store.bind_orca_run("run_mid").unwrap().admits());
+  store
+    .acknowledge_orca_run(
+      ("run_mid", ""),
+      TimestampSecs::new(world.now),
+      |_, _, _| panic!("no open launch"),
+      &mut |run, _, _| {
+        assert_eq!(run, "run_old");
+        Ok(worksteal_runtime::StopReconciliation::Identified(
+          worksteal_runtime::DispatchId::parse("ctx_clock").unwrap(),
+        ))
+      },
+    )
+    .unwrap();
+  assert!(!store.bind_orca_run("run_clock").unwrap().admits());
+  store
+    .acknowledge_orca_run(
+      ("run_clock", ""),
+      TimestampSecs::new(world.now + 1),
+      |_, _, _| panic!("no open launch"),
+      &mut |_, _, _| panic!("stop already identified"),
+    )
+    .unwrap();
   let owner = store.load_shell().unwrap().dispatches.pop().unwrap();
   assert_eq!(owner.lookup_run.as_deref(), Some("run_old"));
   let key = worksteal_runtime::IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).unwrap();
@@ -328,13 +349,68 @@ fn sc_014_a_run_switch_stops_the_unidentified_worker_in_its_original_run() {
     host: &mut world.host,
     notifier: &mut world.notifier,
   };
-  let report = SyncDriver::new(config, env()).drive(
+  let report = SyncDriver::new(config.clone(), env()).drive(
     &mut core,
     &mut ports,
     &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now + 3600)),
     RuntimeInput::Restarted,
   );
   assert!(report.fatal.is_none(), "{report:?}");
-  assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "list\nworkers\nstop\n");
+  let report = SyncDriver::new(config, env()).drive(
+    &mut core,
+    &mut ports,
+    &worksteal_runtime::FakeClock::new(TimestampSecs::new(world.now + 3601)),
+    RuntimeInput::Timer(TimerInput::OutboxDue),
+  );
+  assert!(report.fatal.is_none(), "{report:?}");
+  assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "stop\n");
   assert_eq!(world.outbox_status(&format!("interrupt:{ALPHA}:{task}:{}", epoch.get())), ["delivered"]);
+}
+
+/// Issue #73 契約②：`worker-stop` が `stop_unknown` を返したら `worker-stop` を自動再送せず、
+/// `worker-show` による終了確認監視＋担当 Orca Bot への 1 回通知へ切り替え、終了確認後のみ完了する。
+#[test]
+fn sc_035_stop_unknown_monitors_with_worker_show_without_repeating_worker_stop() {
+  use worksteal_domain::{OrcaWorkerStatus, RequestedAction, RestrictedAction};
+  use worksteal_runtime::{ControlInput, IdempotencyKey, LieutenantNotice, OrcaCall, OrcaStatusSample, TaskControl};
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[101]);
+  world.timer(TimerInput::ScheduleRound);
+  let epoch = world.lease_epoch(ALPHA, &task).expect("epoch");
+  let spawn_key = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch.get())).expect("key");
+  let dispatch = world.orca.dispatch_for(&spawn_key).cloned().expect("dispatch");
+  world.orca.set_status(dispatch.clone(), OrcaStatusSample::Known(OrcaWorkerStatus::Working));
+  world
+    .orca
+    .fail_next_stop(worksteal_runtime::PortError::new(worksteal_runtime::PortErrorKind::StopUnknown, "stop_unknown"));
+
+  world.control(ControlInput::Task(TaskControl::RequestRestricted {
+    repo: repo(ALPHA),
+    task: task.clone(),
+    action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+  }));
+  let stop_key = format!("interrupt:{ALPHA}:{task}:{}", epoch.get());
+  assert_eq!(world.outbox_status(&stop_key), ["failed_retry"]);
+  let stop_calls = |calls: &[OrcaCall]| calls.iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
+  assert_eq!(stop_calls(world.orca.calls()), 1, "worker-stop was called once");
+  let stop_notices = |messages: &[worksteal_runtime::LieutenantMessage]| {
+    messages.iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count()
+  };
+  assert_eq!(stop_notices(world.notifier.delivered()), 1, "Orca Bot is notified exactly once on stop_unknown");
+
+  // 次の配送期限でも worker-stop は再送せず、worker-show で生存を確認して待機を続ける。
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(stop_calls(world.orca.calls()), 1, "must NOT repeat worker-stop after stop_unknown");
+  assert_eq!(world.outbox_status(&stop_key), ["failed_retry"]);
+
+  // worker-show で終了（Completed/Errored）が確認できたら、worker-stop なしで完了へ収束する。
+  world.orca.set_status(dispatch, OrcaStatusSample::Known(OrcaWorkerStatus::Completed));
+  world.advance(worksteal_runtime::RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(stop_calls(world.orca.calls()), 1, "still 1 worker-stop call total");
+  assert_eq!(world.outbox_status(&stop_key), ["delivered"]);
+  assert_eq!(stop_notices(world.notifier.delivered()), 1, "no duplicate stop_unconfirmed notification");
 }

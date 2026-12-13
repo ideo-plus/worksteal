@@ -74,6 +74,12 @@ pub struct ShellItfReplayDriver {
   reopened_snapshot: Option<ReopenedTriple>,
   /// 再起動をまたいで累計する旧世代拒否件数（実 `stale_epoch_rejections` の差分累計）。
   cumulative_late_old_rejected: u64,
+  /// `confirm-not-started` を実行したか。
+  operator_confirmed_not_started: bool,
+  /// `stop_unknown` 発生後の `worker-stop` 再送回数（0 必須）。
+  stop_worker_calls_after_unknown: u64,
+  /// `stop_unknown` 発生後の `worker-show` 監視回数。
+  stop_show_checks: u64,
 }
 
 impl ShellItfReplayDriver {
@@ -102,6 +108,9 @@ impl ShellItfReplayDriver {
       total_requests_at_commit: None,
       reopened_snapshot: None,
       cumulative_late_old_rejected: 0,
+      operator_confirmed_not_started: false,
+      stop_worker_calls_after_unknown: 0,
+      stop_show_checks: 0,
     })
   }
 
@@ -160,6 +169,9 @@ impl ShellItfReplayDriver {
       | ShellAction::SeedUnknownOldLaunch(_)
       | ShellAction::HoldUnknownStart
       | ShellAction::ReconcileOldRun
+      | ShellAction::OperatorConfirmNotStarted
+      | ShellAction::ObserveStopUnknown
+      | ShellAction::MonitorStopUnknown(_)
       | ShellAction::AllowReassign
       | ShellAction::BeginTaskList(_)
       | ShellAction::RequestStart(_)
@@ -175,6 +187,12 @@ impl ShellItfReplayDriver {
       | ShellAction::SeedUnknownOldLaunch(fact) => self.seed_unknown_old_launch(fact),
       | ShellAction::HoldUnknownStart => self.hold_unknown_start(),
       | ShellAction::ReconcileOldRun => self.reconcile_old_run(),
+      | ShellAction::OperatorConfirmNotStarted => self.operator_confirm_not_started(),
+      | ShellAction::ObserveStopUnknown => {
+        self.observe_stop_unknown();
+        Ok(())
+      },
+      | ShellAction::MonitorStopUnknown(exited_now) => self.monitor_stop_unknown(exited_now),
       | ShellAction::AllowReassign => self.allow_reassign(),
       | ShellAction::BeginTaskList(generation) => self.begin_task_list(generation),
       | ShellAction::RequestStart(generation) => self.request_start(generation),
@@ -305,6 +323,27 @@ impl ShellItfReplayDriver {
     self.observe_old_run_via_adapter()
   }
 
+  fn operator_confirm_not_started(&mut self) -> Result<(), String> {
+    let raw_key = self.gen_to_idempotency_key.get(&1).cloned().ok_or_else(|| "missing gen=1 key".to_string())?;
+    let key = IdempotencyKey::parse(&raw_key).map_err(|e| format!("idempotency key: {e:?}"))?;
+    self.env.confirm_not_started_via_store(&key)?;
+    self.operator_confirmed_not_started = true;
+    self.observed_old_run_knowledge = ShellKnowledge::NotStarted;
+    Ok(())
+  }
+
+  const fn observe_stop_unknown(&mut self) {
+    self.stop_worker_calls_after_unknown = 0;
+  }
+
+  fn monitor_stop_unknown(&mut self, exited_now: bool) -> Result<(), String> {
+    self.stop_show_checks = self.stop_show_checks.saturating_add(1);
+    if exited_now {
+      self.env.set_old_worker_verdict("exited")?;
+    }
+    self.observe_old_run_via_adapter()
+  }
+
   fn allow_reassign(&mut self) -> Result<(), String> {
     let task = self.ensure_task_enqueued()?;
     // ドライバ側のフラグ自己判定は行わず、実 `SqliteStore::acknowledge_orca_run` と
@@ -324,6 +363,10 @@ impl ShellItfReplayDriver {
     let _ = self.env.drive(RuntimeInput::Control(escalate), None)?;
     let recover = ControlInput::Task(TaskControl::RecoverEscalated { repo: FakeOrcaSyncEnv::repo_id()?, task });
     let _ = self.env.drive(RuntimeInput::Control(recover), None)?;
+    if self.operator_confirmed_not_started {
+      let pause = ControlInput::Pool(worksteal_runtime::PoolControl::Pause { repo: FakeOrcaSyncEnv::repo_id()? });
+      let _ = self.env.drive(RuntimeInput::Control(pause), None)?;
+    }
     self.env.advance_clock(3600);
     let _ = self.env.drive(RuntimeInput::Timer(TimerInput::CooldownSweep), None)?;
     self.register_clean_worktree_inspections();
@@ -371,8 +414,12 @@ impl ShellItfReplayDriver {
     self.env.set_flag("hidden", true)?;
     self.env.set_flag("defer-outcome", false)?;
     self.env.set_flag("gate-down", false)?;
-    if generation == 2 {
+    if generation == 2 && !self.operator_confirmed_not_started {
       let _ = self.env.drive(RuntimeInput::Timer(TimerInput::ScheduleRound), None)?;
+    }
+    if self.operator_confirmed_not_started && generation == 2 {
+      let resume = ControlInput::Pool(worksteal_runtime::PoolControl::Resume { repo: FakeOrcaSyncEnv::repo_id()? });
+      let _ = self.env.drive(RuntimeInput::Control(resume), None)?;
     }
     self.env.reset_sim_clock()?;
     self.calls_len_at_inflight_start = self.env.read_calls()?.lines().count();
@@ -873,6 +920,9 @@ impl ShellItfReplayDriver {
       sqlite_readable: sql.readable,
       sqlite_error: sql.error,
       fake_orca_readable,
+      operator_confirmed_not_started: self.operator_confirmed_not_started,
+      stop_worker_calls_after_unknown: self.stop_worker_calls_after_unknown,
+      stop_show_checks: self.stop_show_checks,
     }
   }
 

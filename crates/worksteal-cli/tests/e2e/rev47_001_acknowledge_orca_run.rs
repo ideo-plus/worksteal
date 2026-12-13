@@ -94,7 +94,10 @@ fn recover_old_launch(case: RecoveryCase) {
   assert_eq!((bytes(&db), bytes(&dir.join("s/ws.db-wal"))), before, "the database is untouched");
   drop(lock);
   let stored = ReadOnlySnapshot::inspect(&db).expect("inspect");
-  assert_eq!(stored, StoredMeta { orca_run_id: Some("run_previous".into()), open_launches: 1 });
+  assert_eq!(
+    stored,
+    StoredMeta { orca_run_id: Some("run_previous".into()), open_launches: 1, open_interrupts: 0, identified_stops: 0 }
+  );
 
   let stopped = cli(&["daemon", "--config", &config_arg]);
   assert_eq!(code(&stopped), 3, "{}", stderr(&stopped));
@@ -220,6 +223,27 @@ fn recover_old_launch(case: RecoveryCase) {
     assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
     std::fs::write(dir.join("old-tasks"), r#"{"ok":true,"result":{"runId":"run_previous","count":0,"tasks":[]}}"#)
       .unwrap();
+    let unconfirmed = acknowledge(&[]);
+    assert_eq!(code(&unconfirmed), 3, "empty listing cannot prove not-started; stdout={}", stdout(&unconfirmed));
+    assert!(stderr(&unconfirmed).contains("worksteal confirm-not-started"), "{}", stderr(&unconfirmed));
+    assert_eq!(ReadOnlySnapshot::inspect(&db).unwrap(), stored);
+    let key_arg = format!("spawn:{REPO}:{}:{}", task.as_str(), epoch.get());
+    let wildcard_flag = cli(&["confirm-not-started", "--config", &config_arg, "--all"]);
+    assert_eq!(code(&wildcard_flag), 64, "--all must be rejected");
+    let wildcard_key = cli(&["confirm-not-started", "--config", &config_arg, "--key", "spawn:*"]);
+    assert_eq!(code(&wildcard_key), 64, "wildcard key must be rejected");
+    let before_dry = bytes(&db);
+    let dry = cli(&["confirm-not-started", "--config", &config_arg, "--key", &key_arg, "--dry-run", "--json"]);
+    assert_eq!(code(&dry), 0, "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("\"status\":\"would_confirm\""), "{}", stdout(&dry));
+    assert_eq!(bytes(&db), before_dry, "--dry-run must have zero side effects");
+    let confirmed = cli(&["confirm-not-started", "--config", &config_arg, "--key", &key_arg, "--json"]);
+    assert_eq!(code(&confirmed), 0, "{}", stderr(&confirmed));
+    assert!(stdout(&confirmed).contains("\"status\":\"confirmed\""), "{}", stdout(&confirmed));
+    assert!(stderr(&confirmed).contains("\"event\":\"operator_confirmed_not_started\""), "{}", stderr(&confirmed));
+    let idempotent = cli(&["confirm-not-started", "--config", &config_arg, "--key", &key_arg, "--json"]);
+    assert_eq!(code(&idempotent), 0, "{}", stderr(&idempotent));
+    assert!(stdout(&idempotent).contains("\"status\":\"already_confirmed\""), "{}", stdout(&idempotent));
   }
   let recovered = acknowledge(&[]);
   assert_eq!(code(&recovered), 0, "{}", stderr(&recovered));
@@ -239,7 +263,7 @@ fn recover_old_launch(case: RecoveryCase) {
     let snapshot = ReadOnlySnapshot::load(&db).unwrap().1;
     assert_eq!(
       ReadOnlySnapshot::inspect(&db).unwrap(),
-      StoredMeta { orca_run_id: Some("run_third".into()), open_launches: 0 }
+      StoredMeta { orca_run_id: Some("run_third".into()), open_launches: 0, open_interrupts: 0, identified_stops: 0 }
     );
     assert_eq!(snapshot.dispatches[0].dispatch.as_ref().unwrap().as_str(), "ctx_old");
     assert_eq!(
@@ -253,18 +277,32 @@ fn recover_old_launch(case: RecoveryCase) {
     assert!(!std::fs::read_to_string(log.join("orca.args")).unwrap().contains("worker-start --from"));
     return;
   }
-  let listed = format!(
-    "orca_run=acknowledged dead_lettered=1\ndead_letter repo={REPO} task_id={} epoch={} effect_type=SpawnWorker \
-     previous_status=failed_retry attempts=0\n",
-    task.as_str(),
-    epoch.get()
-  );
+  let listed = if case == RecoveryCase::NotStarted {
+    "orca_run=acknowledged dead_lettered=0\n".to_string()
+  } else {
+    format!(
+      "orca_run=acknowledged dead_lettered=1\ndead_letter repo={REPO} task_id={} epoch={} effect_type=SpawnWorker \
+       previous_status=failed_retry attempts=0\n",
+      task.as_str(),
+      epoch.get()
+    )
+  };
   assert_eq!(stdout(&recovered), listed);
   assert!(!stdout(&recovered).contains("/tmp") && !stdout(&recovered).contains("/Users/"), "no path is printed");
   let stored = ReadOnlySnapshot::inspect(&db).expect("inspect");
-  assert_eq!(stored, StoredMeta { orca_run_id: Some(RUN_ID.into()), open_launches: 0 });
+  assert_eq!(
+    stored,
+    StoredMeta { orca_run_id: Some(RUN_ID.into()), open_launches: 0, open_interrupts: 0, identified_stops: 0 }
+  );
   let body = bytes(&db);
-  assert!(body.windows(19).any(|w| w == b"OrcaRunAcknowledged"), "the audit row and the dead letter are stored");
+  if case == RecoveryCase::NotStarted {
+    assert!(
+      body.windows(27).any(|w| w == b"OperatorConfirmedNotStarted"),
+      "the explicit operator confirmation audit row is stored"
+    );
+  } else {
+    assert!(body.windows(19).any(|w| w == b"OrcaRunAcknowledged"), "the audit row and the dead letter are stored");
+  }
 
   let repeated = acknowledge(&["--json"]);
   assert_eq!(code(&repeated), 0, "{}", stderr(&repeated));
@@ -435,7 +473,10 @@ fn a_failing_run_current_exits_3_without_touching_the_database() {
   assert!(log.join("orca.args").exists(), "the fake orca was asked for the current run");
   assert_eq!((bytes(&db), bytes(&wal)), before, "the database is untouched");
   let stored = ReadOnlySnapshot::inspect(&db).expect("inspect");
-  assert_eq!(stored, StoredMeta { orca_run_id: Some("run_previous".into()), open_launches: 1 });
+  assert_eq!(
+    stored,
+    StoredMeta { orca_run_id: Some("run_previous".into()), open_launches: 1, open_interrupts: 0, identified_stops: 0 }
+  );
   fake_command(&bin, &log, "orca", r#"printf '{"ok":true,"result":{"runId":"bad run"}}\n'"#);
   let invalid = run();
   assert_eq!(code(&invalid), 3);

@@ -160,7 +160,12 @@ fn a_stale_dispatch_on_the_same_worktree_is_never_returned_for_a_new_epoch() {
   orca.reply("worker-start", &ok(&json!({"dispatch": {"id": "ctx_new"}})));
 
   let mut adapter = orca.adapter();
-  let started = adapter.start_worker(&launch(2, WorktreeAssignment::Existing(wt(&existing)))).expect("started");
+  let req = launch(2, WorktreeAssignment::Existing(wt(&existing)));
+  assert_eq!(
+    adapter.lookup_worker(&req.idempotency_key, None, &mut || false).expect("lookup"),
+    worksteal_runtime::WorkerLookup::Unconfirmed
+  );
+  let started = adapter.start_authorized(&req, "claude", &mut || false).expect("started").expect("receipt").into_id();
   assert_eq!(started, dispatch("ctx_new"));
 
   let starts = orca.calls_of("worker-start");
@@ -199,7 +204,15 @@ fn a_marker_that_only_shares_a_prefix_does_not_match() {
   orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_3"})));
   let mut adapter = orca.adapter();
   let path = wt(&orca.root.join("ws/x"));
-  assert_eq!(adapter.start_worker(&launch(3, WorktreeAssignment::Existing(path))).expect("started"), dispatch("ctx_3"));
+  let req = launch(3, WorktreeAssignment::Existing(path));
+  assert_eq!(
+    adapter.lookup_worker(&req.idempotency_key, None, &mut || false).expect("lookup"),
+    worksteal_runtime::WorkerLookup::Unconfirmed
+  );
+  assert_eq!(
+    adapter.start_authorized(&req, "claude", &mut || false).expect("started").expect("receipt").into_id(),
+    dispatch("ctx_3")
+  );
 }
 
 #[test]
@@ -250,14 +263,18 @@ fn long_keys_and_repo_names_survive_title_truncation_without_a_second_start() {
       idempotency_key: key.clone(),
       ..launch(7, WorktreeAssignment::Existing(wt(&orca.root.join("ws/long"))))
     };
-    assert_eq!(adapter.start_worker(&target).expect("first"), dispatch("ctx_long"), "{key_len}");
+    assert_eq!(
+      adapter.start_authorized(&target, "claude", &mut || false).expect("first").expect("receipt").into_id(),
+      dispatch("ctx_long"),
+      "{key_len}"
+    );
 
     let sent = task_title_of(orca.calls_of("worker-start").first().expect("start"));
     let marker = OrcaCliAdapter::idempotency_marker(&key);
     assert!(sent.starts_with(&format!("{marker} ")), "{sent}");
     let stored = orca_truncated(&sent);
     assert!(stored.len() < sent.len(), "the fixture must exercise truncation");
-    orca.reply("task-list.2", &tasks(&[("task_long", &stored)]));
+    orca.reply("task-list.1", &tasks(&[("task_long", &stored)]));
     assert_eq!(adapter.start_worker(&target).expect("retry"), dispatch("ctx_long"), "{key_len}");
     assert_eq!(orca.calls_of("worker-start").len(), 1, "{key_len}");
   }
@@ -268,7 +285,11 @@ fn task_list_is_read_without_the_full_records() {
   let orca = FakeOrca::new();
   orca.reply("task-list", &tasks(&[]));
   orca.reply("worker-start", &ok(&json!({"dispatchId": "ctx_1"})));
-  orca.adapter().start_worker(&launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))))).expect("start");
+  let req = launch(1, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))));
+  assert_eq!(
+    orca.adapter().lookup_worker(&req.idempotency_key, None, &mut || false).expect("lookup"),
+    worksteal_runtime::WorkerLookup::Unconfirmed
+  );
   let lists = orca.calls_of("task-list");
   assert!(!lists.is_empty() && lists.iter().all(|call| !call.contains("--full")), "{lists:?}");
 }
@@ -304,7 +325,7 @@ fn a_second_matching_dispatch_stops_the_scan() {
     .adapter()
     .start_worker(&launch(5, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x")))))
     .expect_err("two dispatches");
-  assert_eq!(error.kind(), PortErrorKind::Unavailable);
+  assert_eq!(error.kind(), PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Ambiguous));
   assert!(orca.calls_of("worker-list").iter().all(|call| !call.contains("--cursor=")));
   assert!(orca.calls_of("worker-start").is_empty());
 }
@@ -323,7 +344,7 @@ fn undecidable_lookups_never_start_a_worker() {
     let mut adapter = orca.adapter();
     let error =
       adapter.start_worker(&launch(5, WorktreeAssignment::Existing(wt(&orca.root.join("ws/x"))))).expect_err(name);
-    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{name}");
+    assert!(matches!(error.kind(), PortErrorKind::LookupHeld(_)), "{name}: {:?}", error.kind());
     assert!(!error.detail().contains("do not log this text"), "{name}");
     assert!(orca.calls_of("worker-start").is_empty(), "{name}");
   }
@@ -332,8 +353,7 @@ fn undecidable_lookups_never_start_a_worker() {
 #[test]
 fn a_lost_start_response_is_recovered_from_the_listing() {
   let orca = FakeOrca::new();
-  orca.reply("task-list.1", &tasks(&[]));
-  orca.reply("task-list.2", &tasks(&[("task_new", &marker(6))]));
+  orca.reply("task-list.1", &tasks(&[("task_new", &marker(6))]));
   orca.reply("worker-list", &workers(&[("ctx_new", "task_new")], None));
   orca.reply("worker-start", &ok(&json!({"receipt": "no id here"})));
   let plan = ChildWorktreePlan {
@@ -344,7 +364,9 @@ fn a_lost_start_response_is_recovered_from_the_listing() {
   };
   let mut adapter = orca.adapter();
   assert_eq!(
-    adapter.start_worker_until(&launch(6, WorktreeAssignment::NewChild(plan)), &mut || false).expect("recovered"),
+    adapter
+      .start_authorized(&launch(6, WorktreeAssignment::NewChild(plan)), "claude", &mut || false)
+      .expect("recovered"),
     Some(StartReceipt::Located(dispatch("ctx_new")))
   );
   let start = orca.calls_of("worker-start").first().cloned().expect("start");
@@ -623,7 +645,7 @@ fn a_task_without_a_readable_title_is_undecidable() {
     let mut adapter = orca.adapter();
     let path = wt(&orca.root.join("ws/x"));
     let error = adapter.start_worker(&launch(5, WorktreeAssignment::Existing(path))).expect_err("undecidable");
-    assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    assert_eq!(error.kind(), PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Malformed));
   }
   assert!(orca.calls_of("worker-start").is_empty());
 }
@@ -639,7 +661,7 @@ fn a_page_with_more_results_but_no_cursor_is_undecidable() {
     let mut adapter = orca.adapter();
     let path = wt(&orca.root.join("ws/x"));
     let error = adapter.start_worker(&launch(6, WorktreeAssignment::Existing(path))).expect_err("incomplete");
-    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{page}");
+    assert_eq!(error.kind(), PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Unavailable), "{page}");
     assert!(orca.calls_of("worker-start").is_empty());
   }
 }
@@ -648,14 +670,17 @@ fn a_page_with_more_results_but_no_cursor_is_undecidable() {
 #[test]
 fn a_malformed_start_response_recovers_the_marked_dispatch() {
   let orca = FakeOrca::new();
-  orca.reply("task-list.1", &tasks(&[]));
-  orca.reply("task-list.2", &tasks(&[("task_m", &format!("{} worksteal", marker(7)))]));
+  orca.reply("task-list.1", &tasks(&[("task_m", &format!("{} worksteal", marker(7)))]));
   orca.reply("worker-list", &workers(&[("ctx_m", "task_m")], None));
   fs::write(orca.root.join("worker-start.json"), "started, but not JSON").expect("reply");
   let mut adapter = orca.adapter();
   let path = wt(&orca.root.join("ws/x"));
   assert_eq!(
-    adapter.start_worker(&launch(7, WorktreeAssignment::Existing(path))).expect("recovered"),
+    adapter
+      .start_authorized(&launch(7, WorktreeAssignment::Existing(path)), "claude", &mut || false)
+      .expect("recovered")
+      .expect("receipt")
+      .into_id(),
     dispatch("ctx_m")
   );
   assert_eq!(orca.calls_of("worker-start").len(), 1);
@@ -749,7 +774,10 @@ fn an_unread_task_list_cursor_prevents_start_and_offline_acknowledgement() {
     let mut listed = json!({"runId":RUN,"count":0,"tasks":[]});
     listed.as_object_mut().unwrap().extend(meta.as_object().unwrap().clone());
     orca.reply("task-list", &ok(&listed));
-    assert_eq!(adapter.start_worker(&launch(1, target.clone())).unwrap_err().kind(), PortErrorKind::Unavailable);
+    assert_eq!(
+      adapter.start_worker(&launch(1, target.clone())).unwrap_err().kind(),
+      PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Unconfirmed)
+    );
     assert!(OrcaCliAdapter::reconcile_worker(&orca.caller(), &key(1), None).is_err());
   }
   assert!(orca.calls_of("worker-start").is_empty());
@@ -789,4 +817,35 @@ fn review43_unknown_start_error_keeps_reconciliation() {
   let error = fake.adapter().start_authorized(&prepared, "claude", &mut || false).unwrap_err();
   assert_eq!(error.kind(), PortErrorKind::StartUnconfirmed);
   assert_eq!(fake.calls_of("worker-start").len(), 1);
+}
+
+#[test]
+fn sc_035_stop_unknown_returns_dedicated_kind_and_reconcile_stop_never_treats_empty_as_absent() {
+  let unknown = FakeOrca::new();
+  unknown.reply("worker-stop", &ok(&json!({"processAction": "stop_unknown"})));
+  unknown.reply("worker-show", &ok(&json!({"projection": {"liveness": {"verdict": "live"}}})));
+  let err = unknown.adapter().stop_worker(&dispatch("ctx_1")).expect_err("stop_unknown must error");
+  assert_eq!(err.kind(), PortErrorKind::StopUnknown);
+  assert!(!unknown.adapter().is_worker_exited(&dispatch("ctx_1")).expect("show"));
+  unknown.reply("worker-show", &ok(&json!({"projection": {"liveness": {"verdict": "exited"}}})));
+  assert!(unknown.adapter().is_worker_exited(&dispatch("ctx_1")).expect("exited"));
+
+  let rec = FakeOrca::new();
+  rec.reply("task-list", &tasks(&[]));
+  assert_eq!(
+    OrcaCliAdapter::reconcile_stop(&rec.caller(), &key(1)).expect_err("empty listing is unconfirmed").kind(),
+    PortErrorKind::LookupHeld(worksteal_runtime::LookupCause::Unconfirmed)
+  );
+  rec.reply("task-list", &tasks(&[("t_stop", &marker(1))]));
+  rec.reply("worker-list", &workers(&[("ctx_old", "t_stop")], None));
+  rec.reply("worker-show", &ok(&json!({"projection": {"liveness": {"verdict": "live"}}})));
+  assert_eq!(
+    OrcaCliAdapter::reconcile_stop(&rec.caller(), &key(1)).expect("identified"),
+    worksteal_runtime::StopReconciliation::Identified(dispatch("ctx_old"))
+  );
+  rec.reply("worker-show", &ok(&json!({"projection": {"liveness": {"verdict": "exited"}}})));
+  assert_eq!(
+    OrcaCliAdapter::reconcile_stop(&rec.caller(), &key(1)).expect("exited"),
+    worksteal_runtime::StopReconciliation::Exited(dispatch("ctx_old"))
+  );
 }

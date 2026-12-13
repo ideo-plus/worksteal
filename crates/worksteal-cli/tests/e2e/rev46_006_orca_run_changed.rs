@@ -24,8 +24,9 @@ fn a_changed_orca_run_with_an_open_launch_stops_the_production_daemon_with_exit_
   let doctor = worksteal(&dir, Some(&bin), &[]).args(["doctor", "--config", &config_arg]).output().expect("doctor");
   assert!(
     stdout(&doctor).contains(
-      "fail orca_run_id: the run changed while 1 worker launches are open; run worksteal acknowledge-orca-run after \
-       stopping the service"
+      "fail orca_run_id: the run changed while 1 worker launches are open, 0 worker stops wait for the recorded run \
+       and 0 identified worker stops of a previous run still hold new launches; run worksteal acknowledge-orca-run \
+       after stopping the service"
     ),
     "{}",
     stdout(&doctor)

@@ -43,8 +43,19 @@ pub enum LieutenantNotice {
     /// 違反（最大 `MAX_REPORTED_VIOLATIONS` 件）。
     violations: Vec<ReportedViolation>,
   },
-  /// 旧担当の停止を確認できず、同じ dispatch の停止を再試行する。
+  /// 旧担当の停止を確認できず、`worker-show` による終了確認監視へ切り替えた。
   StopUnconfirmed { task: TaskUlid, dispatch: crate::DispatchId },
+  /// 起動・引き継ぎ・停止の照合で不在または担当を確定できず保留した（原因ごとに 1 回通知）。
+  LookupHeld {
+    /// 保留している配送行の冪等キー。
+    held_key: IdempotencyKey,
+    /// 対象タスク（分かる場合）。
+    task: Option<TaskUlid>,
+    /// 停止の照合か（`false` なら起動・引き継ぎの照合）。
+    stop: bool,
+    /// 保留の原因。
+    cause: super::LookupCause,
+  },
   /// Outbox の行の配送をあきらめた（`DeadLetter`）。`Notice` の行があきらめられても新しい通知は作らない。
   DeliveryAbandoned {
     /// あきらめた行の冪等キー。

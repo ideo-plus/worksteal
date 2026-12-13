@@ -229,6 +229,13 @@ impl SyncDriver {
         };
         RuntimeInput::Delivery(DeliveryInput { key, outcome })
       },
+      | PortRequest::CheckStopStatus { key, dispatch } => check_stop_status(ports, key, dispatch),
+      | other => self.execute_non_delivery(ports, other),
+    }
+  }
+
+  fn execute_non_delivery(&self, ports: &mut PortBundle<'_>, request: PortRequest) -> RuntimeInput {
+    match request {
       | PortRequest::CheckStartGate { repo, seq } => {
         let verdict = ports.orca.check_start_gate(&repo);
         RuntimeInput::Gate(GateInput::StartGateChecked { repo, seq, verdict })
@@ -238,13 +245,13 @@ impl SyncDriver {
         RuntimeInput::Gate(GateInput::WorktreeInspected { seq, repo, task, worktree, result })
       },
       | PortRequest::Refetch(order) => refetch(ports, order),
-      | PortRequest::FetchTaskSnapshot { task, request } => match ports.github.fetch_task_snapshot(&request) {
-        | Ok(snapshot) => {
-          RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo: request.repo, task, snapshot })
-        },
-        | Err(error) => RuntimeInput::Observation(ObservationInput::FetchFailed { repo: request.repo, task, error }),
-      },
+      | PortRequest::FetchTaskSnapshot { task, request } => fetch_snapshot(ports, task, &request),
       | PortRequest::ReadConfig => RuntimeInput::Config(self.read_config()),
+      | PortRequest::StartPrepared { .. }
+      | PortRequest::Deliver { .. }
+      | PortRequest::ReconcileStart { .. }
+      | PortRequest::RecordStart { .. }
+      | PortRequest::CheckStopStatus { .. } => self.execute_other(ports, request),
     }
   }
 }
@@ -333,7 +340,9 @@ fn delivery_failure(
   match outcome {
     | DeliveryOutcome::Failed(error)
     | DeliveryOutcome::LocatedStopFailed { error, .. }
+    | DeliveryOutcome::StopUnknown { error, .. }
     | DeliveryOutcome::HandoverLookupFailed(error)
+    | DeliveryOutcome::StartHeld(error)
     | DeliveryOutcome::HandoverUnsafe(error)
     | DeliveryOutcome::LaunchedUnrecorded { error, .. } => {
       let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -390,7 +399,7 @@ fn handover(
     },
     | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
     | Err(error) => return Some((DeliveryOutcome::HandoverLookupFailed(error), "orca")),
-    | Ok(crate::WorkerLookup::Absent) => {},
+    | Ok(crate::WorkerLookup::Absent | crate::WorkerLookup::Unconfirmed) => {},
   }
   match ports.git.inspect_worktree(path) {
     | Ok(inspection) if inspection.safe_existing_handover() => start_in_worktree(ports, order, path.clone(), stop),
@@ -440,8 +449,11 @@ fn start_in_worktree(
       ));
     },
     | Ok(crate::WorkerLookup::Interrupted) => return Some((DeliveryOutcome::Interrupted, "orca")),
+    | Err(error) if matches!(error.kind(), crate::PortErrorKind::LookupHeld(_)) => {
+      return Some((DeliveryOutcome::StartHeld(error), "orca"));
+    },
     | Err(error) => return Some((DeliveryOutcome::Failed(error), "orca")),
-    | Ok(crate::WorkerLookup::Absent) => {},
+    | Ok(crate::WorkerLookup::Absent | crate::WorkerLookup::Unconfirmed) => {},
   }
   if stop() {
     return Some((DeliveryOutcome::Interrupted, "orca"));
@@ -485,8 +497,13 @@ fn lookup_start(
     | Ok(crate::WorkerLookup::Found(dispatch)) => {
       finish_start(ports, repo, orca_repo_id, record, crate::StartReceipt::Located(dispatch), worktree)
     },
-    | Ok(crate::WorkerLookup::Absent) | Err(_) => DeliveryOutcome::StartStillUnconfirmed,
-    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::StartStillUnconfirmed,
+    | Ok(crate::WorkerLookup::Unconfirmed) => DeliveryOutcome::StartStillUnconfirmed(Some(PortError::new(
+      crate::PortErrorKind::LookupHeld(crate::LookupCause::Unconfirmed),
+      "started worker not listed; absence unconfirmed",
+    ))),
+    | Ok(crate::WorkerLookup::Absent) => DeliveryOutcome::StartStillUnconfirmed(None),
+    | Err(error) => DeliveryOutcome::StartStillUnconfirmed(Some(error)),
+    | Ok(crate::WorkerLookup::Interrupted) => DeliveryOutcome::StartStillUnconfirmed(None),
   }
 }
 
@@ -505,26 +522,82 @@ fn finish_start(
 }
 
 /// dispatch が未記録なら旧担当の Run と起動キーを照合してから停止する。
+/// `stop_unknown` は `DeliveryOutcome::StopUnknown` として返し、再停止せず `worker-show` 監視へ切り替える。
 fn interrupt(
   ports: &mut PortBundle<'_>,
   order: &InterruptOrder,
   stop: &mut dyn FnMut() -> bool,
 ) -> Result<DeliveryOutcome, PortError> {
   match &order.dispatch {
-    | Some(dispatch) => ports.orca.stop_worker(dispatch).map(|()| DeliveryOutcome::Completed),
-    | None => {
-      let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
-        .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
-      match ports.orca.lookup_worker(&key, order.lookup_run.as_deref(), stop)? {
-        | crate::WorkerLookup::Found(dispatch) => Ok(match ports.orca.stop_worker(&dispatch) {
-          | Ok(()) => DeliveryOutcome::Completed,
-          | Err(error) => DeliveryOutcome::LocatedStopFailed { dispatch, error },
-        }),
-        | crate::WorkerLookup::Absent => Ok(DeliveryOutcome::Completed),
-        | crate::WorkerLookup::Interrupted => {
-          Err(PortError::new(crate::PortErrorKind::Unavailable, "interrupt lookup interrupted"))
-        },
-      }
+    | Some(dispatch) => stop_known_dispatch(ports, dispatch, order.lookup_run.is_some()),
+    | None => interrupt_by_lookup(ports, order, stop),
+  }
+}
+
+fn stop_known_dispatch(
+  ports: &mut PortBundle<'_>,
+  dispatch: &crate::DispatchId,
+  from_old_run: bool,
+) -> Result<DeliveryOutcome, PortError> {
+  match ports.orca.stop_worker(dispatch) {
+    | Ok(()) => Ok(DeliveryOutcome::Completed),
+    | Err(error) if error.kind() == crate::PortErrorKind::StopUnknown => {
+      Ok(DeliveryOutcome::StopUnknown { dispatch: dispatch.clone(), error })
+    },
+    | Err(error) if from_old_run => Ok(DeliveryOutcome::LocatedStopFailed { dispatch: dispatch.clone(), error }),
+    | Err(error) => Err(error),
+  }
+}
+
+fn interrupt_by_lookup(
+  ports: &mut PortBundle<'_>,
+  order: &InterruptOrder,
+  stop: &mut dyn FnMut() -> bool,
+) -> Result<DeliveryOutcome, PortError> {
+  let key = crate::outbox::spawn_key(&order.repo, &order.task, order.stale_epoch)
+    .map_err(|error| PortError::new(crate::PortErrorKind::Malformed, &error.to_string()))?;
+  match ports.orca.lookup_worker(&key, order.lookup_run.as_deref(), stop)? {
+    | crate::WorkerLookup::Found(dispatch) => Ok(match ports.orca.stop_worker(&dispatch) {
+      | Ok(()) => DeliveryOutcome::Completed,
+      | Err(error) if error.kind() == crate::PortErrorKind::StopUnknown => {
+        DeliveryOutcome::StopUnknown { dispatch, error }
+      },
+      | Err(error) => DeliveryOutcome::LocatedStopFailed { dispatch, error },
+    }),
+    | crate::WorkerLookup::Absent => Ok(DeliveryOutcome::Completed),
+    | crate::WorkerLookup::Unconfirmed => Err(PortError::new(
+      crate::PortErrorKind::LookupHeld(crate::LookupCause::Unconfirmed),
+      "absence of the previous worker unconfirmed",
+    )),
+    | crate::WorkerLookup::Interrupted => {
+      Err(PortError::new(crate::PortErrorKind::Unavailable, "interrupt lookup interrupted"))
+    },
+  }
+}
+
+fn check_stop_status(
+  ports: &mut PortBundle<'_>,
+  key: crate::IdempotencyKey,
+  dispatch: crate::DispatchId,
+) -> RuntimeInput {
+  let outcome = match ports.orca.is_worker_exited(&dispatch) {
+    | Ok(true) => DeliveryOutcome::Completed,
+    | Ok(false) | Err(_) => DeliveryOutcome::StopStillUnknown { dispatch },
+  };
+  RuntimeInput::Delivery(DeliveryInput { key, outcome })
+}
+
+fn fetch_snapshot(
+  ports: &mut PortBundle<'_>,
+  task: Option<crate::TaskUlid>,
+  request: &crate::TaskSnapshotRequest,
+) -> RuntimeInput {
+  match ports.github.fetch_task_snapshot(request) {
+    | Ok(snapshot) => {
+      RuntimeInput::Observation(ObservationInput::TaskSnapshotFetched { repo: request.repo.clone(), task, snapshot })
+    },
+    | Err(error) => {
+      RuntimeInput::Observation(ObservationInput::FetchFailed { repo: request.repo.clone(), task, error })
     },
   }
 }

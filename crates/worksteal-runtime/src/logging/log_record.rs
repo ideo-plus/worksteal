@@ -27,8 +27,12 @@ pub struct LogRecord {
   pub duration_ms: Option<u64>,
   /// 設定の違反のフィールドのパス（`repositories[0].local_clone_path` など）。
   pub path: Option<String>,
-  /// 運用者が取る固定の回復手順（`orca_run_changed` の `acknowledge-orca-run` など。値は入れない）。
+  /// 固定の回復手順（`orca_run_changed` の `acknowledge-orca-run` など。値は入れない）。
   pub remedy: Option<&'static str>,
+  /// `orca_run_changed` 時に記録した Run での照合を待つ未処理停止の件数。
+  pub pending_stops: Option<u64>,
+  /// `orca_run_changed` 時に旧 Run で特定済みで新規起動を止めている未処理停止の件数。
+  pub identified_stops: Option<u64>,
 }
 
 impl LogRecord {
@@ -45,6 +49,8 @@ impl LogRecord {
       duration_ms: None,
       path: None,
       remedy: None,
+      pending_stops: None,
+      identified_stops: None,
     }
   }
 
@@ -69,6 +75,14 @@ impl LogRecord {
     self
   }
 
+  /// `orca_run_changed` 時の未処理停止件数（照合待ち・特定済み）を付ける。
+  #[must_use]
+  pub const fn with_stop_counts(mut self, pending_stops: u64, identified_stops: u64) -> Self {
+    self.pending_stops = Some(pending_stops);
+    self.identified_stops = Some(identified_stops);
+    self
+  }
+
   /// 設定のフィールドのパスを付ける。
   #[must_use]
   pub fn with_path(mut self, path: String) -> Self {
@@ -82,7 +96,7 @@ impl LogRecord {
     line.insert("ts".into(), json!(self.ts_ms));
     line.insert("level".into(), json!(level_name(self.event.level())));
     line.insert("event".into(), json!(self.event.name()));
-    let optional: [(&str, Option<Value>); 8] = [
+    let optional: [(&str, Option<Value>); 10] = [
       ("repo", self.repo.as_ref().map(|r| json!(r.as_str()))),
       ("task", self.task.as_ref().map(|t| json!(t.as_str()))),
       ("epoch", self.epoch.map(|e| json!(e))),
@@ -90,6 +104,8 @@ impl LogRecord {
       ("port", self.port.map(|p| json!(p))),
       ("duration_ms", self.duration_ms.map(|d| json!(d))),
       ("path", self.path.as_ref().map(|p| json!(p))),
+      ("pending_stops", self.pending_stops.map(|n| json!(n))),
+      ("identified_stops", self.identified_stops.map(|n| json!(n))),
       ("remedy", self.remedy.map(|r| json!(r))),
     ];
     for (key, value) in optional {

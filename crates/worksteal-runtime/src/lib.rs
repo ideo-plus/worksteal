@@ -70,10 +70,10 @@ pub use outbox::{
 pub use ports::{
   ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, ClosedPullRequest, DispatchId, GateDenial,
   GitHubPort, GitWorktreePort, HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice,
-  LieutenantNotifierPort, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot,
-  RepoSnapshot, ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot, TaskSnapshotRequest, WebhookDelivery,
-  WebhookEvent, WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment, WorktreeBase, WorktreeDisclosure,
-  WorktreeInspection, WorktreePath,
+  LieutenantNotifierPort, LookupCause, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind,
+  PullRequestSnapshot, RepoSnapshot, ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot,
+  TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment,
+  WorktreeBase, WorktreeDisclosure, WorktreeInspection, WorktreePath,
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
 pub use runtime_bootstrap::RuntimeBootstrap;
@@ -87,9 +87,10 @@ pub use secret::SecretValue;
 pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
-  AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, DispatchRecord, HydrationInput, IdempotencyKey,
-  IssueObservation, LaunchReconciliation, LeaseRecord, OrcaRunBinding, PersistedStep, PoolRecord, PrCoverage,
-  ReadOnlySnapshot, RefetchOrder, ShellRecords, SlotRecord, SqliteStore, StoreError, StoredMeta, TaskRecord,
-  WebhookKey,
+  AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, ConfirmNotStartedKind, ConfirmNotStartedOutcome,
+  DispatchRecord, HydrationInput, IdempotencyKey, IssueObservation, LaunchReconciliation, LeaseRecord,
+  OPERATOR_CONFIRMED_NOT_STARTED, OrcaRunBinding, PersistedStep, PoolRecord, PrCoverage, ReadOnlySnapshot,
+  RefetchOrder, ShellRecords, SlotRecord, SqliteStore, StopReconciler, StopReconciliation, StoreError, StoredMeta,
+  TaskRecord, WebhookKey,
 };
 pub use sync_driver::{DriveReport, PortFailure, SyncDriver, deliver};

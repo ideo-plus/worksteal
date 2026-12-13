@@ -11,8 +11,13 @@ use serde_json::json;
 use worksteal_domain::TimestampSecs;
 
 use super::column_codec::{corrupt, from_sql_int, to_sql_int};
+use super::confirm_not_started::apply_confirm;
 use super::schema_ddl::{APPLICATION_ID, SCHEMA_DDL, USER_VERSION};
-use super::{AcknowledgedLaunch, AuditRecord, OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT, StoredMeta};
+use super::stop_reconciliation::{StopReconciler, reconcile_open_stops};
+use super::{
+  AcknowledgedLaunch, AuditRecord, ConfirmNotStartedOutcome, OrcaRunBinding, PrunedRows, RELOAD_REJECTED_EVENT,
+  StoredMeta,
+};
 use super::{
   CommitBatch, CommitReceipt, HydrationInput, PersistedStep, ShellRecords, StoreBinding, StoreError, batch_writer,
   shell_reader, state_reader, step_writer,
@@ -183,14 +188,32 @@ impl SqliteStore {
     Ok(binding)
   }
 
-  /// オフラインの回復（`worksteal acknowledge-orca-run`、REV47-001）。デーモンを止めた状態で、今の Run を受け入れる。
-  /// Run が違えば配送ごとに旧担当の照合を求める。全件確定後、打ち切る行・保留するゲート記録・監査・
-  /// 新しい Run を同じトランザクションで保存する。照合失敗は全件をロールバックし、同じ Run の再実行は書かない。
+  /// 記録済みの Run と、未完了の起動命令・未処理の停止の数（読み取りだけ）。
+  pub fn stored_meta(&self) -> Result<StoredMeta, StoreError> {
+    read_meta(&self.connection)
+  }
+
+  /// 運用者が外部確認のうえ 1 件ずつ未起動を確定する（Issue #73 案 1a、冪等・監査ログ記録）。
+  pub fn confirm_not_started(
+    &mut self,
+    key: &IdempotencyKey,
+    at: TimestampSecs,
+  ) -> Result<ConfirmNotStartedOutcome, StoreError> {
+    let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = apply_confirm(&tx, key, at)?;
+    tx.commit()?;
+    Ok(outcome)
+  }
+
+  /// オフラインの回復（`worksteal acknowledge-orca-run`、REV47-001・Issue #73）。デーモンを止めた状態で、今の Run を受け入れる。
+  /// Run が違えば配送ごとに旧担当の照合を求める。旧 Run の dispatch 不明の停止も、元の Run で停止の対象を特定する。
+  /// 照合失敗は全件をロールバックし、同じ Run の再実行は書かない。
   pub fn acknowledge_orca_run(
     &mut self,
     (current, expected_hash): (&str, &str),
     at: TimestampSecs,
     mut reconcile: impl FnMut(Option<&str>, &LaunchOrder, &DispatchRecord) -> Result<LaunchReconciliation, StoreError>,
+    reconcile_stop: &mut StopReconciler<'_>,
   ) -> Result<(OrcaRunBinding, Vec<AcknowledgedLaunch>), StoreError> {
     let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let meta = read_meta(&tx)?;
@@ -199,10 +222,11 @@ impl SqliteStore {
     if binding == OrcaRunBinding::Refused {
       let mut batch = CommitBatch::default();
       let hash: String = tx.query_row("SELECT config_hash FROM scheduler_meta WHERE id=1", [], |row| row.get(0))?;
-      if hash != expected_hash {
+      if meta.open_launches > 0 && hash != expected_hash {
         return Err(StoreError::RecoveryHeld("recovery held: restore the configuration recorded by the daemon".into()));
       }
       acknowledged = reconcile_open_launches(&tx, (meta.orca_run_id.as_deref(), current), &mut batch, &mut reconcile)?;
+      reconcile_open_stops(&tx, (meta.orca_run_id.as_deref(), current), &mut batch, reconcile_stop)?;
       batch_writer::write_side_batch(&tx, &batch, at)?;
     }
     if binding != OrcaRunBinding::Unchanged {
@@ -349,17 +373,29 @@ fn record_run(tx: &rusqlite::Transaction<'_>, previous: Option<&str>, current: &
 /// 前の Run の配送を照合した監査行の種類。
 const ORCA_RUN_ACKNOWLEDGED: &str = "OrcaRunAcknowledged";
 
-/// 記録済みの Run と、配送を始めた未完了の起動命令（`SpawnWorker`・`ResumeWorker` の `in_flight`・`failed_retry`）の数。
+/// 記録済みの Run と、未完了の起動命令・未処理の停止の数。
 pub(super) fn read_meta(connection: &Connection) -> Result<StoredMeta, StoreError> {
-  let (orca_run_id, open): (_, i64) = connection.query_row(
+  let (orca_run_id, open, stops, identified): (_, i64, i64, i64) = connection.query_row(
     &format!(
-      "SELECT orca_run_id, (SELECT count(*) FROM outbox_entries WHERE {STARTED_LAUNCHES})
+      "SELECT orca_run_id, (SELECT count(*) FROM outbox_entries WHERE {STARTED_LAUNCHES}),
+              (SELECT count(*) FROM outbox_entries WHERE effect_type = 'InterruptWorker'
+                 AND status IN ('pending','in_flight','failed_retry')
+                 AND json_extract(payload_json,'$.dispatch_id') IS NULL),
+              (SELECT count(*) FROM outbox_entries WHERE effect_type = 'InterruptWorker'
+                 AND status IN ('pending','in_flight','failed_retry')
+                 AND json_extract(payload_json,'$.dispatch_id') IS NOT NULL
+                 AND json_extract(payload_json,'$.lookup_run') IS NOT NULL)
               FROM scheduler_meta WHERE id = 1"
     ),
     [],
-    |row| Ok((row.get(0)?, row.get(1)?)),
+    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
   )?;
-  Ok(StoredMeta { orca_run_id, open_launches: u64::try_from(open).unwrap_or(0) })
+  Ok(StoredMeta {
+    orca_run_id,
+    open_launches: u64::try_from(open).unwrap_or(0),
+    open_interrupts: u64::try_from(stops).unwrap_or(0),
+    identified_stops: u64::try_from(identified).unwrap_or(0),
+  })
 }
 
 type LaunchColumns = (String, String, String, i64, String, String, i64, String, bool);
