@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use worksteal_runtime::{
   AbsoluteProgram, BoundedProcessRunner, ConfigViolation, EnvValue, EnvVarName, EscalationChannel, HostBudgetMonitor,
   OrcaCaller, OrcaRunBinding, ProcessOutcome, ProcessSpec, ReadOnlySnapshot, RepoDisplayNames, SocketPath,
-  StartupSequence, StoredMeta, ValidatedConfig,
+  StartupSequence, StoreError, StoredMeta, ValidatedConfig,
 };
 
 use super::json_text::quote;
@@ -248,14 +248,18 @@ fn local_checks(config: &ValidatedConfig, current_run: Option<&str>, checks: &mu
 }
 
 fn database_check(db: &Path, checks: &mut Vec<DoctorCheck>) -> Option<StoredMeta> {
-  if !db.exists() {
-    checks.push(DoctorCheck::new("database", CheckLevel::Warn, "not created yet"));
-    return None;
-  }
   match ReadOnlySnapshot::inspect(db) {
     | Ok(meta) => {
       checks.push(DoctorCheck::new("database", CheckLevel::Ok, "the schema fingerprint matches"));
       Some(meta)
+    },
+    | Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+      checks.push(DoctorCheck::new("database", CheckLevel::Warn, "not created yet"));
+      None
+    },
+    | Err(StoreError::IncompleteWal) => {
+      checks.push(DoctorCheck::new("database", CheckLevel::Fail, "nonempty WAL with empty or missing database"));
+      None
     },
     | Err(_) => {
       checks.push(DoctorCheck::new("database", CheckLevel::Fail, "not a worksteal database of this schema"));

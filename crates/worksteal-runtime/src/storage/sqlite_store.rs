@@ -1,10 +1,12 @@
 //! SQLite WAL ストアの接続・スキーマ初期化・保存・読込。
 
 use std::fs::DirBuilder;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::json;
 
 use worksteal_domain::TimestampSecs;
@@ -39,18 +41,7 @@ impl SqliteStore {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
       create_private_dir(parent).map_err(StoreError::Io)?;
     }
-    let mut connection = Connection::open(path)?;
-    let application_id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let user_version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let objects: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-    let fresh = match (application_id, user_version) {
-      | (0, 0) if objects == 0 => true,
-      | (APPLICATION_ID, USER_VERSION) => {
-        verify_schema(&connection)?;
-        false
-      },
-      | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
-    };
+    let (mut connection, fresh) = open_verified(path, super::database_files::connect)?;
     configure(&connection, busy_timeout_ms)?;
     if fresh {
       initialize(&mut connection)?;
@@ -223,6 +214,56 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
   #[cfg(unix)]
   std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
   builder.create(dir)
+}
+
+/// 読み取り専用の事前検査後、実際に使う接続でも同じスキーマを要求する。
+fn open_verified(
+  path: &Path,
+  connect_writer: impl FnOnce(&Path, OpenFlags) -> Result<Connection, StoreError>,
+) -> Result<(Connection, bool), StoreError> {
+  let allow_empty = preflight(path)?;
+  let connection = connect_writer(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+  verify_writer(path, connection, allow_empty)
+}
+
+fn preflight(path: &Path) -> Result<bool, StoreError> {
+  if super::database_files::main_length(path)?.is_none() {
+    // SQLite の CREATE に任せると、事前検査後に本体を失った組を新規作成してしまう。
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(StoreError::Io)?;
+    return Ok(true);
+  }
+  let reader = super::database_files::open_reader(path)?;
+  check_database(&reader)
+}
+
+fn verify_writer(path: &Path, connection: Connection, allow_empty: bool) -> Result<(Connection, bool), StoreError> {
+  // 事前検査後に差し替わった WAL も、拒否で接続を閉じるときに保全する。
+  connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+  super::database_files::verify_open_file(&connection, path)?;
+  let fresh = check_database(&connection)?;
+  if fresh && !allow_empty {
+    return Err(StoreError::SchemaMismatch);
+  }
+  connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+  Ok((connection, fresh))
+}
+
+/// 空なら初期化が必要。既存の識別情報と指紋は同じ読み取りスナップショットで判定する。
+fn check_database(connection: &Connection) -> Result<bool, StoreError> {
+  let tx = connection.unchecked_transaction()?;
+  let application_id: i64 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+  let user_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+  let objects: i64 = tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+  let fresh = match (application_id, user_version) {
+    | (0, 0) if objects == 0 => true,
+    | (APPLICATION_ID, USER_VERSION) => {
+      verify_schema(&tx)?;
+      false
+    },
+    | _ => return Err(StoreError::ForeignDatabase { application_id, user_version }),
+  };
+  tx.commit()?;
+  Ok(fresh)
 }
 
 fn configure(connection: &Connection, busy_timeout_ms: u32) -> Result<(), StoreError> {
@@ -469,4 +510,38 @@ fn schema_fingerprint(connection: &Connection) -> Result<Vec<(String, String, St
     connection.prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name")?;
   let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
   Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn incomplete_pair_substituted_at_writer_open_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(SqliteStore::open(&path, 1000).unwrap());
+    let wal = dir.path().join("store.db-wal");
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("UPDATE scheduler_meta SET orca_run_id='run_swap'").unwrap();
+    let bytes = std::fs::read(&wal).unwrap();
+    assert!(bytes.len() > 32);
+    drop(writer);
+    for empty in [true, false] {
+      let result = open_verified(&path, |path, flags| {
+        assert_eq!(flags, OpenFlags::SQLITE_OPEN_READ_WRITE);
+        std::fs::rename(path, dir.path().join("original.db")).unwrap();
+        if empty {
+          std::fs::write(path, []).unwrap();
+        }
+        std::fs::write(&wal, &bytes).unwrap();
+        crate::storage::database_files::connect(path, flags)
+      });
+      assert!(matches!(result, Err(StoreError::IncompleteWal)), "{result:?}");
+      assert_eq!(std::fs::metadata(&path).ok().map(|m| m.len()), empty.then_some(0));
+      assert_eq!(std::fs::read(&wal).unwrap(), bytes);
+      std::fs::remove_file(&wal).unwrap();
+      std::fs::rename(dir.path().join("original.db"), &path).unwrap();
+    }
+  }
 }

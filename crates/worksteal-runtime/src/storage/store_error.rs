@@ -32,6 +32,8 @@ pub enum StoreError {
     /// 読んだ `user_version`。
     user_version: i64,
   },
+  /// 本体のない非空 WAL を検出した。
+  IncompleteWal,
   /// スキーマが `SCHEMA_DDL` と一致しない（`STORE_SCHEMA_MISMATCH`）。
   SchemaMismatch,
   /// 列の値がドメインの値域外（破損）。
@@ -74,6 +76,7 @@ impl StoreError {
   pub const fn exit_code(&self) -> u8 {
     match self {
       | Self::ForeignDatabase { .. }
+      | Self::IncompleteWal
       | Self::SchemaMismatch
       | Self::Corrupt { .. }
       | Self::WalUnavailable { .. }
@@ -96,6 +99,7 @@ impl fmt::Display for StoreError {
       | Self::ForeignDatabase { application_id, user_version } => {
         write!(f, "not a worksteal database (application_id={application_id:#x}, user_version={user_version})")
       },
+      | Self::IncompleteWal => f.write_str("STORE_INCOMPLETE_WAL: nonempty WAL with empty or missing database"),
       | Self::SchemaMismatch => f.write_str("STORE_SCHEMA_MISMATCH: schema differs from the expected DDL"),
       | Self::Corrupt { column, value } => write!(f, "corrupt value `{value}` in `{column}`"),
       | Self::OutOfRange { column } => write!(f, "value for `{column}` exceeds SQLite INTEGER range"),

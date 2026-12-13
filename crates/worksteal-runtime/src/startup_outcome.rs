@@ -49,6 +49,10 @@ impl StartupOutcome {
     Self { exit_code: 3, stderr: format!("worksteal: {reason}\n"), code, violations: Vec::new(), database_created }
   }
 
+  pub(crate) fn incomplete_wal() -> Self {
+    Self::runtime_failure("incomplete_wal", &StoreError::IncompleteWal.to_string(), false)
+  }
+
   /// 構造化ログ（`StartupFailed` の `code`）に入れる固定の識別子。設定の違反なら最初の違反の `CFG_*`。
   pub const fn code(&self) -> &'static str {
     self.code
@@ -129,6 +133,9 @@ impl StartupOutcome {
 }
 
 fn store_failed(error: &StoreError) -> StartupOutcome {
+  if matches!(error, StoreError::IncompleteWal) {
+    return StartupOutcome::incomplete_wal();
+  }
   StartupOutcome {
     exit_code: error.exit_code(),
     stderr: format!("{error}\n"),

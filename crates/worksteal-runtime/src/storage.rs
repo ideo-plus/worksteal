@@ -7,6 +7,7 @@ mod batch_writer;
 mod column_codec;
 mod commit_batch;
 mod commit_receipt;
+mod database_files;
 mod dispatch_record;
 mod hydration_input;
 mod idempotency_key;

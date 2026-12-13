@@ -10,7 +10,7 @@ use super::{InstanceLock, ListenerSet, LoopMessage, ShutdownPlan, SystemClock};
 use crate::{
   ConfigErrorCode, ConfigViolation, ControlSocketServer, DryRunSink, EnvLookup, FieldPath, LocalWebhookServer,
   MetricsHttpServer, OrcaRunBinding, ReadOnlySnapshot, RuntimeCore, SecretValue, SocketPath, SqliteStore,
-  StartupOutcome, ValidatedConfig, build_dry_run,
+  StartupOutcome, StoreError, ValidatedConfig, build_dry_run,
 };
 
 /// bind の途中で失敗したときに、起動済みの受信口の終了を待つ上限。
@@ -135,8 +135,10 @@ impl StartupSequence {
   /// 3'：`--dry-run` は DB を読み取り専用で読み、書き込み口を持たない核を組む。
   pub fn open_dry_run(config: ValidatedConfig) -> Result<RuntimeCore<DryRunSink>, StartupOutcome> {
     let db = config.database_path();
-    let (input, shell) = ReadOnlySnapshot::load(&db)
-      .map_err(|_| StartupOutcome::runtime_failure("database_unreadable", "the database cannot be read", false))?;
+    let (input, shell) = ReadOnlySnapshot::load(&db).map_err(|error| match error {
+      | StoreError::IncompleteWal => StartupOutcome::incomplete_wal(),
+      | _ => StartupOutcome::runtime_failure("database_unreadable", "the database cannot be read", false),
+    })?;
     build_dry_run(input, shell, config)
       .map_err(|_| StartupOutcome::runtime_failure("state_malformed", "the stored state is not well formed", false))
   }

@@ -121,7 +121,7 @@
 | `repositories[].repo` | string | 必須 | なし | `owner/repo` 形式、配列内一意 | 形式違反、重複リポジトリ | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].orca_repo_id` | string | 必須 | なし | 非空の Orca Repo UUID、配列内一意 | 空文字、空白混入、重複 `orca_repo_id` | `REQ-WS-005`, `REQ-WS-031` |
 | `repositories[].local_clone_path` | string | 必須 | なし | 非空のローカル主クローンパス（本番モードのデーモン起動時は絶対パスであること。相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。記述どおりの値を保持し、字句的に正規化した値（`config_hash`・再読込差分・一意性比較に使う）で配列内一意 | 空文字、NUL 文字混入、正規化後に空になるパス（`.`・`./`・`a/..`）、重複 `local_clone_path` | `REQ-WS-005`, `REQ-WS-031` |
-| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当中将識別子 | 空文字 | `REQ-WS-026` |
+| `repositories[].lieutenant_bot` | string | 必須 | なし | 非空の担当 Orca Bot 識別子 | 空文字 | `REQ-WS-026` |
 | `repositories[].max_workers` | integer | 必須 | なし | `1..=64`（`MaxWorkers`） | `0` 以下、`65` 以上、非整数、`reload` 時の `current_busy_count` 未満への縮小 | `REQ-WS-006`, `REQ-WS-031`, `REQ-WS-032` |
 | `repositories[].allowed_agents` | string[] | 必須 | なし | 1 件以上の非空文字列配列（例：`["antigravity"]`）。段 3e のデーモンは 1 つのエージェントで起動するので、本番モードでは全リポジトリの先頭要素が同じであること（違えば起動時・再読込時とも `CFG_INCONSISTENT`） | 空配列、空要素 | `REQ-WS-005` |
 | `repositories[].allowed_models` | string[] | 必須 | なし | 1〜64 件、各要素 256 バイト以下、当該リポジトリの `forbidden_models` パターン（大文字小文字無視グロブ照合）に 1 つも一致しないこと | 空配列、65 件以上・257 バイト以上の要素（`CFG_OUT_OF_RANGE`）、`forbidden_models` パターンに一致するモデル混入（`CFG_FORBIDDEN_MODEL`） | `REQ-WS-005`, `REQ-WS-031` |
@@ -253,6 +253,14 @@
 - `worksteal acknowledge-orca-run --config <path> [--json]`：`orca_run_changed` で止まった後のオフラインの回復（§3.1 の手順、REV47-001）。成功は `0`（対象 0 件も `0`）、設定の違反は `2`、デーモンが稼働中・`orca run-current` の失敗・DB の異常は `3`、未知・重複のオプション・余った位置引数・`--config` の欠落は `64`。
 - サブコマンドは 18 個（`daemon`・ソケット経由の 13 個〔`enqueue`・`exclude`・`unexclude`・`reprioritize`・`complete-task`・`recover-task`・`pause`・`resume`・`reload`・`status`・`verify-epoch`・`report-complete`・`report-status`〕・`validate-config`・`doctor`・`launchd-plist`・`acknowledge-orca-run`）。
 - 制御ソケットに届かないときのエラー文は `worksteal: daemon unreachable` で、ソケットのパスは出さない（設計 §4.3 の `(socket=<path>)` からの意図した逸脱。利用者のホームディレクトリ〔`/Users/…`〕を出力に出さないことを優先した。REV47-014）。
+- 既存 DB を開くときは、まず読み取り専用接続で残存 WAL を含めて識別情報とスキーマ指紋を調べる。書き込み接続でも同じ検査を行い、検査中は接続終了時のチェックポイントを抑止する。これにより、事前検査の後でファイルが差し替わった場合も、不一致の DB 本体とコミット済み WAL を保全して起動を拒否する。
+- 本体が空または欠落し、非空の `-wal` が残る組は、読取経路と通常起動の双方が終了コード 3 で拒否する。本体がない場合は新規作成前に WAL の有無と長さを確認する。設定名がシンボリックリンクなら、各相対リンクをその親ディレクトリからたどり、リンク先の実体名に対応する WAL も検査する。循環などでリンクを解決できない場合は検査失敗として扱う。接続は既存ファイルを開くフラグを用い、最初のページを読む前に SQLite が開いた名前で組を検査する。非空 WAL のない空ファイルは初期化できる。
+- 保全の対象は、停止中の組と、事前検査から実際の接続までの差し替えである。接続後に外部プロセスがファイルを切り詰めたり、一方だけを入れ替え続けたりすると、ファイル検査からページ読み込みまでの整合性は保証できない。本体も WAL もない場所へ、WAL だけを別プロセスが新規本体の作成と同時に置いた場合も、2 ファイルの操作は原子的ではない。復旧中はサービスの自動起動とほかの書き手を止めておく。
+- スキーマ不一致で起動できない場合は次の順で復旧する。
+  1. サービスを停止し、自動再起動を止め、DB を開いているプロセスがないことを確認する。
+  2. 本体が空または欠落していたら、その状態と残存 WAL を退避し（シンボリックリンク指定ではリンクの参照先と実体名の `-wal` を確認する）、対応する世代の本体を含む整合したバックアップを探す。空の本体の作成・WAL の削除・別世代との組み合わせを行わない。停止した状態で最新の DB 本体と、存在する同名の `-wal` を同じ時点の一組として退避し、両方のバイト列が原本と一致することを確認する。以後の確認は別ディレクトリの複製で行う。
+  3. このスキーマと未処理ペイロードの両方を読める版を用意する。複製を指す設定で `worksteal doctor --config <path>` の database 項目と `worksteal status --offline --config <path>` による行の復元を確認する。複製を読み取り専用で開き、`outbox_entries` の未処理の停止指示・通知の冪等キー、状態、ペイロードと、`worker_dispatches` の各世代の担当、dispatch、作業ツリーを照合する。
+  4. 照合できた版と最新の整合した組でサービスを再開する。照合できるまでは停止と退避原本を維持する。
 - 読み取り専用の経路（`status --offline`・`doctor`・`daemon --dry-run`）は DB を `SQLITE_OPEN_READ_ONLY` で開き、DB 本体のバイト列と表の行は一切変えない。ただし WAL モードの DB を、デーモンを止めた後（`-wal`・`-shm` が消えた状態）に開くと、SQLite は読み取りのために空の `-wal` と共有メモリの索引 `-shm` を作り、閉じた後も残しうる（REV47-002）。稼働中のデーモンと競合して壊しうる `immutable=1` は使わない。SC-026 は DB 本体のバイト列が変わらないこと・`-wal` にフレームが無いことを確かめる。`status --offline` と `--dry-run` も `doctor` と同じくスキーマ指紋を検証し、ずれた DB は `3` で拒否する（REV47-013）。
 
 ## 4. PBT 必須テストクラス一覧
