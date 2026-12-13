@@ -19,19 +19,8 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 起動済みで起動の記録だけが残った命令は、リースと関係なく記録だけを出し直す（起動はし直さない）。
   /// `InFlight` を書いてから要求を出すので、要求の後に落ちても再起動で再配送される（最低 1 回）。
   pub(super) fn dispatch_due(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) {
-    if !S::EMITS_REQUESTS {
+    if !S::EMITS_REQUESTS || self.settle_dead_lettered_handover(now, out) {
       return;
-    }
-    match self.find_dead_lettered_handover() {
-      | Ok(Some((row, interrupt_key))) => {
-        self.abort_handover_after_interrupt_dead_letter(&row, &interrupt_key, now, out);
-        return;
-      },
-      | Ok(None) => {},
-      | Err(error) => {
-        out.fatal = Some(super::FatalError::Store(error));
-        return;
-      },
     }
     let mut batch = CommitBatch::default();
     let mut requests = Vec::new();
@@ -39,10 +28,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let mut launch_in_flight =
       rows.iter().any(|row| row.is_launch() && matches!(row.status, OutboxStatus::InFlight { .. }));
     for row in rows.iter().filter(|row| row.status.is_due(now)) {
-      if row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row)) {
-        continue;
-      }
-      if self.disclosure_held(row) {
+      if self.launch_blocked(row, launch_in_flight) || self.disclosure_held(row) {
         continue;
       }
       match self.handover_ready(row, &mut batch) {
@@ -63,6 +49,10 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.release_delivery(request, out);
       }
     }
+  }
+
+  fn launch_blocked(&self, row: &OutboxRecord, launch_in_flight: bool) -> bool {
+    row.is_launch() && !self.needs_receipt(row) && (launch_in_flight || self.waits_for_prior_launch(row))
   }
 
   fn release_delivery(&mut self, request: PortRequest, out: &mut RuntimeOutputs) {
@@ -88,6 +78,20 @@ impl<S: CommitSink> RuntimeCore<S> {
     let interrupt = crate::outbox::interrupt_key(&row.repo, task, *stale_epoch)
       .map_err(|e| crate::StoreError::Corrupt { column: "interrupt key", value: e.to_string() })?;
     Ok(Some(interrupt))
+  }
+
+  fn settle_dead_lettered_handover(&mut self, now: TimestampSecs, out: &mut RuntimeOutputs) -> bool {
+    match self.find_dead_lettered_handover() {
+      | Ok(Some((row, interrupt_key))) => {
+        self.abort_handover_after_interrupt_dead_letter(&row, &interrupt_key, now, out);
+        true
+      },
+      | Ok(None) => false,
+      | Err(error) => {
+        out.fatal = Some(super::FatalError::Store(error));
+        true
+      },
+    }
   }
 
   fn find_dead_lettered_handover(&self) -> Result<Option<(OutboxRecord, crate::IdempotencyKey)>, crate::StoreError> {
