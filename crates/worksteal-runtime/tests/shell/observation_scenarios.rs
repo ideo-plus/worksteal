@@ -1258,13 +1258,21 @@ fn cr_r4_major1_parent_redelivery_after_ttl_reuses_pending_child_without_corrupt
     pull_requests: vec![],
   });
   deliver(&mut world, 993, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
-  let child_before: (String, i64, String) = world
-    .raw()
-    .query_row("SELECT issues, received_seq, issue_required_at FROM webhook_refetch WHERE pr=43", [], |r| {
-      Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    })
-    .unwrap();
-  assert_eq!(child_before.0, "[8]");
+  let query_pr43_rows = |world: &World| -> Vec<(String, String, i64)> {
+    world
+      .raw()
+      .prepare(
+        "SELECT delivery_id, issues, received_seq FROM webhook_refetch WHERE repo=?1 AND pr=43 ORDER BY delivery_id",
+      )
+      .unwrap()
+      .query_map([ALPHA], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+      .unwrap()
+      .map(Result::unwrap)
+      .collect()
+  };
+  let child_before = query_pr43_rows(&world);
+  assert_eq!(child_before.len(), 1, "PRRT_kwDOWNkIuc7DfBNe: must have exactly one PR #43 child row before redelivery");
+  assert_eq!(child_before[0].1, "[8]");
 
   // Add unowned issue #9 to PR #43's task so task_b.linked_issues becomes [8, 9].
   world.advance(5);
@@ -1291,9 +1299,18 @@ fn cr_r4_major1_parent_redelivery_after_ttl_reuses_pending_child_without_corrupt
   })));
   assert_eq!(world.task(ALPHA, &task_b).linked_issues, vec![issue(8), issue(9)]);
 
-  // Prune parent dedup after TTL (> 24h) while keeping pending child obligations.
-  world.advance(90_000);
-  world.timer(TimerInput::Maintenance);
+  // Prune parent dedup after actual configured TTL while keeping pending child obligations.
+  let ttl = world.core().view().config().storage().webhook_dedup_ttl_sec.get();
+  world.advance(ttl + 1);
+  let maint_report = world.drive(RuntimeInput::Timer(TimerInput::Maintenance));
+  assert!(maint_report.fatal.is_none(), "PRRT_kwDOWNkIuc7DfBNa: Maintenance must succeed");
+  let parent_dedup_after_prune: i64 = world
+    .raw()
+    .query_row("SELECT count(*) FROM webhook_dedup WHERE delivery_id=?1", [format!("{ALPHA}:{:016x}", 993u64)], |r| {
+      r.get(0)
+    })
+    .unwrap();
+  assert_eq!(parent_dedup_after_prune, 0, "PRRT_kwDOWNkIuc7DfBNa: parent dedup row must be pruned after TTL");
   let t3 = TimestampSecs::new(world.now);
   world.github.put_repo(RepoSnapshot {
     repo: repo(ALPHA),
@@ -1320,13 +1337,19 @@ fn cr_r4_major1_parent_redelivery_after_ttl_reuses_pending_child_without_corrupt
     ],
     pull_requests: vec![],
   });
-  // Redeliver parent delivery 993 after TTL! Must reuse existing PR #43 child without array-length corruption.
+  // Redeliver parent delivery 993 after TTL! Must be accepted and reuse existing PR #43 child without duplication/corruption.
+  let accepted_before = world.core().view().counters().accepted_webhooks;
   deliver(&mut world, 993, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
-  let child_after: (String, i64) = world
-    .raw()
-    .query_row("SELECT issues, received_seq FROM webhook_refetch WHERE pr=43", [], |r| Ok((r.get(0)?, r.get(1)?)))
-    .unwrap();
-  assert_eq!(child_after, (child_before.0, child_before.1), "PRRT_kwDOWNkIuc7De0sP: existing child must be reused");
+  assert_eq!(
+    world.core().view().counters().accepted_webhooks,
+    accepted_before + 1,
+    "PRRT_kwDOWNkIuc7DfBNa: parent redelivery after TTL must be accepted (not dedup-dropped)"
+  );
+  let child_after = query_pr43_rows(&world);
+  assert_eq!(
+    child_after, child_before,
+    "PRRT_kwDOWNkIuc7DfBNe: must keep exactly one PR #43 child row with identical delivery_id, issues, and received_seq"
+  );
   // Restart must succeed without store_failed!
   world.boot();
 }
@@ -1403,6 +1426,29 @@ fn cr_r4_major2_retry_creates_persistent_multi_pr_children_linked_after_receive(
       },
     ],
   });
+  // Handle ONLY TimerInput::OutboxDue (without executing fetches yet) and verify both PR #42 and #43 child rows are persisted in SQLite.
+  let out = world
+    .core
+    .as_mut()
+    .unwrap()
+    .handle(worksteal_runtime::RuntimeEnvelope { now: t1, input: RuntimeInput::Timer(TimerInput::OutboxDue) });
+  assert!(out.fatal.is_none());
+  let persisted_prs: Vec<i64> = world
+    .raw()
+    .prepare("SELECT pr FROM webhook_refetch WHERE repo=?1 AND pr IS NOT NULL ORDER BY pr")
+    .unwrap()
+    .query_map([ALPHA], |r| r.get(0))
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+  assert_eq!(
+    persisted_prs,
+    vec![42, 43],
+    "PRRT_kwDOWNkIuc7DfBNi: retry must persist PR #42 and #43 child obligations to SQLite before fetch execution"
+  );
+
+  // Restart before executing those fetches, then let OutboxDue recover both merges from SQLite.
+  world.boot();
   world.timer(TimerInput::OutboxDue);
   assert_eq!(
     world.state(ALPHA, &task_a),
