@@ -313,12 +313,15 @@ impl<S: CommitSink> RuntimeCore<S> {
       batch.refetch.iter().map(|o| o.generation).chain(self.refetch.values().map(|o| o.generation)).max().unwrap_or(0);
     let mut derived_keys = Vec::with_capacity(linked_prs.len());
     for (pr_num, (task_ulid, mut task_issues)) in linked_prs {
+      let derived = crate::WebhookKey::derived_pr(repo.clone(), parent.hash, pr_num);
+      if self.refetch.contains_key(&derived) || batch.refetch.iter().any(|o| o.delivery == derived) {
+        continue;
+      }
       next_gen = next_gen.saturating_add(1);
       task_issues.sort_unstable();
       task_issues.dedup();
       let request = TaskSnapshotRequest { repo: repo.clone(), issues: task_issues, pr: Some(pr_num) };
       self.bump_overlapping_refetches(batch, &request, next_gen, now);
-      let derived = crate::WebhookKey::derived_pr(repo.clone(), parent.hash, pr_num);
       batch.extra_webhooks.push((derived.clone(), now));
       batch.refetch.push(crate::RefetchOrder {
         received_seq: next_gen,

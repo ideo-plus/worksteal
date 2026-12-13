@@ -1208,3 +1208,212 @@ fn cr_r3_major1_multi_pr_obligations_survive_crash_after_issue_completion() {
   let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
   assert_eq!(pending, 0);
 }
+
+#[test]
+fn cr_r4_major1_parent_redelivery_after_ttl_reuses_pending_child_without_corruption() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
+  let task_a = world.enqueue(ALPHA, &[7]);
+  let task_b = world.enqueue(ALPHA, &[8]);
+  world.timer(TimerInput::ScheduleRound);
+  link_pr(&mut world, &task_a, 42);
+  link_pr(&mut world, &task_b, 43);
+  let t0 = TimestampSecs::new(world.now);
+  deliver(
+    &mut world,
+    991,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(42), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  deliver(
+    &mut world,
+    992,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(43), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+
+  // Parent Issue-only completes while both PR #42 and PR #43 are missing so their child obligations stay pending.
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+    ],
+    pull_requests: vec![],
+  });
+  deliver(&mut world, 993, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
+  let child_before: (String, i64, String) = world
+    .raw()
+    .query_row("SELECT issues, received_seq, issue_required_at FROM webhook_refetch WHERE pr=43", [], |r| {
+      Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap();
+  assert_eq!(child_before.0, "[8]");
+
+  // Add unowned issue #9 to PR #43's task so task_b.linked_issues becomes [8, 9].
+  world.advance(5);
+  let t2 = TimestampSecs::new(world.now);
+  world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t2,
+    issues: vec![IssueSnapshot {
+      number: issue(9),
+      closed: false,
+      is_bug: false,
+      excluded_by_label: false,
+      parent: None,
+      blocked_by: vec![],
+      updated_at: t2,
+    }],
+    pull_requests: vec![PullRequestSnapshot {
+      number: pr(43),
+      closing_issues: vec![issue(8), issue(9)],
+      state: ObservedGitHubState::Open,
+      updated_at: t2,
+      head_ref_name: None,
+    }],
+  })));
+  assert_eq!(world.task(ALPHA, &task_b).linked_issues, vec![issue(8), issue(9)]);
+
+  // Prune parent dedup after TTL (> 24h) while keeping pending child obligations.
+  world.advance(90_000);
+  world.timer(TimerInput::Maintenance);
+  let t3 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t3,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t3,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: false,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t3,
+      },
+    ],
+    pull_requests: vec![],
+  });
+  // Redeliver parent delivery 993 after TTL! Must reuse existing PR #43 child without array-length corruption.
+  deliver(&mut world, 993, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
+  let child_after: (String, i64) = world
+    .raw()
+    .query_row("SELECT issues, received_seq FROM webhook_refetch WHERE pr=43", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    .unwrap();
+  assert_eq!(child_after, (child_before.0, child_before.1), "PRRT_kwDOWNkIuc7De0sP: existing child must be reused");
+  // Restart must succeed without store_failed!
+  world.boot();
+}
+
+#[test]
+fn cr_r4_major2_retry_creates_persistent_multi_pr_children_linked_after_receive() {
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 2)], false);
+  let task_a = world.enqueue(ALPHA, &[7]);
+  let task_b = world.enqueue(ALPHA, &[8]);
+  world.timer(TimerInput::ScheduleRound);
+
+  // Issue-only delivery arrives BEFORE any PR is linked; initial fetch fails so parent stays pending.
+  world.github.fail_next(PortError::new(PortErrorKind::Unavailable, "transient"));
+  deliver(&mut world, 995, WebhookEvent::Reconcile { repo: repo(ALPHA), pr: None, issues: vec![issue(7), issue(8)] });
+  let initial_prs: i64 =
+    world.raw().query_row("SELECT count(*) FROM webhook_refetch WHERE pr IS NOT NULL", [], |r| r.get(0)).unwrap();
+  assert_eq!(initial_prs, 0);
+
+  // Now both tasks link PR #42 and PR #43 and enter InMergeQueue, then both merge webhooks are missed.
+  link_pr(&mut world, &task_a, 42);
+  link_pr(&mut world, &task_b, 43);
+  let t0 = TimestampSecs::new(world.now);
+  deliver(
+    &mut world,
+    996,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(42), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+  deliver(
+    &mut world,
+    997,
+    WebhookEvent::MergeQueue { repo: repo(ALPHA), pr: pr(43), state: ObservedGitHubState::InMergeQueue, at: t0 },
+  );
+
+  // Retry parent on OutboxDue: must atomically persist child obligations for PR #42 and PR #43 and recover both merges!
+  world.advance(10);
+  let t1 = TimestampSecs::new(world.now);
+  world.github.put_repo(RepoSnapshot {
+    repo: repo(ALPHA),
+    fetch_started_at: t1,
+    issues: vec![
+      IssueSnapshot {
+        number: issue(7),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+      IssueSnapshot {
+        number: issue(8),
+        closed: true,
+        is_bug: false,
+        excluded_by_label: false,
+        parent: None,
+        blocked_by: vec![],
+        updated_at: t1,
+      },
+    ],
+    pull_requests: vec![
+      PullRequestSnapshot {
+        number: pr(42),
+        closing_issues: vec![issue(7)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+      PullRequestSnapshot {
+        number: pr(43),
+        closing_issues: vec![issue(8)],
+        state: ObservedGitHubState::Merged,
+        updated_at: t1,
+        head_ref_name: None,
+      },
+    ],
+  });
+  world.timer(TimerInput::OutboxDue);
+  assert_eq!(
+    world.state(ALPHA, &task_a),
+    TaskState::Completed,
+    "PRRT_kwDOWNkIuc7De0sT: retry must create child obligation and recover PR #42 merge"
+  );
+  assert_eq!(
+    world.state(ALPHA, &task_b),
+    TaskState::Completed,
+    "PRRT_kwDOWNkIuc7De0sT: retry must create child obligation and recover PR #43 merge"
+  );
+  let pending: i64 = world.raw().query_row("SELECT count(*) FROM webhook_refetch", [], |r| r.get(0)).unwrap();
+  assert_eq!(pending, 0);
+}

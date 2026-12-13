@@ -85,6 +85,10 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   pub(super) fn issue_fetch(&mut self, delivery: crate::WebhookKey, now: TimestampSecs, out: &mut RuntimeOutputs) {
+    let created = self.ensure_multi_pr_refetches(&delivery, now, out);
+    if out.fatal.is_some() {
+      return;
+    }
     if let Some(order) = self.refetch.get(&delivery)
       && self.settings(&order.request.repo).is_some()
     {
@@ -99,6 +103,27 @@ impl<S: CommitSink> RuntimeCore<S> {
       self.expand_issue_only_fetch(&mut outgoing);
       Self::request(out, PortRequest::Refetch(outgoing));
     }
+    for derived in created {
+      self.issue_fetch(derived, now, out);
+    }
+  }
+
+  fn ensure_multi_pr_refetches(
+    &mut self,
+    delivery: &crate::WebhookKey,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> Vec<crate::WebhookKey> {
+    let Some(order) = self.refetch.get(delivery).cloned() else { return Vec::new() };
+    if order.request.pr.is_some() || order.request.issues.is_empty() || self.settings(&order.request.repo).is_none() {
+      return Vec::new();
+    }
+    let mut batch = CommitBatch::default();
+    let created = self.add_multi_pr_refetches(&mut batch, &order.request.repo, delivery, &order.request.issues, now);
+    if created.is_empty() || !self.record_side(batch, now, out) {
+      return Vec::new();
+    }
+    created
   }
 
   fn expand_issue_only_fetch(&self, outgoing: &mut crate::RefetchOrder) {
