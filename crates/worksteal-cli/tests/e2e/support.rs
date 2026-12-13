@@ -194,6 +194,13 @@ impl Daemon {
     self.socket.display().to_string()
   }
 
+  /// チェックポイント前の WAL を残すため、試験用デーモンを強制終了して回収する。
+  pub fn kill(mut self) {
+    let mut child = self.child.take().unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+  }
+
   /// `SIGTERM` を送り、終了コードを返す（30 秒以内）。
   pub fn stop(mut self) -> i32 {
     let Some(mut child) = self.child.take() else { return -1 };
@@ -286,7 +293,7 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
   let failed_launch = failure.is_some();
   if let Some(failure) = failure {
-    orca.fail_next_start(failure);
+    git.fail_next_prepare(failure);
   }
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(config.to_path_buf(), env);

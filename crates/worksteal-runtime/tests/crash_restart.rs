@@ -25,7 +25,7 @@ use worksteal_runtime::{
   FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GatewayError, HeartbeatInput, HostBudgetSample,
   IdempotencyKey, KeyInternTable, OrcaCall, OrcaStatusSample, OutboxPayload, PortBundle, PortRequest, PreparedStep,
   RepoId, ReportControl, RuntimeCore, RuntimeEnvelope, RuntimeInput, SqliteStore, StoreError, SyncDriver, TaskControl,
-  TaskUlid, TimerInput, ValidatedConfig, WorktreeActivity, WorktreeInspection, WorktreePath, deliver,
+  TaskUlid, TimerInput, ValidatedConfig, WorktreeActivity, WorktreeInspection, WorktreePath,
 };
 use worksteal_runtime::{ConfigInput, IssueSnapshot, ObservationInput, PortError, PortErrorKind, RepoSnapshot};
 use worksteal_runtime::{WebhookDelivery, WebhookEvent};
@@ -111,6 +111,20 @@ impl CommitSink for CrashingSink {
     epoch: worksteal_domain::FencingEpoch,
   ) -> Result<bool, StoreError> {
     self.inner.launch_confirmed(repo, task, epoch)
+  }
+
+  fn interrupt_state(
+    &self,
+    key: &worksteal_runtime::IdempotencyKey,
+  ) -> Result<worksteal_runtime::InterruptState, worksteal_runtime::StoreError> {
+    self.inner.interrupt_state(key)
+  }
+
+  fn dead_letter_interrupt(
+    &self,
+    key: &worksteal_runtime::IdempotencyKey,
+  ) -> Result<Option<worksteal_runtime::OutboxRecord>, worksteal_runtime::StoreError> {
+    self.inner.dead_letter_interrupt(key)
   }
 
   fn outbox_counts(&self) -> Result<Vec<(String, u64)>, StoreError> {
@@ -347,17 +361,27 @@ impl Harness {
       host: &mut self.host,
       notifier: &mut self.notifier,
     };
-    let PortRequest::Deliver { key, payload } = &request else {
-      return Some(driver.execute(&mut ports, request));
+    let launch_key = match &request {
+      | PortRequest::StartPrepared { order, .. } => Some(order.launch.idempotency_key.clone()),
+      | PortRequest::Deliver { payload, .. } if matches!(**payload, OutboxPayload::Launch(_)) => {
+        if matches!(crash, Some(CrashPoint::AfterInFlightBeforeDelivery)) {
+          return None;
+        }
+        return Some(driver.execute(&mut ports, request));
+      },
+      | PortRequest::Deliver { .. } => None,
+      | _ => return Some(driver.execute(&mut ports, request)),
     };
     match crash {
       | Some(CrashPoint::AfterInFlightBeforeDelivery) => None,
       | Some(CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery }) => {
-        let _ = deliver(&mut ports, payload);
-        if matches!(**payload, OutboxPayload::Launch(_)) && self.orca.dispatch_for(key).is_some() {
+        let _ = driver.execute(&mut ports, request);
+        if let Some(key) = launch_key
+          && self.orca.dispatch_for(&key).is_some()
+        {
           self.lost_deliveries.insert(key.as_str().to_string());
           if fail_redelivery {
-            self.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca restarts too"));
+            self.orca.fail_next_lookup(key, PortError::new(PortErrorKind::Unavailable, "orca restarts too"));
           }
         }
         None
@@ -604,7 +628,13 @@ impl Harness {
       assert!(notice_keys.contains(row.key.as_str()), "R4: delivered notice {} reached the notifier", row.key);
     }
     let handovers = rows.iter().filter(|r| r.key.starts_with("handover:")).count();
-    Finished { crash_points: std::mem::take(&mut self.crash_points), handovers, excluded: excluded.len() }
+    let reconciled_lost = self.lost_deliveries.intersection(&delivered).count();
+    Finished {
+      crash_points: std::mem::take(&mut self.crash_points),
+      handovers,
+      excluded: excluded.len(),
+      reconciled_lost,
+    }
   }
 }
 
@@ -613,6 +643,7 @@ struct Finished {
   crash_points: BTreeSet<&'static str>,
   handovers: usize,
   excluded: usize,
+  reconciled_lost: usize,
 }
 
 fn env() -> EnvSnapshot {
@@ -741,7 +772,7 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
     CrashPoint::AfterDeliveryBeforeRecord { fail_redelivery: true },
     CrashPoint::PersistSide,
   ];
-  let (mut handovers, mut excluded) = (0, 0);
+  let (mut handovers, mut excluded, mut reconciled_lost) = (0, 0, 0);
   for point in points {
     let ops = [
       Op::Enqueue,
@@ -762,9 +793,11 @@ fn every_crash_point_is_exercised_with_work_in_flight() {
     assert_eq!(finished.crash_points, BTreeSet::from([point.name()]), "{point:?} fired with work in flight");
     handovers += finished.handovers;
     excluded += finished.excluded;
+    reconciled_lost += finished.reconciled_lost;
   }
   assert!(handovers > 0, "a reassignment with Q13 rows happened between crashes");
-  assert!(excluded > 0, "a lost delivery was superseded, so the exclusion set is exercised");
+  assert_eq!(excluded, 0, "every lost start was reconciled");
+  assert!(reconciled_lost > 0, "at least one launch with a lost start response was reconciled to delivered");
 }
 
 /// Issue #44 の最小反例：2 度目のクラッシュが通知の配送で起きても、再配送の失敗は応答を失った起動命令にだけ積む。

@@ -16,6 +16,6 @@ pub enum WorktreeHandoverDecision {
   HandoverExistingWorktree,
   /// 既定ベースブランチから新規 child worktree を作成して開始する。
   NewChildWorktreeFromBase,
-  /// ローカル差分を保全したまま `Escalated` へ遷移し担当中将へ通知する。
+  /// ローカル差分を保全したまま `Escalated` へ遷移し担当 Orca Bot へ通知する。
   EscalatePreservingDiff,
 }

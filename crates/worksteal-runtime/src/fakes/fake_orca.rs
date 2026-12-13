@@ -25,6 +25,7 @@ enum StartScript {
 /// 呼び出し回数（`calls`）と意味上の起動回数（`distinct_starts`）を別に数える。
 #[derive(Debug, Default)]
 pub struct FakeOrca {
+  lookup_failures: BTreeMap<IdempotencyKey, PortError>,
   gates: BTreeMap<RepoId, StartGateVerdict>,
   record_failures: VecDeque<PortError>,
   start_script: VecDeque<StartScript>,
@@ -47,6 +48,11 @@ impl FakeOrca {
   /// リポジトリの起動前判定を固定する（既定は `Allowed`）。
   pub fn set_gate(&mut self, repo: RepoId, verdict: StartGateVerdict) {
     self.gates.insert(repo, verdict);
+  }
+
+  /// 指定した起動キーの次の照合を失敗させる。
+  pub fn fail_next_lookup(&mut self, key: IdempotencyKey, error: PortError) {
+    self.lookup_failures.insert(key, error);
   }
 
   /// 次の `record_start` 1 回を失敗させる。
@@ -159,6 +165,9 @@ impl OrcaPort for FakeOrca {
     }
     if self.lookup_unavailable {
       return Err(PortError::new(PortErrorKind::Unavailable, "worker list unavailable"));
+    }
+    if let Some(error) = self.lookup_failures.remove(key) {
+      return Err(error);
     }
     Ok(self.issued.get(key).cloned().map_or(crate::WorkerLookup::Absent, crate::WorkerLookup::Found))
   }

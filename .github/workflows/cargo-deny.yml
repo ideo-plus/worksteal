@@ -1,0 +1,61 @@
+name: Cargo Deny
+
+# 既存の必須ゲート（CI Gate / Lean Verify Gate / Merge Queue）から独立したワークフローとして実行する。
+# 依存関係や deny.toml の変更時・週次定期・手動実行のみで起動する。
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**/Cargo.toml
+      - tools/syn-check/Cargo.toml
+      - tools/syn-check/Cargo.lock
+      - tools/syn-check/judge/Cargo.toml
+      - deny.toml
+      - .github/workflows/cargo-deny.yml
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**/Cargo.toml
+      - tools/syn-check/Cargo.toml
+      - tools/syn-check/Cargo.lock
+      - tools/syn-check/judge/Cargo.toml
+      - deny.toml
+      - .github/workflows/cargo-deny.yml
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cargo-deny-check:
+    name: Cargo Deny (Licenses, Bans, Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Run cargo-deny on root workspace
+        run: cargo deny --locked check licenses bans sources
+
+      - name: Run cargo-deny on tools/syn-check
+        run: cargo deny --locked --workspace --config deny.toml --manifest-path tools/syn-check/Cargo.toml check licenses bans sources

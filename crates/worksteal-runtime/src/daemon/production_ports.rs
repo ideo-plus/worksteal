@@ -1,4 +1,4 @@
-//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当中将への連絡）を検証済みの設定から組む。
+//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当 Orca Bot への連絡）を検証済みの設定から組む。
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -209,6 +209,9 @@ fn register_repositories(
   work_dir: &Path,
   mut parts: Parts,
 ) -> Result<Parts, &'static str> {
+  if let Some(names) = names {
+    parts.gate = parts.gate.with_display_names(names.clone());
+  }
   for settings in config.repositories() {
     let repo = RepoId::parse(&settings.repo).map_err(|_| "invalid repository")?;
     let prefix = &settings.worktree.child_worktree_prefix;

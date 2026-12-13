@@ -58,6 +58,23 @@ fn outbox_record(
   Ok(record)
 }
 
+pub(super) fn dead_letter_interrupt(
+  connection: &Connection,
+  key: &IdempotencyKey,
+) -> Result<Option<OutboxRecord>, StoreError> {
+  use rusqlite::OptionalExtension;
+  connection
+    .query_row(
+      "SELECT idempotency_key, repo_id, status, attempt, next_at, payload_json, last_error_code FROM outbox_entries
+       WHERE idempotency_key = ?1 AND effect_type = 'InterruptWorker' AND status = 'dead_letter'",
+      [key.as_str()],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+    )
+    .optional()?
+    .map(outbox_record)
+    .transpose()
+}
+
 type DispatchColumns = (String, String, i64, String, Option<String>, Option<String>, i64, Option<String>);
 
 // 配送予約だけの世代は、未起動が確定した場合に限り担当候補から外す。
@@ -65,11 +82,12 @@ const OWNERS: &str = "WITH owners AS (
        SELECT d.*, (SELECT json_extract(o.payload_json,'$.lookup_run') FROM outbox_entries o
          WHERE o.repo_id=d.repo_id AND o.task_key=d.task_key AND o.epoch=d.epoch
            AND o.effect_type IN ('SpawnWorker','ResumeWorker')) AS lookup_run
-       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR d.worktree_path IS NOT NULL OR NOT EXISTS (
+       FROM worker_dispatches d WHERE d.dispatch_id IS NOT NULL OR NOT EXISTS (
          SELECT 1 FROM outbox_entries o WHERE o.repo_id = d.repo_id AND o.task_key = d.task_key AND o.epoch = d.epoch
            AND o.effect_type IN ('SpawnWorker', 'ResumeWorker')
-           AND ((o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
-             OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart'))
+           AND ((d.worktree_path IS NULL AND o.status = 'dead_letter' AND o.last_error_code = 'OrcaRunNotStarted')
+             OR (o.status = 'superseded' AND o.last_error_code = 'HandoverRejectedBeforeStart')
+             OR o.last_error_code = 'StoppedBeforeStart')
        )
      )";
 

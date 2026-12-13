@@ -8,6 +8,8 @@
 - 受け入れシナリオ（Gherkin）：[features/](features/)
 - ドメインモデル・クレート境界・形式検証設計：[docs/design/domain-and-crates.md](docs/design/domain-and-crates.md)
 - YAML 設定スキーマ仕様：[docs/design/config-schema.md](docs/design/config-schema.md)
+- コピーレフト混入防止・ライセンス遵守ガイドライン：[docs/design/license-and-copyleft-policy.md](docs/design/license-and-copyleft-policy.md)
+- 依存ライセンス・ソース検査設定：[deny.toml](deny.toml)
 - 文書・仕様整合チェッカ：[scripts/check_docs_consistency.py](scripts/check_docs_consistency.py)
 - ローカル統一検証スクリプト：[scripts/check_pr.sh](scripts/check_pr.sh)
 - 独立 AST リンタ：`tools/syn-check`（純粋判定器：`tools/syn-check/judge`）
@@ -60,3 +62,9 @@
 
 - **秘密情報非露出**：トークン、Webhook 共有シークレット、SSH 鍵、資格情報はリポジトリ・設定ファイル・メトリクス・ログへ一切平文出力しない。設定では環境変数名参照のみを許可する。
 - **Fail-First**：設定違反（未知キー、型不一致、範囲外値、重複定義、禁止モデル交差）、旧 `FencingEpoch`、破壊的操作要求、および検査不能な作業ツリー状態は、暗黙補完や黙殺を行わず即座に拒否または `Escalated` へ倒す。
+
+## 7. コピーレフト混入防止・ライセンス遵守
+
+- **GPL 系コピーレフトおよび出所不明コードの取り込み禁止**：GPL / AGPL / LGPL 等の強弱コピーレフトライセンス、およびライセンス・出所不明のコードを一切取り込まない。
+- **クリーンルーム原則の適用対象**：依存クレートだけでなく、コード断片のコピー、参照移植、生成コード、スクリプトもすべて対象とする。
+- **`cargo-deny` による依存ゲート**：[deny.toml](deny.toml) の明示的 `allow` リスト（パーミッシブライセンスのみ、`all-features = true`）でルートおよび `tools/syn-check` を検査し、`scripts/check_pr.sh` と独立ワークフロー [.github/workflows/cargo-deny.yml](.github/workflows/cargo-deny.yml)（依存関係・`deny.toml` 変更時・週次定期・手動で起動、既存の `CI Gate` / `Lean Verify Gate` / Merge Queue とは独立）で検証する。コピーレフト依存を無断で `allow` に追加しない。詳細は [docs/design/license-and-copyleft-policy.md](docs/design/license-and-copyleft-policy.md) を参照する。

@@ -73,7 +73,7 @@
 | `github: GitHubState` | GitHub 一次真実（`closed_issues`, `bug_issues`, `issue_blocked_by` DAG） | GitHub GraphQL ポーリングおよびローカル Webhook 正規化層 |
 | `next_epoch: Epoch` | 単調増加フェンシング世代カウンタ | SQLite WAL 原子永続化される世代トークン発行器 |
 | `now: Time` | 抽象秒カウンタ | 決定論的クロック注入 |
-| `metrics: MetricsAndSafety` | 拒否回数・通知回数・Webhook 重複排除 | Prometheus `/metrics` 計数および担当中将通知エフェクト |
+| `metrics: MetricsAndSafety` | 拒否回数・通知回数・Webhook 重複排除 | Prometheus `/metrics` 計数および担当 Orca Bot 通知エフェクト |
 | `ghost: GhostObs` | 仕様検証用ゴースト観測状態（`accepted_epoch_ops`, `restricted_requested`, `dispatch_snapshots`, `handover_snapshots`, `stale_poll_dropped`） | 仕様側のみの不変条件観測補助（実装不要） |
 
 #### 3.2 不変条件 12 件と要件・シナリオ対応

@@ -51,7 +51,7 @@ pub struct HarnessWorld {
   pub git: FakeGitWorktree,
   /// ホスト資源。
   pub host: FakeHostBudget,
-  /// 担当中将。
+  /// 担当 Orca Bot。
   pub notifier: FakeNotifier,
   /// キーの対応。
   pub keys: KeyMap,

@@ -105,7 +105,7 @@ fn sc_043_manual_completion_after_close_leak() {
   assert_eq!(world.state(ALPHA, &task), TaskState::Completed, "Q16: manual completion after the leak warning");
 }
 
-/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当中将へ引き継ぎ通知が出る。
+/// MQ 投入で外れたリースの後の再割当（D2 の実差）でも、旧担当へ旧世代の中断と担当 Orca Bot へ引き継ぎ通知が出る。
 #[test]
 fn sc_014_handover_interrupts_previous_worker() {
   let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
@@ -147,7 +147,17 @@ fn sc_014_handover_interrupts_previous_worker() {
     })
     .collect();
   assert_eq!(handovers, vec![(first_epoch, second_epoch)]);
-  assert_eq!(world.outbox_status(&format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get())), vec!["delivered"]);
+  let interrupt = format!("interrupt:{ALPHA}:{task}:{}", first_epoch.get());
+  assert_eq!(world.outbox_status(&interrupt), vec!["delivered"]);
+  let target: String = world
+    .raw()
+    .query_row(
+      "SELECT json_extract(payload_json, '$.target_bot') FROM outbox_entries WHERE idempotency_key=?1",
+      [interrupt],
+      |row| row.get(0),
+    )
+    .expect("handover interrupt retains its notification target");
+  assert_eq!(target, "lieutenant");
 }
 
 #[test]
@@ -246,18 +256,18 @@ fn gate_and_start_calls(world: &World, from: usize) -> (usize, usize) {
 
 /// REV37-001：ゲート対象の起動命令が未完了（再試行待ち）の間はゲートを問い直さない（120 秒間隔を破らない）。
 #[test]
-fn gate_is_not_reasked_while_a_gated_launch_is_unfinished() {
+fn unfinished_launch_only_rechecks_its_own_gate() {
   let mut world = World::start(&[RepoSpec::claude(ALPHA, 2)], true);
   world.enqueue(ALPHA, &[1]);
   world.enqueue(ALPHA, &[2]);
   world.orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is busy"));
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, 0), (1, 1));
+  assert_eq!(gate_and_start_calls(&world, 0), (2, 1));
   world.advance(30);
   let from = world.orca.calls().len();
   world.timer(TimerInput::ScheduleRound);
   let (gates, starts) = gate_and_start_calls(&world, from);
-  assert_eq!(gates, 0, "no gate inquiry while the first gated launch is unfinished");
+  assert_eq!(gates, 1, "one final gate check for the retry of the first launch");
   assert!(starts <= 1, "at most one Claude start in the second round, got {starts}");
 }
 
@@ -268,10 +278,10 @@ fn gate_inquiries_are_serialized_across_gated_pools() {
   world.enqueue(ALPHA, &[1]);
   world.enqueue("acme/beta", &[2]);
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, 0), (1, 1), "one gated start per round across pools");
+  assert_eq!(gate_and_start_calls(&world, 0), (2, 1), "one gated start per round across pools");
   let from = world.orca.calls().len();
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, from), (1, 1), "the next pool is asked once the first launch is recorded");
+  assert_eq!(gate_and_start_calls(&world, from), (2, 1), "the next pool is asked once the first launch is recorded");
 }
 
 /// REV37-006：旧担当の終了は、その世代の標本でだけ判定する。同じワーカーが別の世代で `Completed` を報告しても、
@@ -607,7 +617,8 @@ fn gated_recheck_finishes_once_with_the_synchronous_driver() {
   let from = world.orca.calls().len();
   let before = world.next_epoch();
   world.timer(TimerInput::ScheduleRound);
-  assert_eq!(gate_and_start_calls(&world, from), (2, 1));
+  // 割当・再検査後の許可・送信直前の許可を得て一度だけ送る。
+  assert_eq!(gate_and_start_calls(&world, from), (3, 1));
   assert_eq!(world.lease_epoch(ALPHA, &task).unwrap().get(), before);
 }
 

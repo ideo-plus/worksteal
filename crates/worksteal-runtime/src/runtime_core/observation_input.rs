@@ -18,7 +18,7 @@ pub enum ObservationInput {
   },
   /// 署名検証を通った Webhook。
   WebhookReceived(WebhookDelivery),
-  /// 取得に失敗した（監査する。タスクの取り直しの `Malformed` が続けば取り直しを止めて担当中将へ知らせる）。
+  /// 取得に失敗した（監査する。タスクの取り直しの `Malformed` が続けば取り直しを止めて担当 Orca Bot へ知らせる）。
   FetchFailed {
     /// 対象リポジトリ。
     repo: RepoId,

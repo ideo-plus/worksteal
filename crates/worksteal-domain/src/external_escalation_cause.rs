@@ -12,7 +12,7 @@ pub enum ExternalEscalationCause {
 }
 
 impl ExternalEscalationCause {
-  /// 担当中将へ通知する原因サマリ種別へ写す。
+  /// 担当 Orca Bot へ通知する原因サマリ種別へ写す。
   pub const fn escalation_reason(self) -> EscalationReason {
     match self {
       | Self::RestrictedAction(action) => EscalationReason::RestrictedAction(action),

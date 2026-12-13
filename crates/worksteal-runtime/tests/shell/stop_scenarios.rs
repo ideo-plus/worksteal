@@ -91,7 +91,7 @@ fn rr46_002_a_stop_during_the_first_launch_still_records_its_dispatch() {
 }
 
 /// RRR46-002：停止を受けた後の最終確定（実行済みの配送の結果を核へ通す段）では、結果から生まれた行（ここでは
-/// 起動の失敗を担当中将へ知らせる行）を `InFlight` にしない。実行されない配送で試行を空費せず、`pending`・
+/// 起動の失敗を担当 Orca Bot へ知らせる行）を `InFlight` にしない。実行されない配送で試行を空費せず、`pending`・
 /// 試行 0 のまま残して再起動の復旧に任せる。
 #[test]
 fn rrr46_002_the_final_settlement_after_a_stop_does_not_spend_attempts() {

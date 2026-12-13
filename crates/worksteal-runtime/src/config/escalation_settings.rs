@@ -6,16 +6,16 @@ use super::{ConfigErrorCode, EscalationChannel};
 
 const KEYS: &[&str] = &["target_bot", "channel", "include_diff_summary"];
 const MAX_BOT_NAME_CHARS: usize = 64;
-const ADDRESSABLE: &str =
+pub(super) const ADDRESSABLE: &str =
   "must be 1..=64 characters, must not start with `-`, and must not contain whitespace or control characters";
 const DEFAULTED_ADDRESSABLE: &str = "is the default escalation.target_bot, so it must be 1..=64 characters, must not \
                                      start with `-`, and must not contain whitespace or control characters";
 
-/// `Escalated` 時の担当中将への通知設定。
+/// `Escalated` 時の担当 Orca Bot への通知設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EscalationSettings {
-  /// 通知先ボット（既定は `lieutenant_bot`）。
+  /// 通知先 Orca Bot（既定は `lieutenant_bot`）。
   pub target_bot: String,
   /// 通知経路。
   pub channel: EscalationChannel,
@@ -50,7 +50,7 @@ impl EscalationSettings {
   }
 
   /// `orca orchestration send --to=bot:<name>` で宛先にできる名前か（設定の検証と送信の両方がこれを使う）。
-  /// 1〜64 文字で、`-` で始まらず、空白・制御文字を含まない（`worksteal中将` のような非 ASCII は許す）。
+  /// 1〜64 文字で、`-` で始まらず、空白・制御文字を含まない Orca Bot の名前（非 ASCII 文字を含む名前も許す）。
   pub fn is_addressable_bot(name: &str) -> bool {
     let chars = name.chars().count();
     (1..=MAX_BOT_NAME_CHARS).contains(&chars)

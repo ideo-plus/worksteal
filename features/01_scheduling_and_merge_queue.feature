@@ -75,7 +75,7 @@ Feature: スケジューリング・DAG依存解決・マージキュー解放�
     @SC-037 @REQ-WS-009 @REQ-WS-034
     Scenario: 複数 Issue を 1 タスクへ束ねて投入し単一の ULID タスクキーと 1 本の PR で処理する
       Given GitHub に依存なしの Issue #201, #202, #203 が登録されている
-      When 担当中将が worksteal enqueue --repo ideo-plus/worksteal --issues 202,201 --parent-issue 200 を実行する
+      When 担当 Orca Bot が worksteal enqueue --repo ideo-plus/worksteal --issues 202,201 --parent-issue 200 を実行する
       And worksteal が通常の GitHub 自動同期で単独 Issue #203 を取り込む
       Then Issue #201, #202 はダミー親 Issue を作らず 1 つの 26 文字 ULID タスクキーと昇順正規化済みの linked_issues [201, 202] および任意参照 parent_issue=200 を持つ単一タスクとして登録される
       And 単独 Issue #203 は別の 26 文字 ULID タスクキーと 1 要素の linked_issues [203] を持つタスクとして登録される
@@ -102,7 +102,7 @@ Feature: スケジューリング・DAG依存解決・マージキュー解放�
     @SC-040 @REQ-WS-034
     Scenario: 既存アクティブタスクに帰属済みの Issue を含む新規タスク投入を Issue 排他性違反として拒否する
       Given Issue #231 と Issue #232 を保持する未完了のアクティブタスクが既に登録されている
-      When 担当中将が重複する Issue #232 を含む worksteal enqueue --repo ideo-plus/worksteal --issues 232,233 を実行する
+      When 担当 Orca Bot が重複する Issue #232 を含む worksteal enqueue --repo ideo-plus/worksteal --issues 232,233 を実行する
       Then Issue 排他性違反として投入が拒否され、既存アクティブタスクおよびプール状態は一切変更されない
 
     @SC-041 @REQ-WS-034
@@ -116,13 +116,13 @@ Feature: スケジューリング・DAG依存解決・マージキュー解放�
       Given Issue #251 と Issue #252 を束ねたタスク T1 の PR #350 が InMergeQueue 状態である
       When GitHub 上で PR #350 がマージされ、リコンシリエーションで Issue #251 と Issue #252 の双方が CLOSED であることを確認する
       Then タスク T1 の状態が Completed へ遷移する
-      And 担当中将への閉じ漏れ警告通知は発行されない
+      And 担当 Orca Bot への閉じ漏れ警告通知は発行されない
 
     @SC-043 @REQ-WS-026 @REQ-WS-037
-    Scenario: PR マージ後に linked_issues の一部が未クローズのまま残る場合は閉じ漏れとして担当中将へ警告通知する
+    Scenario: PR マージ後に linked_issues の一部が未クローズのまま残る場合は閉じ漏れとして担当 Orca Bot へ警告通知する
       Given Issue #261 と Issue #262 を束ねたタスク T1 の PR #360 が InMergeQueue 状態であり、issue_close_verify_grace_sec は 120 秒である
       When GitHub 上で PR #360 がマージされたが、120 秒経過後のリコンシリエーションでも Issue #261 は CLOSED で Issue #262 が未クローズのままである
       Then タスク T1 は Completed へ遷移せず AwaitingIssueClose 状態を維持する
-      And 担当中将へ未クローズの Issue #262 を明示した閉じ漏れ警告通知が 1 回発行され、閉じ漏れが黙殺されない
+      And 担当 Orca Bot へ未クローズの Issue #262 を明示した閉じ漏れ警告通知が 1 回発行され、閉じ漏れが黙殺されない
       When その後 GitHub 上で Issue #262 が CLOSED になりリコンシリエーションが実行される
       Then タスク T1 の状態が Completed へ遷移する

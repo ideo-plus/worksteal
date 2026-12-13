@@ -13,6 +13,6 @@ pub struct PortBundle<'a> {
   pub git: &'a mut dyn GitWorktreePort,
   /// ホスト資源。
   pub host: &'a mut dyn HostBudgetPort,
-  /// 担当中将への連絡。
+  /// 担当 Orca Bot への連絡。
   pub notifier: &'a mut dyn LieutenantNotifierPort,
 }

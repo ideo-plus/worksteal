@@ -18,6 +18,7 @@ mod fatal_error;
 mod gate_input;
 mod heartbeat_input;
 mod heartbeat_step;
+mod interrupt_state;
 mod maintenance_step;
 mod metric_tally;
 mod metrics_step;
@@ -57,6 +58,7 @@ pub use env_snapshot::EnvSnapshot;
 pub use fatal_error::FatalError;
 pub use gate_input::GateInput;
 pub use heartbeat_input::HeartbeatInput;
+pub use interrupt_state::InterruptState;
 use metric_tally::MetricTally;
 pub use observation_input::ObservationInput;
 use pending_assignments::PendingAssignments;
@@ -87,6 +89,7 @@ pub struct RuntimeCore<S: CommitSink> {
   config: ActiveConfig,
   outbox: OutboxLedger,
   pending: PendingAssignments,
+  preparing_launch: Option<(crate::IdempotencyKey, crate::ConfigHash)>,
   counters: RuntimeCounters,
   dispatches: BTreeMap<(RepoId, TaskUlid), DispatchRecord>,
   samples: BTreeMap<(RepoId, WorkerId, FencingEpoch), OrcaStatusSample>,
@@ -118,6 +121,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       config: ActiveConfig::new(config),
       outbox: OutboxLedger::from_open_rows(shell.outbox),
       pending: PendingAssignments::default(),
+      preparing_launch: None,
       counters: RuntimeCounters::default(),
       dispatches,
       samples: BTreeMap::new(),

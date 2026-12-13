@@ -10,7 +10,7 @@ pub enum OutboxPayload {
   Launch(LaunchOrder),
   /// 旧担当の停止。
   Interrupt(InterruptOrder),
-  /// 担当中将への連絡。
+  /// 担当 Orca Bot への連絡。
   Notice(LieutenantMessage),
 }
 

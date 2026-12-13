@@ -17,6 +17,6 @@ pub enum TaskState {
   Cooldown,
   /// 全条件を満たして完了済み。
   Completed,
-  /// 自動介入を停止し担当中将へエスカレーション済み。
+  /// 自動介入を停止し担当 Orca Bot へエスカレーション済み。
   Escalated,
 }
