@@ -191,7 +191,7 @@ fn issue43_itf_recovery_and_retry_mutants() {
     let send = one(handle(&mut w, prepared));
     w.orca.lose_next_start_response();
     let lost = execute(&mut w, send);
-    handle(&mut w, lost);
+    assert!(handle(&mut w, lost).is_empty(), "lost start response must not re-issue StartPrepared");
     assert_eq!(counts(&w), (1, 1));
     w.orca.set_gate(repo(ALPHA), StartGateVerdict::Denied(GateDenial::Reserved));
     let lookup = one(recover(&mut w));

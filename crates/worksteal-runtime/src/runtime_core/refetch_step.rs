@@ -1,11 +1,17 @@
 //! Webhook の受領、対象の取得、観測適用を配送キーで結ぶ。
 
 use std::collections::BTreeSet;
-use worksteal_domain::{DomainEvent, IssueNumber, ObservationSource, PrNumber, TaskKey, TaskState, TimestampSecs};
+use worksteal_domain::{
+  DomainEvent, GitHubObservation, IssueNumber, ObservationSource, ObservedGitHubState, PrNumber, TaskKey, TaskState,
+  TimestampSecs,
+};
 
 use super::observation_mapping::{Fetch, closed_issues, label_exclusions, owning_task, snapshot_observations};
 use super::{CommitSink, PortRequest, RuntimeCore, RuntimeOutputs};
 use crate::{CommitBatch, GatewayCommand, ObservationCommand, PortError, RepoId, RepoSnapshot, TaskCommand};
+
+/// 1 回の周期駆動で発行する再取得件数の上限（通常入力の長時間滞留を防ぐ）。
+const REFETCH_BATCH_LIMIT: usize = 8;
 
 impl<S: CommitSink> RuntimeCore<S> {
   pub(super) fn queue_refetch(
@@ -36,9 +42,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       .map(|id| (self.fetch_deadlines.get(id).copied(), id.clone()))
       .filter(|(deadline, _)| deadline.is_none_or(|deadline| deadline <= now))
       .collect();
-    // 未取得、次いで期限の古いものから進める。各駆動で応答入力のための余裕を残す。
+    // 未取得、次いで期限の古いものから進める。各駆動の発行数を抑え、通常入力を長時間止めない。
     due.sort_unstable();
-    for (_, delivery) in due.into_iter().take(128) {
+    for (_, delivery) in due.into_iter().take(REFETCH_BATCH_LIMIT) {
       self.issue_fetch(delivery, now, out);
     }
   }
@@ -81,21 +87,33 @@ impl<S: CommitSink> RuntimeCore<S> {
         .or_insert(self.observation_revision);
       self.fetch_deadlines.insert(delivery, TimestampSecs::new(now.get().saturating_add(5)));
       let mut outgoing = order.clone();
-      if outgoing.request.pr.is_none()
-        && !outgoing.request.issues.is_empty()
-        && let Some(pool) = self.pool(&outgoing.request.repo)
-      {
-        let mut expanded = outgoing.request.issues.clone();
-        for n in &outgoing.request.issues {
-          if let Some(task) = owning_task(Some(pool), None, &[*n]) {
-            expanded.extend(task.linked_issues.iter().copied());
-          }
-        }
-        expanded.sort_unstable();
-        expanded.dedup();
-        outgoing.request.issues = expanded;
-      }
+      self.expand_issue_only_fetch(&mut outgoing);
       Self::request(out, PortRequest::Refetch(outgoing));
+    }
+  }
+
+  fn expand_issue_only_fetch(&self, outgoing: &mut crate::RefetchOrder) {
+    if outgoing.request.pr.is_some() || outgoing.request.issues.is_empty() {
+      return;
+    }
+    let Some(pool) = self.pool(&outgoing.request.repo) else { return };
+    let mut expanded = outgoing.request.issues.clone();
+    let mut linked_prs = BTreeSet::new();
+    for n in &outgoing.request.issues {
+      if let Some(task) = owning_task(Some(pool), None, &[*n]) {
+        expanded.extend(task.linked_issues.iter().copied());
+        if task.state != TaskState::AwaitingIssueClose
+          && let Some(pr) = task.pr_number
+        {
+          linked_prs.insert(pr);
+        }
+      }
+    }
+    expanded.sort_unstable();
+    expanded.dedup();
+    outgoing.request.issues = expanded;
+    if linked_prs.len() == 1 {
+      outgoing.request.pr = linked_prs.into_iter().next();
     }
   }
 
@@ -204,7 +222,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let count = snapshot.issues.len();
     let successors = self.filter_reassigned_issues(&order, &mut snapshot);
     self.retain_fresh_issues(&order, &mut snapshot, revision);
-    let mut complete = successors.is_empty()
+    let complete = successors.is_empty()
       && count == snapshot.issues.len()
       && order.request.issues.iter().all(|n| snapshot.issues.iter().any(|i| i.number == *n))
       && order.request.pr.is_none_or(|n| snapshot.pull_requests.iter().any(|pr| pr.number == n) || confirmed_closed_pr);
@@ -216,9 +234,31 @@ impl<S: CommitSink> RuntimeCore<S> {
       self.finish_closed_pr_only(order, confirmed_closed_pr, complete, now, out);
       return;
     }
-    let last = groups.len().saturating_sub(1);
+    self.apply_refetch_groups(order, &groups, &successors, complete, now, out);
+  }
+
+  fn apply_refetch_groups(
+    &mut self,
+    mut order: crate::RefetchOrder,
+    groups: &[RepoSnapshot],
+    successors: &BTreeSet<TaskKey>,
+    mut complete: bool,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) {
+    let mut applied_issues = BTreeSet::new();
     for (index, group) in groups.iter().enumerate() {
-      let applied = self.apply_refetch_group(&mut order, group, &successors, complete && index == last, now, out);
+      let mut filtered = group.clone();
+      filtered.issues.retain(|i| !applied_issues.contains(&i.number));
+      if !group.issues.is_empty() && filtered.pull_requests.is_empty() && filtered.issues.is_empty() {
+        continue;
+      }
+      let next_applied = applied_after(&applied_issues, &filtered);
+      let may_finish = complete && !has_remaining_groups(&groups[index + 1..], &next_applied);
+      let applied = self.apply_refetch_group(&mut order, &filtered, successors, may_finish, now, out);
+      if applied {
+        applied_issues = next_applied;
+      }
       complete &= applied;
       if out.fatal.is_some() {
         break;
@@ -261,7 +301,7 @@ impl<S: CommitSink> RuntimeCore<S> {
     let wide = order.request.issues.is_empty() && order.request.pr.is_none();
     let done = may_finish && (wide || self.has_refetch_evidence(order, &batch.issue_observations));
     batch.refetch = refetch;
-    if !done && order.covered_pr_task.is_some() {
+    if !done && (!order.covered_issues.is_empty() || order.covered_pr_task.is_some()) {
       batch.refetch.push(order.clone());
     }
     batch.refetch_done = done.then(|| order.delivery.clone());
@@ -373,27 +413,22 @@ impl<S: CommitSink> RuntimeCore<S> {
     .filter(|task| task.state == TaskState::AwaitingIssueClose)
     {
       if !successors.contains(&task.key) {
-        let closed = self.verified_closures(task, snapshot)?;
-        commands.push(GatewayCommand::task(
-          repo.clone(),
-          TaskCommand::VerifyMergedIssueClosures { task: task.key, closed_issues: closed, grace },
-        ));
+        if !matches_task_snapshot(task, snapshot) {
+          return None;
+        }
+        match self.verified_closures(task, snapshot) {
+          | Some(closed) => commands.push(GatewayCommand::task(
+            repo.clone(),
+            TaskCommand::VerifyMergedIssueClosures { task: task.key, closed_issues: closed, grace },
+          )),
+          | None if snapshot.issues.iter().any(|i| !i.closed) => {},
+          | None => return None,
+        }
       }
     } else {
       let fetch = Fetch { source: ObservationSource::GraphQlPoll, started_at: snapshot.fetch_started_at };
       for observation in snapshot_observations(self.pool(repo), &snapshot.issues, &snapshot.pull_requests, fetch) {
-        // Issueだけの取得はキュー在籍中のPRの状態を観測していない。
-        // 依存に差分があれば核での適用成功を引き続き要求する。
-        if observation.pr_number.is_none()
-          && self.pool(repo).is_some_and(|pool| {
-            pool.tasks.iter().any(|task| {
-              Some(task.key) == observation.task_key
-                && task.state == TaskState::InMergeQueue
-                && task.blocked_by_issues == observation.blocked_by_issues
-                && task.last_webhook_observed_at.is_none_or(|t| t <= snapshot.fetch_started_at)
-            })
-          })
-        {
+        if self.is_already_in_merge_queue(repo, &observation, snapshot.fetch_started_at) {
           continue;
         }
         let new_task_key = self.fresh_task_key(now).ok()?;
@@ -413,6 +448,30 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     Some(commands)
   }
+  fn is_already_in_merge_queue(
+    &self,
+    repo: &RepoId,
+    observation: &GitHubObservation,
+    fetch_started_at: TimestampSecs,
+  ) -> bool {
+    let Some(pool) = self.pool(repo) else { return false };
+    let pr_redundant = observation.observed_state == ObservedGitHubState::InMergeQueue;
+    let issue_only = observation.pr_number.is_none();
+    if !issue_only && !pr_redundant {
+      return false;
+    }
+    pool.tasks.iter().any(|task| {
+      Some(task.key) == observation.task_key
+        && task.state == TaskState::InMergeQueue
+        && task.blocked_by_issues == observation.blocked_by_issues
+        && task.last_webhook_observed_at.is_none_or(|t| t <= fetch_started_at)
+        && (issue_only
+          || (task.pr_number == observation.pr_number
+            && task.linked_issues == observation.linked_issues
+            && task.last_github_updated_at.is_none_or(|t| observation.github_updated_at >= t)))
+    })
+  }
+
   fn verified_closures(&self, task: &worksteal_domain::Task, snapshot: &RepoSnapshot) -> Option<Vec<IssueNumber>> {
     let repo = &snapshot.repo;
     if !matches_task_snapshot(task, snapshot) {
@@ -432,6 +491,16 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
     Some(closed)
   }
+}
+
+fn applied_after(applied: &BTreeSet<IssueNumber>, group: &RepoSnapshot) -> BTreeSet<IssueNumber> {
+  let mut next = applied.clone();
+  next.extend(group.issues.iter().map(|i| i.number));
+  next
+}
+
+fn has_remaining_groups(remaining: &[RepoSnapshot], applied: &BTreeSet<IssueNumber>) -> bool {
+  remaining.iter().any(|g| !g.pull_requests.is_empty() || g.issues.iter().any(|i| !applied.contains(&i.number)))
 }
 
 fn unlinked_pr_number(

@@ -55,7 +55,12 @@ impl<S: CommitSink> RuntimeCore<S> {
     let wide = request.pr.is_none() && request.issues.is_empty();
     let pool = self.pool(&request.repo);
     if !wide {
-      snapshot.pull_requests.retain(|pr| Some(pr.number) == request.pr);
+      let linked_pr = |pr_num| {
+        request.pr.is_none()
+          && owning_task(pool, Some(pr_num), &[])
+            .is_some_and(|task| task.linked_issues.iter().any(|n| request.issues.contains(n)))
+      };
+      snapshot.pull_requests.retain(|pr| Some(pr.number) == request.pr || linked_pr(pr.number));
       snapshot.issues.retain(|i| {
         request.issues.contains(&i.number)
           || owning_task(pool, None, &[i.number])
@@ -75,7 +80,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       if let Some(joined) = join_pr(
         bound_pr.or_else(|| owning_task(pool, Some(pr.number), &pr.closing_issues)),
         pr,
-        &mut snapshot.issues,
+        &snapshot.issues,
         &request.issues,
         &base,
       ) {
@@ -99,7 +104,7 @@ impl<S: CommitSink> RuntimeCore<S> {
 fn join_pr(
   owner: Option<&worksteal_domain::Task>,
   pr: PullRequestSnapshot,
-  issues: &mut Vec<IssueSnapshot>,
+  issues: &[IssueSnapshot],
   required: &[IssueNumber],
   base: &RepoSnapshot,
 ) -> Option<RepoSnapshot> {
@@ -108,14 +113,7 @@ fn join_pr(
     return None;
   }
   let mut group = base.clone();
-  issues.retain(|i| {
-    if belongs(&i.number) {
-      group.issues.push(i.clone());
-      false
-    } else {
-      true
-    }
-  });
+  group.issues.extend(issues.iter().filter(|i| belongs(&i.number)).cloned());
   group.pull_requests.push(pr);
   Some(group)
 }

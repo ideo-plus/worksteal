@@ -267,6 +267,10 @@ fn sqlite_failure_rolls_back_receipt_and_observation_transactions() {
     r.world.core.as_mut().unwrap().handle(RuntimeEnvelope { now: TimestampSecs::new(r.world.now), input: result });
   assert!(failed.fatal.is_some() && failed.requests.is_empty());
   assert!(r.matches(&normal[1]));
+  let obs_before_retry: i64 = db
+    .query_row("SELECT count(*) FROM issue_observations WHERE repo=?1 AND number=7", [ALPHA], |row| row.get(0))
+    .unwrap();
+  assert_eq!(obs_before_retry, 0, "failed completion must roll back issue_observations as well");
   trigger("DROP TRIGGER fail_completion");
   r.restart();
   r.fetch(1);
@@ -276,6 +280,10 @@ fn sqlite_failure_rolls_back_receipt_and_observation_transactions() {
   assert_eq!(pending, 0);
   let applied: i64 = db.query_row("SELECT max(last_github_updated_at) FROM tasks", [], |row| row.get(0)).unwrap();
   assert_eq!(u64::try_from(applied).unwrap(), r.base + 1);
+  let obs_after_retry: i64 = db
+    .query_row("SELECT updated_at FROM issue_observations WHERE repo=?1 AND number=7", [ALPHA], |row| row.get(0))
+    .unwrap();
+  assert_eq!(u64::try_from(obs_after_retry).unwrap(), r.base + 1);
 }
 
 #[test]
@@ -491,7 +499,8 @@ fn refetch_restart_pages_more_than_the_drive_limit() {
   .unwrap();
   r.restart();
   let first: Vec<_> = r.requests.keys().copied().collect();
-  assert!(!first.is_empty() && first.len() < SyncDriver::MAX_STEPS);
+  let first_len = first.len();
+  assert!(!first.is_empty() && first_len < SyncDriver::MAX_STEPS);
   r.requests.clear();
   r.world.advance(6);
   let next = handle(&mut r.world, RuntimeInput::Timer(TimerInput::OutboxDue));
@@ -499,7 +508,7 @@ fn refetch_restart_pages_more_than_the_drive_limit() {
   assert!(r.requests.keys().all(|id| !first.contains(id)));
   assert!(!r.requests.is_empty());
   let mut issued: std::collections::BTreeSet<_> = first.into_iter().chain(r.requests.keys().copied()).collect();
-  for _ in 2..10001usize.div_ceil(128) {
+  for _ in 2..10001usize.div_ceil(first_len) {
     r.requests.clear();
     let next = handle(&mut r.world, RuntimeInput::Timer(TimerInput::OutboxDue));
     r.keep(next);
@@ -545,6 +554,46 @@ fn poll_reopens_an_issue_before_an_older_webhook_result_arrives() {
       .raw()
       .query_row("SELECT closed FROM issue_observations WHERE number=7", [], |row| row.get::<_, bool>(0))
       .unwrap()
+  );
+}
+
+#[test]
+fn delayed_closed_refetch_started_before_reopen_does_not_overwrite_open_state() {
+  let mut r = Replay::new();
+  r.world.enqueue(ALPHA, &[7]);
+  r.world.timer(TimerInput::ScheduleRound);
+  let old = r.world.now;
+  issue_receipt(&mut r, 1, &[7]);
+  issue_response(&mut r, 1, &[(7, true, old)]);
+  // Reopen より前に配送 2 を受領・取得して閉鎖応答を保持しておく。
+  issue_receipt(&mut r, 2, &[7]);
+  prepare_issue_response(&mut r, 2, &[(7, true, old)]);
+  r.world.advance(2);
+  let now = TimestampSecs::new(r.world.now);
+  let poll = RepoSnapshot {
+    repo: repo(ALPHA),
+    issues: vec![IssueSnapshot {
+      number: issue(7),
+      closed: false,
+      is_bug: false,
+      excluded_by_label: false,
+      parent: None,
+      blocked_by: vec![],
+      updated_at: now,
+    }],
+    pull_requests: vec![],
+    fetch_started_at: now,
+  };
+  r.world.drive(RuntimeInput::Observation(ObservationInput::RepoSnapshotFetched(poll)));
+  r.commit();
+  r.restart();
+  assert!(r.requests.contains_key(&2), "delayed closed refetch must remain pending");
+  assert!(
+    !r.world
+      .raw()
+      .query_row("SELECT closed FROM issue_observations WHERE number=7", [], |row| row.get::<_, bool>(0))
+      .unwrap(),
+    "delayed closed response must not revert reopened issue #7"
   );
 }
 

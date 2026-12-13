@@ -44,7 +44,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       return;
     }
     let request = crate::TaskSnapshotRequest { repo: snapshot.repo.clone(), issues: Vec::new(), pr: None };
-    for group in self.refetch_groups(&request, snapshot, None) {
+    let mut applied_issues = std::collections::BTreeSet::new();
+    for mut group in self.refetch_groups(&request, snapshot, None) {
+      group.issues.retain(|i| !applied_issues.contains(&i.number));
       if group.issues.is_empty()
         && group
           .pull_requests
@@ -53,8 +55,10 @@ impl<S: CommitSink> RuntimeCore<S> {
       {
         continue;
       }
-      if let Some((step, batch)) = self.prepare_observed(&group, None, &Default::default(), now, out) {
-        self.commit_step(step, batch, out);
+      if let Some((step, batch)) = self.prepare_observed(&group, None, &Default::default(), now, out)
+        && self.commit_step(step, batch, out).is_some()
+      {
+        applied_issues.extend(group.issues.iter().map(|i| i.number));
       }
       if out.fatal.is_some() {
         break;

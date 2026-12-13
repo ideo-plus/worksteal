@@ -104,6 +104,11 @@ fn issue43_itf_notification_targets() {
     requests = recover(&mut w);
     let delivered = execute(&mut w, one(requests));
     handle(&mut w, delivered);
+    let notice_status: String = w
+      .raw()
+      .query_row("SELECT status FROM outbox_entries WHERE effect_type='NotifyLieutenant'", [], |row| row.get(0))
+      .unwrap();
+    assert_eq!(notice_status, "delivered", "NotifyLieutenant outbox row must be marked delivered");
     let notified: Vec<_> = w
       .notifier
       .delivered()

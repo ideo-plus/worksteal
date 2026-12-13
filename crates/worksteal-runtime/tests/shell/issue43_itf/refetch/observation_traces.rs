@@ -198,11 +198,13 @@ impl Fixture {
         )
         .optional()
         .unwrap();
-      let (closed, stamp, owner) = row.unwrap_or((false, self.r.base, None));
+      let (closed, stamp, owner) = row.clone().unwrap_or((false, self.r.base, None));
       if closed != expected["closed"].as_bool().unwrap() || stamp != self.r.base + number(&expected["stamp"]) {
         return false;
       }
-      if stamp > self.r.base && owner.as_deref() != ((number(&key["task"]) == 7).then(|| self.task.as_str())) {
+      if (row.is_some() || stamp > self.r.base)
+        && owner.as_deref() != ((number(&key["task"]) == 7).then(|| self.task.as_str()))
+      {
         return false;
       }
     }
@@ -307,6 +309,12 @@ fn run_trace(name: &str, operations: &str) {
       )
       .unwrap();
     r.restart();
+    let stored_owner: Option<String> = r
+      .world
+      .raw()
+      .query_row("SELECT task FROM issue_observations WHERE repo=?1 AND number=12", [ALPHA], |row| row.get(0))
+      .unwrap();
+    assert_eq!(stored_owner.as_deref(), Some(f.task.as_str()), "recoveryTest initial #12 must preserve task owner");
   }
   assert!(f.matches(&trace[0]), "{name} initial state");
   let ops: Vec<_> = operations.split_whitespace().collect();
@@ -329,6 +337,25 @@ fn run_trace(name: &str, operations: &str) {
     }
 
     assert_eq!(f.matches(expected), match_expected, "{name} step {} {op}", i + 1);
+    if name == "mutants/sweepStep" && i + 2 == trace.len() {
+      let db = f.r.world.raw();
+      let pending: Vec<String> = db
+        .prepare("SELECT delivery_id FROM webhook_refetch ORDER BY delivery_id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+      assert_eq!(
+        pending,
+        vec![format!("{ALPHA}:{:016x}", job("FirstB").id)],
+        "FirstB stays pending and Foreign completes"
+      );
+      let beta_closed: bool = db
+        .query_row("SELECT closed FROM issue_observations WHERE repo=?1 AND number=11", [BETA], |row| row.get(0))
+        .unwrap();
+      assert!(beta_closed, "acme/beta#11 closed observation must be persisted");
+    }
   }
   if name == "mutants/staleStep" {
     let at = f.r.base;
