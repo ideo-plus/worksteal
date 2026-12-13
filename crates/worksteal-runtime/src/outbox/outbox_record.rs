@@ -37,6 +37,7 @@ impl OutboxRecord {
   pub(crate) const STOP_UNKNOWN: &'static str = "StopUnknown";
   pub(crate) const STOP_SEND_MARKER: &'static str = "OrcaStopMayHaveBeenSent";
   pub(crate) const LOCATED_STOP_SEND_MARKER: &'static str = "LocatedStopMayHaveBeenSent";
+  pub(crate) const LOCATED_STOP_PENDING: &'static str = "LocatedStopPending";
 
   /// 起動の応答が不明で印の照合を待っている。
   pub fn start_unconfirmed(&self) -> bool {

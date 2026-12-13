@@ -660,7 +660,7 @@ fn graceful_stop_before_worker_stop_rolls_back_send_marker_and_stops_on_restart(
       notifier: &mut world.notifier,
     };
     let mut checks = 0_u32;
-    let stop_after = if lose_start { 1 } else { 0 };
+    let stop_after = if lose_start { 2 } else { 0 };
     let report = driver.drive_until(
       world.core.as_mut().expect("core"),
       &mut ports,
@@ -681,6 +681,25 @@ fn graceful_stop_before_worker_stop_rolls_back_send_marker_and_stops_on_restart(
     let stops_before = world.orca.calls().iter().filter(|c| matches!(c, OrcaCall::Stop(_))).count();
     assert_eq!(stops_before, 0, "lose_start={lose_start}: worker-stop must not have been called yet");
 
+    // 再起動前に SQLite 上で dispatch が保存され、送信マーカーではなく未送信状態へ復元されていることを明示検証する。
+    let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+    let (status, error_code, stored_dispatch): (String, Option<String>, Option<String>) = db
+      .query_row(
+        "SELECT status, last_error_code, json_extract(payload_json, '$.dispatch_id') FROM outbox_entries WHERE idempotency_key = ?1",
+        [&stop_key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      )
+      .expect("read stop row");
+    drop(db);
+    assert_eq!(status, "failed_retry", "lose_start={lose_start}");
+    assert_eq!(
+      stored_dispatch.as_deref(),
+      Some(dispatch.as_str()),
+      "lose_start={lose_start}: dispatch must be persisted"
+    );
+    let expected_code = if lose_start { "LocatedStopPending" } else { "StoppedBeforeStop" };
+    assert_eq!(error_code.as_deref(), Some(expected_code), "lose_start={lose_start}: send marker must be rolled back");
+
     // 再起動しても STOP_UNKNOWN へ誤遷移せず、worker-stop が 1 回実行されて完了する。
     world.boot();
     world.advance(RetrySchedule::MAX_BACKOFF_SECS);
@@ -693,6 +712,101 @@ fn graceful_stop_before_worker_stop_rolls_back_send_marker_and_stops_on_restart(
       world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::StopUnconfirmed { .. })).count();
     assert_eq!(stop_unconfirmed, 0, "lose_start={lose_start}: must NOT emit StopUnconfirmed on graceful stop");
   }
+}
+
+#[test]
+fn located_stop_pending_preserves_handover_across_graceful_stop_and_restart() {
+  use worksteal_domain::{RequestedAction, RestrictedAction, WorktreeState};
+  use worksteal_runtime::{
+    ControlInput, FakeClock, IdempotencyKey, LieutenantNotice, PortBundle, RetrySchedule, RuntimeInput, SyncDriver,
+    TaskControl, WorktreeInspection,
+  };
+
+  let mut world = World::start(&[RepoSpec::new(ALPHA, 1)], false);
+  world.boot();
+  let task = world.enqueue(ALPHA, &[146]);
+  world.orca.lose_next_start_response();
+  world.timer(TimerInput::ScheduleRound);
+  let epoch1 = world.lease_epoch(ALPHA, &task).expect("epoch1");
+  let spawn1 = IdempotencyKey::parse(&format!("spawn:{ALPHA}:{task}:{}", epoch1.get())).expect("spawn1");
+  let dispatch1 = world.orca.dispatch_for(&spawn1).cloned().expect("started in orca");
+  let stop1 = format!("interrupt:{ALPHA}:{task}:{}", epoch1.get());
+
+  // StopTargetLocated 到達後・worker-stop 呼出し前に通常停止し、LocatedStopPending へ巻き戻す。
+  let driver = SyncDriver::new(world.config_path(), env());
+  let clock = FakeClock::new(TimestampSecs::new(world.now));
+  let mut ports = PortBundle {
+    github: &mut world.github,
+    orca: &mut world.orca,
+    git: &mut world.git,
+    host: &mut world.host,
+    notifier: &mut world.notifier,
+  };
+  let mut checks = 0_u32;
+  let report = driver.drive_until(
+    world.core.as_mut().expect("core"),
+    &mut ports,
+    &clock,
+    RuntimeInput::Control(ControlInput::Task(TaskControl::RequestRestricted {
+      repo: repo(ALPHA),
+      task: task.clone(),
+      action: RequestedAction::Restricted(RestrictedAction::ForcePush),
+    })),
+    &mut || {
+      let should_stop = checks >= 2;
+      checks += 1;
+      should_stop
+    },
+  );
+  assert!(report.interrupted);
+  assert!(report.fatal.is_none(), "{report:?}");
+
+  // stop1 が LocatedStopPending のまま未完了の間に、回復→新世代（引き継ぎ）を積む。
+  // 旧実装（LOCATED_STOP_FAILED）では interrupt_state が DeadLetter 扱いとなり引き継ぎが破棄・Escalated されていた。
+  let db = rusqlite::Connection::open(world.db_path()).expect("open db");
+  let worktree_raw: String = db
+    .query_row("SELECT worktree_path FROM worker_dispatches WHERE task_key = ?1", [task.as_str()], |r| r.get(0))
+    .expect("read worktree");
+  let hold_until = i64::try_from(world.now + 7200).expect("i64");
+  db.execute(
+    "UPDATE outbox_entries SET next_at = ?1 WHERE idempotency_key = ?2",
+    rusqlite::params![hold_until, &stop1],
+  )
+  .expect("defer stop1 until handover is queued");
+  drop(db);
+  let wt = worksteal_runtime::WorktreePath::parse(std::path::Path::new(&worktree_raw)).expect("wt");
+  world.git.set_inspection(
+    wt,
+    WorktreeInspection {
+      state: WorktreeState::NoPrClean,
+      unpushed_safe: true,
+      inspected_at: TimestampSecs::new(world.now + 3600),
+      pushed_branch: None,
+    },
+  );
+
+  world.boot();
+  world.control(ControlInput::Task(TaskControl::RecoverEscalated { repo: repo(ALPHA), task: task.clone() }));
+  world.advance(3600);
+  world.timer(TimerInput::CooldownSweep);
+  world.timer(TimerInput::ScheduleRound);
+  world.timer(TimerInput::ScheduleRound);
+  // stop1 が LocatedStopPending のまま OutboxDue を回しても引き継ぎが破棄されず保留維持される。
+  world.timer(TimerInput::OutboxDue);
+  let epoch2 = world.lease_epoch(ALPHA, &task).expect("handover lease must NOT be aborted by LocatedStopPending");
+  assert!(epoch2.get() > epoch1.get());
+
+  // その後 stop1 の期限が来て停止が完了すると、保留していた新世代起動と引き継ぎ通知がそのまま完了する。
+  world.advance(7200 + RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+  world.advance(RetrySchedule::MAX_BACKOFF_SECS);
+  world.timer(TimerInput::OutboxDue);
+
+  assert!(world.orca.is_stopped(&dispatch1), "old worker must be stopped");
+  assert_eq!(world.outbox_status(&stop1), ["delivered"]);
+  let handovers =
+    world.notifier.delivered().iter().filter(|m| matches!(m.body, LieutenantNotice::Handover { .. })).count();
+  assert_eq!(handovers, 1, "handover must not be aborted/superseded by LocatedStopPending");
 }
 
 #[test]

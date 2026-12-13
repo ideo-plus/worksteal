@@ -384,8 +384,10 @@ impl<S: CommitSink> RuntimeCore<S> {
   }
 
   fn must_retry_delivery(&self, row: &OutboxRecord) -> bool {
-    matches!(row.last_error.as_deref(), Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_SEND_MARKER))
-      || row.stop_unknown()
+    matches!(
+      row.last_error.as_deref(),
+      Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_PENDING | OutboxRecord::LOCATED_STOP_SEND_MARKER)
+    ) || row.stop_unknown()
       || self.launched_unrecorded(row)
       || matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_none() || order.lookup_run.is_some())
   }
@@ -769,7 +771,7 @@ impl<S: CommitSink> RuntimeCore<S> {
 fn rollback_interrupted(row: &OutboxRecord, now: TimestampSecs) -> OutboxTransition {
   if row.stop_send_in_flight() {
     let restored = if row.last_error.as_deref() == Some(OutboxRecord::LOCATED_STOP_SEND_MARKER) {
-      LOCATED_STOP_FAILED
+      OutboxRecord::LOCATED_STOP_PENDING
     } else {
       "StoppedBeforeStop"
     };
@@ -791,12 +793,14 @@ fn in_flight_attempt_and_code(row: &OutboxRecord, attempt: u32) -> (u32, Option<
     return (row.attempts, Some(code));
   }
   if matches!(&row.payload, OutboxPayload::Interrupt(order) if order.dispatch.is_some()) {
-    let marker =
-      if matches!(row.last_error.as_deref(), Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_SEND_MARKER)) {
-        OutboxRecord::LOCATED_STOP_SEND_MARKER
-      } else {
-        OutboxRecord::STOP_SEND_MARKER
-      };
+    let marker = if matches!(
+      row.last_error.as_deref(),
+      Some(LOCATED_STOP_FAILED | OutboxRecord::LOCATED_STOP_PENDING | OutboxRecord::LOCATED_STOP_SEND_MARKER)
+    ) {
+      OutboxRecord::LOCATED_STOP_SEND_MARKER
+    } else {
+      OutboxRecord::STOP_SEND_MARKER
+    };
     return (attempt, Some(marker.into()));
   }
   (attempt, None)
