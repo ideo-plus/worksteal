@@ -1,0 +1,59 @@
+# cargo-deny 0.20.x 準拠の依存・ライセンス検査設定（worksteal 共通）
+# GPL / AGPL / LGPL 等のコピーレフトを一切許可せず、明示的 allow リストのパーミッシブライセンスのみを許可する。
+
+[graph]
+all-features = true
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = []
+
+[licenses]
+# dev-dependencies のみから到達するクレートもライセンス検査対象に含める。
+include-dev = true
+# パーミッシブライセンスのみを明示的に許可する（GPL / AGPL / LGPL / MPL 等のコピーレフトは含めない）。
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+exceptions = []
+
+[licenses.private]
+# publish = false のワークスペース内クレート（worksteal-* / syn-check*）のみライセンス未指定を除外する。
+ignore = true
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = false
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []
