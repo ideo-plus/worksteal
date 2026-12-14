@@ -237,6 +237,45 @@ class ScTestMappingTest(unittest.TestCase):
             any("malformed external-SC bullet" in e for e in errors), errors
         )
 
+    def test_wrapped_continuation_lines_in_external_sc_bullets_pass(self) -> None:
+        wrapped_en = """# Quint
+
+#### 3.3 Boundaries
+
+- **Directly replayed and checked in Quint:** `SC-001`.
+- **Outside the Quint model:** verified at the Imperative Shell / PBT /
+  AST linter boundary
+  - `SC-002` (`REQ-WS-002`): boundary verification
+    continued description (same shape as `SC-001`).
+
+---
+"""
+        wrapped_ja = """# Quint
+
+#### 3.3 境界
+
+- **Quint 仕様で直接再生・検査済み**：`SC-001`。
+- **Quint モデル外：** Imperative Shell / PBT /
+  AST リンタ境界で検証
+  - `SC-002`（`REQ-WS-002`）：境界の検証
+    折り返された補足説明（`SC-001` と同じ形）。
+
+---
+"""
+        self.write("verification/quint/README.md", wrapped_en)
+        self.write("verification/quint/README.ja.md", wrapped_ja)
+        self.assertEqual(self.check(), [])
+
+        # A bullet head line with a wrong colon is still rejected even when wrapped.
+        self.write(
+            "verification/quint/README.md",
+            wrapped_en.replace("(`REQ-WS-002`): ", "(`REQ-WS-002`)："),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC bullet" in e for e in errors), errors
+        )
+
     def test_real_repo_quint_readme_pair_passes(self) -> None:
         errors: list[str] = []
         _, _, sc_nums = parse_and_check_features(

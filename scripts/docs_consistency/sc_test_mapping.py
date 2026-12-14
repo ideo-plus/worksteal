@@ -48,6 +48,7 @@ ANY_EXTERNAL_MARKER_RE = re.compile(
     r"(?:outside\s+the\s+quint\s+model|Quint\s*モデル外)",
     re.IGNORECASE,
 )
+NESTED_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
 SC_REF_RE = re.compile(r"SC-(\d{3})")
 
 
@@ -220,6 +221,9 @@ def model_external_scs(
                 if not nested.strip() or nested_indent <= indent:
                     break
                 if fence.step(nested.strip()) != "outside":
+                    index += 1
+                    continue
+                if not NESTED_BULLET_RE.match(nested):
                     index += 1
                     continue
 
