@@ -12,7 +12,7 @@ SrsLang = Literal["en", "ja"]
 
 REQ_HEADER_RE = re.compile(r"^####\s+(REQ-WS-(\d+))\b")
 SRS_EN_SC_LINE_RE = re.compile(r"^\s*-\s+\*\*Acceptance Scenarios\*\*\s*:\s*(.+)$")
-SRS_JA_SC_LINE_RE = re.compile(r"^\s*-\s+\*\*受け入れシナリオ\*\*\s*[：:]\s*(.+)$")
+SRS_JA_SC_LINE_RE = re.compile(r"^\s*-\s+\*\*受け入れシナリオ\*\*\s*：\s*(.+)$")
 SC_ID_RE = re.compile(r"\b(SC-(\d+))\b")
 
 _SC_LINE_SPECS: dict[SrsLang, tuple[re.Pattern[str], str]] = {

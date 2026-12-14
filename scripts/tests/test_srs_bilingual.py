@@ -142,6 +142,15 @@ class SrsBilingualSyncTest(unittest.TestCase):
             errors_wrong,
         )
 
+    def test_ja_ascii_colon_is_rejected(self) -> None:
+        en = "#### REQ-WS-001: First\n- **Acceptance Scenarios**: `SC-001`\n"
+        ja_ascii_colon = "#### REQ-WS-001：最初\n- **受け入れシナリオ**: `SC-001`\n"
+        errors = self.run_sync(en, ja_ascii_colon)
+        self.assertTrue(
+            any("missing '受け入れシナリオ' line" in e for e in errors),
+            errors,
+        )
+
     def test_missing_ja_file_fails(self) -> None:
         en = "#### REQ-WS-001: First\n- **Acceptance Scenarios**: `SC-001`\n"
         errors = self.run_sync(en, None)

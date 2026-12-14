@@ -16,7 +16,7 @@
 
 本文書は、Orca マルチエージェント開発基盤および GitHub Merge Queue 上で稼働するワークスティーリング型タスクディスパッチャ兼ワーカープール調停システム `worksteal` の機能要求、外部インターフェース要求、非機能要求、制約、および検証計画を定義する。
 
-本文書は、段 1 以降の Quint 形式仕様、Rust 実装（Functional Core / Imperative Shell）、Lean 4 定理証明、モデルベーステスト（MBT）、およびプロパティベーステスト（PBT）の一次要求正本となる。
+本文書は、段 1 以降の Quint 形式仕様、Rust 実装（Functional Core / Imperative Shell）、Lean 4 定理証明、モデルベーステスト（MBT）、およびプロパティベーステスト（PBT）の一次要求正本である英語版（[srs.md](srs.md)）の日本語訳である。両版に差異がある場合は、英語正本（[srs.md](srs.md)）を優先する。
 
 ### 1.2 適用範囲
 
