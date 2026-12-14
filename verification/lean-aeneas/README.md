@@ -1,102 +1,80 @@
-# `verification/lean-aeneas`（実装側 Lean 4 / Charon・Aeneas 検証環境）
+# `verification/lean-aeneas` (Implementation-Side Lean 4 / Charon & Aeneas Verification Environment)
 
-本ディレクトリは、`crates/worksteal-domain`（Functional Core）と `tools/syn-check/judge`（`syn-check` の純粋判定器）を Charon / Aeneas により Lean 4 へ自動抽出し、ゼロゲート 5 条件の下で定理証明を行う独立 Lean 4 プロジェクトである。
+> Language: **English** | [日本語](README.ja.md)
 
-## 4 軸完全分離（`verification/lean-veil/` との独立性）
+This directory is an independent Lean 4 project that automatically extracts `crates/worksteal-domain` (Functional Core) and `tools/syn-check/judge` (the pure judge for `syn-check`) into Lean 4 via Charon / Aeneas and proves theorems under the five zero-gate conditions.
 
-- **ディレクトリ**：`verification/lean-aeneas/`（`verification/lean-veil/` とは完全分離）
-- **`lean-toolchain`**：`leanprover/lean4:v4.36.0`（Aeneas バックエンド準拠、`lean-veil` の `v4.35.0` と独立）
-- **`lakefile.lean`**：Aeneas Lean ライブラリ（`.aeneas/backends/lean`）のみを参照し、`heavyQueueGuard` によりローカルでのキュー外 `lake build` を防止
-- **CI ジョブ**：`.github/workflows/ci.yml` の `Lean 4 Aeneas Zero Gates`（キャッシュキー接頭辞 `lean-aeneas-*`）と、その結果を必ず報告する `Lean Verify Gate`。Veil 系のジョブ・キャッシュとは共有しない
-- **Aeneas の版**：[aeneas-version](aeneas-version) の 1 ファイルを正本とし、CI はこの版のリリース資産（実行ファイルと Linux 向けビルド済み Lean ライブラリ）を取得する。取得した資産と elan 本体のリリースアーカイブ（`v4.5.0`）は、[tool-assets.sha256](tool-assets.sha256) の SHA-256 と照合してから展開・実行する
+## Strict Separation Across Four Axes (Independence from `verification/lean-veil/`)
 
-## 構成
+- **Directory:** `verification/lean-aeneas/` (completely separated from `verification/lean-veil/`)
+- **`lean-toolchain`:** `leanprover/lean4:v4.36.0` (aligned with the Aeneas backend, independent from `v4.35.0` in `lean-veil`)
+- **`lakefile.lean`:** References only the Aeneas Lean library (`.aeneas/backends/lean`), and prevents local out-of-queue `lake build` invocations via `heavyQueueGuard`
+- **CI Jobs:** `Lean 4 Aeneas Zero Gates` in `.github/workflows/ci.yml` (cache key prefix `lean-aeneas-*`) and `Lean Verify Gate`, which always reports its result. Neither jobs nor caches are shared with Veil jobs
+- **Aeneas Version:** [aeneas-version](aeneas-version) is the single source of truth; CI fetches the release assets (executables and prebuilt Linux Lean library) for that version. Both the fetched assets and the `elan` release archive (`v4.5.0`) are verified against SHA-256 digests in [tool-assets.sha256](tool-assets.sha256) before extraction and execution
 
-| パス | 内容 |
+## Structure
+
+| Path | Contents |
 | --- | --- |
-| `WorkstealDomain.lean` / `SynCheckJudge.lean` | Charon / Aeneas の生成物（手で編集しない） |
-| `WorkstealDomainProofs/` | `worksteal-domain` の不変条件 `WellFormed` と 7 定理の証明（責務ごとにモジュール分割。`Spec/` は部品の仕様、`Invariant/` は `WellFormed` とその核 `WFCore`、`Preservation/` は公開 29 遷移の保存と到達可能性（`Step`・`Reachable`）、`Scheduler/` は `SchedulerState` 層の整合条件と到達可能性、`Theorems/` は 7 定理） |
-| `SynCheckJudgeProofs/` | 判定器の閾値境界・単調性・判定表・層境界・ロック列走査の証明 |
-| `AxiomAudit.lean` | 推移的な公理監査（証明ファイルの import 網羅、抽出モデルと証明モジュールの全定数の走査、必須定理の存在と `collectAxioms` を検査） |
-| `scripts/extract.sh` | 2 クレートの再抽出（`--check` でドリフト検査） |
-| `scripts/verify.sh` | ゼロゲート 5 条件の一括検証 |
+| `WorkstealDomain.lean` / `SynCheckJudge.lean` | Generated outputs from Charon / Aeneas (do not edit manually) |
+| `WorkstealDomainProofs/` | Proofs of the `worksteal-domain` invariant `WellFormed` and the 7 theorems (modularized by responsibility: `Spec/` for component specifications, `Invariant/` for `WellFormed` and its core `WFCore`, `Preservation/` for preservation across all 29 public transitions and reachability (`Step` / `Reachable`), `Scheduler/` for `SchedulerState`-layer consistency and reachability, and `Theorems/` for the 7 theorems) |
+| `SynCheckJudgeProofs/` | Proofs for judge threshold boundaries, monotonicity, decision tables, layer boundaries, and lock-sequence scans |
+| `AxiomAudit.lean` | Transitive axiom audit (verifies full import coverage of proof files, traverses all constants in extracted models and proof modules, and checks existence and `collectAxioms` of required theorems) |
+| `scripts/extract.sh` | Re-extraction of both crates (`--check` verifies zero drift) |
+| `scripts/verify.sh` | Unified verification of all five zero-gate conditions |
 
-## 証明の進捗（段 2 追補 #26 完了時点）
+## Proof Progress (As of Stage 2 Addendum #26)
 
-| 定理 | 状態 | Lean 名 |
+| Theorem | Status | Lean Names |
 | --- | --- | --- |
-| 1 `no_double_assignment` | `WellFormed` を仮定した状態の性質と、任意の到達可能状態での成立を証明 | `no_double_assignment`、`no_double_lease`、`no_double_assignment_reachable`、`no_double_lease_reachable` |
-| 2 `repo_worker_cap_preserved` | (i) 稼働数の上限：`busy_count` の仕様と稼働数未満への縮小の拒否は無条件、上限は `WellFormed` を仮定した形と任意の到達可能状態で証明。(ii) 越境割当なし：`SchedulerState` 層の整合条件 `SchedulerWellFormed`（各プールの `WellFormed`、プール間のワーカーキーの素性、`RepoKey` の一意性）が到達可能な状態で保たれ（プール単位の 28 遷移が新しい `WorkerKey` を持ち込まないことは `poolStep_noNewWorkers` で証明）、あるプールの有効リースのワーカーが他のどのプールのスロットにも現れないことを証明。`add_pool` と `SchedulerState::register_worker` のプール間重複の拒否、`add_pool` の `is_well_formed` 検査による拒否、`remove_pool` の拒否 2 本は全正当性で示した。`set_host_budget`・`remove_pool` は `SchedulerWellFormed` を保つ | `repo_worker_cap_preserved`、`reload_rejects_shrink_below_busy`、`repo_worker_cap_reachable`、`no_cross_repo_assignment`、`no_cross_repo_assignment_reachable`、`schedReachable_wellFormed`、`poolStep_noNewWorkers`、`add_pool_rejects_cross_pool_worker`、`scheduler_register_worker_rejects_unknown_repo`、`scheduler_register_worker_rejects_duplicate`、`schedulerWellFormed_set_host_budget`、`schedulerWellFormed_remove_pool`、`remove_pool_rejects_not_found`、`remove_pool_rejects_busy`、`add_pool_rejects_ill_formed` |
-| 3 `stale_epoch_rejected` | `verify_fencing` と 2 つの `&mut` 入口について無条件に証明（プール不変を含む） | `stale_epoch_rejected`、`stale_epoch_rejected_complete`、`stale_epoch_rejected_update` |
-| 4 `blocked_task_never_assigned` | 状態の性質（`WellFormed` を仮定）、公開 29 遷移の後も成り立つこと、任意の到達可能状態での成立、割当（`schedule_next` / `steal_task` / `schedule_and_steal`）が `Assigned` にしたタスクは遷移前から未解決依存を持たないことを証明 | `blocked_task_never_assigned`、`blocked_task_never_assigned_step`、`blocked_task_never_assigned_reachable`、`schedule_next_assigns_only_unblocked`、`steal_task_assigns_only_unblocked`、`schedule_and_steal_assigns_only_unblocked` |
-| 5 `poison_pill_escalated` | Merge Queue 脱落の失敗遷移 `apply_ejection_to_task` と公開入口 `on_merge_queue_ejected` を全正当性で証明。ハートビート側の失敗遷移 `fault_worker_and_release` は、`global_queue` と担当スロットの deque の長さの和が `Usize.max` 未満という容量仮定の下で全正当性、仮定なしで部分正当性で証明。公開入口 `evaluate_heartbeat`（担当タスクのリースが失効した場合）と `apply_github_observation`（既存の `InMergeQueue` のタスクへの `Ejected` 観測でタスクが `InMergeQueue` を離れた場合）は部分正当性で証明（観測経路の `NotifyLieutenant` は遷移後のタスクの PR を載せる）。いずれも新しい試行回数を載せた `NotifyLieutenant` の生成を含む。入口 2 本の前提が実装で満たされることは Rust の回帰試験（`heartbeat_fast_fail_at_retry_limit_escalates_and_notifies`・`ejected_observation_at_retry_limit_escalates_and_notifies_with_task_pr`）で確かめている | `poison_pill_escalated`、`poison_pill_escalated_on_ejected`、`poison_pill_escalated_fault`、`poison_pill_escalated_fault_ok`、`poison_pill_escalated_heartbeat`、`poison_pill_escalated_observation` |
-| 6 `issue_disjointness_preserved` | 公開 29 遷移での保存（部分正当性）と任意の到達可能状態での成立と、拒否側（新規投入・GitHub 観測の新規作成・既存タスク）を証明。拒否側は全正当性で、新しい `TaskKey`（既存タスクと重複しないキー。重複すると先に走る重複検査で `Err DuplicateTaskKey` になる）を前提に、新規投入と観測の新規作成は衝突があれば必ず `Err IssueAlreadyOwned`、既存タスクへの観測は衝突があれば必ず `Err IssueAlreadyOwned`（既存タスクでは古い観測・Completed・適用不能のときの無視 `IgnoredOutcome` を含む）を返し、プールを変更しない。`normalize_issue_list`（挿入ソートと重複除去）・`has_common_issue`・`filter_internal_blockers`・`Task::new` の仕様（成功時の値と失敗しないこと）が前提 | `issue_disjointness_preserved`、`issue_disjointness_reachable`、`issue_disjointness_rejects_enqueue`、`issue_disjointness_rejects_observation_new`、`issue_disjointness_rejects_observation_existing` |
-| 7 `pr_uniqueness_preserved` | `link_pr_to_task` の拒否側（全正当性、プール不変を含む）、受理側と公開 29 遷移での保存（部分正当性）と任意の到達可能状態での成立、GitHub 観測（新規作成・既存タスク）の拒否側（全正当性）を証明。観測の拒否側は、先に走る Issue 検査により結論が「`Err IssueAlreadyOwned` または `Err PrAlreadyLinked`」（既存タスクでは無視を含む）の選言になる。Issue 衝突がないと仮定した鋭い形（`*_exact`）では必ず `Err PrAlreadyLinked`（既存タスクでは無視を含む）を返す | `pr_uniqueness_rejects_link`、`pr_uniqueness_preserved`、`pr_uniqueness_reachable`、`pr_uniqueness_accepts_link`、`pr_uniqueness_rejects_observation_new`、`pr_uniqueness_rejects_observation_existing`、`pr_uniqueness_rejects_observation_new_exact`、`pr_uniqueness_rejects_observation_existing_exact` |
-| `Escalated` の外部要因と手動完了（G1・Q3・G7） | `escalate_task`（禁止操作・引き継ぎ不能な未 push 差分による `Escalated`）と `complete_escalated_task`（`Escalated → Completed`）の保存（部分正当性）、拒否 4 本（全正当性、プール不変）、受理（全正当性）。`escalate_task` の受理は、`Escalated`・リースなし・`next_retry_at = none`・`attempts` 不変・有効リースがあった場合の担当スロットの `Idle`・担当なし化・`NotifyLieutenant` の生成を示す。`complete_escalated_task` の受理は、`Completed`・`attempts = 0`・`unclosed_issue_notified = false` を示す。既存の `Escalated` のタスクへの `apply_github_observation` は、観測の種別（`Open`・`InMergeQueue`・`Merged`・`Ejected`）によらず、`ok` で返ったならばそのタスクを `Escalated`・リースなしのまま保つ（部分正当性。メタデータと依存の同期は適用し、復帰前に新しい外部依存を取り込む）。直接入口 `on_merge_queue_entered`・`on_merge_queue_merged` は `Escalated` のタスクについて `Ok(ObservationIgnored)`・プール不変を返す（全正当性） | `wf_escalate_task`、`escalate_task_rejects_not_found`、`escalate_task_rejects_terminal`、`restricted_action_escalated`、`wf_complete_escalated_task`、`complete_escalated_task_rejects_not_found`、`complete_escalated_task_rejects_non_escalated`、`complete_escalated_task_accepts`、`escalated_preserved_by_observation`、`escalated_ignores_merge_queue_entered`、`escalated_ignores_merge_queue_merged` |
-| `is_well_formed`（G4） | 実行時判定 `is_well_formed` が失敗せず、`true` を返したならば `WellFormed` であること。`is_well_formed` は健全性（`= ok true → WellFormed`）を Lean 4 で証明済みで、完全性（`WellFormed → = ok true`）は Rust の単一フィールド破壊テスト（`is_well_formed_matches_assert_well_formed_on_single_field_corruptions`）とランダム遷移テストで裏付けている（Lean の完全性証明は任意） | `is_well_formed_sound`、`is_well_formed_nofail` |
-| `WellFormed` の充足可能性 | `RepoPool::new` の初期状態と、`Assigned` タスク・有効リース・稼働スロットを持つ非空の具体例の両方で成り立つことを証明 | `wellFormed_new`、`wellFormed_witness` |
-| `WellFormed` の遷移保存（到達可能性） | 公開 29 遷移（基本 26 遷移と複合 3 遷移 `apply_github_observation`・`schedule_and_steal`・`evaluate_heartbeat`）について、Lean の評価が `ok` で返ったステップ（`Step`）が `WellFormed` を保存し、`RepoPool::new` から到達できる状態（`Reachable`。共有 `next_epoch` の前進 `bump` を含む）がすべて `WellFormed` を満たすことを証明。`Step` は `Err DuplicateTaskKey` などの内側のエラーで返ったステップも含み、Rust が操作を受理したことの証拠ではない。Rust 側では同じ条件を `assert_well_formed` で検査し、公開遷移の無作為列（300 系列 × 120 歩）で反例がないことを確かめている | `wellFormed_basicStep`、`wf_<遷移名>`（26 本）、`wf_apply_github_observation`、`wf_schedule_and_steal`、`wf_evaluate_heartbeat`、`wellFormed_step`、`wellFormed_mono_epoch`、`reachable_wellFormed` |
+| 1 `no_double_assignment` | Proved as a state property assuming `WellFormed` and for every reachable state | `no_double_assignment`, `no_double_lease`, `no_double_assignment_reachable`, `no_double_lease_reachable` |
+| 2 `repo_worker_cap_preserved` | (i) Active worker cap: specification of `busy_count` and rejection of shrinking below the active count are proved unconditionally; the cap is proved assuming `WellFormed` and for every reachable state. (ii) No cross-repo assignment: `SchedulerWellFormed` at the `SchedulerState` layer (each pool is `WellFormed`, worker keys are disjoint across pools, and `RepoKey` values are unique) is preserved in reachable states (`poolStep_noNewWorkers` proves that the 28 per-pool transitions introduce no new `WorkerKey`), and a worker holding an active lease in one pool never appears in any slot of another pool. Cross-pool duplicate rejection in `add_pool` and `SchedulerState::register_worker`, rejection by `is_well_formed` in `add_pool`, and two rejection cases of `remove_pool` are proved with total correctness. `set_host_budget` and `remove_pool` preserve `SchedulerWellFormed` | `repo_worker_cap_preserved`, `reload_rejects_shrink_below_busy`, `repo_worker_cap_reachable`, `no_cross_repo_assignment`, `no_cross_repo_assignment_reachable`, `schedReachable_wellFormed`, `poolStep_noNewWorkers`, `add_pool_rejects_cross_pool_worker`, `scheduler_register_worker_rejects_unknown_repo`, `scheduler_register_worker_rejects_duplicate`, `schedulerWellFormed_set_host_budget`, `schedulerWellFormed_remove_pool`, `remove_pool_rejects_not_found`, `remove_pool_rejects_busy`, `add_pool_rejects_ill_formed` |
+| 3 `stale_epoch_rejected` | Proved unconditionally for `verify_fencing` and both `&mut` entrypoints (including pool invariance) | `stale_epoch_rejected`, `stale_epoch_rejected_complete`, `stale_epoch_rejected_update` |
+| 4 `blocked_task_never_assigned` | Proved as a state property (assuming `WellFormed`), preservation across all 29 public transitions, validity in every reachable state, and that any task transitioned to `Assigned` by assignment (`schedule_next` / `steal_task` / `schedule_and_steal`) had no unresolved dependencies prior to the transition | `blocked_task_never_assigned`, `blocked_task_never_assigned_step`, `blocked_task_never_assigned_reachable`, `schedule_next_assigns_only_unblocked`, `steal_task_assigns_only_unblocked`, `schedule_and_steal_assigns_only_unblocked` |
+| 5 `poison_pill_escalated` | Merge Queue ejection failure transition `apply_ejection_to_task` and public entrypoint `on_merge_queue_ejected` are proved with total correctness. Heartbeat failure transition `fault_worker_and_release` is proved with total correctness under the capacity assumption that the sum of `global_queue` and the assigned slot's deque lengths is below `Usize.max`, and with partial correctness without that assumption. Public entrypoints `evaluate_heartbeat` (when the assigned task's lease expires) and `apply_github_observation` (when an `Ejected` observation for an existing `InMergeQueue` task moves it out of `InMergeQueue`) are proved with partial correctness (`NotifyLieutenant` on the observation path carries the post-transition task PR). All include emission of `NotifyLieutenant` with the incremented attempt count. Satisfaction of the preconditions for the two entrypoints in the implementation is checked by Rust regression tests (`heartbeat_fast_fail_at_retry_limit_escalates_and_notifies`, `ejected_observation_at_retry_limit_escalates_and_notifies_with_task_pr`) | `poison_pill_escalated`, `poison_pill_escalated_on_ejected`, `poison_pill_escalated_fault`, `poison_pill_escalated_fault_ok`, `poison_pill_escalated_heartbeat`, `poison_pill_escalated_observation` |
+| 6 `issue_disjointness_preserved` | Proved preservation across all 29 public transitions (partial correctness), validity in every reachable state, and rejection paths (new enqueue, new task from GitHub observation, and existing task). Rejection paths are proved with total correctness: assuming a fresh `TaskKey` (not colliding with an existing task, which would fail earlier with `Err DuplicateTaskKey`), new enqueue and new-task observation return `Err IssueAlreadyOwned` on conflict, and existing-task observation returns `Err IssueAlreadyOwned` on conflict (including `IgnoredOutcome` when stale, `Completed`, or inapplicable), leaving the pool unchanged. Depends on specifications (success value and non-failure) of `normalize_issue_list` (insertion sort and deduplication), `has_common_issue`, `filter_internal_blockers`, and `Task::new` | `issue_disjointness_preserved`, `issue_disjointness_reachable`, `issue_disjointness_rejects_enqueue`, `issue_disjointness_rejects_observation_new`, `issue_disjointness_rejects_observation_existing` |
+| 7 `pr_uniqueness_preserved` | Proved rejection path of `link_pr_to_task` (total correctness, including pool invariance), acceptance path and preservation across all 29 public transitions (partial correctness), validity in every reachable state, and rejection paths for GitHub observations (new and existing tasks, total correctness). Because the issue check runs first, observation rejection yields the disjunction "`Err IssueAlreadyOwned` or `Err PrAlreadyLinked`" (including ignore for existing tasks). In the sharpened form assuming no issue collision (`*_exact`), it always returns `Err PrAlreadyLinked` (including ignore for existing tasks) | `pr_uniqueness_rejects_link`, `pr_uniqueness_preserved`, `pr_uniqueness_reachable`, `pr_uniqueness_accepts_link`, `pr_uniqueness_rejects_observation_new`, `pr_uniqueness_rejects_observation_existing`, `pr_uniqueness_rejects_observation_new_exact`, `pr_uniqueness_rejects_observation_existing_exact` |
+| External `Escalated` triggers and manual completion (G1 / Q3 / G7) | Proved preservation (partial correctness), four rejections (total correctness, pool unchanged), and acceptance (total correctness) for `escalate_task` (`Escalated` via restricted action or unsafe unpushed diff) and `complete_escalated_task` (`Escalated -> Completed`). Acceptance of `escalate_task` proves `Escalated`, no lease, `next_retry_at = none`, unchanged `attempts`, resetting the assigned slot to `Idle` with no task if an active lease existed, and emitting `NotifyLieutenant`. Acceptance of `complete_escalated_task` proves `Completed`, `attempts = 0`, and `unclosed_issue_notified = false`. Regardless of observation kind (`Open`, `InMergeQueue`, `Merged`, `Ejected`), if `apply_github_observation` on an existing `Escalated` task returns `ok`, the task remains `Escalated` with no lease (partial correctness; metadata and dependency sync still apply so new external blockers are recorded before recovery). Direct entrypoints `on_merge_queue_entered` and `on_merge_queue_merged` return `Ok(ObservationIgnored)` with pool unchanged for `Escalated` tasks (total correctness) | `wf_escalate_task`, `escalate_task_rejects_not_found`, `escalate_task_rejects_terminal`, `restricted_action_escalated`, `wf_complete_escalated_task`, `complete_escalated_task_rejects_not_found`, `complete_escalated_task_rejects_non_escalated`, `complete_escalated_task_accepts`, `escalated_preserved_by_observation`, `escalated_ignores_merge_queue_entered`, `escalated_ignores_merge_queue_merged` |
+| `is_well_formed` (G4) | Runtime check `is_well_formed` never fails, and whenever it returns `true`, `WellFormed` holds. Soundness (`= ok true -> WellFormed`) is proved in Lean 4; completeness (`WellFormed -> = ok true`) is backed by Rust single-field corruption tests (`is_well_formed_matches_assert_well_formed_on_single_field_corruptions`) and random transition tests (Lean completeness proof is optional) | `is_well_formed_sound`, `is_well_formed_nofail` |
+| Satisfiability of `WellFormed` | Proved for both the initial state of `RepoPool::new` and a non-empty concrete witness with an `Assigned` task, active lease, and busy slot | `wellFormed_new`, `wellFormed_witness` |
+| Transition preservation of `WellFormed` (reachability) | For all 29 public transitions (26 basic transitions plus 3 composite transitions `apply_github_observation`, `schedule_and_steal`, and `evaluate_heartbeat`), any Lean evaluation returning `ok` (`Step`) preserves `WellFormed`, and every state reachable from `RepoPool::new` (`Reachable`, including advancing the shared `next_epoch` via `bump`) satisfies `WellFormed`. `Step` also includes steps returning an inner domain error such as `Err DuplicateTaskKey`, and is not evidence that Rust accepted the operation. On the Rust side, the same condition is checked by `assert_well_formed` with zero counterexamples across random sequences of public transitions (300 traces x 120 steps) | `wellFormed_basicStep`, `wf_<transition_name>` (26 theorems), `wf_apply_github_observation`, `wf_schedule_and_steal`, `wf_evaluate_heartbeat`, `wellFormed_step`, `wellFormed_mono_epoch`, `reachable_wellFormed` |
 
-### 定理の形（保存は部分正当性、拒否は全正当性）
+### Theorem Shapes (Partial Correctness for Preservation, Total Correctness for Rejection)
 
-- **保存定理は部分正当性。** 29 遷移の `WellFormed` 保存（`wf_<遷移名>`、`Step`、`wellFormed_step`）は
-  「遷移が `ok` で返ったならば」の形で書く。Aeneas の `spec`（`⦃ ⦄`）と `dspec` はどちらも失敗（`fail`）を許さない。
-  遷移は `global_queue`・`local_deque`・タスク列へ `Vec.push` し、その長さの上界は `WellFormed` の外にあるため、
-  全正当性には長さの仮定が要り、到達可能性（`ok` で返ったステップの列）と噛み合わない。定理 5 のハートビート側
-  （`fault_worker_and_release`・`evaluate_heartbeat`）も、上限判定の前に deque を `global_queue` へ移すため部分正当性で示す。
-- **拒否定理は全正当性。** 拒否定理（`stale_epoch_rejected*`・`pr_uniqueness_rejects_link`・`issue_disjointness_rejects_*`・
-  `pr_uniqueness_rejects_observation_*`）は、衝突などの条件の下で「必ず `Err ...` を返し、プールを変更しない」ことを
-  `⦃ r p' => ... ⦄` で示す。拒否はプールへの `push` より前に決まる。途中で通る `Task::new`・`normalize_issue_list`・
-  `filter_internal_blockers` の `push` は新しく作るベクタへのもので、長さが入力スライス以下なので失敗しない
-  （`Spec/Total.lean`）。
-- **命名規約。** `*_spec` は全正当性（`⦃ ⦄`）、`*_ok` は部分正当性（`= ok x` を仮定する）、`*_nofail` は失敗しないこと
-  （`⦃ _ => True ⦄`）を表す。`spec_of_nofail_ok` で `*_nofail` と `*_ok` から `*_spec` を合成する。`PSpec` という
-  コンビネータは置かず、`Spec/PSpec.lean` の `bind_eq_ok` と、`= ok` の仮定を剥がすマクロ（`pstep` / `pmut` /
-  `pidx` / `pfinish` / `pnorm`）で代える。
-- **前提（29 遷移以外でプールを書き換えない）。** `RepoPool` のフィールドは Rust 上すべて `pub` で、Shell が直接書き換えれば
-  `Step` の外でプールが変わる。`Reachable`（`Preservation/Reach.lean`）はこの前提の下での到達可能性であり、強制は
-  段 3 の境界検査（`worksteal-lint` など）で扱う。
-- **`SchedulerState` 層の前提。** `SchedulerState` にはプールへ処理を振り分ける抽出関数がないため、`SchedStep.pool`
-  （`Scheduler/WellFormed.lean`）は、Shell が `pools[i]` と共有の `next_epoch` を借用してプール単位の遷移を呼ぶ操作を
-  手で持ち上げたものである。前提は 1 つである。 `SchedulerState` が管理するプールへのワーカー登録は
-  `SchedulerState::register_worker` を通す。`SchedStep.pool` が持ち上げるのは、公開 29 遷移から `RepoPool::register_worker`
-  だけを関数の同一性で除いた 28 遷移 `PoolStep`（`Preservation/Keys.lean`）である。28 遷移が新しい `WorkerKey` を持ち込まず
-  （`NoNewWorkers`）、リポジトリキーを変えないことは `poolStep_noNewWorkers`・`poolStep_keys` で機械証明しており、
-  `SchedStep.pool` に意味的な前提は置かない。`add_pool` は取り込むプールを `is_well_formed` で検査し、`true` を返したならば
-  `WellFormed` であること（`is_well_formed_sound`）から取り込んだプールの `WellFormed` を導くので、`SchedStep.add_pool` も
-  前提を置かない。永続化からの復元（hydrate）は「永続化済みの `next_epoch` で `SchedulerState::new` → プールごとに
-  `add_pool`」とし、復元した状態は `SchedReachable` に入る。Quint 仕様ではワーカーの所属リポジトリが
-  `workerRepo` で固定され、プール間の重複が構成上起きないため、`SchedulerState::register_worker` に対応する action は置かない。
+- **Preservation theorems use partial correctness.** `WellFormed` preservation across the 29 transitions (`wf_<transition_name>`, `Step`, `wellFormed_step`) is stated as "if the transition returns `ok`, then ...". Aeneas `spec` (`⦃ ⦄`) and `dspec` disallow failure (`fail`). Transitions call `Vec.push` on `global_queue`, `local_deque`, and the task list, whose length bounds lie outside `WellFormed`; total correctness would require length preconditions that do not align with reachability (sequences of `ok`-returning steps). The heartbeat branch of Theorem 5 (`fault_worker_and_release`, `evaluate_heartbeat`) also moves the deque into `global_queue` before checking the retry limit, so it is proved with partial correctness.
+- **Rejection theorems use total correctness.** Rejection theorems (`stale_epoch_rejected*`, `pr_uniqueness_rejects_link`, `issue_disjointness_rejects_*`, `pr_uniqueness_rejects_observation_*`) prove via `⦃ r p' => ... ⦄` that under conflict or stale conditions the function always returns `Err ...` and leaves the pool unchanged. Rejection is decided before any `push` into the pool. Intermediate `push` calls in `Task::new`, `normalize_issue_list`, and `filter_internal_blockers` operate on freshly allocated vectors bounded by the input slice length and therefore cannot fail (`Spec/Total.lean`).
+- **Naming convention.** `*_spec` denotes total correctness (`⦃ ⦄`), `*_ok` denotes partial correctness (assuming `= ok x`), and `*_nofail` denotes non-failure (`⦃ _ => True ⦄`). `spec_of_nofail_ok` combines `*_nofail` and `*_ok` into `*_spec`. Rather than defining a `PSpec` combinator, proofs use `bind_eq_ok` in `Spec/PSpec.lean` together with macros (`pstep` / `pmut` / `pidx` / `pfinish` / `pnorm`) that peel off `= ok` hypotheses.
+- **Precondition (no pool mutation outside the 29 transitions).** All fields of `RepoPool` are `pub` in Rust, so direct Shell mutation would modify the pool outside `Step`. `Reachable` (`Preservation/Reach.lean`) models reachability under this assumption, enforced by Stage 3 boundary checks (such as `worksteal-lint`).
+- **`SchedulerState`-layer precondition.** Because `SchedulerState` has no extracted dispatch function into individual pools, `SchedStep.pool` (`Scheduler/WellFormed.lean`) manually lifts the Shell operation that borrows `pools[i]` and the shared `next_epoch` to invoke a per-pool transition. There is a single precondition: worker registration into pools managed by `SchedulerState` must go through `SchedulerState::register_worker`. `SchedStep.pool` lifts the 28 transitions `PoolStep` (`Preservation/Keys.lean`) obtained by removing only `RepoPool::register_worker` by function identity from the 29 public transitions. Machine proofs (`poolStep_noNewWorkers`, `poolStep_keys`) establish that these 28 transitions introduce no new `WorkerKey` (`NoNewWorkers`) and do not alter repository keys, so `SchedStep.pool` carries no semantic precondition. Because `add_pool` checks incoming pools with `is_well_formed` and `is_well_formed_sound` derives `WellFormed` from `true`, `SchedStep.add_pool` also carries no precondition. Hydration from persistence proceeds as "`SchedulerState::new` with the persisted `next_epoch` -> `add_pool` per pool", placing the hydrated state inside `SchedReachable`. In the Quint specification, worker repository ownership is fixed by `workerRepo` so cross-pool duplication is structurally impossible, and no action corresponding to `SchedulerState::register_worker` is defined.
 
-`WellFormed` が読むのはタスクとスロットの「核」（`Invariant/Core.lean` の `taskCore` / `slotCore`）と `max_workers`
-だけである。キュー・deque・優先度・除外フラグ・時刻だけを変える遷移は、核が変わらないこと（`wellFormed_congr`）で閉じる。
+`WellFormed` reads only the "core" of tasks and slots (`taskCore` / `slotCore` in `Invariant/Core.lean`) and `max_workers`. Transitions that only modify queues, deques, priority, exclusion flags, or timestamps close immediately via core invariance (`wellFormed_congr`).
 
-`tools/syn-check/judge` の判定器証明（`SynCheckJudgeProofs/`）は 4 モジュールとも完了している。
+All four proof modules for the `tools/syn-check/judge` judge (`SynCheckJudgeProofs/`) are complete.
 
-## ゼロゲート 5 条件
+## Five Zero-Gate Conditions
 
-1. **生成物ドリフト = 0**：`scripts/extract.sh --check` により、2 クレートの再抽出結果とコミット済みモデルの差分が 0。
-2. **`lake build` 警告 = 0**：全ライブラリで `warningAsError := true` の下、警告 0・エラー 0 で通過。
-3. **推移的な未解釈公理参照 = 0**：`AxiomAudit.lean` が、証明ディレクトリ配下の全ファイルが監査対象に import されていることを確かめたうえで、抽出モデル（モジュールごとに起点数の下限あり）の `.Insts.` 以外の全定義から依存を推移的にたどり、Aeneas が生成した `axiom` を含む標準 3 公理以外へ到達しないことを検査する。
-4. **`sorry` / `admit` = 0**：手書き証明ファイルに `sorry` / `admit` と信頼を逃がす構文（`native_decide`、修飾子や同じ行の前置きに関係なく `axiom` / `opaque` 宣言、`set_option linter.* false` など）が 0 件。`scripts/check_forbidden.py` がコメントと文字列リテラルを除いて照合し、ファイルを読めない場合は 0 件と見なさず失敗する。
-5. **標準 3 公理のみ**：証明モジュールで定義された全定数（`private` を含む）を、`AxiomAudit` 独自の推移的走査で検査し、依存公理が `{propext, Classical.choice, Quot.sound}` の部分集合であることを確かめる。これとは別に、必須定理（`requiredTheorems` に列挙）だけは、定理（`theorem`）として宣言されていることと、`Lean.collectAxioms`（`#print axioms` と同じ走査）でも標準 3 公理のみであることを個別に検査する。補助補題など必須定理以外の定数は独自走査だけで検査し、2 つの走査結果の突き合わせは行わない。
+1. **Extraction artifact drift = 0:** `scripts/extract.sh --check` confirms zero diff between re-extracted outputs for both crates and the committed Lean models.
+2. **`lake build` warnings = 0:** All libraries build with 0 warnings and 0 errors under `warningAsError := true`.
+3. **Transitive references to uninterpreted axioms = 0:** After verifying that every file under the proof directories is imported into the audit target, `AxiomAudit.lean` transitively traverses all definitions outside `.Insts.` in the extracted models (with per-module minimum root counts) and verifies that none reach any axiom outside the three standard axioms (including Aeneas-generated `axiom` declarations).
+4. **`sorry` / `admit` = 0:** Handwritten proof files contain 0 occurrences of `sorry`, `admit`, or trust-escaping constructs (`native_decide`, `axiom` / `opaque` declarations regardless of modifiers or same-line prefixes, `set_option linter.* false`, etc.). `scripts/check_forbidden.py` strips comments and string literals before matching and fails rather than treating unreadable files as 0 violations.
+5. **Standard three axioms only:** All constants defined in proof modules (including `private` ones) are checked by `AxiomAudit`'s own transitive traversal to confirm their axiom dependencies are a subset of `{propext, Classical.choice, Quot.sound}`. Separately, required theorems (listed in `requiredTheorems`) are additionally verified to be declared as `theorem` and to depend only on the three standard axioms under `Lean.collectAxioms` (the same traversal as `#print axioms`). Auxiliary lemmas and other non-required constants are checked only by the custom traversal without cross-comparing the two traversals.
 
-## 実行方法
+## How to Run
 
-ローカル実行はホスト全体の Lean 同時 1 本制約を守るため、必ず `heavy-queue run --kind lean` 経由で実行する（各スクリプトは未ラップ時に自動で `heavy-queue run --kind lean` へ委譲する）。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
+To respect the host-wide single concurrent Lean build constraint, local runs must always go through `heavy-queue run --kind lean` (each script automatically delegates to `heavy-queue run --kind lean` when invoked directly). Never run `lake` inside `.aeneas/backends/lean` (doing so unpacks dependency packages into the shared installation).
 
 ```sh
-# 再抽出（WorkstealDomain.lean と SynCheckJudge.lean を更新）
+# Re-extract (updates WorkstealDomain.lean and SynCheckJudge.lean)
 heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/extract.sh
 
-# ゼロゲート 5 条件の一括検証
+# Run all five zero-gate conditions
 heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/verify.sh
 ```
 
-`scripts/check_pr.sh` の [9/9] は、次のいずれかに当てはまる場合に `verify.sh` を実行する（Aeneas・Charon・elan などの Lean ツールが必要になる）。どれにも当てはまらない場合だけスキップする。
+Step `[9/9]` of `scripts/check_pr.sh` runs `verify.sh` (requiring Lean tools such as Aeneas, Charon, and `elan`) whenever any of the following holds, and skips it only when none hold:
 
-- `origin/main` とのマージベースを求められない場合（安全側で実行する）。
-- マージベースからの差分（コミット済み・未コミットを問わない）が監視対象パスに及ぶ場合。
-- 監視対象パスに未追跡ファイルがある場合（Git の `status.showUntrackedFiles` 設定に関係なく検出する）。
+- The merge base with `origin/main` cannot be determined (fail-safe execution).
+- The diff from the merge base (committed or uncommitted) touches any monitored path.
+- Any untracked file exists under a monitored path (detected regardless of Git's `status.showUntrackedFiles` setting).
 
-監視対象パスは `crates/worksteal-domain`、`tools/syn-check/judge`、`verification/lean-aeneas`、`Cargo.toml`、`Cargo.lock`、`tools/syn-check/Cargo.toml`、`tools/syn-check/Cargo.lock`、`.github/workflows/ci.yml` である。Git の検査そのものが失敗した場合は、変更なしと見なさずに `check_pr.sh` を失敗させる。
+The monitored paths are `crates/worksteal-domain`, `tools/syn-check/judge`, `verification/lean-aeneas`, `Cargo.toml`, `Cargo.lock`, `tools/syn-check/Cargo.toml`, `tools/syn-check/Cargo.lock`, and `.github/workflows/ci.yml`. If the Git inspection itself fails, `check_pr.sh` fails rather than assuming no changes.

@@ -25,31 +25,39 @@ def _has_header_line(path: Path, expected: str) -> bool:
 
 
 def check_bilingual_docs(root: Path, errors: list[str]) -> int:
-    """Validate every existing `*.ja.md` file against its English primary `*.md`.
+    """Validate that every Markdown document in the repository forms a valid EN/JA pair.
 
     Checks:
-    1. Every `<dir>/<stem>.ja.md` has a matching `<dir>/<stem>.md` (no orphan `.ja.md`).
-    2. Both files include the unified bidirectional language switcher within the
+    1. Every English primary `<dir>/<stem>.md` has a matching `<dir>/<stem>.ja.md`.
+    2. Every `<dir>/<stem>.ja.md` has a matching `<dir>/<stem>.md` (no orphan `.ja.md`).
+    3. Both files include the unified bidirectional language switcher within the
        first 10 lines.
     """
+    en_paths: list[Path] = []
+    ja_paths: list[Path] = []
+
+    for md_path in iter_markdown_files(root):
+        if md_path.name.endswith(JA_SUFFIX):
+            ja_paths.append(md_path)
+        else:
+            en_paths.append(md_path)
+
     checked_pairs = 0
+    seen_en: set[Path] = set()
 
-    for ja_path in iter_markdown_files(root):
-        if not ja_path.name.endswith(JA_SUFFIX):
-            continue
-
-        ja_rel = rel_str(ja_path, root)
-        stem = ja_path.name[: -len(JA_SUFFIX)]
-        if not stem:
-            errors.append(f"{ja_rel}: invalid Japanese translation filename")
-            continue
-
-        en_path = ja_path.with_name(f"{stem}.md")
+    for en_path in en_paths:
         en_rel = rel_str(en_path, root)
-        if not en_path.is_file():
+        stem = en_path.name[: -len(".md")]
+        if not stem:
+            errors.append(f"{en_rel}: invalid Markdown filename")
+            continue
+
+        seen_en.add(en_path)
+        ja_path = en_path.with_name(f"{stem}{JA_SUFFIX}")
+        ja_rel = rel_str(ja_path, root)
+        if not ja_path.is_file():
             errors.append(
-                f"{ja_rel}: orphan Japanese translation "
-                f"(missing English primary '{en_rel}')"
+                f"{en_rel}: missing Japanese translation (expected '{ja_rel}')"
             )
             continue
 
@@ -67,6 +75,21 @@ def check_bilingual_docs(root: Path, errors: list[str]) -> int:
             errors.append(
                 f"{ja_rel}: missing language switcher within first "
                 f"{HEADER_SCAN_LINES} lines (expected '{ja_switcher}')"
+            )
+
+    for ja_path in ja_paths:
+        ja_rel = rel_str(ja_path, root)
+        stem = ja_path.name[: -len(JA_SUFFIX)]
+        if not stem:
+            errors.append(f"{ja_rel}: invalid Japanese translation filename")
+            continue
+
+        en_path = ja_path.with_name(f"{stem}.md")
+        if en_path not in seen_en and not en_path.is_file():
+            en_rel = rel_str(en_path, root)
+            errors.append(
+                f"{ja_rel}: orphan Japanese translation "
+                f"(missing English primary '{en_rel}')"
             )
 
     return checked_pairs

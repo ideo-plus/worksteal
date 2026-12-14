@@ -13,10 +13,12 @@ Checks:
 4. No broken relative inline or reference-style links across all Markdown files
    in the repository.
 5. Every @SC-NNN scenario is exercised by a Quint `run scNNN…Test` or a Rust test
-   `sc_NNN_…`, test names only name defined scenarios, and scenarios outside the
-   Quint model (verification/quint/README.md) have a Rust test.
-6. Every existing `*.ja.md` translation has a matching English primary `*.md` file
-   and both declare the bidirectional language switcher within the first 10 lines.
+   `sc_NNN_…`, test names only name defined scenarios, scenarios outside the Quint
+   model (verification/quint/README.md) have a Rust test, and
+   verification/quint/README.ja.md lists the exact same external SCs.
+6. Every Markdown document in the repository forms a valid EN/JA pair
+   (`<stem>.md` + `<stem>.ja.md`) and both files declare the bidirectional
+   language switcher within the first 10 lines.
 """
 
 from __future__ import annotations

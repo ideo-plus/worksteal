@@ -35,7 +35,7 @@ class BilingualDocsTest(unittest.TestCase):
         pairs = check_bilingual_docs(self.root, errors)
         return pairs, errors
 
-    def test_valid_pairs_and_unmigrated_md_pass(self) -> None:
+    def test_valid_pairs_pass(self) -> None:
         self.write(
             "README.md",
             f"# Title\n\n{expected_en_switcher('README')}\n\nBody.\n",
@@ -52,12 +52,27 @@ class BilingualDocsTest(unittest.TestCase):
             "docs/design/policy.ja.md",
             f"# 方針\n\n{expected_ja_switcher('policy')}\n",
         )
-        # Unmigrated Markdown without a .ja.md companion must pass in PR 1.
-        self.write("docs/spec/srs.md", "# SRS\n")
 
         pairs, errors = self.check()
         self.assertEqual(errors, [])
         self.assertEqual(pairs, 2)
+
+    def test_untranslated_en_md_fails(self) -> None:
+        self.write(
+            "README.md",
+            f"# Title\n\n{expected_en_switcher('README')}\n\nBody.\n",
+        )
+        self.write(
+            "README.ja.md",
+            f"# タイトル\n\n{expected_ja_switcher('README')}\n\n本文。\n",
+        )
+        self.write("docs/spec/untranslated.md", "# Untranslated\n")
+
+        pairs, errors = self.check()
+        self.assertEqual(pairs, 1)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("missing Japanese translation", errors[0])
+        self.assertIn("docs/spec/untranslated.ja.md", errors[0])
 
     def test_orphan_ja_file_fails(self) -> None:
         self.write(

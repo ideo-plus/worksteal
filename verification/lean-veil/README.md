@@ -1,41 +1,43 @@
-# 仕様側 Lean 4 / Veil 検証環境（`verification/lean-veil/`）
+# Specification-Side Lean 4 / Veil Verification Environment (`verification/lean-veil/`)
 
-本ディレクトリは、Quint 形式仕様（[verification/quint/worksteal.qnt](../quint/worksteal.qnt) および有界検証モジュール [verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt)）を対象とする仕様側 Lean 4（Veil）検証のための隔離環境である。
+> Language: **English** | [日本語](README.ja.md)
 
-## 1. 環境完全分離方針（Veil vs Aeneas）
+This directory is an isolated Lean 4 (Veil) verification environment targeting the Quint formal specification ([verification/quint/worksteal.qnt](../quint/worksteal.qnt)) and its bounded verification module ([verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt)).
 
-`AGENTS.md` 第 4 章および [docs/spec/srs.md](../../docs/spec/srs.md) 第 7 章に従い、仕様側 Lean（Veil）と将来の実装側 Lean（Aeneas：`verification/lean-aeneas/`）は以下の 4 要素を完全に分離する。
+## 1. Strict Environment Separation Policy (Veil vs. Aeneas)
 
-| 分離軸 | 仕様側 Lean（Veil） | 実装側 Lean（Aeneas・将来段） |
+In accordance with Section 4 of [AGENTS.md](../../AGENTS.md) and Section 7 of [docs/spec/srs.md](../../docs/spec/srs.md), specification-side Lean (Veil) and implementation-side Lean (Aeneas: `verification/lean-aeneas/`) are completely isolated across four axes:
+
+| Separation Axis | Specification-Side Lean (Veil) | Implementation-Side Lean (Aeneas) |
 | --- | --- | --- |
-| ディレクトリ | `verification/lean-veil/` | `verification/lean-aeneas/` |
-| `lean-toolchain` | [lean-toolchain](lean-toolchain)（`leanprover/lean4:v4.35.0`） | Aeneas 要求バージョンを独立管理 |
-| `lakefile` | Veil ワークスペース独立管理 | Charon / Aeneas 抽出物用独立管理 |
-| CI ジョブ | 仕様検証系ジョブとして独立運用 | 実装証明系ジョブとして独立運用 |
+| Directory | `verification/lean-veil/` | `verification/lean-aeneas/` |
+| `lean-toolchain` | [lean-toolchain](lean-toolchain) (`leanprover/lean4:v4.35.0`) | Independently managed for the Aeneas requirement |
+| `lakefile` | Independently managed Veil workspace | Independently managed for Charon / Aeneas extracted artifacts |
+| CI Jobs | Operated independently as specification verification jobs | Operated independently as implementation proof jobs |
 
-## 2. Veil 検証結果の表記規則（12/07 規約）
+## 2. Veil Verification Reporting Convention
 
-Veil 系の検証結果を文書・PR・報告へ記載する際は、以下の区別を厳守する。
+When reporting Veil verification results in documentation, PRs, or reports, strictly observe the following distinctions:
 
-1. **`--backend veil`（`#model_check compiled`）**：Lean カーネル未検証の **全状態検査** であり、「Lean 証明済み」とは書かない。
-2. **`--inductive-invariant`**：**SMT ソルバー信頼証明** である（SMT ソルバーが TCB に含まれる）。
-3. **Lean カーネル検証済み証明**：**`--proofs`** および **`#updr`** のみを「Lean カーネル検証済み証明」と表記する。
-4. **対象境界の明示**：Veil 系のいずれの結果も、検証対象は **Quint 仕様自体（`.qnt` パス・対象コミット SHA・不変条件名）** であり、「Rust 実装の証明」とは絶対に表記しない。
-5. **予約語衝突回避**：Veil 変換時の予約語衝突を防ぐため、`verification/quint/` 配下の全 `.qnt` ファイルでは識別子名 `invariant` を使用せず、`inv` および `*Inv` を使用する。
+1. **`--backend veil` (`#model_check compiled`):** **Exhaustive state checking** that is **not verified by the Lean kernel**. Never describe it as a "Lean-verified proof."
+2. **`--inductive-invariant`:** An **SMT-solver-trusted proof** (the SMT solver is part of the TCB).
+3. **Lean-kernel-verified proof:** Only **`--proofs`** and **`#updr`** may be described as "Lean-kernel-verified proofs."
+4. **Explicit target boundary:** Every Veil result verifies the **Quint specification itself (`.qnt` path, target commit SHA, and invariant name)** and must never be described as a proof of the Rust implementation.
+5. **Reserved keyword avoidance:** To avoid reserved keyword collisions during Veil translation, none of the `.qnt` files under `verification/quint/` use the identifier `invariant`; they use `inv` and `*Inv` instead.
 
-## 3. ツール要件・実行規約・実測結果
+## 3. Tool Requirements, Execution Rules, and Measured Results
 
-### 3.1 ツール要件と `heavy-queue` 実行規約
+### 3.1 Tool Requirements and `heavy-queue` Execution Rules
 
-- 必要ツール：`quint >= 0.35.0`（`--backend veil`・`--inductive-invariant`・`--proofs`・`--synthesize-invariant` 対応）および [lean-toolchain](lean-toolchain) に整合する Lean 4（`v4.35.0`、`elan` 管理）。
-- Veil 変換および Lean 4 ビルド・検査を実行する際は、ホスト全体の Lean 同時ビルド上限（同時 1 本）を守るため、必ず `heavy-queue` 経由で実行する。
+- Required tools: `quint >= 0.35.0` (supporting `--backend veil`, `--inductive-invariant`, `--proofs`, and `--synthesize-invariant`) and Lean 4 (`v4.35.0`, managed by `elan`) matching [lean-toolchain](lean-toolchain).
+- To respect the host-wide single concurrent Lean build limit (at most 1 concurrent build), always execute Veil translation and Lean 4 builds/checks through `heavy-queue`:
   ```sh
   heavy-queue run --kind lean -- quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
   ```
 
-### 3.2 実測結果（`quint 0.35.0` / Lean `v4.35.0`）
+### 3.2 Measured Results (`quint 0.35.0` / Lean `v4.35.0`)
 
-- **検証種別**：`--backend veil`（`#model_check compiled`）による **Lean カーネル未検証の全状態検査**（※ Lean カーネル検証済み証明および Rust 実装の証明ではない）。
-- **検証対象**：[verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt) の合成不変条件 `inv`（12 不変条件すべてを包含）。
-- **実測値**：`[Veil] Explored 58260880 states.` / `[ok] No violation found (222311ms)`（約 222.3 秒・58,260,880 状態を完全探索し違反 0 件）。
-- **今後の拡張**：無界ドメインに対する `--inductive-invariant`（SMT ソルバー信頼証明）および `--proofs` / `#updr`（Lean カーネル検証済み証明）は、仕様の確定後に本隔離環境上で段階的に追加する。
+- **Verification kind:** **Exhaustive state checking not verified by the Lean kernel** via `--backend veil` (`#model_check compiled`) (not a Lean-kernel-verified proof and not a proof of the Rust implementation).
+- **Target:** Composite invariant `inv` (encompassing all 12 invariants) of [verification/quint/worksteal_bounded.qnt](../quint/worksteal_bounded.qnt).
+- **Measured result:** `[Veil] Explored 58260880 states.` / `[ok] No violation found (222311ms)` (approx. 222.3 s; all 58,260,880 states exhaustively explored with 0 violations).
+- **Future extensions:** `--inductive-invariant` (SMT-solver-trusted proof) and `--proofs` / `#updr` (Lean-kernel-verified proof) for unbounded domains will be added incrementally in this isolated environment once the specification is finalized.
