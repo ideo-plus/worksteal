@@ -44,6 +44,26 @@ SRS / EARS (docs/spec/srs.md)
 | [.github/workflows/cargo-deny.yml](.github/workflows/cargo-deny.yml) | `cargo-deny` 依存・ライセンス検査ワークフロー（依存変更・週次定期・手動で起動、必須ゲート独立） |
 | [AGENTS.ja.md](AGENTS.ja.md) | リポジトリ固有の永続運用規約（開発・レビュー参加時の必読文書） |
 
+## インストール
+
+前提条件：
+
+- Rust 1.89 以降（`edition = "2024"` および依存クレートの MSRV）
+- C コンパイラ（`cc` / `clang` / `gcc`、`rusqlite` のバンドル SQLite ビルドに必要。システムの `libsqlite3` は不要）
+
+Git リポジトリから `cargo install` で `worksteal` バイナリを導入できます。
+
+```sh
+cargo install --locked --git https://github.com/ideo-plus/worksteal worksteal
+```
+
+インストール確認：
+
+```sh
+worksteal --version
+worksteal --help
+```
+
 ## ローカル整合チェック
 
 Python 3 および PyYAML を導入した環境で実行します。

@@ -11,6 +11,8 @@ use super::ControlTarget;
 pub enum CliCommand {
   /// `--help`：使い方を標準出力へ書いて 0。
   Help,
+  /// `--version` / `-V`：バージョンを標準出力へ書いて 0。
+  Version,
   /// `daemon --config <path> [--dry-run]`。
   Daemon {
     /// 設定ファイル。

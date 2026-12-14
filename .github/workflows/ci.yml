@@ -213,7 +213,7 @@ jobs:
       - name: Run per-crate clippy
         run: |
           set -euo pipefail
-          for crate in worksteal-domain worksteal-runtime worksteal-cli; do
+          for crate in worksteal-domain worksteal-runtime worksteal; do
             cargo clippy --locked -p "${crate}" --all-targets -- -D warnings
           done
 
@@ -221,6 +221,19 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace --locked
+
+      - name: Verify crate packaging (offline, no-verify)
+        run: cargo package --workspace --no-verify --offline
+
+      - name: Smoke-test isolated cargo install
+        run: |
+          set -euo pipefail
+          install_root="$(mktemp -d)"
+          trap 'rm -rf "${install_root}"' EXIT
+          cargo install --locked --path crates/worksteal-cli --root "${install_root}"
+          "${install_root}/bin/worksteal" --help > /dev/null
+          "${install_root}/bin/worksteal" --version
+          "${install_root}/bin/worksteal" -V
 
   syn-check:
     name: syn-check AST Linter
