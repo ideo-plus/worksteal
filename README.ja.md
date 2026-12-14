@@ -64,7 +64,7 @@ bash scripts/check_pr.sh
 なお、`scripts/check_pr.sh` には Quint 仕様検査は含まれません。CI の `Quint Specification Check` と同等の検証（`quint typecheck`・`quint test`・`quint run`・ミュータント検査・ITF コーパスドリフト検査）をローカルで実行するには、`npm ci` のうえで [.github/workflows/ci.yml](.github/workflows/ci.yml) の手順に従い以下を実行します：
 
 ```sh
-python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint
+python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint --check
 python3 scripts/gen_shell_itf_corpus.py --quint node_modules/.bin/quint --check
 npx quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt
 npx quint typecheck verification/quint/worksteal.qnt

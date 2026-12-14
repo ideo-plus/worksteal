@@ -63,7 +63,7 @@ This document defines the permanent engineering and operational conventions spec
 ## 6. Secret Non-Exposure and Fail-First Behavior
 
 - **Secret Non-Exposure**: Never output tokens, webhook shared secrets, SSH keys, or credentials in plaintext in the repository, configuration files, metrics, or logs. Configuration files may only reference environment variable names.
-- **Fail-First**: Immediately reject or transition to `Escalated`—without silent defaults or suppression—upon configuration violations (unknown keys, type mismatches, out-of-range values, duplicate definitions, forbidden model intersections), stale `FencingEpoch` tokens, destructive or restricted-action requests (including discarding unpushed local diffs and non-destructive restricted actions such as `DesignApproval` or `CiWorkflowChangeApproval`), or uninspectable worktree states.
+- **Fail-First**: Without silent defaults or suppression, immediately reject configuration violations (unknown keys, type mismatches, out-of-range values, duplicate definitions, forbidden model intersections), invalid inputs, and stale `FencingEpoch` tokens; and reject and unconditionally transition to `Escalated` upon destructive action requests (such as discarding unpushed local diffs), restricted-action requests (including non-destructive ones such as `DesignApproval` or `CiWorkflowChangeApproval`), or uninspectable worktree states.
 
 ## 7. Anti-Copyleft and License Compliance
 

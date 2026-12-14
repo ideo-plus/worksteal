@@ -64,7 +64,7 @@ bash scripts/check_pr.sh
 Note that `scripts/check_pr.sh` does not run Quint specification checks. To run the equivalent of CI's `Quint Specification Check` locally (after `npm ci`), execute the Quint typecheck, tests, random simulation, mutant violation checks, and ITF corpus drift checks defined in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```sh
-python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint
+python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint --check
 python3 scripts/gen_shell_itf_corpus.py --quint node_modules/.bin/quint --check
 npx quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt
 npx quint typecheck verification/quint/worksteal.qnt
