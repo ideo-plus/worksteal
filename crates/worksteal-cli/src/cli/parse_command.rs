@@ -55,6 +55,7 @@ pub fn parse_command<I: IntoIterator<Item = OsString>>(args: I) -> Result<CliCom
   let name = match parser.next()? {
     | Some(Arg::Value(name)) => name,
     | Some(Arg::Short('h') | Arg::Long("help")) => return Ok(CliCommand::Help),
+    | Some(Arg::Short('V') | Arg::Long("version")) => return Ok(CliCommand::Version),
     | Some(_) => return Err(UsageError::new("unknown option")),
     | None => return Err(UsageError::new("a subcommand is required")),
   };
@@ -236,6 +237,8 @@ mod tests {
     }
     assert_eq!(parse(&["--help"]), Ok(CliCommand::Help));
     assert_eq!(parse(&["-h"]), Ok(CliCommand::Help));
+    assert_eq!(parse(&["--version"]), Ok(CliCommand::Version));
+    assert_eq!(parse(&["-V"]), Ok(CliCommand::Version));
     assert!(parse(&[]).is_err());
     assert!(parse(&["no-such-command"]).is_err());
     assert!(parse(&["--socket", "/s"]).is_err());

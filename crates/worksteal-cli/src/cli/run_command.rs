@@ -35,6 +35,7 @@ pub fn run<I: IntoIterator<Item = OsString>>(
 fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, err: &mut dyn Write) -> CliExit {
   match command {
     | CliCommand::Help => CliExit::Success.after_write(out.write_all(USAGE.as_bytes())),
+    | CliCommand::Version => CliExit::Success.after_write(writeln!(out, "worksteal {}", env!("CARGO_PKG_VERSION"))),
     | CliCommand::Daemon { config, dry_run } => {
       CliExit::from_code(DaemonProcess::new(&config, dry_run).run_with_writer(err))
     },
@@ -77,5 +78,19 @@ mod tests {
     assert_eq!(run(args, &context, &mut Vec::new(), &mut err), 2);
     let log = String::from_utf8(err).expect("structured diagnostics");
     assert!(log.contains("daemon_starting") && log.contains("startup_failed"), "{log}");
+  }
+
+  #[test]
+  fn version_flags_print_package_version_and_report_closed_output() {
+    let context = CliContext::from_process();
+    let expected = format!("worksteal {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+      let mut out = Vec::new();
+      let mut err = Vec::new();
+      assert_eq!(run([OsString::from(flag)], &context, &mut out, &mut err), 0);
+      assert_eq!(String::from_utf8(out).expect("utf-8"), expected);
+      assert!(err.is_empty());
+      assert_eq!(run([OsString::from(flag)], &context, &mut Closed, &mut Vec::new()), 3);
+    }
   }
 }

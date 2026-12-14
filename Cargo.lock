@@ -728,7 +728,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "worksteal-cli"
+name = "worksteal"
 version = "0.1.0"
 dependencies = [
  "lexopt",

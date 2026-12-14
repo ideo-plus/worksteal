@@ -3,6 +3,8 @@
 /// `--help` で標準出力へ書く文面。
 pub(crate) const USAGE: &str = "\
 usage: worksteal <subcommand> [options]
+       worksteal --help | -h
+       worksteal --version | -V
 
 daemon          --config <path> [--dry-run]
 enqueue         --repo <repo> --issues <n>[,<n>...] [--parent-issue <n>] [--priority <tier>]
