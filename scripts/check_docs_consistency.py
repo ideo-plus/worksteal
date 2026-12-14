@@ -3,7 +3,8 @@
 
 Checks:
 1. Bidirectional consistency and contiguous 1-based numbering between REQ-WS-*
-   definitions in docs/spec/srs.md and @REQ-WS-* / @SC-* tags in features/*.feature.
+   definitions in docs/spec/srs.md (EN primary) and @REQ-WS-* / @SC-* tags in
+   features/*.feature, plus exact REQ/SC synchronization with docs/spec/srs.ja.md.
 2. Gherkin syntax, indentation, keyword structure, Background scoping, Doc Strings,
    Examples/data table column counts (with escaped pipe handling), and absence of
    forbidden internal implementation terms in features/*.feature.
@@ -33,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         check_config_schema_yaml,
         check_markdown_links,
         check_sc_test_mapping,
+        check_srs_bilingual_sync,
         parse_and_check_features,
         parse_srs,
     )
@@ -52,8 +54,12 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
 
     srs_req_to_scs, srs_req_nums = parse_srs(
-        root / "docs" / "spec" / "srs.md", root, errors
+        root / "docs" / "spec" / "srs.md", root, errors, lang="en"
     )
+    srs_ja_req_to_scs, _ = parse_srs(
+        root / "docs" / "spec" / "srs.ja.md", root, errors, lang="ja"
+    )
+    check_srs_bilingual_sync(srs_req_to_scs, srs_ja_req_to_scs, errors)
     feature_req_to_scs, feature_all_scs, sc_nums = parse_and_check_features(
         root / "features", root, errors
     )
