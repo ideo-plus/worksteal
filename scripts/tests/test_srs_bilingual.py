@@ -147,8 +147,49 @@ class SrsBilingualSyncTest(unittest.TestCase):
         ja_ascii_colon = "#### REQ-WS-001：最初\n- **受け入れシナリオ**: `SC-001`\n"
         errors = self.run_sync(en, ja_ascii_colon)
         self.assertTrue(
-            any("missing '受け入れシナリオ' line" in e for e in errors),
+            any("malformed" in e and "受け入れシナリオ" in e for e in errors),
             errors,
+        )
+
+    def test_coexisting_valid_and_malformed_sc_lines_fail(self) -> None:
+        en_valid = "#### REQ-WS-001: First\n- **Acceptance Scenarios**: `SC-001`\n"
+        ja_valid = "#### REQ-WS-001：最初\n- **受け入れシナリオ**：`SC-001`\n"
+
+        # JA: valid line + malformed ASCII-colon line in the same requirement.
+        ja_with_ascii = f"{ja_valid}- **受け入れシナリオ**: `SC-002`\n"
+        errors_ja_ascii = self.run_sync(en_valid, ja_with_ascii)
+        self.assertTrue(
+            any(
+                "malformed" in e and "docs/spec/srs.ja.md:3" in e
+                for e in errors_ja_ascii
+            ),
+            errors_ja_ascii,
+        )
+
+        # EN: valid line + malformed full-width-colon line in the same requirement.
+        en_with_fullwidth = f"{en_valid}- **Acceptance Scenarios**：`SC-002`\n"
+        errors_en_fw = self.run_sync(en_with_fullwidth, ja_valid)
+        self.assertTrue(
+            any("malformed" in e and "docs/spec/srs.md:3" in e for e in errors_en_fw),
+            errors_en_fw,
+        )
+
+        # EN: valid line + cross-language JA label line in the same requirement.
+        en_with_ja_label = f"{en_valid}- **受け入れシナリオ**：`SC-002`\n"
+        errors_en_ja = self.run_sync(en_with_ja_label, ja_valid)
+        self.assertTrue(
+            any("malformed" in e and "docs/spec/srs.md:3" in e for e in errors_en_ja),
+            errors_en_ja,
+        )
+
+        # JA: valid line + cross-language EN label line in the same requirement.
+        ja_with_en_label = f"{ja_valid}- **Acceptance Scenarios**: `SC-002`\n"
+        errors_ja_en = self.run_sync(en_valid, ja_with_en_label)
+        self.assertTrue(
+            any(
+                "malformed" in e and "docs/spec/srs.ja.md:3" in e for e in errors_ja_en
+            ),
+            errors_ja_en,
         )
 
     def test_missing_ja_file_fails(self) -> None:

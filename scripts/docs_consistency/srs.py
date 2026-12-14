@@ -13,11 +13,15 @@ SrsLang = Literal["en", "ja"]
 REQ_HEADER_RE = re.compile(r"^####\s+(REQ-WS-(\d+))\b")
 SRS_EN_SC_LINE_RE = re.compile(r"^\s*-\s+\*\*Acceptance Scenarios\*\*\s*:\s*(.+)$")
 SRS_JA_SC_LINE_RE = re.compile(r"^\s*-\s+\*\*受け入れシナリオ\*\*\s*：\s*(.+)$")
+SRS_ANY_SC_LABEL_RE = re.compile(
+    r"^\s*-\s+\*\*(?:acceptance\s+scenarios|受け入れシナリオ)\*\*(?:\s|$|[：:])",
+    re.IGNORECASE,
+)
 SC_ID_RE = re.compile(r"\b(SC-(\d+))\b")
 
-_SC_LINE_SPECS: dict[SrsLang, tuple[re.Pattern[str], str]] = {
-    "en": (SRS_EN_SC_LINE_RE, "Acceptance Scenarios"),
-    "ja": (SRS_JA_SC_LINE_RE, "受け入れシナリオ"),
+_SC_LINE_SPECS: dict[SrsLang, tuple[re.Pattern[str], str, str]] = {
+    "en": (SRS_EN_SC_LINE_RE, "Acceptance Scenarios", ":"),
+    "ja": (SRS_JA_SC_LINE_RE, "受け入れシナリオ", "："),
 }
 
 
@@ -44,7 +48,7 @@ def parse_srs(
 ) -> tuple[dict[str, set[str]], set[int]]:
     if lang not in _SC_LINE_SPECS:
         raise ValueError(f"Unsupported SRS language: {lang!r}")
-    sc_line_re, sc_label = _SC_LINE_SPECS[lang]
+    sc_line_re, sc_label, sc_colon = _SC_LINE_SPECS[lang]
 
     req_to_scs: dict[str, set[str]] = {}
     req_nums: set[int] = set()
@@ -96,6 +100,11 @@ def parse_srs(
 
         sc_line_match = sc_line_re.match(line)
         if not sc_line_match:
+            if SRS_ANY_SC_LABEL_RE.match(line):
+                errors.append(
+                    f"{rel}:{lineno}: {current_req} has malformed '{sc_label}' line "
+                    f"(expected '- **{sc_label}**{sc_colon} ...')"
+                )
             continue
 
         found_sc_line = True
