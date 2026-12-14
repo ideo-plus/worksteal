@@ -14,6 +14,8 @@ Checks:
 5. Every @SC-NNN scenario is exercised by a Quint `run scNNN…Test` or a Rust test
    `sc_NNN_…`, test names only name defined scenarios, and scenarios outside the
    Quint model (verification/quint/README.md) have a Rust test.
+6. Every existing `*.ja.md` translation has a matching English primary `*.md` file
+   and both declare the bidirectional language switcher within the first 10 lines.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.dont_write_bytecode = True
     from docs_consistency import (
         check_bidirectional_traceability,
+        check_bilingual_docs,
         check_config_schema_yaml,
         check_markdown_links,
         check_sc_test_mapping,
@@ -61,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         root / "docs" / "design" / "config-schema.md", root, errors
     )
     checked_links = check_markdown_links(root, errors)
+    bilingual_pairs = check_bilingual_docs(root, errors)
     mapping = check_sc_test_mapping(root, sc_nums, errors)
 
     if errors:
@@ -76,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         "OK: docs consistency checks passed "
         f"(REQs={len(srs_req_nums)}, SCs={len(sc_nums)}, "
         f"yaml_blocks={yaml_blocks}, md_links={checked_links}, "
+        f"bilingual_pairs={bilingual_pairs}, "
         f"sc_quint={len(mapping.quint)}, sc_rust={len(mapping.rust)})"
     )
     return 0

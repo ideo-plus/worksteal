@@ -1,46 +1,72 @@
 # worksteal
 
-Orca マルチエージェント開発基盤および GitHub Merge Queue 上で稼働する、ワークスティーリング型タスクディスパッチャ兼ワーカープール調停システムです。
+> Language: **English** | [日本語](README.ja.md)
 
-現在は **段 0（要求仕様・設計確定）および段 1b（CI・運用基盤整備）** の段階であり、Rust クレートおよび Quint / Lean 4 成果物は今後、順方向形式検証パイプラインに沿って段階的に実装・検証します。
+`worksteal` is a work-stealing task dispatcher and worker-pool coordinator built for the Orca multi-agent development platform and GitHub Merge Queue.
 
-## 設計上の主な特徴（計画）
+The repository implements the forward formal-verification pipeline across the Rust workspace (`crates/`), clean-room Quint specifications (`verification/quint/`), implementation-side Lean 4 proofs for `worksteal-domain` and `tools/syn-check/judge` (`verification/lean-aeneas/`), the isolated specification-side Veil environment (`verification/lean-veil/`, currently running Lean-kernel-unverified exhaustive state checks via `--backend veil` / `#model_check compiled`, with Lean-kernel-verified proofs planned as a future extension), and the independent `syn` AST linter (`tools/syn-check/`).
 
-- **マルチリポジトリ分離とホスト資源保護**：1 デーモンで複数リポジトリの `RepoPool` を独立管理しつつ、ホスト横断の資源上限（`kern.num_files`、同時 Lean ビルド数、同時 Apalache 実行数）を強制します。
-- **2 層キューと決定論的スティーリング**：ワーカー固有の `LocalDeque` とリポジトリ共有の 4 段階優先キュー（`MergeQueueRecovery` → `StalePrRecovery` → `BugFirst` → `Normal`）を備え、Merge Queue 投入時点で担当ワーカーを即座に解放し、脱落 PR や停止ワーカーの残タスクを最優先で引き継ぎます。
-- **複合ハートビートとスプリットブレイン防止**：Orca 状態・作業ツリー内プロセス・`heavy-queue` 実行を組み合わせた複合ハートビートと、単調増加フェンシングトークン（`FencingEpoch`）および旧ワーカー中断通知の二段守りで二重割当と遅延書き込みを防ぎます。
-- **非破壊・安全網・Fail-First**：`--dry-run`、即時 `pause`/`resume`、未 push ローカル差分の保全、禁止操作 5 領域の無条件 `Escalated`、および `worksteal.yaml` の起動時 Fail-First 検証と再読込の原子的維持を備えます。
+## Key Design Highlights
 
-## 順方向形式検証パイプライン
+- **Multi-repository isolation and host resource protection**: Manages independent `RepoPool` instances per repository within a single daemon while enforcing host-wide resource limits (`kern.num_files`, concurrent Lean builds, and concurrent Apalache runs).
+- **Two-tier queues and deterministic work stealing**: Combines a per-worker `LocalDeque` with a repository-shared four-tier priority queue (`MergeQueueRecovery` -> `StalePrRecovery` -> `BugFirst` -> `Normal`). Releases workers immediately upon Merge Queue admission and prioritizes recovery of ejected PRs and orphaned tasks from faulted workers.
+- **Composite heartbeat and split-brain prevention**: Determines liveness and lease renewal by combining Orca worker status, active worktree processes, and `heavy-queue` execution, backed by monotonically increasing fencing tokens (`FencingEpoch`) and stale-worker interruption notices.
+- **Non-destructive safety rails and Fail-First validation**: Supports `--dry-run`, immediate `pause`/`resume`, preservation of unpushed local diffs, unconditional escalation (`Escalated`) for five restricted-action categories, Fail-First startup validation of `worksteal.yaml`, and atomic configuration reloads.
+
+## Forward Formal-Verification Pipeline
 
 ```text
 SRS / EARS (docs/spec/srs.md)
-  -> Gherkin 受け入れシナリオ (features/*.feature)
-    -> clean-room Quint 形式仕様 (Apalache / TLC / Veil -> Lean 4)
-      -> Functional Core (worksteal-domain: 純粋 Rust -> Charon / Aeneas -> Lean 4 7 定理)
-      -> Imperative Shell (worksteal-runtime / worksteal-cli: ITF 1:1 MBT / 境界 PBT / syn AST リンタ)
+  -> Gherkin acceptance scenarios (features/*.feature)
+    -> clean-room Quint formal specification (Apalache / TLC / Veil -> Lean 4)
+      -> Functional Core (worksteal-domain: pure Rust -> Charon / Aeneas -> 7 Lean 4 theorems)
+      -> Imperative Shell (worksteal-runtime / worksteal-cli: ITF 1:1 MBT / boundary PBT / syn AST linter)
 ```
 
-## ディレクトリ構成
+## Repository Layout
 
-| パス | 役割 |
+| Path | Role |
 | --- | --- |
-| [docs/spec/srs.md](docs/spec/srs.md) | ソフトウェア要求仕様書（ISO/IEC/IEEE 29148-2018 / EARS 5 定型） |
-| [features/](features/) | Gherkin 受け入れシナリオ（`@SC-*` / `@REQ-WS-*` 双方向追跡） |
-| [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) | ドメインモデル・クレート境界・Lean 4 7 定理・MBT/PBT・AST リンタ設計 |
-| [docs/design/config-schema.md](docs/design/config-schema.md) | `worksteal.yaml` 設定スキーマ仕様・起動時／再読込エラー仕様・PBT クラス |
-| [docs/design/license-and-copyleft-policy.md](docs/design/license-and-copyleft-policy.md) | GPL 混入防止ガイドライン・`cargo-deny` 設定方針 |
-| [deny.toml](deny.toml) | `cargo-deny 0.20.2` 準拠の依存ライセンス・禁止クレート・ソース検査設定 |
-| [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | 文書・仕様・Gherkin・YAML・Markdown リンクの決定論的整合チェッカ |
-| [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI ワークフロー（`pull_request` / `merge_group` / `push` 対応、`CI Gate` / `Lean Verify Gate`） |
-| [.github/workflows/cargo-deny.yml](.github/workflows/cargo-deny.yml) | `cargo-deny` 依存・ライセンス検査ワークフロー（依存変更・週次定期・手動で起動、必須ゲート独立） |
-| [AGENTS.md](AGENTS.md) | リポジトリ固有の永続運用規約（開発・レビュー参加時の必読文書） |
+| [docs/spec/srs.md](docs/spec/srs.md) | Software Requirements Specification (ISO/IEC/IEEE 29148-2018 / EARS 5 patterns) |
+| [features/](features/) | Gherkin acceptance scenarios (`@SC-*` / `@REQ-WS-*` bidirectional traceability) |
+| [docs/design/domain-and-crates.md](docs/design/domain-and-crates.md) | Domain model, crate boundaries, 7 Lean 4 theorems, MBT/PBT, and AST linter design |
+| [docs/design/config-schema.md](docs/design/config-schema.md) | `worksteal.yaml` schema specification, startup/reload error contract, and PBT classes |
+| [docs/design/license-and-copyleft-policy.md](docs/design/license-and-copyleft-policy.md) | Anti-copyleft policy and `cargo-deny` dependency compliance guide |
+| [crates/](crates/) | Rust workspace (`worksteal-domain` Functional Core, `worksteal-runtime` Imperative Shell, `worksteal-cli`) |
+| [verification/quint/](verification/quint/) | Clean-room Quint specifications, acceptance tests, mutant specs, and ITF MBT corpora |
+| [verification/lean-aeneas/](verification/lean-aeneas/) | Implementation-side Lean 4 proofs (Charon / Aeneas extraction and zero-gate verification) |
+| [verification/lean-veil/](verification/lean-veil/) | Specification-side Lean 4 (Veil) isolated verification environment |
+| [tools/syn-check/](tools/syn-check/) | Independent `syn` AST linter and formally verified pure judge (`tools/syn-check/judge`) |
+| [deny.toml](deny.toml) | `cargo-deny 0.20.2` license allowlist, ban rules, and source restrictions |
+| [scripts/check_docs_consistency.py](scripts/check_docs_consistency.py) | Deterministic documentation, spec, Gherkin, YAML, link, and bilingual consistency checker |
+| [scripts/check_pr.sh](scripts/check_pr.sh) | Unified local verification script (docs, formatting, `cargo-deny`, clippy, tests, `syn-check`, `aislop`, Lean) |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | Main CI workflow (`pull_request` / `merge_group` / `push`, `CI Gate` and `Lean Verify Gate`) |
+| [.github/workflows/cargo-deny.yml](.github/workflows/cargo-deny.yml) | Standalone `cargo-deny` license and dependency check workflow (dependency changes, weekly schedule, manual dispatch) |
+| [AGENTS.md](AGENTS.md) | Repository-specific permanent engineering and review conventions |
 
-## ローカル整合チェック
+## Local Verification
 
-Python 3 および PyYAML を導入した環境で実行します。
+Run the documentation consistency checker (requires Python 3 and PyYAML):
 
 ```sh
 python3 -m pip install pyyaml
-python3 scripts/check_docs_consistency.py
+python3 -B scripts/check_docs_consistency.py
+python3 -B -m unittest discover -s scripts/tests -t scripts
+```
+
+Run the full local PR gate (install Node dependencies with `npm ci` beforehand to run the `aislop` gate locally; without `node_modules/aislop`, `scripts/check_pr.sh` skips the `aislop` stage and continues):
+
+```sh
+npm ci
+bash scripts/check_pr.sh
+```
+
+Note that `scripts/check_pr.sh` does not run Quint specification checks. To run the equivalent of CI's `Quint Specification Check` locally (after `npm ci`), execute the Quint typecheck, tests, random simulation, mutant violation checks, and ITF corpus drift checks defined in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+
+```sh
+python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint --check
+python3 scripts/gen_shell_itf_corpus.py --quint node_modules/.bin/quint --check
+npx quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt
+npx quint typecheck verification/quint/worksteal.qnt
+npx quint test verification/quint/worksteal_tests.qnt
 ```
