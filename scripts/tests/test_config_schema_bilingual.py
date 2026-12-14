@@ -172,6 +172,88 @@ class ConfigSchemaBilingualYamlTest(unittest.TestCase):
         self.assertIn("docs/design/config-schema.ja.md", errors[0])
         self.assertIn("required file does not exist", errors[0])
 
+    def test_mapping_key_type_mismatch_bool_vs_int_fails(self) -> None:
+        self.write(
+            "docs/design/config-schema.md",
+            "# Schema\n\n```yaml\ntrue: x\n```\n",
+        )
+        self.write(
+            "docs/design/config-schema.ja.md",
+            "# スキーマ\n\n```yaml\n1: x\n```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("YAML block #1 structure differs", errors[0])
+
+    def test_self_referential_yaml_nodes_do_not_crash_and_detect_diff(self) -> None:
+        self.write(
+            "docs/design/config-schema.md",
+            "# Schema\n\n```yaml\nnode: &node [*node]\n```\n",
+        )
+        self.write(
+            "docs/design/config-schema.ja.md",
+            "# スキーマ\n\n```yaml\nnode: &node [*node]\n```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(errors, [])
+
+        self.write(
+            "docs/design/config-schema.md",
+            "# Schema\n\n```yaml\nnode: &node [*node, 1]\n```\n",
+        )
+        self.write(
+            "docs/design/config-schema.ja.md",
+            "# スキーマ\n\n```yaml\nnode: &node [*node, 2]\n```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("YAML block #1 structure differs", errors[0])
+
+    def test_shared_alias_dag_avoids_exponential_blowup(self) -> None:
+        lines = ["a0: &a0 [1, 2]"]
+        for i in range(1, 25):
+            lines.append(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+        dag_yaml = "\n".join(lines) + "\n"
+        self.write(
+            "docs/design/config-schema.md",
+            f"# Schema\n\n```yaml\n{dag_yaml}```\n",
+        )
+        self.write(
+            "docs/design/config-schema.ja.md",
+            f"# スキーマ\n\n```yaml\n{dag_yaml}```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(errors, [])
+
+        diff_dag_yaml = dag_yaml.replace("[1, 2]", "[1, 3]", 1)
+        self.write(
+            "docs/design/config-schema.ja.md",
+            f"# スキーマ\n\n```yaml\n{diff_dag_yaml}```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("YAML block #1 structure differs", errors[0])
+
+    def test_yaml_set_element_type_mismatch_bool_vs_int_fails(self) -> None:
+        self.write(
+            "docs/design/config-schema.md",
+            "# Schema\n\n```yaml\n!!set {true: null}\n```\n",
+        )
+        self.write(
+            "docs/design/config-schema.ja.md",
+            "# スキーマ\n\n```yaml\n!!set {1: null}\n```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("YAML block #1 structure differs", errors[0])
+
+        self.write(
+            "docs/design/config-schema.ja.md",
+            "# スキーマ\n\n```yaml\n!!set {true: null}\n```\n",
+        )
+        _, errors = self.check()
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
