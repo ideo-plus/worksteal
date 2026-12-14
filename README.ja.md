@@ -4,7 +4,7 @@
 
 Orca マルチエージェント開発基盤および GitHub Merge Queue 上で稼働する、ワークスティーリング型タスクディスパッチャ兼ワーカープール調停システムです。
 
-本リポジトリでは、Rust ワークスペース（`crates/`）、clean-room Quint 形式仕様（`verification/quint/`）、Lean 4 証明環境（`verification/lean-aeneas/`・`verification/lean-veil/`）、および独立 `syn` AST リンタ（`tools/syn-check/`）を含む順方向形式検証パイプライン全体を実装・検証しています。
+本リポジトリでは、Rust ワークスペース（`crates/`）、clean-room Quint 形式仕様（`verification/quint/`）、`worksteal-domain` および `tools/syn-check/judge` に対する実装側 Lean 4 証明（`verification/lean-aeneas/`）、仕様側 Veil 隔離検証環境（`verification/lean-veil/`：現行は `--backend veil` / `#model_check compiled` による Lean カーネル未検証の全状態検査を実施しており、Lean カーネル検証済み証明は将来の拡張予定）、および独立 `syn` AST リンタ（`tools/syn-check/`）を含む順方向形式検証パイプラインを実装・検証しています。
 
 ## 設計上の主な特徴
 
@@ -54,8 +54,19 @@ python3 -B scripts/check_docs_consistency.py
 python3 -B -m unittest discover -s scripts/tests -t scripts
 ```
 
-ローカル統一 PR ゲートを実行する場合：
+ローカル統一 PR ゲートを実行する場合（ローカルでも CI と同様に `aislop` 検査を実行するには事前に `npm ci` が必要です。`node_modules/aislop` が未導入の場合、`scripts/check_pr.sh` は `aislop` 段を省略して続行します）：
 
 ```sh
+npm ci
 bash scripts/check_pr.sh
+```
+
+なお、`scripts/check_pr.sh` には Quint 仕様検査は含まれません。CI の `Quint Specification Check` と同等の検証（`quint typecheck`・`quint test`・`quint run`・ミュータント検査・ITF コーパスドリフト検査）をローカルで実行するには、`npm ci` のうえで [.github/workflows/ci.yml](.github/workflows/ci.yml) の手順に従い以下を実行します：
+
+```sh
+python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint
+python3 scripts/gen_shell_itf_corpus.py --quint node_modules/.bin/quint --check
+npx quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt
+npx quint typecheck verification/quint/worksteal.qnt
+npx quint test verification/quint/worksteal_tests.qnt
 ```

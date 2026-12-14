@@ -4,7 +4,7 @@
 
 `worksteal` is a work-stealing task dispatcher and worker-pool coordinator built for the Orca multi-agent development platform and GitHub Merge Queue.
 
-The repository implements the full forward formal-verification pipeline across the Rust workspace (`crates/`), clean-room Quint specifications (`verification/quint/`), Lean 4 proofs (`verification/lean-aeneas/` and `verification/lean-veil/`), and the independent `syn` AST linter (`tools/syn-check/`).
+The repository implements the forward formal-verification pipeline across the Rust workspace (`crates/`), clean-room Quint specifications (`verification/quint/`), implementation-side Lean 4 proofs for `worksteal-domain` and `tools/syn-check/judge` (`verification/lean-aeneas/`), the isolated specification-side Veil environment (`verification/lean-veil/`, currently running Lean-kernel-unverified exhaustive state checks via `--backend veil` / `#model_check compiled`, with Lean-kernel-verified proofs planned as a future extension), and the independent `syn` AST linter (`tools/syn-check/`).
 
 ## Key Design Highlights
 
@@ -54,8 +54,19 @@ python3 -B scripts/check_docs_consistency.py
 python3 -B -m unittest discover -s scripts/tests -t scripts
 ```
 
-Run the full local PR gate:
+Run the full local PR gate (install Node dependencies with `npm ci` beforehand to run the `aislop` gate locally; without `node_modules/aislop`, `scripts/check_pr.sh` skips the `aislop` stage and continues):
 
 ```sh
+npm ci
 bash scripts/check_pr.sh
+```
+
+Note that `scripts/check_pr.sh` does not run Quint specification checks. To run the equivalent of CI's `Quint Specification Check` locally (after `npm ci`), execute the Quint typecheck, tests, random simulation, mutant violation checks, and ITF corpus drift checks defined in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+
+```sh
+python3 scripts/gen_mbt_corpus.py --quint node_modules/.bin/quint
+python3 scripts/gen_shell_itf_corpus.py --quint node_modules/.bin/quint --check
+npx quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt
+npx quint typecheck verification/quint/worksteal.qnt
+npx quint test verification/quint/worksteal_tests.qnt
 ```
