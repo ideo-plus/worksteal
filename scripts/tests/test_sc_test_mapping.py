@@ -1,7 +1,8 @@
-"""Negative controls for docs_consistency.sc_test_mapping (design §4.8).
+"""Tests and negative controls for docs_consistency.sc_test_mapping (design §4.8).
 
-Each case builds a tiny repository in a temporary directory: one feature file,
-a Quint README with the "Quint モデル外" bullet, Quint `run` lines and Rust tests.
+Each case builds a tiny repository in a temporary directory: Quint EN/JA READMEs
+with the external-SC markers, Quint `run` lines, and Rust tests, plus checks
+against the real repository pair.
 """
 
 from __future__ import annotations
@@ -14,18 +15,32 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from docs_consistency.sc_test_mapping import (  # noqa: E402
+from docs_consistency import parse_and_check_features
+from docs_consistency.sc_test_mapping import (
     check_sc_test_mapping,
     quint_numbers,
     rust_test_functions,
 )
 
-README = """# Quint
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+EN_README = """# Quint
+
+#### 3.3 Boundaries
+
+- **Directly replayed and checked in Quint:** `SC-001`.
+- **Outside the Quint model:** verified at the Imperative Shell / PBT / AST linter boundary
+  - `SC-002` (`REQ-WS-002`): boundary verification (same shape as `SC-001`).
+
+---
+"""
+
+JA_README = """# Quint
 
 #### 3.3 境界
 
 - **Quint 仕様で直接再生・検査済み**：`SC-001`。
-- **Imperative Shell / PBT / AST リンタ境界で検証（Quint モデル外）**：
+- **Quint モデル外：** Imperative Shell / PBT / AST リンタ境界で検証
   - `SC-002`（`REQ-WS-002`）：境界の検証（`SC-001` と同じ形）。
 
 ---
@@ -45,7 +60,8 @@ class ScTestMappingTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.write("verification/quint/README.md", README)
+        self.write("verification/quint/README.md", EN_README)
+        self.write("verification/quint/README.ja.md", JA_README)
         self.write("verification/quint/t.qnt", QUINT)
         self.write("crates/x/tests/t.rs", RUST)
 
@@ -124,6 +140,149 @@ class ScTestMappingTest(unittest.TestCase):
     def test_a_readme_without_the_marker_fails(self) -> None:
         self.write("verification/quint/README.md", "# Quint\n")
         self.assertTrue(any("no SC listed" in e for e in self.check()))
+
+    def test_missing_ja_readme_fails(self) -> None:
+        (self.root / "verification" / "quint" / "README.ja.md").unlink()
+        errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(
+            "verification/quint/README.ja.md: Quint README is missing", errors[0]
+        )
+
+    def test_en_ja_external_sc_set_mismatch_fails(self) -> None:
+        self.write(
+            "verification/quint/README.ja.md",
+            JA_README.replace("`SC-002`", "`SC-001`, `SC-002`"),
+        )
+        errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("external SC set mismatch", errors[0])
+        self.assertIn("SC-001", errors[0])
+
+    def test_en_wrong_colon_or_ja_marker_is_rejected(self) -> None:
+        # Full-width colon on EN marker
+        self.write(
+            "verification/quint/README.md",
+            EN_README.replace("Outside the Quint model:", "Outside the Quint model："),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # Japanese marker in EN README
+        self.write("verification/quint/README.md", JA_README)
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # Coexisting valid EN marker and malformed JA marker
+        self.write(
+            "verification/quint/README.md",
+            EN_README
+            + "\n- **Quint モデル外：** duplicate\n  - `SC-002`（`REQ-WS-002`）：重複。\n",
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # Full-width colon on EN nested bullet
+        self.write(
+            "verification/quint/README.md",
+            EN_README.replace("(`REQ-WS-002`): ", "(`REQ-WS-002`)："),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC bullet" in e for e in errors), errors
+        )
+
+    def test_ja_wrong_colon_or_en_marker_is_rejected(self) -> None:
+        # ASCII colon on JA marker
+        self.write(
+            "verification/quint/README.ja.md",
+            JA_README.replace("Quint モデル外：", "Quint モデル外:"),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # English marker in JA README
+        self.write("verification/quint/README.ja.md", EN_README)
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # Coexisting valid JA marker and malformed EN marker
+        self.write(
+            "verification/quint/README.ja.md",
+            JA_README
+            + "\n- **Outside the Quint model:** duplicate\n  - `SC-002` (`REQ-WS-002`): dup.\n",
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC marker" in e for e in errors), errors
+        )
+
+        # ASCII colon on JA nested bullet
+        self.write(
+            "verification/quint/README.ja.md",
+            JA_README.replace("（`REQ-WS-002`）：", "（`REQ-WS-002`）: "),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC bullet" in e for e in errors), errors
+        )
+
+    def test_wrapped_continuation_lines_in_external_sc_bullets_pass(self) -> None:
+        wrapped_en = """# Quint
+
+#### 3.3 Boundaries
+
+- **Directly replayed and checked in Quint:** `SC-001`.
+- **Outside the Quint model:** verified at the Imperative Shell / PBT /
+  AST linter boundary
+  - `SC-002` (`REQ-WS-002`): boundary verification
+    continued description (same shape as `SC-001`).
+
+---
+"""
+        wrapped_ja = """# Quint
+
+#### 3.3 境界
+
+- **Quint 仕様で直接再生・検査済み**：`SC-001`。
+- **Quint モデル外：** Imperative Shell / PBT /
+  AST リンタ境界で検証
+  - `SC-002`（`REQ-WS-002`）：境界の検証
+    折り返された補足説明（`SC-001` と同じ形）。
+
+---
+"""
+        self.write("verification/quint/README.md", wrapped_en)
+        self.write("verification/quint/README.ja.md", wrapped_ja)
+        self.assertEqual(self.check(), [])
+
+        # A bullet head line with a wrong colon is still rejected even when wrapped.
+        self.write(
+            "verification/quint/README.md",
+            wrapped_en.replace("(`REQ-WS-002`): ", "(`REQ-WS-002`)："),
+        )
+        errors = self.check()
+        self.assertTrue(
+            any("malformed external-SC bullet" in e for e in errors), errors
+        )
+
+    def test_real_repo_quint_readme_pair_passes(self) -> None:
+        errors: list[str] = []
+        _, _, sc_nums = parse_and_check_features(
+            REPO_ROOT / "features", REPO_ROOT, errors
+        )
+        check_sc_test_mapping(REPO_ROOT, sc_nums, errors)
+        self.assertEqual(errors, [])
 
 
 class NameParsingTest(unittest.TestCase):

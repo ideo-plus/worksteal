@@ -5,8 +5,10 @@ Rules (design §4.8):
    Rust test function named `sc_NNN_…`.
 2. Every SC number named by a test exists in features/ (catches typos).
 3. Every SC listed as outside the Quint model in verification/quint/README.md
-   (the bullets under the "Quint モデル外" marker) has a Rust test. The list is read
-   from the README, never written into this script.
+   (the bullets under the "Outside the Quint model:" marker) has a Rust test,
+   and verification/quint/README.ja.md (under "Quint モデル外：") lists the exact
+   same set of external SCs. The lists are read from the READMEs, never written
+   into this script.
 
 Quint test names may cover several scenarios: `sc008And009…Test` covers 008 and 009,
 `sc012To014…Test` covers 012 through 014.
@@ -20,8 +22,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
-from docs_consistency.common import rel_str
+from docs_consistency.common import FenceTracker, rel_str
+
+ReadmeLang = Literal["en", "ja"]
 
 QUINT_RUN_RE = re.compile(
     r"^\s*run\s+sc(\d{3})((?:(?:And|To)\d{3})*)[A-Za-z0-9]*Test\b"
@@ -34,7 +39,16 @@ ANY_FN_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?fn\s+\w+")
 TEST_ATTR_RE = re.compile(r"^\s*#\[test\]")
 OTHER_ATTR_RE = re.compile(r"^\s*#\[")
 PROPTEST_RE = re.compile(r"^\s*(?:proptest::)?proptest!\s*[\({]")
-MODEL_EXTERNAL_MARKER = "Quint モデル外"
+MODEL_EXTERNAL_SPECS: dict[ReadmeLang, tuple[str, str, str, str]] = {
+    # lang -> (expected_marker, other_marker_stem, expected_colon, wrong_colon)
+    "en": ("Outside the Quint model:", "Quint モデル外", ":", "："),
+    "ja": ("Quint モデル外：", "Outside the Quint model", "：", ":"),
+}
+ANY_EXTERNAL_MARKER_RE = re.compile(
+    r"(?:outside\s+the\s+quint\s+model|Quint\s*モデル外)",
+    re.IGNORECASE,
+)
+NESTED_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
 SC_REF_RE = re.compile(r"SC-(\d{3})")
 
 
@@ -157,28 +171,87 @@ def collect_rust(crates_dir: Path, root: Path, mapping: TestMapping) -> None:
             mapping.rust.setdefault(num, []).append(f"{rel}:{lineno}: {name}")
 
 
-def model_external_scs(readme: Path, root: Path, errors: list[str]) -> set[int]:
-    """SC numbers in the nested bullets under the "Quint モデル外" bullet."""
+def model_external_scs(
+    readme: Path,
+    root: Path,
+    errors: list[str],
+    *,
+    lang: ReadmeLang = "en",
+) -> set[int]:
+    """SC numbers in nested bullets under the language-specific external-SC marker."""
+    if lang not in MODEL_EXTERNAL_SPECS:
+        raise ValueError(f"Unsupported Quint README language: {lang!r}")
+    expected_marker, other_stem, expected_colon, wrong_colon = MODEL_EXTERNAL_SPECS[
+        lang
+    ]
+    rel = rel_str(readme, root)
     if not readme.is_file():
-        errors.append(f"{rel_str(readme, root)}: Quint README is missing")
+        errors.append(f"{rel}: Quint README is missing")
         return set()
+
     lines = readme.read_text(encoding="utf-8").splitlines()
+    fence = FenceTracker()
     found: set[int] = set()
-    for index, line in enumerate(lines):
-        if MODEL_EXTERNAL_MARKER not in line or not line.lstrip().startswith("-"):
+    index = 0
+
+    while index < len(lines):
+        line = lines[index]
+        lineno = index + 1
+        if fence.step(line.strip()) != "outside":
+            index += 1
             continue
-        indent = len(line) - len(line.lstrip())
-        for nested in lines[index + 1 :]:
-            nested_indent = len(nested) - len(nested.lstrip())
-            if not nested.strip() or nested_indent <= indent:
-                break
-            head = nested.split("：", 1)[0]
-            found.update(int(num) for num in SC_REF_RE.findall(head))
-        break
+
+        if line.lstrip().startswith("-") and ANY_EXTERNAL_MARKER_RE.search(line):
+            has_expected = expected_marker in line
+            has_other = other_stem.lower() in line.lower()
+            if not has_expected or has_other:
+                errors.append(
+                    f"{rel}:{lineno}: malformed external-SC marker for lang={lang} "
+                    f"(expected '{expected_marker}')"
+                )
+                index += 1
+                continue
+
+            indent = len(line) - len(line.lstrip())
+            index += 1
+            while index < len(lines):
+                nested = lines[index]
+                nested_lineno = index + 1
+                nested_indent = len(nested) - len(nested.lstrip())
+                if not nested.strip() or nested_indent <= indent:
+                    break
+                if fence.step(nested.strip()) != "outside":
+                    index += 1
+                    continue
+                if not NESTED_BULLET_RE.match(nested):
+                    index += 1
+                    continue
+
+                if expected_colon not in nested:
+                    errors.append(
+                        f"{rel}:{nested_lineno}: malformed external-SC bullet for "
+                        f"lang={lang} (expected '{expected_colon}' separator)"
+                    )
+                    index += 1
+                    continue
+
+                head = nested.split(expected_colon, 1)[0]
+                if wrong_colon in head:
+                    errors.append(
+                        f"{rel}:{nested_lineno}: malformed external-SC bullet for "
+                        f"lang={lang} (unexpected '{wrong_colon}' before '{expected_colon}')"
+                    )
+                    index += 1
+                    continue
+
+                found.update(int(num) for num in SC_REF_RE.findall(head))
+                index += 1
+            continue
+
+        index += 1
+
     if not found:
-        errors.append(
-            f"{rel_str(readme, root)}: no SC listed under the '{MODEL_EXTERNAL_MARKER}' bullet"
-        )
+        errors.append(f"{rel}: no SC listed under the '{expected_marker}' bullet")
     return found
 
 
@@ -188,9 +261,22 @@ def check_sc_test_mapping(
     mapping = TestMapping()
     collect_quint(root / "verification" / "quint", root, mapping)
     collect_rust(root / "crates", root, mapping)
-    external = model_external_scs(
-        root / "verification" / "quint" / "README.md", root, errors
-    )
+    en_readme = root / "verification" / "quint" / "README.md"
+    ja_readme = root / "verification" / "quint" / "README.ja.md"
+    external = model_external_scs(en_readme, root, errors, lang="en")
+    ja_external = model_external_scs(ja_readme, root, errors, lang="ja")
+    if en_readme.is_file() and ja_readme.is_file() and external != ja_external:
+        only_en = sorted(external - ja_external)
+        only_ja = sorted(ja_external - external)
+        parts: list[str] = []
+        if only_en:
+            parts.append("only in EN: " + ", ".join(f"SC-{n:03d}" for n in only_en))
+        if only_ja:
+            parts.append("only in JA: " + ", ".join(f"SC-{n:03d}" for n in only_ja))
+        errors.append(
+            f"{rel_str(ja_readme, root)}: external SC set mismatch with "
+            f"{rel_str(en_readme, root)} ({'; '.join(parts)})"
+        )
 
     for num in sorted(sc_nums):
         if num not in mapping.quint and num not in mapping.rust:
