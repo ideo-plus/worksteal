@@ -305,7 +305,7 @@ proptest! {
 #[test]
 fn round_trip_walk_reaches_every_state_shape() {
   let mut coverage = Coverage::default();
-  for seed in 0..40 {
+  for seed in 0..60 {
     run_walk(seed, 150, &mut coverage);
   }
   for state in [

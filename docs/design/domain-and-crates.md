@@ -175,7 +175,7 @@ While `excluded_locally || excluded_by_label` is `true`, a task is ineligible fo
 | --- | --- | --- | --- |
 | `Idle` | Task assignment / work stealing | `Busy` | Grants `Lease` (`effective_activity_at = now`) and a new `FencingEpoch` |
 | `Busy` | PR Merge Queue admission, direct PR merge observation, or completion report (`verify_fencing` passes) | `Idle` | Releases `Lease`; slot is available for the next task |
-| `Busy` | Composite heartbeat expiry, fast-fail (429 / `QuotaPaused` / `Errored`), or confirmed idle/completed abandonment with no external process | `Faulted` | Moves active task and remaining `LocalDeque` tasks to `GlobalPriorityQueue` |
+| `Busy` | Composite heartbeat expiry, fast-fail (429 / `QuotaPaused` / `Errored`), or confirmed idle/completed abandonment with no worktree process | `Faulted` | Moves active task and remaining `LocalDeque` tasks to `GlobalPriorityQueue` |
 | `Busy` | `pause` command (waiting for active task completion) | `Draining` | Stops new assignments |
 | `Faulted` | Health recovery / re-registration | `Idle` | Cleared and reusable |
 
@@ -184,7 +184,7 @@ While `excluded_locally || excluded_by_label` is `true`, a task is ineligible fo
 1. **Fast-fail (immediate `Faulted`):** Observing `OrcaWorkerStatus::QuotaPaused` (including 429) or `Errored` immediately marks the slot `Faulted` regardless of elapsed time (429 under `QuotaPaused` is not observed by the real adapter because `worker-show` has no false-positive-free signal source; it is verified in domain, MBT, and mock tests per Design N3).
 2. **Lease extension on forward activity:** On any tick that observes `OrcaWorkerStatus::Working` together with an active worktree process (`extend_on_worktree_process`), `Lease.effective_activity_at` advances to `now` and `grace_deadline` resets to `None`. This prevents false expiry immediately after a long build finishes.
 3. **Handling abandoned `Idle` / `Completed` workers:** If a `Busy` slot observes `OrcaWorkerStatus::Idle` or `Completed` with no active worktree process, and `grace_deadline` is unset, `grace_deadline` is set to `now + grace_period_sec` (if immediate reconciliation confirms completion, the task transitions to `Completed`). If still incomplete after `grace_deadline` (`now > grace_deadline`), the slot becomes `Faulted`. At exact equality (`now == grace_deadline`), the grace timer alone does not expire the lease, though the independent inactivity timer (`now - effective_activity_at > inactivity_timeout`) can still expire at that timestamp.
-4. **Inactivity timeout:** When inactive elapsed time without external processes (`now - effective_activity_at`) exceeds `inactivity_timeout_sec + grace_period_sec`, the lease expires and the slot transitions to `Faulted`.
+4. **Inactivity timeout:** When inactive elapsed time without a worktree process (`now - effective_activity_at`) exceeds `inactivity_timeout_sec + grace_period_sec`, the lease expires and the slot transitions to `Faulted`.
 
 #### Unified Observation and Conflict Resolution for Webhooks and Periodic GraphQL Polling (`REQ-WS-010`)
 

@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | `Idle` | タスク割当 / スティーリング確定 | `Busy` | `Lease`（`effective_activity_at = now`）と新 `FencingEpoch` を付与 |
 | `Busy` | PR の Merge Queue 投入、PR マージ直接観測、または完了報告（`verify_fencing` 合格） | `Idle` | `Lease` を解放し次タスク着手可能 |
-| `Busy` | 複合ハートビート失効・fast-fail（429 / `QuotaPaused` / `Errored`）・または外部プロセスなしの `Idle`/`Completed` 放置確認後 | `Faulted` | 進行中タスク＋`LocalDeque` 残タスクを `GlobalPriorityQueue` へ解放 |
+| `Busy` | 複合ハートビート失効・fast-fail（429 / `QuotaPaused` / `Errored`）・または作業ツリー内プロセスなしの `Idle`/`Completed` 放置確認後 | `Faulted` | 進行中タスク＋`LocalDeque` 残タスクを `GlobalPriorityQueue` へ解放 |
 | `Busy` | `pause` 指示（稼働中タスク完了待ち） | `Draining` | 新規割当停止 |
 | `Faulted` | 健全性回復・再登録 | `Idle` | クリア後に再利用可能 |
 
@@ -182,7 +182,7 @@ flowchart TB
 1. **fast-fail（即時 `Faulted`）**：`OrcaWorkerStatus::QuotaPaused`（429 含む）または `Errored` を観測したとき、経過時間にかかわらず即座に `Faulted` とする（`QuotaPaused` の 429 は、実アダプタでは `worker-show` に誤検出のない検出元がないため観測しない。ドメイン・MBT・モックで検証する。設計 N3）。
 2. **活動前進によるリース延長**：`OrcaWorkerStatus::Working` かつ作業ツリー内プロセス実行（`extend_on_worktree_process`）を観測したティックでは、`Lease.effective_activity_at = now` へ前進更新し、`grace_deadline = None` としてリースを延長する。これにより長時間ビルド終了直後の誤失効を防ぐ。
 3. **`Idle` / `Completed` 放置対策**：`Busy` 中に `OrcaWorkerStatus::Idle` または `Completed` かつ作業ツリー内プロセスなしを観測した場合、`grace_deadline` が未設定なら `now + grace_period_sec` を設定し（即時リコンシリエーションで完了が確認できた場合は `Completed` へ遷移）、`grace_deadline` 超過後（`now > grace_deadline`）も未完了であれば `Faulted` と判定する。ちょうど期限の時刻（`now == grace_deadline`）では猶予タイマー単体による失効は起こさないが、独立した無活動タイマー（`now - effective_activity_at > inactivity_timeout`）は同じ時刻でも先に失効させうる。
-4. **無活動タイムアウト**：外部プロセスなしの無活動経過時間 `now - effective_activity_at` が `inactivity_timeout_sec + grace_period_sec` を超過したときリース失効とし、`Faulted` へ遷移させる。
+4. **無活動タイムアウト**：作業ツリー内プロセスなしの無活動経過時間 `now - effective_activity_at` が `inactivity_timeout_sec + grace_period_sec` を超過したときリース失効とし、`Faulted` へ遷移させる。
 
 #### Webhook と定期 GraphQL ポーリングの統一観測と競合解決（`REQ-WS-010`）
 Webhook と GraphQL の双方を共通観測型 `GitHubObservation` へ正規化し、単一の冪等遷移関数 `apply_github_observation` へ入力する。

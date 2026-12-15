@@ -11081,14 +11081,14 @@ def scheduling.evaluate_heartbeat
                     }
                 ok (core.result.Result.Ok outcome1, { pool with tasks := v })
               else
-                let has_external_proc ←
+                let has_worktree_proc ←
                   scheduling.has_worktree_activity signal hb_policy
                 let elapsed ←
                   timestamp_secs.TimestampSecs.saturating_elapsed_since now
                     lease.effective_activity_at
-                if has_external_proc
+                if has_worktree_proc
                 then
-                  if has_external_proc
+                  if has_worktree_proc
                   then
                     let «to» ← transition_outcome.TransitionOutcome.empty
                     ok (core.result.Result.Ok «to», pool)
@@ -11126,7 +11126,7 @@ def scheduling.evaluate_heartbeat
                         task_idx lease retry_policy now
                     ok (core.result.Result.Ok «to», pool1)
                   else
-                    if has_external_proc
+                    if has_worktree_proc
                     then
                       let «to» ← transition_outcome.TransitionOutcome.empty
                       ok (core.result.Result.Ok «to», pool)

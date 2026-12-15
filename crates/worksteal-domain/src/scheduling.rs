@@ -143,14 +143,14 @@ pub fn evaluate_heartbeat(
     return Ok(outcome);
   }
 
-  let has_external_proc = has_worktree_activity(signal, hb_policy);
+  let has_worktree_proc = has_worktree_activity(signal, hb_policy);
   // 無活動閾値超過は `Idle` / `Completed` 猶予より先に判定する（`REQ-WS-017` はいずれかの条件成立で失効）。
   let elapsed = now.saturating_elapsed_since(lease.effective_activity_at);
-  if !has_external_proc && elapsed > hb_policy.total_inactivity_limit() {
+  if !has_worktree_proc && elapsed > hb_policy.total_inactivity_limit() {
     return Ok(fault_worker_and_release(pool, slot_idx, task_idx, lease, retry_policy, now));
   }
 
-  if !has_external_proc && matches!(signal.orca_status, OrcaWorkerStatus::Idle | OrcaWorkerStatus::Completed) {
+  if !has_worktree_proc && matches!(signal.orca_status, OrcaWorkerStatus::Idle | OrcaWorkerStatus::Completed) {
     return Ok(evaluate_idle_or_completed_grace(pool, slot_idx, task_idx, lease, hb_policy, retry_policy, now));
   }
 

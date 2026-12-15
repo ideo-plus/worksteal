@@ -239,7 +239,7 @@
 | --- | --- | --- |
 | 決定論テスト | `quint test worksteal_tests.qnt` | 54 / 54 通過（6723ms）。5.2 節の観測モードと計画の試験 8 本を含む |
 | 負対照 | `quint run --max-samples=200 --invariant=targetInv mutants/mutant_plan_*.qnt` | 4 / 4 `[violation]`（52〜56ms）。割当のガード、スティールの引き継ぎのガード、スティールのエスカレーションのガード、リポジトリごとに 1 件のガードに 1 本ずつ |
-| ランダム探索（17 不変条件） | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（547054ms）。witness：`observeIngestWitness` 51866 / 100000、`observeLeaseReleasedWitness` 1837、`observePlanAssignWitness` 5820、`observePlanStealHandoverWitness` 37、`observePlanStealEscalateWitness` 1、`stealWitness` 74 |
+| ランダム探索（17 不変条件） | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（431797ms。2026-12-15 の heavy-queue の引退の後に測り直した値）。witness：`observeIngestWitness` 51962 / 100000、`observeLeaseReleasedWitness` 2687、`observePlanAssignWitness` 10470、`observePlanStealHandoverWitness` 121、`observePlanStealEscalateWitness` 3、`stealWitness` 178 |
 | ランダム探索（17 不変条件） | 同じコマンドで `--seed=0x2a --max-samples=20000 --max-steps=60`（`poisonPillEscalatedWitness` も加える） | `[warning] No violation found, but no trace reached observePlanStealEscalateWitness, poisonPillEscalatedWitness`（59861ms）。不変条件の違反は無い。エスカレーションの計画は `observeStealEscalatePlanOnlyTest` と `traces_observe/` のトレースでも確かめている |
 | Apalache 記号検査（本体、17 不変条件） | `quint verify --backend=apalache --invariant=inv --max-steps=3 verification/quint/worksteal.qnt`（Spark のホストで実行） | `The outcome is: NoError` / `[ok] No violation found`（140734ms）。3 ステップでは観測モードへの移行・取り込み・割当の計画までは届くが、スティールの計画には届かない |
 | 観測モードの ITF トレース | `scripts/gen_observe_itf.sh` | 3 / 3 の目標に到達（3・15・16 ステップ）。2 回続けて実行してもバイト単位で同じ |

@@ -23,6 +23,8 @@ const TICK_TIMERS: [TimerInput; 4] =
   [TimerInput::CooldownSweep, TimerInput::StalePrSweep, TimerInput::OutboxDue, TimerInput::ScheduleRound];
 /// ティックの段の間で停止を確かめるときに取り置く入力の上限（受け口の容量と同じ）。
 const HELD_LIMIT: usize = 256;
+/// `sample_budget` の失敗の観測元（`MetricsSnapshot::SAMPLE_SOURCES` の 1 つ）。
+const SYSCTL_SOURCE: &str = "sysctl";
 
 /// デーモン側で数える計数（受信口・ポーラー・ホスト資源の観測。核は知らない）。
 #[derive(Debug, Default)]
@@ -628,8 +630,8 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   fn sample(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let host = ports.observation().host.sample_budget();
     if host.is_err() {
-      bump(&mut self.tally.sample_failures, "sysctl");
-      self.log.emit(&LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port("sysctl"));
+      bump(&mut self.tally.sample_failures, SYSCTL_SOURCE);
+      self.log.emit(&LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port(SYSCTL_SOURCE));
     }
     let flow = self.drive_one(ports, clock, RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(host)));
     if self.halted(&flow) {

@@ -433,7 +433,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
     vec![DomainEvent::LeaseExtended { task_key: k1, worker_key: worker(1), effective_activity_at: ts(1800) }]
   );
 
-  // Idle without external process arms grace_deadline (+120s = 1920); the lease survives exactly at 1920 (Quint
+  // Idle without a worktree process arms grace_deadline (+120s = 1920); the lease survives exactly at 1920 (Quint
   // `heartbeatExpireLease` uses a strict `>`), then faults at 1921
   let arm = evaluate_heartbeat(
     &mut pool,
