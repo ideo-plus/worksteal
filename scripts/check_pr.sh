@@ -4,14 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-run_heavy() {
-  if command -v heavy-queue >/dev/null 2>&1; then
-    heavy-queue run -- "$@"
-  else
-    "$@"
-  fi
-}
-
 echo "==> [1/11] Docs & Spec Consistency"
 python3 -B scripts/check_docs_consistency.py
 python3 -B -m unittest discover -s scripts/tests -t scripts
@@ -35,37 +27,37 @@ cargo deny --offline --locked check licenses bans sources
 cargo deny --offline --locked --workspace --config deny.toml --manifest-path tools/syn-check/Cargo.toml check licenses bans sources
 
 echo "==> [5/11] clippy strict check (workspace, per-crate, and tools/syn-check)"
-run_heavy cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 for crate in worksteal-domain worksteal-runtime worksteal; do
-  run_heavy cargo clippy --locked -p "${crate}" --all-targets -- -D warnings
+  cargo clippy --locked -p "${crate}" --all-targets -- -D warnings
 done
-run_heavy cargo clippy --workspace --all-targets --locked --manifest-path tools/syn-check/Cargo.toml -- -D warnings
+cargo clippy --workspace --all-targets --locked --manifest-path tools/syn-check/Cargo.toml -- -D warnings
 
 echo "==> [6/11] workspace tests with RUSTFLAGS=-D warnings"
-run_heavy env RUSTFLAGS="-D warnings" cargo test --workspace --locked
+env RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
 echo "==> [7/11] cargo package (--workspace --no-verify --offline) and isolated cargo install smoke"
-run_heavy cargo package --workspace --no-verify --offline --allow-dirty
+cargo package --workspace --no-verify --offline --allow-dirty
 (
   install_root="$(mktemp -d)"
   trap 'rm -rf "${install_root}"' EXIT
-  run_heavy cargo install --locked --path crates/worksteal-cli --root "${install_root}"
+  cargo install --locked --path crates/worksteal-cli --root "${install_root}"
   "${install_root}/bin/worksteal" --help > /dev/null
   "${install_root}/bin/worksteal" --version > /dev/null
   "${install_root}/bin/worksteal" -V > /dev/null
 )
 
 echo "==> [8/11] tools/syn-check tests (including judge and negative controls)"
-run_heavy env RUSTFLAGS="-D warnings" cargo test --quiet --locked --workspace --manifest-path tools/syn-check/Cargo.toml
+env RUSTFLAGS="-D warnings" cargo test --quiet --locked --workspace --manifest-path tools/syn-check/Cargo.toml
 
 echo "==> [9/11] tools/syn-check full scan of crates/ (JSON)"
-run_heavy cargo run --quiet --release --locked --manifest-path tools/syn-check/Cargo.toml -- --format json crates > /dev/null
+cargo run --quiet --release --locked --manifest-path tools/syn-check/Cargo.toml -- --format json crates > /dev/null
 echo "syn-check: crates/ passed with 0 violations."
 
 if [ -f "node_modules/aislop/dist/cli.js" ]; then
   echo "==> [10/11] aislop 0.24.0 self-test and scan gate"
-  run_heavy npm run test:aislop
-  run_heavy npm run check:aislop
+  npm run test:aislop
+  npm run check:aislop
 else
   echo "WARNING: node_modules/aislop not installed; skipping aislop checks. Run 'npm ci' to enable local aislop verification." >&2
 fi
@@ -102,7 +94,6 @@ lean_relevant_changes() {
 
 if lean_relevant_changes; then
   echo "==> [11/11] lean-aeneas zero gates (drift, lake build, transitive axioms, sorry/admit)"
-  # verify.sh は自身で heavy-queue --kind lean へ委譲するため、run_heavy で二重に包まない。
   bash verification/lean-aeneas/scripts/verify.sh
 else
   echo "==> [11/11] lean-aeneas zero gates: skipped (no Lean-relevant changes against origin/main)"

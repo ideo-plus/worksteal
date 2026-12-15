@@ -5,24 +5,6 @@ unset CDPATH
 LEAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 REPO_ROOT="$(cd "${LEAN_DIR}/../.." && pwd -P)"
 
-in_ticket() {
-  [ "${GITHUB_ACTIONS:-}" = "true" ] && return 0
-  local ticket="${HEAVY_QUEUE_HELD:-}"
-  [ -n "${ticket}" ] && [ -f "${ticket}" ] && [ -f "${ticket}.started" ] || return 1
-  grep -q '"kind": "lean"' "${ticket}" || grep -q '"exclusive": true' "${ticket}"
-}
-
-if ! in_ticket; then
-  if command -v heavy-queue >/dev/null 2>&1; then
-    exec heavy-queue run --kind lean -- bash "${BASH_SOURCE[0]}" "$@"
-  elif [ -x "${HOME}/.local/bin/heavy-queue" ]; then
-    exec "${HOME}/.local/bin/heavy-queue" run --kind lean -- bash "${BASH_SOURCE[0]}" "$@"
-  else
-    echo "ERROR: heavy-queue not found; local Lean/Charon/Aeneas runs require heavy-queue --kind lean." >&2
-    exit 2
-  fi
-fi
-
 bash "${LEAN_DIR}/scripts/ensure_aeneas.sh"
 AENEAS_ROOT="$(cd "${LEAN_DIR}/.aeneas" && pwd -P)"
 # lakefile.lean が読み込むバックエンドと同一インストールの実行ファイルを絶対パスで使う（charon-driver 解決用に PATH も先頭へ置く）。

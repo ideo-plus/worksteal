@@ -8,7 +8,7 @@ This directory is an independent Lean 4 project that automatically extracts `cra
 
 - **Directory:** `verification/lean-aeneas/` (completely separated from `verification/lean-veil/`)
 - **`lean-toolchain`:** `leanprover/lean4:v4.36.0` (aligned with the Aeneas backend, independent from `v4.35.0` in `lean-veil`)
-- **`lakefile.lean`:** References only the Aeneas Lean library (`.aeneas/backends/lean`), and prevents local out-of-queue `lake build` invocations via `heavyQueueGuard`
+- **`lakefile.lean`:** References only the Aeneas Lean library (`.aeneas/backends/lean`)
 - **CI Jobs:** `Lean 4 Aeneas Zero Gates` in `.github/workflows/ci.yml` (cache key prefix `lean-aeneas-*`) and `Lean Verify Gate`, which always reports its result. Neither jobs nor caches are shared with Veil jobs
 - **Aeneas Version:** [aeneas-version](aeneas-version) is the single source of truth; CI fetches the release assets (executables and prebuilt Linux Lean library) for that version. Both the fetched assets and the `elan` release archive (`v4.5.0`) are verified against SHA-256 digests in [tool-assets.sha256](tool-assets.sha256) before extraction and execution
 
@@ -61,17 +61,17 @@ All four proof modules for the `tools/syn-check/judge` judge (`SynCheckJudgeProo
 
 ## How to Run
 
-To respect the host-wide single concurrent Lean build constraint, local runs must always go through `heavy-queue run --kind lean` (each script automatically delegates to `heavy-queue run --kind lean` when invoked directly). Never run `lake` inside `.aeneas/backends/lean` (doing so unpacks dependency packages into the shared installation).
+Run the scripts directly. The CI `Lean 4 Aeneas Zero Gates` job runs the same `verify.sh` on every pull request that touches Lean-relevant inputs, so a local run is optional. Never run `lake` inside `.aeneas/backends/lean` (doing so unpacks dependency packages into the shared installation).
 
 ```sh
 # Re-extract (updates WorkstealDomain.lean and SynCheckJudge.lean)
-heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/extract.sh
+bash verification/lean-aeneas/scripts/extract.sh
 
 # Run all five zero-gate conditions
-heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/verify.sh
+bash verification/lean-aeneas/scripts/verify.sh
 ```
 
-Step `[9/9]` of `scripts/check_pr.sh` runs `verify.sh` (requiring Lean tools such as Aeneas, Charon, and `elan`) whenever any of the following holds, and skips it only when none hold:
+Step `[11/11]` of `scripts/check_pr.sh` runs `verify.sh` (requiring Lean tools such as Aeneas, Charon, and `elan`) whenever any of the following holds, and skips it only when none hold:
 
 - The merge base with `origin/main` cannot be determined (fail-safe execution).
 - The diff from the merge base (committed or uncommitted) touches any monitored path.
