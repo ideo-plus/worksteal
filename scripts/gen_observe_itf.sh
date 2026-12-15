@@ -8,6 +8,10 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 quint="${1:-${root}/node_modules/.bin/quint}"
+case "${quint}" in
+  /*) ;;
+  */*) quint="$(cd "$(dirname "${quint}")" && pwd)/$(basename "${quint}")" ;;
+esac
 cd "${root}/verification/quint"
 mkdir -p traces_observe
 gen() {

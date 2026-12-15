@@ -22,12 +22,19 @@ pub struct PlannedOperation {
 }
 
 impl PlannedOperation {
-  /// 構造化ログに載せる要約：イベント名・Outbox の効果名とタスク・監査名だけ（本文や外部の文字列を載せない）。
+  /// 構造化ログに載せる要約：イベント名・Outbox の効果名とタスク（起動なら割当先のワーカー）・監査名だけ（本文や
+  /// 外部の文字列を載せない）。
   pub fn summary(&self) -> Value {
     let outbox: Vec<Value> = self
       .outbox
       .iter()
-      .map(|row| json!({ "effect": row.payload.effect_type(), "task": row.task.as_ref().map(|t| t.as_str()) }))
+      .map(|row| {
+        let worker = match &row.payload {
+          | crate::OutboxPayload::Launch(order) => Some(order.launch.worker.as_str()),
+          | crate::OutboxPayload::Interrupt(_) | crate::OutboxPayload::Notice(_) => None,
+        };
+        json!({ "effect": row.payload.effect_type(), "task": row.task.as_ref().map(|t| t.as_str()), "worker": worker })
+      })
       .collect();
     json!({
       "events": self.events.iter().map(domain_event_type).collect::<Vec<_>>(),

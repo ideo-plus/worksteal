@@ -248,7 +248,7 @@
 ### 5.4 限界と未決の点
 
 1. **モデルの範囲外：** 状態 DB のファイルが無いことと DB を作らないこと（`SC-047`）、`status` と `/metrics` の応答、Orca・Git・GitHub・DB への書き込みが無いこと。これらは Imperative Shell の振る舞いで、MBT とシェルの試験の対象である。
-2. **観測モード中の通知：** 試行の上限での失効・即時失敗、`requestRestrictedAction`、`checkIssueCloseGrace` は、`--dry-run` と同じく計画専用モードでも `Escalated` に至り、`lieutenant_notifications` を増やす。`REQ-WS-038` は Orca ワーカーへの通知を禁じるが、取り込み側のこうしたエスカレーションと担当の Orca Bot への通知を止めるかは書いていない。モデルは変えていない。
+2. **観測モード中の通知：** 試行の上限での失効・即時失敗、`requestRestrictedAction`、`checkIssueCloseGrace` は、`--dry-run` と同じく計画専用モードでも `Escalated` に至り、`lieutenant_notifications` を増やす。改訂後の `REQ-WS-038` は、これらの状態の変化をメモリに反映し、担当の Orca Bot への通知は予定された操作として出力するだけで送らないと定める。モデルの `lieutenant_notifications` は通知を出すという判断の数で、実際の送信は数えない。送信しないことはモデルの外（Shell）で、計画の核が要求を出さないことで守る。モデルは変えていない。
 3. **同じ優先度の中の先頭：** `isSelectedByPriority` は最上位の層のどのタスクも選べるので、「キューの先頭」は「最上位の層の候補の一つ」として表した。層の中の順序（投入時刻など）はモデルに無い。
 4. **計画の対象：** `REQ-WS-002` は割当の予定だけを述べる。このモデルは割当とスティールを計画し、巡ごと・リポジトリごとに両者を合わせて 1 件とした。
 5. **再実行していないもの：** [worksteal_bounded.qnt](worksteal_bounded.qnt) は変えておらず、観測モードを表さない。3.3 節の Apalache・TLC・Veil の行は 12 不変条件のモデルでの実測である。再実行したのは `worksteal.qnt` の 3 ステップの Apalache だけである（5.3 節）。
