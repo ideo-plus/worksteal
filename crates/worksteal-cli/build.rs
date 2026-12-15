@@ -12,6 +12,10 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
   println!("cargo:rerun-if-env-changed=WORKSTEAL_BUILD_COMMIT");
+  // 別のリポジトリの中に展開したソースでは、見つかった HEAD がこのパッケージのものとは限らない。
+  if git(&["ls-files", "--full-name", "--error-unmatch", "build.rs"]).is_none() {
+    return;
+  }
   let Some(commit) = git(&["rev-parse", "--short=12", "HEAD"]) else { return };
   // HEAD の付け替え・枝の前進（新しく作られる loose ref を含む）・packed-refs の書き換えで作り直す。
   for watched in ["HEAD", "refs/heads", "packed-refs"] {
