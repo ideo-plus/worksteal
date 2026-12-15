@@ -10,7 +10,7 @@
 
 - **ディレクトリ**：`verification/lean-aeneas/`（`verification/lean-veil/` とは完全分離）
 - **`lean-toolchain`**：`leanprover/lean4:v4.36.0`（Aeneas バックエンド準拠、`lean-veil` の `v4.35.0` と独立）
-- **`lakefile.lean`**：Aeneas Lean ライブラリ（`.aeneas/backends/lean`）のみを参照し、`heavyQueueGuard` によりローカルでのキュー外 `lake build` を防止
+- **`lakefile.lean`**：Aeneas Lean ライブラリ（`.aeneas/backends/lean`）のみを参照し
 - **CI ジョブ**：`.github/workflows/ci.yml` の `Lean 4 Aeneas Zero Gates`（キャッシュキー接頭辞 `lean-aeneas-*`）と、その結果を必ず報告する `Lean Verify Gate`。Veil 系のジョブ・キャッシュとは共有しない
 - **Aeneas の版**：[aeneas-version](aeneas-version) の 1 ファイルを正本とし、CI はこの版のリリース資産（実行ファイルと Linux 向けビルド済み Lean ライブラリ）を取得する。取得した資産と `elan` 本体のリリースアーカイブ（`v4.5.0`）は、[tool-assets.sha256](tool-assets.sha256) の SHA-256 と照合してから展開・実行する
 
@@ -63,17 +63,17 @@
 
 ## 実行方法
 
-ローカル実行はホスト全体の Lean 同時 1 本制約を守るため、必ず `heavy-queue run --kind lean` 経由で実行する（各スクリプトは未ラップ時に自動で `heavy-queue run --kind lean` へ委譲する）。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
+スクリプトはそのまま直接実行する。Lean に関わる入力を変えた PR では、CI の `Lean 4 Aeneas Zero Gates` が同じ `verify.sh` を流すので、手元での実行は必須ではない。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
 
 ```sh
 # 再抽出（WorkstealDomain.lean と SynCheckJudge.lean を更新）
-heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/extract.sh
+bash verification/lean-aeneas/scripts/extract.sh
 
 # ゼロゲート 5 条件の一括検証
-heavy-queue run --kind lean -- bash verification/lean-aeneas/scripts/verify.sh
+bash verification/lean-aeneas/scripts/verify.sh
 ```
 
-`scripts/check_pr.sh` の `[9/9]` は、次のいずれかに当てはまる場合に `verify.sh` を実行する（Aeneas・Charon・`elan` などの Lean ツールが必要になる）。どれにも当てはまらない場合だけスキップする。
+`scripts/check_pr.sh` の `[11/11]` は、次のいずれかに当てはまる場合に `verify.sh` を実行する（Aeneas・Charon・`elan` などの Lean ツールが必要になる）。どれにも当てはまらない場合だけスキップする。
 
 - `origin/main` とのマージベースを求められない場合（安全側で実行する）。
 - マージベースからの差分（コミット済み・未コミットを問わない）が監視対象パスに及ぶ場合。

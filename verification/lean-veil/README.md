@@ -27,12 +27,12 @@ When reporting Veil verification results in documentation, PRs, or reports, stri
 
 ## 3. Tool Requirements, Execution Rules, and Measured Results
 
-### 3.1 Tool Requirements and `heavy-queue` Execution Rules
+### 3.1 Tool Requirements and Execution
 
 - Required tools: `quint >= 0.35.0` (supporting `--backend veil`, `--inductive-invariant`, `--proofs`, and `--synthesize-invariant`) and Lean 4 (`v4.35.0`, managed by `elan`) matching [lean-toolchain](lean-toolchain).
-- To respect the host-wide single concurrent Lean build limit (at most 1 concurrent build), always execute Veil translation and Lean 4 builds/checks through `heavy-queue`:
+- Run Veil translation and the Lean 4 build/check directly:
   ```sh
-  heavy-queue run --kind lean -- quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
+  quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
   ```
 
 ### 3.2 Measured Results (`quint 0.35.0` / Lean `v4.35.0`)

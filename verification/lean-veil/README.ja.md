@@ -29,12 +29,12 @@ Veil 系の検証結果を文書・PR・報告へ記載する際は、以下の�
 
 ## 3. ツール要件・実行規約・実測結果
 
-### 3.1 ツール要件と `heavy-queue` 実行規約
+### 3.1 ツール要件と実行方法
 
 - 必要ツール：`quint >= 0.35.0`（`--backend veil`・`--inductive-invariant`・`--proofs`・`--synthesize-invariant` 対応）および [lean-toolchain](lean-toolchain) に整合する Lean 4（`v4.35.0`、`elan` 管理）。
-- Veil 変換および Lean 4 ビルド・検査を実行する際は、ホスト全体の Lean 同時ビルド上限（同時 1 本）を守るため、必ず `heavy-queue` 経由で実行する。
+- Veil 変換および Lean 4 ビルド・検査は、次のコマンドを直接実行する。
   ```sh
-  heavy-queue run --kind lean -- quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
+  quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt
   ```
 
 ### 3.2 実測結果（`quint 0.35.0` / Lean `v4.35.0`）

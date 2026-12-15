@@ -158,11 +158,11 @@
 | ミュータント検査 | `quint run --max-samples=200 --invariant=targetInv <mutant>` | 16 / 16 `[violation]` 検出（52〜78ms） | 17 不変条件のうち 16 件の負対照（自己申告カウンタ 0） |
 | Witness ランダム探索 | `quint run --max-samples=2000 --max-steps=25 --invariant=inv --witnesses ... worksteal_bounded.qnt` | `[ok] No violation found`（146ms, 13699 traces/s）、5/5 witness 到達（1.05〜6.35%） | `worksteal_bounded.qnt` 全 12 不変条件＋主要 5 遷移 |
 | 本体ランダム探索 | `quint run --max-samples=5000 --max-steps=120 --invariant=inv --witnesses ... worksteal.qnt` | `[ok] No violation found`（3800ms, 1316 traces/s）、4/5 witness 到達 | `worksteal.qnt` 全 12 不変条件（観測モード追加前の実測。17 不変条件での実測は 5.3 節） |
-| Apalache 記号検査（有界版） | `heavy-queue run --kind apalache -- quint verify --backend=apalache --max-steps=4 --invariant=inv verification/quint/worksteal_bounded.qnt` | `The outcome is: NoError` / `[ok] No violation found`（24681ms, Apalache 0.62.4, VC 21 件, 遷移 16 本） | `worksteal_bounded.qnt` 全 12 不変条件・4 ステップ有界記号探索 |
-| Apalache 記号検査（本体） | `heavy-queue run --kind apalache -- quint verify --backend=apalache --max-steps=3 --invariant=inv verification/quint/worksteal.qnt` | `The outcome is: NoError` / `[ok] No violation found`（103759ms, Apalache 0.62.4, VC 26 件, 遷移 71 本） | `worksteal.qnt` 全 12 不変条件・3 ステップ有界記号探索（`nondet` 局所化前は 4 ステップに 1965 秒） |
-| TLC 明示状態検査（有界版・安全性） | `heavy-queue run --kind apalache -- timeout 180 quint verify --backend=tlc --invariant=inv verification/quint/worksteal_bounded.qnt` | TLC2 v2.19：180 秒上限内で **47,926,485 生成状態 / 17,023,664 固有状態（深さ 18）** 探索・違反 0 件（上限到達により途中打ち切り） | `worksteal_bounded.qnt` 明示状態 BFS |
-| TLC 時相検査（有界版） | `heavy-queue run --kind apalache -- quint verify --backend=tlc --temporal=noExecutableTaskLostTemporal,awaitingIssueCloseResolvesTemporal verification/quint/worksteal_bounded.qnt` | State 8 `Stuttering` 反例（3623ms、91,312 固有状態） | Quint 生成 TLC 設定に `WF` 制約が無いため無公正 stuttering を検出（弱公正性前提の必要性を実証） |
-| Veil 全状態検査（有界版） | `heavy-queue run --kind lean -- quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt`（Lean `v4.35.0`） | **`[Veil] Explored 58260880 states.` / `[ok] No violation found`（222311ms）** | **Veil 表記規則**：`--backend veil`（`#model_check compiled`）による **Lean カーネル未検証の全状態検査**（対象：`verification/quint/worksteal_bounded.qnt` の `inv`。Lean カーネル検証済み証明および Rust 実装の証明ではない） |
+| Apalache 記号検査（有界版） | `quint verify --backend=apalache --max-steps=4 --invariant=inv verification/quint/worksteal_bounded.qnt` | `The outcome is: NoError` / `[ok] No violation found`（24681ms, Apalache 0.62.4, VC 21 件, 遷移 16 本） | `worksteal_bounded.qnt` 全 12 不変条件・4 ステップ有界記号探索 |
+| Apalache 記号検査（本体） | `quint verify --backend=apalache --max-steps=3 --invariant=inv verification/quint/worksteal.qnt` | `The outcome is: NoError` / `[ok] No violation found`（103759ms, Apalache 0.62.4, VC 26 件, 遷移 71 本） | `worksteal.qnt` 全 12 不変条件・3 ステップ有界記号探索（`nondet` 局所化前は 4 ステップに 1965 秒） |
+| TLC 明示状態検査（有界版・安全性） | `timeout 180 quint verify --backend=tlc --invariant=inv verification/quint/worksteal_bounded.qnt` | TLC2 v2.19：180 秒上限内で **47,926,485 生成状態 / 17,023,664 固有状態（深さ 18）** 探索・違反 0 件（上限到達により途中打ち切り） | `worksteal_bounded.qnt` 明示状態 BFS |
+| TLC 時相検査（有界版） | `quint verify --backend=tlc --temporal=noExecutableTaskLostTemporal,awaitingIssueCloseResolvesTemporal verification/quint/worksteal_bounded.qnt` | State 8 `Stuttering` 反例（3623ms、91,312 固有状態） | Quint 生成 TLC 設定に `WF` 制約が無いため無公正 stuttering を検出（弱公正性前提の必要性を実証） |
+| Veil 全状態検査（有界版） | `quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt`（Lean `v4.35.0`） | **`[Veil] Explored 58260880 states.` / `[ok] No violation found`（222311ms）** | **Veil 表記規則**：`--backend veil`（`#model_check compiled`）による **Lean カーネル未検証の全状態検査**（対象：`verification/quint/worksteal_bounded.qnt` の `inv`。Lean カーネル検証済み証明および Rust 実装の証明ではない） |
 
 ### 3.4 探索範囲外の限界
 
@@ -203,7 +203,7 @@
   - `quint test verification/quint/shell_delivery_stop/shell_delivery_stop_tests.qnt`：全 24 本通過（正例 16・ガード否定 `.fail()` 7・`initInvTest` 1）。
   - `quint run --max-steps=20 --max-samples=2000 --invariant=inv verification/quint/shell_delivery_stop/shell_delivery_stop.qnt`：`[ok] No violation found`（143ms）。
   - 負対照ミュータント全 11 本（`quint run --max-steps=15 --invariant=targetInv`）：11 / 11 `[violation]` 検出。
-  - Apalache 有界記号検査（`--kind apalache`, `quint verify --max-steps=12 --invariant=inv`）：`The outcome is: NoError` / `[ok] No violation found`（120874ms、VC 12 件、遷移 22 本）。
+  - Apalache 有界記号検査（`quint verify --max-steps=12 --invariant=inv`）：`The outcome is: NoError` / `[ok] No violation found`（120874ms、VC 12 件、遷移 22 本）。
   - Shell 専用 ITF リプレイ（`RUSTFLAGS="-D warnings" cargo test -p worksteal-runtime --test shell_itf --locked`）：36 / 36 通過（実 Quint ITF 16 正例＋11 ミュータント反例＋1 ランタイム負対照＋1 `LaunchedUnrecorded` ゲート再試行＋7 ユニット試験）。
 - **探索範囲外の限界**：
   1. **有界ステップ・世代上限**：Apalache は最大 12 ステップ、モデルは 2 世代（`gen ∈ {1, 2}`）・1 タスクを上限とする。3 世代以上の多重再割当鎖や 13 ステップ超の長鎖はランダム探索（20 ステップ × 2000 サンプル）および Rust 結合試験で補完する。
@@ -239,9 +239,9 @@
 | --- | --- | --- |
 | 決定論テスト | `quint test worksteal_tests.qnt` | 55 / 55 通過（6876ms）。5.2 節の観測モードと計画の試験 8 本を含む |
 | 負対照 | `quint run --max-samples=200 --invariant=targetInv mutants/mutant_plan_*.qnt` | 4 / 4 `[violation]`（52〜56ms）。割当のガード、スティールの引き継ぎのガード、スティールのエスカレーションのガード、リポジトリごとに 1 件のガードに 1 本ずつ |
-| ランダム探索（17 不変条件） | `heavy-queue run -- quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（547054ms）。witness：`observeIngestWitness` 51866 / 100000、`observeLeaseReleasedWitness` 1837、`observePlanAssignWitness` 5820、`observePlanStealHandoverWitness` 37、`observePlanStealEscalateWitness` 1、`stealWitness` 74 |
+| ランダム探索（17 不変条件） | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（547054ms）。witness：`observeIngestWitness` 51866 / 100000、`observeLeaseReleasedWitness` 1837、`observePlanAssignWitness` 5820、`observePlanStealHandoverWitness` 37、`observePlanStealEscalateWitness` 1、`stealWitness` 74 |
 | ランダム探索（17 不変条件） | 同じコマンドで `--seed=0x2a --max-samples=20000 --max-steps=60`（`poisonPillEscalatedWitness` も加える） | `[warning] No violation found, but no trace reached observePlanStealEscalateWitness, poisonPillEscalatedWitness`（59861ms）。不変条件の違反は無い。エスカレーションの計画は `observeStealEscalatePlanOnlyTest` と `traces_observe/` のトレースでも確かめている |
-| Apalache 記号検査（本体、17 不変条件） | `heavy-queue-quint-verify -- --invariant=inv --max-steps=3 verification/quint/worksteal.qnt`（Spark のホストで実行） | `The outcome is: NoError` / `[ok] No violation found`（140734ms）。3 ステップでは観測モードへの移行・取り込み・割当の計画までは届くが、スティールの計画には届かない |
+| Apalache 記号検査（本体、17 不変条件） | `quint verify --backend=apalache --invariant=inv --max-steps=3 verification/quint/worksteal.qnt`（Spark のホストで実行） | `The outcome is: NoError` / `[ok] No violation found`（140734ms）。3 ステップでは観測モードへの移行・取り込み・割当の計画までは届くが、スティールの計画には届かない |
 | 観測モードの ITF トレース | `scripts/gen_observe_itf.sh` | 3 / 3 の目標に到達（3・15・16 ステップ）。2 回続けて実行してもバイト単位で同じ |
 | 文書の検査 | `python3 -B scripts/check_docs_consistency.py` | 改訂した SRS と `features/04_config_and_operations.feature`（`SC-047`・`SC-048`）が入れば通る。ただしそのとき `SC-047` には Rust の `sc_047_*` 試験が要る |
 

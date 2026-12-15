@@ -4,24 +4,6 @@ unset CDPATH
 
 LEAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
-in_ticket() {
-  [ "${GITHUB_ACTIONS:-}" = "true" ] && return 0
-  local ticket="${HEAVY_QUEUE_HELD:-}"
-  [ -n "${ticket}" ] && [ -f "${ticket}" ] && [ -f "${ticket}.started" ] || return 1
-  grep -q '"kind": "lean"' "${ticket}" || grep -q '"exclusive": true' "${ticket}"
-}
-
-if ! in_ticket; then
-  if command -v heavy-queue >/dev/null 2>&1; then
-    exec heavy-queue run --kind lean -- bash "${BASH_SOURCE[0]}" "$@"
-  elif [ -x "${HOME}/.local/bin/heavy-queue" ]; then
-    exec "${HOME}/.local/bin/heavy-queue" run --kind lean -- bash "${BASH_SOURCE[0]}" "$@"
-  else
-    echo "ERROR: heavy-queue not found; local Lean verification requires heavy-queue --kind lean." >&2
-    exit 2
-  fi
-fi
-
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
 
 echo "==> [1/5] Drift check (Charon + Aeneas re-extraction of worksteal-domain and syn-check judge)"
