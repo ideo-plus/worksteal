@@ -2,7 +2,7 @@
 
 use crate::LogLevel;
 
-const EVENTS: [(LogEvent, &str, LogLevel, &str); 17] = [
+const EVENTS: [(LogEvent, &str, LogLevel, &str); 18] = [
   (LogEvent::DaemonStarting, "daemon_starting", LogLevel::Info, "daemon is starting"),
   (LogEvent::DaemonReady, "daemon_ready", LogLevel::Info, "daemon is accepting requests"),
   (LogEvent::StartupFailed, "startup_failed", LogLevel::Error, "daemon could not start"),
@@ -15,6 +15,7 @@ const EVENTS: [(LogEvent, &str, LogLevel, &str); 17] = [
   (LogEvent::ControlRejected, "control_rejected", LogLevel::Info, "a control request was rejected"),
   (LogEvent::PortFailed, "port_failed", LogLevel::Warn, "an external port call failed"),
   (LogEvent::HostSampleFailed, "host_sample_failed", LogLevel::Warn, "host resource sampling failed"),
+  (LogEvent::PollCompleted, "poll_completed", LogLevel::Info, "a repository snapshot was fetched from GitHub"),
   (LogEvent::MaintenanceDone, "maintenance_done", LogLevel::Debug, "retention maintenance finished"),
   (
     LogEvent::FatalStop,
@@ -59,6 +60,8 @@ pub enum LogEvent {
   PortFailed,
   /// ホスト資源の観測の失敗。
   HostSampleFailed,
+  /// GitHub のポーリングで 1 リポジトリの状態を取れた（`repo`・`issues`・`pull_requests`・`duration_ms`）。
+  PollCompleted,
   /// 保持期限の刈り込みの完了。
   MaintenanceDone,
   /// 核の確定の失敗で止まる。

@@ -83,6 +83,22 @@ impl DaemonSettings {
     section.text(&mut ctx, "work_dir", None, false).filter(|dir| SocketPath::for_work_dir(dir).is_ok())
   }
 
+  /// CLI が `--config` から制御ソケットを決めるために、`daemon.work_dir` と `daemon.dry_run` だけを読む（設定の全体は
+  /// 検証しない）。`dry_run: true` なら dry-run のデーモンのソケットを返す。どちらかが読めなければ `None`。
+  pub fn control_socket_from_yaml(input: &[u8]) -> Option<SocketPath> {
+    let (root, _) = prescan(input).ok()?;
+    let env = EnvSnapshot::default();
+    let mut ctx = ValidationContext::new(&env, Vec::new());
+    let reader = MappingReader::open(&mut ctx, Some(&root), FieldPath::root(), &["daemon"]);
+    let section = reader.section(&mut ctx, "daemon", KEYS);
+    let work_dir = section.text(&mut ctx, "work_dir", None, false)?;
+    if section.boolean(&mut ctx, "dry_run", false)? {
+      SocketPath::dry_run_for_work_dir(&work_dir).ok()
+    } else {
+      SocketPath::for_work_dir(&work_dir).ok()
+    }
+  }
+
   /// 制御ソケットの場所（検証で長さを確かめ済み。上限を超える値はここまで来ない）。
   pub fn socket_path(&self) -> Option<SocketPath> {
     SocketPath::for_work_dir(&self.work_dir).ok()
@@ -110,6 +126,21 @@ mod tests {
     }
     let long = format!("daemon:\n  work_dir: /{}\n", "a".repeat(120));
     assert_eq!(DaemonSettings::work_dir_from_yaml(long.as_bytes()), None);
+  }
+
+  #[test]
+  fn the_control_socket_follows_daemon_dry_run() {
+    let socket = |yaml: &str| {
+      DaemonSettings::control_socket_from_yaml(yaml.as_bytes()).map(|s| s.as_path().to_string_lossy().into_owned())
+    };
+    assert_eq!(socket("daemon:\n  work_dir: /var/ws\n").as_deref(), Some("/var/ws/worksteal.sock"));
+    assert_eq!(socket("daemon:\n  work_dir: /var/ws\n  dry_run: false\n").as_deref(), Some("/var/ws/worksteal.sock"));
+    assert_eq!(
+      socket("daemon:\n  work_dir: /var/ws\n  dry_run: true\n").as_deref(),
+      Some("/var/ws/worksteal.dry-run.sock")
+    );
+    assert_eq!(socket("daemon:\n  work_dir: /var/ws\n  dry_run: maybe\n"), None);
+    assert_eq!(socket("daemon:\n  dry_run: true\n"), None);
   }
 
   #[test]

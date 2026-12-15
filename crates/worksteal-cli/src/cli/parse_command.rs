@@ -10,6 +10,7 @@ use super::parse_confirm_not_started::parse_confirm_not_started;
 use super::parse_daemon::parse_daemon;
 use super::parse_doctor::parse_doctor;
 use super::parse_enqueue::parse_enqueue;
+use super::parse_events::parse_events;
 use super::parse_exclude::parse_exclude;
 use super::parse_launchd_plist::parse_launchd_plist;
 use super::parse_pause::parse_pause;
@@ -27,7 +28,7 @@ use super::{CliCommand, UsageError};
 
 type SubcommandParser = fn(&mut Parser) -> Result<CliCommand, UsageError>;
 
-const SUBCOMMANDS: [(&str, SubcommandParser); 19] = [
+const SUBCOMMANDS: [(&str, SubcommandParser); 20] = [
   ("daemon", parse_daemon),
   ("enqueue", parse_enqueue),
   ("exclude", parse_exclude),
@@ -47,6 +48,7 @@ const SUBCOMMANDS: [(&str, SubcommandParser); 19] = [
   ("launchd-plist", parse_launchd_plist),
   ("acknowledge-orca-run", parse_acknowledge_orca_run),
   ("confirm-not-started", parse_confirm_not_started),
+  ("events", parse_events),
 ];
 
 /// 引数（プログラム名を除く）を解析する。
@@ -193,6 +195,23 @@ mod tests {
 
   #[test]
   fn local_commands_keep_their_paths_and_flags() {
+    assert_eq!(
+      parse(&["events", "--config", "/c.yaml"]),
+      Ok(CliCommand::Events { config: PathBuf::from("/c.yaml"), since: None, limit: 100, json: false })
+    );
+    assert_eq!(
+      parse(&["events", "--config", "/c.yaml", "--since", "0", "--limit", "10000", "--json"]),
+      Ok(CliCommand::Events { config: PathBuf::from("/c.yaml"), since: Some(0), limit: 10_000, json: true })
+    );
+    let bad: [&[&str]; 4] = [
+      &["events"],
+      &["events", "--config", "/c", "--since", "-1"],
+      &["events", "--config", "/c", "--limit", "0"],
+      &["events", "--config", "/c", "--limit", "10001"],
+    ];
+    for args in bad {
+      assert!(parse(args).is_err(), "{args:?}");
+    }
     assert_eq!(
       parse(&["daemon", "--config", "/c.yaml", "--dry-run"]),
       Ok(CliCommand::Daemon { config: PathBuf::from("/c.yaml"), dry_run: true })

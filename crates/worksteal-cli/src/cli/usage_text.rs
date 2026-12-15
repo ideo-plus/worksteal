@@ -23,11 +23,15 @@ report-status   --repo <repo> --task <task> --epoch <epoch> [--pr <n>] [--reques
 validate-config --config <path> [--json] [--production]
 doctor          --config <path> [--json]
 launchd-plist   --config <path> --binary <abs path> --path <PATH>
+                (creates daemon.work_dir and <work_dir>/logs with mode 0700)
 acknowledge-orca-run --config <path> [--json]
 confirm-not-started  --config <path> --key <idempotency-key> [--dry-run] [--json]
+events          --config <path> [--since <id>] [--limit <n>] [--json]
 
 Commands that talk to the daemon find its control socket from --socket <path>,
-then WORKSTEAL_SOCKET, then daemon.work_dir of --config <path>.
+then WORKSTEAL_SOCKET, then daemon.work_dir of --config <path> (the dry-run
+socket when daemon.dry_run is true; a daemon started with the --dry-run flag
+alone needs --socket <work_dir>/worksteal.dry-run.sock).
 <tier>: merge-queue-recovery | stale-pr-recovery | bug-first | normal
 <action>: force-push | branch-protection-change | design-approval |
           ci-workflow-change-approval | external-repo-operation

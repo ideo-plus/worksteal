@@ -1,6 +1,7 @@
 //! SQLite（WAL）による永続化。1 ステップ＝1 トランザクションで、状態・Outbox・監査を原子的に書く。
 
 mod acknowledged_launch;
+mod audit_event_row;
 mod audit_record;
 mod audit_row;
 mod batch_writer;
@@ -38,6 +39,7 @@ mod task_record;
 mod webhook_key;
 
 pub use acknowledged_launch::AcknowledgedLaunch;
+pub use audit_event_row::AuditEventRow;
 pub use audit_record::AuditRecord;
 pub(crate) use audit_row::reason_code;
 pub use commit_batch::CommitBatch;

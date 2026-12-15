@@ -187,9 +187,11 @@ fn doctor_requires_path_to_be_a_worktree_option_value() {
 }
 
 #[test]
-fn version_flags_print_package_version_and_exit_0() {
+fn version_flags_print_package_version_and_build_commit_and_exit_0() {
   let dir = Scratch::new();
-  let expected = format!("worksteal {}\n", env!("CARGO_PKG_VERSION"));
+  let commit = option_env!("WORKSTEAL_BUILD_COMMIT");
+  assert!(commit.is_some(), "a build inside the git checkout embeds the commit");
+  let expected = format!("worksteal {} ({})\n", env!("CARGO_PKG_VERSION"), commit.unwrap_or_default());
   for flag in ["--version", "-V"] {
     let output = run(&dir, &[flag]);
     assert_eq!(code(&output), 0, "{flag}: {}", stderr(&output));

@@ -6,7 +6,7 @@ use worksteal_runtime::{ControlCommand, IdempotencyKey, RepoId};
 
 use super::ControlTarget;
 
-/// 18 サブコマンド（ソケット経由の 13 は `Control`・`Status` にまとまる）と使い方の表示。
+/// 20 サブコマンド（ソケット経由の 13 は `Control`・`Status` にまとまる）と使い方の表示。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
   /// `--help`：使い方を標準出力へ書いて 0。
@@ -79,6 +79,17 @@ pub enum CliCommand {
     /// 副作用 0 の事前確認。
     dry_run: bool,
     /// JSON 1 行で出す。
+    json: bool,
+  },
+  /// `events --config <path> [--since <id>] [--limit <n>] [--json]`（監査表の読み取り専用の表示）。
+  Events {
+    /// 設定ファイル。
+    config: PathBuf,
+    /// この `id` より後の行から読む（無ければ末尾の `limit` 行）。
+    since: Option<i64>,
+    /// 読む行数の上限。
+    limit: u32,
+    /// JSON 1 行ずつで出す。
     json: bool,
   },
 }

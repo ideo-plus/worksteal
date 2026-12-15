@@ -8,8 +8,8 @@ use super::confirm_not_started::preview_confirm;
 use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
 use super::sqlite_store::{read_meta, verify_schema};
 use super::{
-  ConfirmNotStartedOutcome, HydrationInput, IdempotencyKey, ShellRecords, StoreBinding, StoreError, StoredMeta,
-  shell_reader, state_reader,
+  AuditEventRow, ConfirmNotStartedOutcome, HydrationInput, IdempotencyKey, ShellRecords, StoreBinding, StoreError,
+  StoredMeta, shell_reader, state_reader,
 };
 
 /// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
@@ -45,6 +45,41 @@ impl ReadOnlySnapshot {
     let meta = read_meta(&connection)?;
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok(meta)
+  }
+
+  /// `events` 用：監査行を `id` の昇順で読む。`since` があればそれより後の行の先頭から、無ければ末尾から
+  /// `limit` 行まで。DB の主ファイルがまだ無いときは `None`（作らない。空でない `-wal` だけが残る状態は誤り）。
+  pub fn audit_events(path: &Path, since: Option<i64>, limit: u32) -> Result<Option<Vec<AuditEventRow>>, StoreError> {
+    if super::database_files::main_length(path)?.is_none() {
+      return Ok(None);
+    }
+    let connection = open_read_only(path)?;
+    verify_schema(&connection)?;
+    let columns = "id, commit_seq, occurred_at, repo_id, task_key, epoch, event_type, summary";
+    let sql = match since {
+      | Some(_) => format!("SELECT {columns} FROM audit_events WHERE id > ?1 ORDER BY id LIMIT ?2"),
+      | None => format!(
+        "SELECT * FROM (SELECT {columns} FROM audit_events WHERE ?1 IS NULL ORDER BY id DESC LIMIT ?2) ORDER BY id"
+      ),
+    };
+    let rows = {
+      let mut statement = connection.prepare(&sql)?;
+      let mapped = statement.query_map(rusqlite::params![since, limit], |row| {
+        Ok(AuditEventRow {
+          id: row.get(0)?,
+          commit_seq: row.get(1)?,
+          occurred_at: row.get(2)?,
+          repo: row.get(3)?,
+          task: row.get(4)?,
+          epoch: row.get(5)?,
+          event_type: row.get(6)?,
+          summary: row.get(7)?,
+        })
+      })?;
+      mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
+    Ok(Some(rows))
   }
 
   /// `confirm-not-started --dry-run` 用：読み取り専用で対象を検証する（副作用 0）。

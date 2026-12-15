@@ -1,4 +1,5 @@
-//! 制御ソケットの場所の決め方：`--socket` → `WORKSTEAL_SOCKET` → `--config`（`daemon.work_dir` だけを読む）。
+//! 制御ソケットの場所の決め方：`--socket` → `WORKSTEAL_SOCKET` → `--config`（`daemon.work_dir` と `daemon.dry_run`
+//! だけを読む。`dry_run: true` なら dry-run のデーモンのソケット）。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,8 @@ pub struct ControlTarget {
 }
 
 impl ControlTarget {
-  /// ソケットを決める。どれも無い・長すぎるソケットは 64、設定から `daemon.work_dir` を取り出せなければ 2。
+  /// ソケットを決める。どれも無い・長すぎるソケットは 64、設定から `daemon.work_dir`・`daemon.dry_run` を
+  /// 取り出せなければ 2。
   /// 設定の全体は検証しない（環境変数の有無に左右されない）。
   pub fn resolve(&self, socket_env: Option<&OsStr>) -> Result<SocketPath, CliExit> {
     if let Some(socket) = &self.socket {
@@ -28,8 +30,7 @@ impl ControlTarget {
     }
     let Some(config) = &self.config else { return Err(CliExit::Usage) };
     let bytes = read_config_bounded(config).map_err(|_| CliExit::ConfigError)?;
-    let work_dir = DaemonSettings::work_dir_from_yaml(&bytes).ok_or(CliExit::ConfigError)?;
-    SocketPath::for_work_dir(&work_dir).map_err(|_| CliExit::ConfigError)
+    DaemonSettings::control_socket_from_yaml(&bytes).ok_or(CliExit::ConfigError)
   }
 }
 
@@ -59,6 +60,10 @@ mod tests {
     assert_eq!(path(&missing, None), Err(CliExit::ConfigError));
     let long = ControlTarget { socket: Some(PathBuf::from(format!("/{}", "s".repeat(120)))), config: None };
     assert_eq!(path(&long, None), Err(CliExit::Usage));
+    let dry = dir.join("dry.yaml");
+    std::fs::write(&dry, "daemon:\n  work_dir: /var/ws\n  dry_run: true\n").expect("write");
+    let from_dry = ControlTarget { socket: None, config: Some(dry) };
+    assert_eq!(path(&from_dry, None), Ok(PathBuf::from("/var/ws/worksteal.dry-run.sock")));
     std::fs::remove_dir_all(&dir).expect("cleanup");
   }
 }

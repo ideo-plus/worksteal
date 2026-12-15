@@ -9,6 +9,7 @@ use super::run_acknowledge_orca_run::run_acknowledge_orca_run;
 use super::run_confirm_not_started::run_confirm_not_started;
 use super::run_control::run_control;
 use super::run_doctor::run_doctor;
+use super::run_events::run_events;
 use super::run_launchd_plist::run_launchd_plist;
 use super::run_status::run_status;
 use super::run_validate_config::run_validate_config;
@@ -35,7 +36,7 @@ pub fn run<I: IntoIterator<Item = OsString>>(
 fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, err: &mut dyn Write) -> CliExit {
   match command {
     | CliCommand::Help => CliExit::Success.after_write(out.write_all(USAGE.as_bytes())),
-    | CliCommand::Version => CliExit::Success.after_write(writeln!(out, "worksteal {}", env!("CARGO_PKG_VERSION"))),
+    | CliCommand::Version => CliExit::Success.after_write(writeln!(out, "{}", version_line())),
     | CliCommand::Daemon { config, dry_run } => {
       CliExit::from_code(DaemonProcess::new(&config, dry_run).run_with_writer(err))
     },
@@ -52,6 +53,15 @@ fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, e
     | CliCommand::ConfirmNotStarted { config, key, dry_run, json } => {
       run_confirm_not_started(&config, &key, (dry_run, json), (out, err))
     },
+    | CliCommand::Events { config, since, limit, json } => run_events(&config, (since, limit), json, (out, err)),
+  }
+}
+
+/// `worksteal <version>`。git の中でビルドしたときは ` (<commit>)` を添える（`-dirty` は未コミットの変更あり）。
+fn version_line() -> String {
+  match option_env!("WORKSTEAL_BUILD_COMMIT") {
+    | Some(commit) => format!("worksteal {} ({commit})", env!("CARGO_PKG_VERSION")),
+    | None => format!("worksteal {}", env!("CARGO_PKG_VERSION")),
   }
 }
 
@@ -83,7 +93,8 @@ mod tests {
   #[test]
   fn version_flags_print_package_version_and_report_closed_output() {
     let context = CliContext::from_process();
-    let expected = format!("worksteal {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!("{}\n", version_line());
+    assert!(expected.starts_with(&format!("worksteal {} (", env!("CARGO_PKG_VERSION"))), "{expected}");
     for flag in ["--version", "-V"] {
       let mut out = Vec::new();
       let mut err = Vec::new();
