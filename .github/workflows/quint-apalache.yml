@@ -45,11 +45,12 @@ jobs:
           node-version: "22"
           cache: npm
 
+      # Apalache 0.62.4 はクラスファイル版 65（Java 21）でビルドされている。
       - name: Set up Java (Apalache runtime)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       # Quint は package.json の devDependencies で版を固定し、package-lock.json どおりに導入する。
       - name: Install pinned Quint CLI
