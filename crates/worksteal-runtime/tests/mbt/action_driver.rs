@@ -55,7 +55,9 @@ impl ActionDriver<'_> {
       | ActionCall::CheckIssueCloseGrace(key) => self.check_close_grace(*key),
       | ActionCall::AssignTask(worker, key) => self.assign(*worker, *key),
       | ActionCall::StealTask(new, key, old) => self.steal(*new, *key, *old),
-      | ActionCall::DryRunEvaluate(worker, key) => self.dry_run_evaluate(*worker, *key),
+      | ActionCall::DryRunEvaluate(worker, key) | ActionCall::DryRunEvaluateSteal(worker, key, _) => {
+        self.dry_run_evaluate(*worker, *key)
+      },
       | ActionCall::PushToLocalDeque(worker, key) => self.push_local(*worker, *key),
       | ActionCall::PromoteStalePr(key) => self.promote_stale(*key),
       | ActionCall::CooldownExpire(key) => self.cooldown_expire(*key),
@@ -111,10 +113,11 @@ impl ActionDriver<'_> {
         let status = if self.idle_observed(*worker)? { OrcaWorkerStatus::Idle } else { OrcaWorkerStatus::Working };
         self.sample(*worker, status, false, false)?
       },
-      | ActionCall::SetDryRun(flag) => {
+      | ActionCall::SetDryRun(flag) | ActionCall::SetObserveMode(flag) => {
         self.mirror.dry_run = *flag;
         return Ok(Applied::Sent(Vec::new()));
       },
+      | ActionCall::BeginPlanRound => return Ok(Applied::Sent(Vec::new())),
       | ActionCall::UpdateWorktreeState(key, worktree, safe4) => {
         self.mirror.worktrees.insert(*key, (*worktree, *safe4));
         return Ok(Applied::Sent(Vec::new()));
@@ -499,6 +502,7 @@ const fn worker_of(call: &ActionCall) -> Option<u64> {
   match call {
     | ActionCall::AssignTask(worker, _)
     | ActionCall::DryRunEvaluate(worker, _)
+    | ActionCall::DryRunEvaluateSteal(worker, ..)
     | ActionCall::StealTask(worker, ..)
     | ActionCall::PushToLocalDeque(worker, _)
     | ActionCall::HeartbeatExtend(worker, ..)

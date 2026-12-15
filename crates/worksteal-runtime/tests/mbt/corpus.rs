@@ -38,7 +38,7 @@ fn states_of(trace: &ItfTrace) -> Result<Vec<Option<QuintState>>, String> {
 }
 
 impl Corpus {
-  /// 主コーパス（`quint test` の 47 本と静的ステップ表）。
+  /// 主コーパス（`quint test` の 55 本と静的ステップ表）。
   pub fn main() -> Result<Vec<Self>, String> {
     let dir = traces_dir().join("main");
     sorted_files(&dir, ".itf.json")?
@@ -56,6 +56,12 @@ impl Corpus {
   /// 副コーパス（`quint run --mbt` の固定シード）。
   pub fn random() -> Result<Vec<Self>, String> {
     let dir = traces_dir().join("random").join("seed-2a");
+    sorted_files(&dir, ".itf.json")?.into_iter().map(|path| Self::decode_random(&path)).collect()
+  }
+
+  /// 観測モードのコーパス（`verification/quint/traces_observe/`、`quint run --mbt` のシナリオを絞った step）。
+  pub fn observe() -> Result<Vec<Self>, String> {
+    let dir = traces_dir().with_file_name("traces_observe");
     sorted_files(&dir, ".itf.json")?.into_iter().map(|path| Self::decode_random(&path)).collect()
   }
 

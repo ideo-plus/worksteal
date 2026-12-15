@@ -44,12 +44,18 @@ use verdict::Verdict;
 use worksteal_domain::{PriorityTier, TaskState};
 use worksteal_runtime::ControlReply;
 
-const MAIN_TRACES: usize = 47;
+const MAIN_TRACES: usize = 55;
+const OBSERVE_TRACES: usize = 3;
 const RANDOM_TRACES: usize = 20;
 /// 主コーパスの `.fail()` 11 ステップの内訳：Rust も拒否する（状態不変で、応答は action ごとに `refusal_reply` の
 /// とおり）9 件と、構造上写せない名前付きの 2 件。
 const REJECTED_FAIL_STEPS: usize = 9;
-const DRY_RUN_ASSIGN: &str = "sc026DryRunAssignFailTest#2";
+/// 計画専用（`dry_run`・観測モード）の間の割当とスティールの `.fail()`。Rust は読み取り専用の計画に替える。
+const PLAN_ONLY_ASSIGN: [&str; 3] =
+  ["sc026DryRunAssignFailTest#2", "sc048ObserveAssignFailTest#2", "observeStealEscalateFailTest#7"];
+/// 同じ巡の同じリポジトリの 2 件目の計画。巡ごと・リポジトリごとに 1 件の規則は計画の核の巡回が持ち（`PlanSchedule`
+/// は巡を持たない読み取り）、`tests/shell/planning_core_scenarios.rs` が確かめる。
+const PLAN_HEAD_SECOND: &str = "planHeadSecondPlanSameRepoFailTest#5";
 const STEAL_WRONG_OLD_WORKER: &str = "stealWrongOldWorkerFailTest#5";
 /// 主コーパスに 1 回しか現れない action（Q-3c-3）。
 const SINGLE_SHOT: [&str; 5] =
@@ -77,16 +83,26 @@ fn main_corpus_replays_without_mismatch() {
   eprintln!("main corpus\n{}", coverage.report());
   assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
   let failing: Vec<&StepRecord> = records.iter().filter(|r| r.expect_fail).collect();
-  assert_eq!(failing.len(), REJECTED_FAIL_STEPS + 2, "the .fail() steps of the main corpus");
+  assert_eq!(failing.len(), REJECTED_FAIL_STEPS + PLAN_ONLY_ASSIGN.len() + 2, "the .fail() steps of the main corpus");
   let mut rejected = 0;
   for record in failing {
     match record.at.as_str() {
-      // dry-run 中の割当は読み取り専用の計画に替えるので、状態が変わらないのは構造上当然（拒否の一致ではない）。
-      | DRY_RUN_ASSIGN => assert!(
-        record.verdict == Verdict::Match && record.replies.iter().all(|r| matches!(r, ControlReply::Planned(_))),
-        "{DRY_RUN_ASSIGN}: {:?} {:?}",
+      // 計画専用の間の割当は読み取り専用の計画に替えるので、状態が変わらないのは構造上当然（拒否の一致ではない）。
+      | at if PLAN_ONLY_ASSIGN.contains(&at) => assert!(
+        record.verdict == Verdict::Match
+          && !record.replies.is_empty()
+          && record.replies.iter().all(|r| matches!(r, ControlReply::Planned(_))),
+        "{at}: {:?} {:?}",
         record.verdict,
         record.replies
+      ),
+      // 状態を持たない計画は 1 件目と同じ同 tier のタスクを選ぶ（同 tier の順序は仕様にない）。起動は 0 件のまま。
+      | PLAN_HEAD_SECOND => assert!(
+        matches!(record.verdict, Verdict::Match | Verdict::Undecidable(Undecidable::SameTierTieBreak))
+          && record.launches == 0,
+        "{PLAN_HEAD_SECOND}: {:?} launches {}",
+        record.verdict,
+        record.launches
       ),
       // Rust の割当の入力には旧担当の指定がない。
       | STEAL_WRONG_OLD_WORKER => {
@@ -105,7 +121,10 @@ fn main_corpus_replays_without_mismatch() {
       },
     }
   }
-  assert_eq!(rejected, REJECTED_FAIL_STEPS, "9 rejections + {DRY_RUN_ASSIGN} + {STEAL_WRONG_OLD_WORKER}");
+  assert_eq!(
+    rejected, REJECTED_FAIL_STEPS,
+    "9 rejections + {PLAN_ONLY_ASSIGN:?} + {PLAN_HEAD_SECOND} + {STEAL_WRONG_OLD_WORKER}"
+  );
   for action in SINGLE_SHOT {
     assert!(coverage.decidable_of(action) >= 1, "{action} is not decidably replayed in the main corpus");
   }
@@ -132,10 +151,25 @@ fn random_corpus_replays_without_mismatch() {
   assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
 }
 
+/// 観測モードのコーパス（SC-048 の取り込みと計画、スティールの計画の引き継ぎとエスカレーションの分岐）。
+#[test]
+fn observe_corpus_replays_without_mismatch() {
+  let corpora = Corpus::observe().unwrap_or_else(|e| panic!("{e}"));
+  assert_eq!(corpora.len(), OBSERVE_TRACES);
+  let records = replay_all(&corpora);
+  let coverage = coverage_of(&records);
+  eprintln!("observe corpus\n{}", coverage.report());
+  assert!(coverage.mismatches().is_empty(), "mismatches:\n{}", coverage.mismatches().join("\n"));
+  for action in ["setObserveMode", "dryRunEvaluate", "dryRunEvaluateSteal", "beginPlanRound"] {
+    assert!(records.iter().any(|r| r.action == action && r.verdict == Verdict::Match), "{action} is replayed");
+  }
+}
+
 #[test]
 fn every_action_is_decidably_replayed() {
   let mut records = replay_all(&Corpus::main().unwrap_or_else(|e| panic!("{e}")));
   records.extend(replay_all(&Corpus::random().unwrap_or_else(|e| panic!("{e}"))));
+  records.extend(replay_all(&Corpus::observe().unwrap_or_else(|e| panic!("{e}"))));
   let coverage = coverage_of(&records);
   eprintln!("main + random corpus\n{}", coverage.report());
   assert!(coverage.undecided_actions().is_empty(), "never decidably replayed: {:?}", coverage.undecided_actions());

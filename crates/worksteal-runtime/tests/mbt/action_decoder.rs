@@ -103,6 +103,13 @@ impl<'a> ActionDecoder<'a> {
       | "recoverWorker" => ActionCall::RecoverWorker(self.int("w")?),
       | "daemonRestart" => ActionCall::DaemonRestart,
       | "advanceTime" => ActionCall::AdvanceTime(self.int("delta")?),
+      | "dryRunEvaluateSteal" => {
+        let key = self.int("k")?;
+        let old = self.pre.task(key)?.last_worker.ok_or("dryRunEvaluateSteal without last_worker")?;
+        ActionCall::DryRunEvaluateSteal(self.int("newW")?, key, old)
+      },
+      | "beginPlanRound" => ActionCall::BeginPlanRound,
+      | "setObserveMode" => ActionCall::SetObserveMode(self.flag("o")?),
       | other => return Err(format!("unknown action {other}")),
     };
     Ok(call)
