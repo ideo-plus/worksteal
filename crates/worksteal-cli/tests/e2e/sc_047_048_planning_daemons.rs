@@ -14,6 +14,9 @@ use crate::support::{
 
 const GH_ONE_ISSUE: &str = r#"printf '%s\n' '{"data":{"rateLimit":{"cost":1,"remaining":4000,"resetAt":"2026-12-11T23:51:53Z"},"repository":{"id":"R_x","issues":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":120,"state":"OPEN","updatedAt":"2026-12-01T00:00:00Z","labels":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"parent":null,"blockedBy":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}]},"pullRequests":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}'"#;
 
+/// macOS の固定の場所に `sysctl` が無い環境（CI の Linux）で使われる偽物。割当を止めない使用率を返す。
+const HEALTHY_SYSCTL: &str = r"printf '100\n1000\n'";
+
 const WORKER_SHOW: &str =
   r#"*worker-show*) printf '%s\n' '{"id":"r","ok":true,"result":{"projection":{"stage":{"worker":"working"}}}}' ;;"#;
 
@@ -70,6 +73,7 @@ fn sc_048_observe_mode_ingests_and_plans_without_side_effects() {
   let config = config.to_str().expect("utf-8");
   let (bin, log) = fake_commands_with_orca(&dir, WORKER_SHOW);
   fake_command(&bin, &log, "gh", GH_ONE_ISSUE);
+  fake_command(&bin, &log, "sysctl", HEALTHY_SYSCTL);
 
   let daemon = Daemon::start_with(&dir, worksteal(&dir, Some(&bin), &[]), Some("--observe"), "worksteal.observe.sock");
   let ingested = wait_for(Duration::from_secs(30), || {
@@ -120,6 +124,7 @@ fn sc_048_observe_mode_on_an_existing_database_reads_worker_status_only() {
   let before = bytes(&db);
   let (bin, log) = fake_commands_with_orca(&dir, WORKER_SHOW);
   fake_command(&bin, &log, "gh", GH_ONE_ISSUE);
+  fake_command(&bin, &log, "sysctl", HEALTHY_SYSCTL);
 
   let daemon = Daemon::start_with(&dir, worksteal(&dir, Some(&bin), &[]), Some("--observe"), "worksteal.observe.sock");
   let sampled = wait_for(Duration::from_secs(30), || !calls(&log, "orca").is_empty());
