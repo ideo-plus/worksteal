@@ -72,7 +72,7 @@ impl HostBudgetPort for FakeHostBudget {
     let failure = self.activity_failures.pop_front();
     let activities = worktrees.iter().map(|worktree| self.activities.get(worktree).copied().unwrap_or_default());
     let activities = if failure.is_some() {
-      activities.map(|activity| WorktreeActivity { has_worktree_process: false, ..activity }).collect()
+      activities.map(|_| WorktreeActivity { has_worktree_process: false }).collect()
     } else {
       activities.collect()
     };

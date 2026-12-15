@@ -111,11 +111,7 @@ fn first_tick(pause: bool) -> Vec<&'static str> {
   let mut runner = DaemonRunner::new(core, SyncDriver::new(daemon.config_path(), env), inbox, log)
     .with_shutdown_signal(signal.clone());
   let trace = Trace::default();
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") };
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
   let alpha = RepoId::parse("acme/alpha").expect("repo");
   let mut open = FakeGitHub::new();

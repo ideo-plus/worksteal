@@ -64,7 +64,7 @@ impl HarnessWorld {
   pub fn start() -> Result<Self, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = WorktreePath::parse(&dir.path().join("worktrees")).map_err(|e| e.to_string())?;
-    let sample = host_sample(200, 0, 0)?;
+    let sample = host_sample(200)?;
     let knobs = [
       RepoKnobs { max_workers: 2, policy: WorktreePolicy::HandoverOrEscalate },
       RepoKnobs { max_workers: 1, policy: WorktreePolicy::HandoverOrEscalate },
@@ -81,7 +81,7 @@ impl HarnessWorld {
       knobs,
     };
     world.write_config(true)?;
-    world.boot(0, (200, 0, 0))?;
+    world.boot(0, 200)?;
     world.bind_workers()?;
     Ok(world)
   }
@@ -101,15 +101,12 @@ impl HarnessWorld {
   }
 
   /// 同じ設定ファイルと DB から起動し、`Restarted` とホスト資源の標本を流す。
-  pub fn boot(&mut self, quint_now: u64, host: (u64, u64, u64)) -> Result<(), String> {
+  pub fn boot(&mut self, quint_now: u64, host: u64) -> Result<(), String> {
     self.core = None;
     let core = StartupOutcome::boot(&self.config_path(), &env(), healthy_budget()?).map_err(|e| format!("{e:?}"))?;
     self.core = Some(core);
     self.drive_ok(RuntimeInput::Restarted, quint_now)?;
-    self.drive_ok(
-      RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(host_sample(host.0, host.1, host.2)?))),
-      quint_now,
-    )
+    self.drive_ok(RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(host_sample(host)?))), quint_now)
   }
 
   fn bind_workers(&mut self) -> Result<(), String> {
@@ -262,13 +259,9 @@ pub const fn rust_time(quint_now: u64) -> TimestampSecs {
 }
 
 /// ホスト資源の標本。
-pub fn host_sample(kern: u64, lean: u64, apalache: u64) -> Result<HostBudgetSample, String> {
+pub fn host_sample(kern: u64) -> Result<HostBudgetSample, String> {
   let ratio = u16::try_from(kern).map_err(|e| e.to_string())?;
-  Ok(HostBudgetSample {
-    kern_num_files_ratio: Permille::new(ratio).map_err(|e| format!("{e:?}"))?,
-    active_lean_builds: u16::try_from(lean).map_err(|e| e.to_string())?,
-    active_apalache_runs: u16::try_from(apalache).map_err(|e| e.to_string())?,
-  })
+  Ok(HostBudgetSample { kern_num_files_ratio: Permille::new(ratio).map_err(|e| format!("{e:?}"))? })
 }
 
 fn env() -> EnvSnapshot {
@@ -277,18 +270,11 @@ fn env() -> EnvSnapshot {
 
 fn healthy_budget() -> Result<GlobalHostBudget, String> {
   let permille = |v| Permille::new(v).map_err(|e| format!("{e:?}"));
-  Ok(GlobalHostBudget {
-    kern_num_files_ratio_permille: permille(200)?,
-    max_kern_num_files_permille: permille(500)?,
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
-  })
+  Ok(GlobalHostBudget { kern_num_files_ratio_permille: permille(200)?, max_kern_num_files_permille: permille(500)? })
 }
 
 /// Quint の既定値（無活動 900 秒・猶予 120 秒・試行 3 回・バックオフ 30/120/300 秒・古い PR 3600 秒・閉じ確認 120 秒・
-/// ファイル記述子 0.50・Lean 1・Apalache 1）はスキーマの既定値と同じなので書かない。
+/// ファイル記述子 0.50）はスキーマの既定値と同じなので書かない。
 fn config_yaml(db: &Path, knobs: &[RepoKnobs; 2]) -> String {
   let mut out = format!(
     "schema_version: 1\ndaemon:\n  work_dir: /var/lib/worksteal\nstorage:\n  sqlite_path: {}\nwebhook:\n  secret_env: {SECRET_ENV}\n\

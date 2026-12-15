@@ -40,11 +40,7 @@ fn child_daemon(now: u64) {
   let mut orca = clocked_orca(&root);
   let mut git = FakeGitWorktree::new(WorktreePath::parse(&root.join("worktrees")).unwrap());
   let mut github = FakeGitHub::new();
-  let mut host = FakeHostBudget::new(HostBudgetSample {
-    kern_num_files_ratio: budget.kern_num_files_ratio_permille,
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  });
+  let mut host = FakeHostBudget::new(HostBudgetSample { kern_num_files_ratio: budget.kern_num_files_ratio_permille });
   let mut notifier = FakeNotifier::new();
   let mut ports =
     PortBundle { github: &mut github, git: &mut git, host: &mut host, notifier: &mut notifier, orca: &mut orca };

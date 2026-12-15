@@ -51,8 +51,8 @@ pub enum ActionCall {
   AttachPr(u64, u64, u64, u64),
   /// `updateWorktreeState(key, wt, safe4)`。
   UpdateWorktreeState(u64, QuintWorktree, bool),
-  /// `heartbeatExtend(worker, has_wt_proc, has_hq)`。
-  HeartbeatExtend(u64, bool, bool),
+  /// `heartbeatExtend(worker, has_wt_proc)`。
+  HeartbeatExtend(u64, bool),
   /// `heartbeatObserveIdle`。
   HeartbeatObserveIdle(u64),
   /// `heartbeatFastFail(worker, signal)`（Orca 上の状態に写したもの）。
@@ -96,8 +96,8 @@ pub enum ActionCall {
   SetObserveMode(bool),
   /// `reloadRepoConfig(repo, max_workers, policy, schema_valid)`。
   ReloadRepoConfig(u64, u64, WorktreePolicy, bool),
-  /// `updateHostResources(kern, lean, apalache)`。
-  UpdateHostResources(u64, u64, u64),
+  /// `updateHostResources(kern)`。
+  UpdateHostResources(u64),
   /// `recoverWorker`。
   RecoverWorker(u64),
   /// `daemonRestart`。

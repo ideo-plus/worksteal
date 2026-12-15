@@ -53,8 +53,6 @@ impl<S: CommitSink> RuntimeCore<S> {
     snapshot.config_reload_failures = self.counters.config_reload_failures;
     let budget = &self.gateway.scheduler().host_budget;
     snapshot.host_kern_num_files_permille = u64::from(budget.kern_num_files_ratio_permille.get());
-    snapshot.host_active_lean_builds = u64::from(budget.active_lean_builds);
-    snapshot.host_active_apalache_runs = u64::from(budget.active_apalache_runs);
     snapshot.webhook_requests.insert("accepted", self.counters.accepted_webhooks);
     snapshot.webhook_requests.insert("duplicate", self.counters.duplicate_webhooks);
     snapshot.webhook_requests.insert("ignored", self.counters.ignored_webhooks);

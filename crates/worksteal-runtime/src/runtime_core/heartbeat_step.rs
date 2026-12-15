@@ -23,11 +23,7 @@ impl<S: CommitSink> RuntimeCore<S> {
         let Some(settings) = self.settings(&repo) else { return };
         let command = WorkerCommand::EvaluateHeartbeat {
           worker,
-          signal: CompositeHeartbeatSignal {
-            orca_status,
-            has_worktree_process: activity.has_worktree_process,
-            has_heavy_queue_job: activity.has_heavy_queue_job,
-          },
+          signal: CompositeHeartbeatSignal { orca_status, has_worktree_process: activity.has_worktree_process },
           heartbeat_policy: settings.heartbeat,
           retry_policy: settings.retry.clone(),
         };
@@ -65,19 +61,13 @@ impl<S: CommitSink> RuntimeCore<S> {
   /// 標本と設定の上限から予算を組む。取得に失敗したら割当を止める上限値を置く（安全側）。
   fn host_budget(&self, sample: Result<HostBudgetSample, PortError>) -> GlobalHostBudget {
     let limits = self.config.current().global_limits();
-    let max_lean = u16::from(limits.max_concurrent_lean_builds);
-    let max_apalache = u16::from(limits.max_concurrent_apalache_runs);
-    let (ratio, lean, apalache) = match sample {
-      | Ok(sample) => (sample.kern_num_files_ratio, sample.active_lean_builds, sample.active_apalache_runs),
-      | Err(_) => (Permille::new(Permille::MAX).unwrap_or(limits.max_kern_num_files_ratio), max_lean, max_apalache),
+    let ratio = match sample {
+      | Ok(sample) => sample.kern_num_files_ratio,
+      | Err(_) => Permille::new(Permille::MAX).unwrap_or(limits.max_kern_num_files_ratio),
     };
     GlobalHostBudget {
       kern_num_files_ratio_permille: ratio,
       max_kern_num_files_permille: limits.max_kern_num_files_ratio,
-      active_lean_builds: lean,
-      max_lean_builds: max_lean,
-      active_apalache_runs: apalache,
-      max_apalache_runs: max_apalache,
     }
   }
 }

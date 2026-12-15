@@ -50,7 +50,7 @@ fn inspect(path: &Path, context: &CliContext<'_>) -> Vec<DoctorCheck> {
   let mut checks = vec![DoctorCheck::new("config", CheckLevel::Ok, "valid")];
   checks.extend(StartupSequence::production_violations(&config).iter().map(|v| violation("production", v)));
   let env = child_env(context);
-  let (orca, lsof) = commands(&config, context, &mut checks);
+  let (orca, lsof) = commands(context, &mut checks);
   let current_run = orca.and_then(|orca| orca_checks(&config, orca, &env, &mut checks));
   if let Some(lsof) = lsof {
     checks.push(lsof_check(lsof, &env));
@@ -77,7 +77,6 @@ pub(crate) fn child_env(context: &CliContext<'_>) -> Vec<(EnvVarName, String)> {
 
 /// 外部コマンドの絶対パスの解決。`orca` と `lsof` を返す。
 fn commands(
-  config: &ValidatedConfig,
   context: &CliContext<'_>,
   checks: &mut Vec<DoctorCheck>,
 ) -> (Option<AbsoluteProgram>, Option<AbsoluteProgram>) {
@@ -103,13 +102,6 @@ fn commands(
   let orca = resolve("orca", "orca", None, search, true);
   let lsof = resolve("lsof", "lsof", Some(HostBudgetMonitor::LSOF_PATH), search, true);
   resolve("sysctl", "sysctl", Some(HostBudgetMonitor::SYSCTL_PATH), search, true);
-  let heavy = &config.global_limits().heavy_queue;
-  if heavy.enabled {
-    // 絶対パスの `binary_path` はデーモンもその場所だけを使うので、検索パスへは戻らない。
-    let fixed = Path::new(&heavy.binary_path).is_absolute().then_some(heavy.binary_path.as_str());
-    let search = if fixed.is_some() { OsStr::new("") } else { search };
-    resolve("heavy-queue", &heavy.binary_path, fixed, search, true);
-  }
   if cfg!(target_os = "macos") {
     resolve("plutil", "plutil", Some("/usr/bin/plutil"), search, false);
   }

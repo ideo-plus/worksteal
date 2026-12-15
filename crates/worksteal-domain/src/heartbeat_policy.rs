@@ -5,7 +5,7 @@ use crate::DurationSecs;
 /// 複合ハートビートのタイムアウト・猶予・fast-fail・リース延長設定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartbeatPolicy {
-  /// 外部プロセスなしの無活動タイムアウト秒数（既定 900 秒）。
+  /// 作業ツリー内プロセスなしの無活動タイムアウト秒数（既定 900 秒）。
   pub inactivity_timeout_sec: DurationSecs,
   /// 猶予期間秒数（既定 120 秒）。
   pub grace_period_sec: DurationSecs,
@@ -15,8 +15,6 @@ pub struct HeartbeatPolicy {
   pub fast_fail_on_process_exit: bool,
   /// 作業ツリー内プロセス観測時にリースを延長する設定。
   pub extend_on_worktree_process: bool,
-  /// `heavy-queue` 実行観測時にリースを延長する設定。
-  pub extend_on_heavy_queue: bool,
 }
 
 impl HeartbeatPolicy {
@@ -28,7 +26,6 @@ impl HeartbeatPolicy {
       fast_fail_on_quota_429: true,
       fast_fail_on_process_exit: true,
       extend_on_worktree_process: true,
-      extend_on_heavy_queue: true,
     }
   }
 

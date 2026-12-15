@@ -176,11 +176,7 @@ fn a_metrics_scrape_never_runs_a_due_delivery() {
     })
   };
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: worksteal_domain::Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: worksteal_domain::Permille::new(100).expect("p") };
   let mut fake_orca = FakeOrca::new();
   fake_orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is down"));
   let mut orca = CountingOrca { inner: fake_orca, calls, called };

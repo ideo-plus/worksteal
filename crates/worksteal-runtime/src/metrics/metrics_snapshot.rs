@@ -29,10 +29,6 @@ pub struct MetricsSnapshot {
   pub start_gate_denials: BTreeMap<(String, &'static str), u64>,
   /// `worksteal_outbox_entries{status}`。
   pub outbox_entries: BTreeMap<&'static str, u64>,
-  /// `worksteal_host_active_lean_builds`。
-  pub host_active_lean_builds: u64,
-  /// `worksteal_host_active_apalache_runs`。
-  pub host_active_apalache_runs: u64,
   /// `worksteal_host_sample_failures_total{source}`。
   pub host_sample_failures: BTreeMap<&'static str, u64>,
 }
@@ -58,5 +54,5 @@ impl MetricsSnapshot {
   pub const OUTBOX_STATUSES: [&'static str; 6] =
     ["pending", "in_flight", "delivered", "failed_retry", "dead_letter", "superseded"];
   /// ホスト資源の観測元。
-  pub const SAMPLE_SOURCES: [&'static str; 3] = ["sysctl", "heavy_queue", "lsof"];
+  pub const SAMPLE_SOURCES: [&'static str; 2] = ["sysctl", "lsof"];
 }

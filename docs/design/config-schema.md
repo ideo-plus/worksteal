@@ -44,11 +44,6 @@ Note: `pause` state has SQLite WAL (`scheduler_meta.global_paused` and `repo_sta
 | Field Path | Type | Required | Default | Constraints | Rejection Conditions | Requirement |
 | --- | --- | --- | --- | --- | --- | --- |
 | `global_limits.max_kern_num_files_ratio` | number | Optional | `0.50` | `0.05 <= x <= 0.80`, at most 3 decimal places (converted strictly at the boundary to `Permille = round(x * 1000)` in `50..=800`. A fourth or further decimal digit is rejected, including trailing zeros such as `0.5000`) | `NaN`, `Inf`, `< 0.05`, `> 0.80`, more than 3 decimal places, or non-number | `REQ-WS-007` |
-| `global_limits.max_concurrent_lean_builds` | integer | Optional | `1` | `1..=16` | `<= 0` or `>= 17` | `REQ-WS-007` |
-| `global_limits.max_concurrent_apalache_runs` | integer | Optional | `1` | `1..=16` | `<= 0` or `>= 17` | `REQ-WS-007` |
-| `global_limits.heavy_queue.enabled` | boolean | Optional | `true` | `true` \| `false` | Non-boolean | `REQ-WS-007`, `REQ-WS-015` |
-| `global_limits.heavy_queue.binary_path` | string | Optional | `"heavy-queue"` | Non-empty when `enabled=true` | Empty string when `enabled=true` | `REQ-WS-015` |
-| `global_limits.heavy_queue.status_timeout_sec` | integer | Optional | `5` | `1..=60` | `<= 0` or `>= 61` | `REQ-WS-015` |
 
 ### 2.3 `storage` (Persistent Store)
 
@@ -110,10 +105,9 @@ Additional series (added in stage 3e; label values are restricted to fixed enums
 - `worksteal_github_rate_limit_remaining` (Gauge. Minimum across all polling channels; omitted until first observed)
 - `worksteal_start_gate_denials_total{repo,reason}` (Counter. `reason` is one of the 6 `GateDenial` variants)
 - `worksteal_outbox_entries{status}` (Gauge. `status` is one of the 6 Outbox states. If a scrape cannot read rows from the database, it responds with HTTP 503 and the daemon keeps running)
-- `worksteal_host_active_lean_builds` and `worksteal_host_active_apalache_runs` (Gauge)
-- `worksteal_host_sample_failures_total{source}` (Counter. `source` is one of `sysctl`, `heavy_queue`, or `lsof`)
+- `worksteal_host_sample_failures_total{source}` (Counter. `source` is one of `sysctl` or `lsof`)
 
-Series with zero values: families whose label values come from a fixed enum (`queue_depth`, `webhook_requests_total`, `host_sample_failures_total`, `outbox_entries`) emit every label value even when it is 0, and `active_workers` emits every configured repository. Counters whose labels are recorded per occurrence (`steals_total`, `stale_epoch_rejections_total`, `escalations_total`, `start_gate_denials_total`, `github_poll_failures_total`) emit only their `# HELP` and `# TYPE` lines until the first increment of a label set; a missing series means 0. Unlabelled series (`config_reload_failures_total`, `host_kern_num_files_permille`, `host_active_lean_builds`, `host_active_apalache_runs`) are always emitted, and `github_rate_limit_remaining` is omitted until first observed.
+Series with zero values: families whose label values come from a fixed enum (`queue_depth`, `webhook_requests_total`, `host_sample_failures_total`, `outbox_entries`) emit every label value even when it is 0, and `active_workers` emits every configured repository. Counters whose labels are recorded per occurrence (`steals_total`, `stale_epoch_rejections_total`, `escalations_total`, `start_gate_denials_total`, `github_poll_failures_total`) emit only their `# HELP` and `# TYPE` lines until the first increment of a label set; a missing series means 0. Unlabelled series (`config_reload_failures_total`, `host_kern_num_files_permille`) are always emitted, and `github_rate_limit_remaining` is omitted until first observed.
 
 A configuration with a non-loopback `metrics.bind_addr` passes schema validation, but because the stage 3e `/metrics` listener shares the loopback-only HTTP listener used for webhooks, a production daemon exits on startup with `CFG_FORBIDDEN_VALUE` (exit code `2`, before touching the DB, socket, or Orca). Non-loopback exposure is designed separately. The listener itself also refuses to bind to non-loopback addresses (defense in depth).
 
@@ -137,8 +131,7 @@ The `/metrics` listener returns 200 for `GET <metrics.path>`, 404 for other path
 | `repositories[].heartbeat.grace_period_sec` | integer | Optional | `120` | `0..=1800` (default 2 minutes) | Negative or `>= 1801` | `REQ-WS-017` |
 | `repositories[].heartbeat.fast_fail_on_quota_429` | boolean | Optional | `true` | `true` \| `false` | Non-boolean | `REQ-WS-016` |
 | `repositories[].heartbeat.fast_fail_on_process_exit` | boolean | Optional | `true` | `true` \| `false` | Non-boolean | `REQ-WS-016` |
-| `repositories[].heartbeat.extend_on_worktree_process` | boolean | Optional | `true` | `true` \| `false` | Non-boolean | `REQ-WS-015` |
-| `repositories[].heartbeat.extend_on_heavy_queue` | boolean | Optional | `true` | `true` \| `false` | Non-boolean | `REQ-WS-015` |
+| `repositories[].heartbeat.extend_on_worktree_process` | boolean | Optional | `true` | `true` \| `false` (with `false` there is no renewal signal, so every worker expires at the inactivity threshold) | Non-boolean | `REQ-WS-015` |
 | `repositories[].retry.max_attempts` | integer | Optional | `3` | `1..=10` (`RetryLimit`) | `<= 0` or `>= 11` | `REQ-WS-024` |
 | `repositories[].retry.backoff_secs` | integer[] | Optional | `[30, 120, 300]` | Length `>= max_attempts - 1` (minimum 1), each element in `1..=86400`, non-decreasing sequence. The `n`-th failure (`n < max_attempts`) uses `backoff_secs[n - 1]`, and the `max_attempts`-th failure immediately transitions to `Escalated` (with the default `max_attempts=3`, the 1st failure waits `30s`, the 2nd waits `120s`, and the 3rd escalates immediately; the trailing `300s` entry is used if `max_attempts` is raised) | Empty array, `len < max_attempts - 1`, element `<= 0`, or decreasing sequence | `REQ-WS-024` |
 | `repositories[].stale_pr_threshold_sec` | integer | Optional | `3600` | `300..=86400` (default 1 hour) | `<= 299` or `>= 86401` | `REQ-WS-011` |
@@ -206,7 +199,7 @@ The `orca` section is optional. When omitted, all defaults apply.
   - **Fields rejected on reload, requiring daemon restart (`CFG_RESTART_REQUIRED`)**: changes to `storage.sqlite_path`, `daemon.mode`, `daemon.work_dir`, `webhook.port`, and `metrics.port`. Changes to any field not listed as hot-reloadable (`daemon.log_format`, `daemon.effects`, remaining `storage.*`, remaining `webhook.*`, remaining `metrics.*`, `orca.start_gate_command`, `orca.caller_handle`, and existing repositories' `orca_repo_id`, `local_clone_path`, `lieutenant_bot`) are also conservatively treated as requiring a restart.
   - **Changes rejected against `Busy` count**: removing a repository with active `Busy` workers (`CFG_REPO_REMOVAL_BUSY`) and **shrinking `new_max_workers < current_busy_count`** (`CFG_SHRINK_BELOW_BUSY`). Reload always rejects these to protect the invariant `Busy <= max_workers` (`REQ-WS-006`) and state consistency.
   - Repositories are matched between old and new configs by `repo` (`owner/repo`). Reordering array entries alone produces no diff.
-- In production mode, the daemon rebuilds external command adapters (label policy, notification routing, child worktree location, GitHub timeouts, `heavy_queue`, and registration of added repositories) from the new config first. Any config that violates the production prerequisites in §2.1, §2.7, or §2.8, or whose adapters cannot be built, is rejected before reaching the core (reported as `CFG_INCONSISTENT` or the applicable violation, leaving both config and adapters unchanged). The Orca caller handle and Run are inherited from startup (`run-current` is not called again).
+- In production mode, the daemon rebuilds external command adapters (label policy, notification routing, child worktree location, GitHub timeouts, and registration of added repositories) from the new config first. Any config that violates the production prerequisites in §2.1, §2.7, or §2.8, or whose adapters cannot be built, is rejected before reaching the core (reported as `CFG_INCONSISTENT` or the applicable violation, leaving both config and adapters unchanged). The Orca caller handle and Run are inherited from startup (`run-current` is not called again).
 - Only when validation succeeds does the daemon atomically swap in the new config and rebuilt adapters at a single event-loop transaction boundary (any deliveries emitted by that reload commit already use the new adapters). Rebuilding carries over GitHub `rateLimit` windows and cooldown deadlines, and preserves previously fetched start-gate display names (`orca repo list` is called only when repositories are added). The `reload` response returns right after the core commit without waiting for subsequent deliveries (however, `orca repo list` runs before commit, so a reload that adds repositories waits for that single call). The control socket `reload` response is `{"config_hash": …, "changed": [paths of hot-reloaded fields that changed]}` (values are omitted).
 - If validation fails, the new config is discarded, the active config remains completely intact, and the daemon emits a structured error log, increments `worksteal_config_reload_failures_total`, and raises an operational alert.
 
@@ -256,7 +249,7 @@ If a section value is not a mapping (for example, `daemon: 5` or `repositories: 
 - Exit codes: `0` success, `1` domain rejection (such as `StaleEpoch`), `2` configuration error, `3` runtime environment failure (daemon unreachable, timeout, protocol `v` mismatch, `Busy`, `DryRun`, or DB error), `64` usage error. `verify-epoch`, `report-complete`, and `report-status` treat every exit code other than `0` and `1` as rejection, and the pre-push hook blocks push on any non-zero exit code.
 - Control socket resolution order: `--socket <path>` -> environment variable `WORKSTEAL_SOCKET` -> `daemon.work_dir` from `--config <path>` (`--config` reads only `daemon.work_dir` and `daemon.effects` without validating the whole file and resolves the socket of that stage: `worksteal.sock`, `worksteal.observe.sock`, or `worksteal.dry-run.sock`. `status --config <path> --observe` or `--dry-run` overrides the stage, which reaches a daemon whose stage was set only by the CLI flag. Unreadable config exits `2`, and if none is provided, exit `64`). The pre-push hook embeds `--socket`.
 - `worksteal validate-config --config <path> [--json] [--production]`: runs the same validation pipeline as §3.1 and prints every violation as `<code> <path>: <reason>` (`--json` outputs `{"valid":false,"violations":[…]}`), exiting `2`. `--production` also checks production prerequisites (such as `orca.caller_handle`). Validation runs in two stages: stage 1 (base validation) reports all violations, and stage 2 (production prerequisites) is skipped if stage 1 has any violation (REV47-007). `doctor` follows the same two-stage order. Neither touches the DB, socket, or external commands during config validation.
-- `worksteal doctor --config <path> [--json]`: checks config validation, absolute path resolution of external commands (`gh`, `orca`, `git`, `lsof`, `sysctl`, `heavy-queue`, `plutil`), `orca run-current`, `--from <handle>` and `--worktree path:<path>` in `orca orchestration worker-start --help` (host checks U-1, U-3), `orca_repo_id` in `orca repo list`, `lieutenant_bot` in `orca bot list` (and `escalation.target_bot` when using `orca-mail`), exit code and elapsed time of one `lsof` run (U-5; > 5 seconds is `warn`), socket path length, `0700` mode on `work_dir`, DB schema fingerprint (read-only), `orca_run_id` match (REV46-006), and on macOS `launchctl list jp.ideo-plus.worksteal` (intentional deviation from design §4.1 `launchctl print gui/<uid>/…` to avoid `unsafe` or extra dependencies for uid lookup; used only for `warn`). Each item reports `ok`, `warn`, or `fail`; any runtime `fail` exits `3`, while config-only violations exit `2`. External command output, paths, and environment variable values are never printed.
+- `worksteal doctor --config <path> [--json]`: checks config validation, absolute path resolution of external commands (`gh`, `orca`, `git`, `lsof`, `sysctl`, `plutil`), `orca run-current`, `--from <handle>` and `--worktree path:<path>` in `orca orchestration worker-start --help` (host checks U-1, U-3), `orca_repo_id` in `orca repo list`, `lieutenant_bot` in `orca bot list` (and `escalation.target_bot` when using `orca-mail`), exit code and elapsed time of one `lsof` run (U-5; > 5 seconds is `warn`), socket path length, `0700` mode on `work_dir`, DB schema fingerprint (read-only), `orca_run_id` match (REV46-006), and on macOS `launchctl list jp.ideo-plus.worksteal` (intentional deviation from design §4.1 `launchctl print gui/<uid>/…` to avoid `unsafe` or extra dependencies for uid lookup; used only for `warn`). Each item reports `ok`, `warn`, or `fail`; any runtime `fail` exits `3`, while config-only violations exit `2`. External command output, paths, and environment variable values are never printed.
 - `worksteal launchd-plist --config <path> --binary <abs path> --path <PATH>`: writes an XML-escaped plist matching the design template (`Label` `jp.ideo-plus.worksteal`, `KeepAlive.SuccessfulExit = false`, `ThrottleInterval 30`, `ExitTimeOut 330`, `Umask 63`, and environment variables `PATH` and `LANG` only) to stdout. Prepares `daemon.work_dir` and `<work_dir>/logs` with mode `0700` during generation. Verify generation succeeds before passing the plist to `launchctl bootstrap`. `--path` is required; missing or empty exits `64` (default system `PATH` cannot resolve `orca` or `gh`, preventing production daemon startup; REV47-012). Control characters (newline, NUL, U+0001..U+001F, etc.) in `--config`, `--binary`, or `--path` exit `64`, and in `daemon.work_dir` exit `2` (never emits invalid XML 1.0; REV47-003). Never writes `webhook.secret_env`, `polling.token_env` values, or `HOME` (secret delivery mechanism is open item N10).
 - `worksteal acknowledge-orca-run --config <path> [--json]`: offline recovery after stopping with `orca_run_changed` (§3.1 procedure, REV47-001). Exits `0` on success (including 0 targets), `2` on config violation, `3` if the daemon is running, `orca run-current` fails, or the DB is invalid, and `64` on unknown or duplicate options, extra positional arguments, or missing `--config`.
 - `worksteal events --config <path> [--since <id>] [--limit <n>] [--json]`: reads `audit_events` read-only without the daemon (same read-only open and schema-fingerprint check as `status --offline`; it can run while the daemon is running). Without `--since` it prints the last `--limit` rows (default `100`, at most `10000`) in ascending `id` order; with `--since <id>` it prints up to `--limit` rows after that `id`. Text output is one line per row (`id commit_seq occurred_at event_type repo task epoch summary`, `-` for absent values); `--json` prints one JSON object per row. When the DB has not been created yet it writes a note to stderr, prints nothing, and exits `0` without creating the DB. Exits `2` on config violation, `3` if the DB cannot be read or its schema does not match, and `64` on usage errors.
@@ -311,12 +304,6 @@ daemon:
 
 global_limits:
   max_kern_num_files_ratio: 0.50
-  max_concurrent_lean_builds: 1
-  max_concurrent_apalache_runs: 1
-  heavy_queue:
-    enabled: true
-    binary_path: heavy-queue
-    status_timeout_sec: 5
 
 storage:
   sqlite_path: /var/lib/worksteal/state.sqlite3
@@ -368,7 +355,6 @@ repositories:
       fast_fail_on_quota_429: true
       fast_fail_on_process_exit: true
       extend_on_worktree_process: true
-      extend_on_heavy_queue: true
     retry:
       max_attempts: 3
       backoff_secs: [30, 120, 300]
@@ -412,7 +398,6 @@ repositories:
       fast_fail_on_quota_429: true
       fast_fail_on_process_exit: true
       extend_on_worktree_process: true
-      extend_on_heavy_queue: true
     retry:
       max_attempts: 3
       backoff_secs: [30, 120, 300]

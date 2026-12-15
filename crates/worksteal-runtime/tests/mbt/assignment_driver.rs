@@ -172,7 +172,7 @@ impl ActionDriver<'_> {
       worker: prior.worker,
       epoch: worksteal_domain::FencingEpoch::new(prior.epoch).map_err(|e| format!("{e:?}"))?,
       status: OrcaStatusSample::Known(OrcaWorkerStatus::Completed),
-      activity: WorktreeActivity { has_worktree_process: false, has_heavy_queue_job: false },
+      activity: WorktreeActivity { has_worktree_process: false },
     });
     self.send(input)?;
     Ok(None)

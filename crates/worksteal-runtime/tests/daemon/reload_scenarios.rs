@@ -27,11 +27,7 @@ struct Marked {
 
 impl Marked {
   fn new(mark: u32, refuse: bool, root: WorktreePath) -> Self {
-    let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).expect("p"),
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") };
     Self {
       mark,
       refuse,
@@ -177,11 +173,7 @@ fn a_sighup_storm_starves_neither_due_ticks_nor_queued_messages() {
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
   let mut runner = DaemonRunner::new(core, driver, inbox, log).with_shutdown_signal(signal.clone());
   let mut owner = Marked::new(1, false, WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root"));
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") };
   let mut host = TickedHost { inner: FakeHostBudget::new(sample), marks: marks.clone() };
   let bundle = PortBundle {
     github: &mut owner.github,

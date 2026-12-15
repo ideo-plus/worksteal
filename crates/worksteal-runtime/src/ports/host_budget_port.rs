@@ -4,9 +4,9 @@ use super::{ActivityProbe, HostBudgetSample, PortError, WorktreeActivity, Worktr
 
 /// ホスト資源と作業ツリーの活動を読む。
 pub trait HostBudgetPort {
-  /// `kern.num_files` 比と heavy-queue の実行中 Lean / Apalache 数。
+  /// `kern.num_files` 比。
   fn sample_budget(&mut self) -> Result<HostBudgetSample, PortError>;
-  /// 作業ツリー内のプロセスと heavy-queue の札の有無（複合ハートビート用）。
+  /// 作業ツリー内のプロセスの有無（複合ハートビート用）。
   fn probe_activity(&mut self, worktree: &WorktreePath) -> Result<WorktreeActivity, PortError>;
 
   /// 複数の作業ツリーの活動を `worktrees` と同じ順で返す（REV31-006）。実装は 1 ティックに 1 回だけ呼ばれる前提で、

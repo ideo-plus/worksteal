@@ -5,6 +5,4 @@
 pub struct WorktreeActivity {
   /// 作業ツリー内で動くプロセスがあるか。
   pub has_worktree_process: bool,
-  /// heavy-queue にこの作業ツリーの札があるか。
-  pub has_heavy_queue_job: bool,
 }

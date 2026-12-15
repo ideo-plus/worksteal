@@ -38,7 +38,7 @@ fn states_of(trace: &ItfTrace) -> Result<Vec<Option<QuintState>>, String> {
 }
 
 impl Corpus {
-  /// 主コーパス（`quint test` の 55 本と静的ステップ表）。
+  /// 主コーパス（`quint test` の 54 本と静的ステップ表）。
   pub fn main() -> Result<Vec<Self>, String> {
     let dir = traces_dir().join("main");
     sorted_files(&dir, ".itf.json")?

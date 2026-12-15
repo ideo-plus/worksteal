@@ -12,7 +12,6 @@ const HEARTBEAT_KEYS: &[&str] = &[
   "fast_fail_on_quota_429",
   "fast_fail_on_process_exit",
   "extend_on_worktree_process",
-  "extend_on_heavy_queue",
 ];
 const RETRY_KEYS: &[&str] = &["max_attempts", "backoff_secs"];
 const DEFAULT_BACKOFF_SECS: &[u64] = &[30, 120, 300];
@@ -25,14 +24,12 @@ pub(crate) fn read_heartbeat(ctx: &mut ValidationContext<'_>, repo: &MappingRead
   let quota = section.boolean(ctx, "fast_fail_on_quota_429", true);
   let exit = section.boolean(ctx, "fast_fail_on_process_exit", true);
   let worktree = section.boolean(ctx, "extend_on_worktree_process", true);
-  let heavy = section.boolean(ctx, "extend_on_heavy_queue", true);
   Some(HeartbeatPolicy {
     inactivity_timeout_sec: DurationSecs::new(inactivity?),
     grace_period_sec: DurationSecs::new(grace?),
     fast_fail_on_quota_429: quota?,
     fast_fail_on_process_exit: exit?,
     extend_on_worktree_process: worktree?,
-    extend_on_heavy_queue: heavy?,
   })
 }
 

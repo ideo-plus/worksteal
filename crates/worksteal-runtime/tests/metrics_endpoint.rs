@@ -10,14 +10,12 @@ use worksteal_runtime::{
   LogEvent, LogLevel, LogRecord, LogSink, MetricsHttpServer, MetricsSnapshot, RepoId, TaskUlid, render_prometheus,
 };
 
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 13] = [
   "worksteal_active_workers",
   "worksteal_config_reload_failures_total",
   "worksteal_escalations_total",
   "worksteal_github_poll_failures_total",
   "worksteal_github_rate_limit_remaining",
-  "worksteal_host_active_apalache_runs",
-  "worksteal_host_active_lean_builds",
   "worksteal_host_kern_num_files_permille",
   "worksteal_host_sample_failures_total",
   "worksteal_outbox_entries",
@@ -37,8 +35,8 @@ fn every_series_is_rendered_in_name_order_with_help_and_type() {
   let text = render_prometheus(&snapshot);
   let declared: Vec<&str> =
     text.lines().filter_map(|line| line.strip_prefix("# TYPE ")).filter_map(|l| l.split(' ').next()).collect();
-  assert_eq!(declared, NAMES.to_vec(), "all 15 names (7 canonical + 8 proposed) in name order");
-  assert_eq!(text.lines().filter(|l| l.starts_with("# HELP ")).count(), 15);
+  assert_eq!(declared, NAMES.to_vec(), "all 13 names (7 canonical + 6 proposed) in name order");
+  assert_eq!(text.lines().filter(|l| l.starts_with("# HELP ")).count(), 13);
   assert!(text.contains("worksteal_active_workers{repo=\"acme/alpha\"} 2\n"));
   assert!(text.contains("worksteal_steals_total{repo=\"acme/alpha\",reason=\"fast_fail\"} 3\n"));
   assert!(text.contains("worksteal_github_rate_limit_remaining 4200\n"));

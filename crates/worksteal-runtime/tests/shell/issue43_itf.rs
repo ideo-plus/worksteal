@@ -89,8 +89,6 @@ fn revoke(w: &mut World, task: TaskUlid, condition: &str) {
     | "Pause" => RuntimeInput::Control(ControlInput::Pool(PoolControl::Pause { repo })),
     | "Resource" => RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(HostBudgetSample {
       kern_num_files_ratio: Permille::new(1000).unwrap(),
-      active_lean_builds: 1,
-      active_apalache_runs: 1,
     }))),
     | "Gate" => {
       w.orca.set_gate(repo, StartGateVerdict::Denied(GateDenial::MinGap));

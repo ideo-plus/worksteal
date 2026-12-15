@@ -71,7 +71,7 @@ pub fn write_config(dir: &Scratch, spec: &ConfigSpec<'_>) -> PathBuf {
   let orca = if spec.production { "orca:\n  caller_handle: orca_session_id:e2e\n" } else { "" };
   let yaml = format!(
     "schema_version: 1\ndaemon:\n  work_dir: {w}\n  tick_interval_sec: 1\nstorage:\n  sqlite_path: {db}\n\
-     global_limits:\n  heavy_queue:\n    enabled: false\n{extra}{orca}repositories:\n  - repo: {REPO}\n    \
+     {extra}{orca}repositories:\n  - repo: {REPO}\n    \
      orca_repo_id: {ORCA_REPO_ID}\n    local_clone_path: {clone}\n    lieutenant_bot: lieutenant\n    max_workers: 2\n    \
      allowed_agents: [claude]\n    allowed_models: [claude-opus-5-5]\n{repo_extra}",
     w = dir.join("w").display(),
@@ -103,7 +103,7 @@ pub fn fake_command(bin: &Path, log: &Path, name: &str, body: &str) {
 }
 
 /// 本番のデーモンが起動に使う偽の `orca`（`run-current`・`repo list`・`bot list`・`worker-start --help`）と、
-/// 何もしない `gh`・`git`・`heavy-queue`・`lsof`・`sysctl`（`lsof`・`sysctl` は macOS の固定の場所が優先なので、
+/// 何もしない `gh`・`git`・`lsof`・`sysctl`（`lsof`・`sysctl` は macOS の固定の場所が優先なので、
 /// 偽物が使われるのはそこに無い環境だけ）。
 pub fn fake_commands(dir: &Scratch) -> (PathBuf, PathBuf) {
   fake_commands_with_orca(dir, "")
@@ -123,7 +123,7 @@ pub fn fake_commands_with_orca(dir: &Scratch, cases: &str) -> (PathBuf, PathBuf)
      esac"
   );
   fake_command(&bin, &log, "orca", &orca);
-  for name in ["gh", "git", "heavy-queue", "lsof", "sysctl"] {
+  for name in ["gh", "git", "lsof", "sysctl"] {
     fake_command(&bin, &log, name, "exit 1");
   }
   (bin, log)
@@ -298,11 +298,7 @@ fn seed(config: &Path, issues: &[u64], failure: Option<PortError>) -> Vec<(TaskU
   let env = EnvSnapshot::default();
   let mut core = StartupOutcome::boot(config, &env, healthy_budget()).expect("boot");
   let root = WorktreePath::parse(&config.parent().expect("test directory").join("seed-trees")).expect("root");
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("permille"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("permille") };
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
   let failed_launch = failure.is_some();
   if let Some(failure) = failure {
@@ -351,9 +347,5 @@ pub fn healthy_budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }

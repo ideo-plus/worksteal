@@ -146,7 +146,6 @@ fn signal(rng: &mut Lcg) -> CompositeHeartbeatSignal {
       | _ => OrcaWorkerStatus::QuotaPaused,
     },
     has_worktree_process: rng.next(2) == 0,
-    has_heavy_queue_job: rng.next(2) == 0,
   }
 }
 

@@ -108,10 +108,6 @@ pub fn build_dry_run(
   let budget = GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(0).unwrap_or(limits.max_kern_num_files_ratio),
     max_kern_num_files_permille: limits.max_kern_num_files_ratio,
-    active_lean_builds: 0,
-    max_lean_builds: u16::from(limits.max_concurrent_lean_builds),
-    active_apalache_runs: 0,
-    max_apalache_runs: u16::from(limits.max_concurrent_apalache_runs),
   };
   let gateway = CoreGateway::hydrate(input, budget)?;
   let sink = DryRunSink { planned: Vec::new(), last_commit: gateway.commit_seq() };

@@ -73,7 +73,7 @@ impl<'a> ActionDecoder<'a> {
       | "updateWorktreeState" => {
         ActionCall::UpdateWorktreeState(self.int("k")?, QuintWorktree::parse(self.tag("wt")?)?, self.flag("safe4")?)
       },
-      | "heartbeatExtend" => ActionCall::HeartbeatExtend(self.int("w")?, self.flag("hasWt")?, self.flag("hasHq")?),
+      | "heartbeatExtend" => ActionCall::HeartbeatExtend(self.int("w")?, self.flag("hasWt")?),
       | "heartbeatObserveIdle" => ActionCall::HeartbeatObserveIdle(self.int("w")?),
       | "heartbeatFastFail" => {
         ActionCall::HeartbeatFastFail(self.int("w")?, QuintTags::fast_fail_signal(self.tag("sig")?)?)
@@ -97,9 +97,7 @@ impl<'a> ActionDecoder<'a> {
         QuintTags::policy(self.tag("pol")?)?,
         self.flag("valid")?,
       ),
-      | "updateHostResources" => {
-        ActionCall::UpdateHostResources(self.int("kern")?, self.int("lean")?, self.int("apa")?)
-      },
+      | "updateHostResources" => ActionCall::UpdateHostResources(self.int("kern")?),
       | "recoverWorker" => ActionCall::RecoverWorker(self.int("w")?),
       | "daemonRestart" => ActionCall::DaemonRestart,
       | "advanceTime" => ActionCall::AdvanceTime(self.int("delta")?),

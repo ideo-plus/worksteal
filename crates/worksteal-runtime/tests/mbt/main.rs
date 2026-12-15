@@ -44,11 +44,11 @@ use verdict::Verdict;
 use worksteal_domain::{PriorityTier, TaskState};
 use worksteal_runtime::ControlReply;
 
-const MAIN_TRACES: usize = 55;
+const MAIN_TRACES: usize = 54;
 const OBSERVE_TRACES: usize = 3;
 const RANDOM_TRACES: usize = 20;
-/// 主コーパスの `.fail()` 11 ステップの内訳：Rust も拒否する（状態不変で、応答は action ごとに `refusal_reply` の
-/// とおり）9 件と、構造上写せない名前付きの 2 件。
+/// 主コーパスの `.fail()` 14 ステップの内訳：Rust も拒否する（状態不変で、応答は action ごとに `refusal_reply` の
+/// とおり）9 件、計画専用の `PLAN_ONLY_ASSIGN` 3 件、構造上写せない名前付きの 2 件。
 const REJECTED_FAIL_STEPS: usize = 9;
 /// 計画専用（`dry_run`・観測モード）の間の割当とスティールの `.fail()`。Rust は読み取り専用の計画に替える。
 const PLAN_ONLY_ASSIGN: [&str; 3] =
@@ -132,12 +132,12 @@ fn main_corpus_replays_without_mismatch() {
 
 /// `.fail()` のステップの応答が拒否に当たるか。`pushToLocalDeque` は `Rejected` だけ。割当（`ScheduleWorker`）は
 /// `Rejected` か、割り当てるタスクがなかった `Accepted`（起動命令がないことは呼び出し側で確かめる）。ハートビートの
-/// 標本は応答を返さない。
+/// 標本（延長しない評価・失効しない評価）は応答を返さない。
 fn refusal_reply(record: &StepRecord) -> bool {
   let rejected = record.replies.iter().any(|r| matches!(r, ControlReply::Rejected(_)));
   match record.action {
     | "pushToLocalDeque" => rejected,
-    | "heartbeatExpireLease" => record.replies.is_empty(),
+    | "heartbeatExtend" | "heartbeatExpireLease" => record.replies.is_empty(),
     | _ => rejected || (!record.replies.is_empty() && record.replies.iter().all(|r| *r == ControlReply::Accepted)),
   }
 }

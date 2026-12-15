@@ -79,11 +79,7 @@ fn unavailable() -> PortError {
 }
 
 fn sample() -> HostBudgetSample {
-  HostBudgetSample {
-    kern_num_files_ratio: Permille::new(120).expect("permille"),
-    active_lean_builds: 1,
-    active_apalache_runs: 0,
-  }
+  HostBudgetSample { kern_num_files_ratio: Permille::new(120).expect("permille") }
 }
 
 #[test]
@@ -318,7 +314,7 @@ fn host_budget_and_clock_follow_the_script() {
   let mut host = FakeHostBudget::new(sample());
   let worktree = path("/work/a");
   assert_eq!(host.probe_activity(&worktree), Ok(WorktreeActivity::default()));
-  let busy = WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false };
+  let busy = WorktreeActivity { has_worktree_process: true };
   host.set_activity(worktree.clone(), busy);
   assert_eq!(host.probe_activity(&worktree), Ok(busy));
   host.fail_next_budget(unavailable());

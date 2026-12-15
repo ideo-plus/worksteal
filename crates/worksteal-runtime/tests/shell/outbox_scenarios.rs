@@ -340,43 +340,41 @@ fn rejected_recover_escalated_does_not_reopen_dead_letter_interrupt() {
   assert_eq!(stops_after, stops_before, "rejected recovery must never trigger stop redelivery after restart");
 }
 
-/// PRRT_kwDOWNkIuc7Daofp（SC-044）：再読込でホスト資源上限（`max_concurrent_lean_builds` 3 → 2）を下げた直後、
-/// 次のホスト標本より先に配送しても、直近標本（active_lean_builds=2）を現上限 2 と比較して起動を抑止し、
+/// PRRT_kwDOWNkIuc7Daofp（SC-044）：再読込でホスト資源上限（`max_kern_num_files_ratio` 0.30 → 0.20）を下げた直後、
+/// 次のホスト標本より先に配送しても、直近標本（200 permille）を現上限 200 permille と比較して起動を抑止し、
 /// 送信も試行消費も 0 回に保つ。
 #[test]
 fn sc_044_lowered_host_budget_limit_blocks_launch_before_next_sample() {
   let mut world = World::start(&[RepoSpec::claude(ALPHA, 1)], false);
   let base_yaml = crate::support::config_yaml(&world.db_path(), &[RepoSpec::claude(ALPHA, 1)], false);
-  let limit_3 = format!("{base_yaml}global_limits:\n  max_concurrent_lean_builds: 3\n");
-  world.rewrite_config(&limit_3);
+  let limit_300 = format!("{base_yaml}global_limits:\n  max_kern_num_files_ratio: 0.30\n");
+  world.rewrite_config(&limit_300);
   let r1 = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
   assert!(matches!(r1.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]));
 
   world.drive(RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(worksteal_runtime::HostBudgetSample {
-    kern_num_files_ratio: worksteal_domain::Permille::new(100).unwrap(),
-    active_lean_builds: 2,
-    active_apalache_runs: 0,
+    kern_num_files_ratio: worksteal_domain::Permille::new(200).unwrap(),
   }))));
   let task = world.enqueue(ALPHA, &[88]);
   world.git.fail_next_prepare(PortError::new(PortErrorKind::Unavailable, "prepare temporarily unavailable"));
   world.timer(TimerInput::ScheduleRound);
-  let epoch = world.lease_epoch(ALPHA, &task).expect("leased under limit 3");
+  let epoch = world.lease_epoch(ALPHA, &task).expect("leased under limit 300");
   let spawn = format!("spawn:{ALPHA}:{task}:{}", epoch.get());
   assert_eq!(world.orca.distinct_starts(), 0);
 
-  let limit_2 = format!("{base_yaml}global_limits:\n  max_concurrent_lean_builds: 2\n");
-  world.rewrite_config(&limit_2);
+  let limit_200 = format!("{base_yaml}global_limits:\n  max_kern_num_files_ratio: 0.20\n");
+  world.rewrite_config(&limit_200);
   let r2 = world.drive(RuntimeInput::Config(worksteal_runtime::ConfigInput::ReloadRequested));
   assert!(matches!(r2.replies.as_slice(), [worksteal_runtime::ControlReply::Reloaded(..)]));
 
-  // 次のホスト標本が来る前に OutboxDue で配送を試みても、2 < 2 が偽で送信・試行消費 0 回。
+  // 次のホスト標本が来る前に OutboxDue で配送を試みても、200 < 200 が偽で送信・試行消費 0 回。
   world.advance(RetrySchedule::MAX_BACKOFF_SECS);
   world.timer(TimerInput::OutboxDue);
   let attempts: i64 = world
     .raw()
     .query_row("SELECT attempt FROM outbox_entries WHERE idempotency_key=?1", [&spawn], |r| r.get(0))
     .unwrap();
-  assert_eq!(world.orca.distinct_starts(), 0, "lowered lean build limit must block launch before next sample");
+  assert_eq!(world.orca.distinct_starts(), 0, "lowered kern.num_files limit must block launch before next sample");
   assert_eq!(attempts, 0, "blocked launch must not consume attempts");
 }
 
@@ -829,7 +827,7 @@ fn unknown_orca_status_does_not_extend_or_fail() {
       worker: worker.clone(),
       epoch: lease.epoch,
       status,
-      activity: WorktreeActivity { has_worktree_process: true, has_heavy_queue_job: false },
+      activity: WorktreeActivity { has_worktree_process: true },
     })
   };
   world.drive(sample(OrcaStatusSample::Unknown));
