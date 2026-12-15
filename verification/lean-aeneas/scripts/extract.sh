@@ -5,6 +5,17 @@ unset CDPATH
 LEAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 REPO_ROOT="$(cd "${LEAN_DIR}/../.." && pwd -P)"
 
+# 手元では Charon と Aeneas の抽出を Mac 全体で同時に 1 本に絞る（Issue #107）。ロックを持っていなければ、
+# ロックを取ってからこのスクリプトを流し直す。2 本目は 1 本目が終わるまで待つ。ロックの中から呼ばれた場合と
+# GitHub Actions では、ロックを取らずにそのまま流す。既定のロックファイルは、ほかのリポジトリ（fraktor-rs・fraktory）の
+# Lean の抽出とも共通の置き場で、リポジトリをまたいでも Mac 全体で 1 本になる。
+LOCK_FILE="${WORKSTEAL_LEAN_LOCK_FILE:-${HOME}/.cache/lean/lean.lock}"
+if [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${WORKSTEAL_LEAN_LOCK_HELD:-}" != "${LOCK_FILE}" ]; then
+  mkdir -p "$(dirname "${LOCK_FILE}")"
+  WORKSTEAL_LEAN_LOCK_HELD="${LOCK_FILE}" exec python3 -I "${LEAN_DIR}/scripts/lean_lock.py" "${LOCK_FILE}" \
+    bash "${BASH_SOURCE[0]}" "$@"
+fi
+
 bash "${LEAN_DIR}/scripts/ensure_aeneas.sh"
 AENEAS_ROOT="$(cd "${LEAN_DIR}/.aeneas" && pwd -P)"
 # lakefile.lean が読み込むバックエンドと同一インストールの実行ファイルを絶対パスで使う（charon-driver 解決用に PATH も先頭へ置く）。

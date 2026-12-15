@@ -23,7 +23,8 @@
 | `SynCheckJudgeProofs/` | 判定器の閾値境界・単調性・判定表・層境界・ロック列走査の証明 |
 | `AxiomAudit.lean` | 推移的な公理監査（証明ファイルの import 網羅、抽出モデルと証明モジュールの全定数の走査、必須定理の存在と `collectAxioms` を検査） |
 | `scripts/extract.sh` | 2 クレートの再抽出（`--check` でドリフト検査） |
-| `scripts/verify.sh` | ゼロゲート 5 条件の一括検証 |
+| `scripts/verify.sh` | ゼロゲート 5 条件の一括検証（CI だけで流す） |
+| `scripts/lean_lock.py` | 手元の抽出を Mac 全体で 1 本に絞るロック |
 
 ## 証明の進捗（段 2 追補 #26 完了時点）
 
@@ -63,17 +64,19 @@
 
 ## 実行方法
 
-スクリプトはそのまま直接実行する。Lean に関わる入力を変えた PR では、CI の `Lean 4 Aeneas Zero Gates` が同じ `verify.sh` を流すので、手元での実行は必須ではない。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
+手元で流すのは、Charon と Aeneas による抽出だけにする。`lake build` の全体と証明の検査（`verify.sh`）は CI だけで流す。Lean に関わる入力を変えた PR では、CI の `Lean 4 Aeneas Zero Gates` が `verify.sh` を流す。`verify.sh` は GitHub Actions の外では動かずに止まる。
+
+`extract.sh` は、何かを流す前に Mac 全体で 1 つのロック（`$HOME/.cache/lean/lean.lock`、`WORKSTEAL_LEAN_LOCK_FILE` で変えられる）を取る。既定の置き場はほかのリポジトリ（fraktor-rs・fraktory）の Lean の抽出と共通なので、リポジトリをまたいでも抽出は同時に 1 本までになり、2 本目は 1 本目が終わるまで待つ。ロックは、持っているプロセスがどう終わってもカーネルが外す。中断や停止のシグナルは抽出のすべてのプロセス（Charon・cargo・Aeneas）に届き、残ったプロセスはロックを外す前に終わらせる。ロックの中から呼ばれた場合は自分を待たず、GitHub Actions ではロックを取らない。`.aeneas/charon` や `.aeneas/aeneas` を直接呼ぶとロックを通らないので、必ず `extract.sh` を通す。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
 
 ```sh
 # 再抽出（WorkstealDomain.lean と SynCheckJudge.lean を更新）
 bash verification/lean-aeneas/scripts/extract.sh
 
-# ゼロゲート 5 条件の一括検証
-bash verification/lean-aeneas/scripts/verify.sh
+# コミット済みのモデルと抽出し直したものが一致すること（ドリフト 0）を確かめる
+bash verification/lean-aeneas/scripts/extract.sh --check
 ```
 
-`scripts/check_pr.sh` の `[11/11]` は、次のいずれかに当てはまる場合に `verify.sh` を実行する（Aeneas・Charon・`elan` などの Lean ツールが必要になる）。どれにも当てはまらない場合だけスキップする。
+`scripts/check_pr.sh` の `[11/11]` は、次のいずれかに当てはまる場合に、ドリフト検査の `extract.sh --check` を実行する（Aeneas・Charon と、Charon が要る Rust nightly が必要になる）。どれにも当てはまらない場合だけスキップする。
 
 - `origin/main` とのマージベースを求められない場合（安全側で実行する）。
 - マージベースからの差分（コミット済み・未コミットを問わない）が監視対象パスに及ぶ場合。
