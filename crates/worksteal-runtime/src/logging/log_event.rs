@@ -15,12 +15,17 @@ const EVENTS: [(LogEvent, &str, LogLevel, &str); 22] = [
   (LogEvent::ControlRejected, "control_rejected", LogLevel::Info, "a control request was rejected"),
   (LogEvent::PortFailed, "port_failed", LogLevel::Warn, "an external port call failed"),
   (LogEvent::HostSampleFailed, "host_sample_failed", LogLevel::Warn, "host resource sampling failed"),
-  (LogEvent::PlannedOperation, "planned_operation", LogLevel::Info, "a decision was planned without being applied"),
+  (
+    LogEvent::PlannedOperation,
+    "planned_operation",
+    LogLevel::Info,
+    "a step was planned; nothing was written and no port was called",
+  ),
   (
     LogEvent::PlannedOperationQuiet,
     "planned_operation",
     LogLevel::Debug,
-    "a decision was planned without being applied",
+    "a step was planned; nothing was written and no port was called",
   ),
   (LogEvent::DatabaseAbsent, "database_absent", LogLevel::Info, "the database does not exist yet; starting empty"),
   (
@@ -74,7 +79,8 @@ pub enum LogEvent {
   PortFailed,
   /// ホスト資源の観測の失敗。
   HostSampleFailed,
-  /// 計画の核が判定（ドメインのイベントか Outbox 行）を計画した（`repo`・`commit`・`plan`）。
+  /// 計画の核が確定するはずのステップを計画として出した（`repo`・`commit`・`plan`。観測の取り込みはメモリに反映済み、
+  /// 割当の判定は反映しない。DB にもポートにも触れていない）。
   PlannedOperation,
   /// 監査行だけの計画、または直前と同じ判定の計画（debug）。
   PlannedOperationQuiet,
