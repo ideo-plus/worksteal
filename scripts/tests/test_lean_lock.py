@@ -160,6 +160,23 @@ class LeanLockTest(unittest.TestCase):
         self.assert_gone(int(self.wait_for_file(pid_file)))
         self.assert_lock_free()
 
+    def test_command_starts_with_the_passed_on_signals_unblocked(self) -> None:
+        probe = (
+            "import signal, sys\n"
+            "blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])\n"
+            "passed = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}\n"
+            "sys.exit(3 if passed & blocked else 0)\n"
+        )
+        run = subprocess.run(
+            [sys.executable, "-I", str(LEAN_LOCK), str(self.lock), sys.executable]
+            + ["-c", probe],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_extract_waits_for_the_lock_before_doing_anything(self) -> None:
         self.hold_lock()
         extract = self.start(["bash", str(EXTRACT), "--check"])

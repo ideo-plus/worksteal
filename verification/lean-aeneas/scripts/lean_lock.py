@@ -26,6 +26,9 @@ import time
 # Seconds the leftovers of a finished command get between SIGTERM and SIGKILL.
 LEFTOVER_GRACE_SECONDS = 10.0
 
+# Signals passed on to the command's whole process group.
+PASSED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
 
 def open_lock(path: str) -> int:
     """Open the lock file on a descriptor above stdio.
@@ -51,14 +54,17 @@ def group_alive(pgid: int) -> bool:
 
 def end_group(pgid: int) -> None:
     """Terminate every process left in the command's group and wait until the group is empty."""
+    # The last member may exit between a check and a kill; an empty group means the cleanup is done.
     if not group_alive(pgid):
         return
-    os.killpg(pgid, signal.SIGTERM)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + LEFTOVER_GRACE_SECONDS
     while group_alive(pgid) and time.monotonic() < deadline:
         time.sleep(0.05)
     if group_alive(pgid):
-        os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
         while group_alive(pgid):
             time.sleep(0.05)
 
@@ -78,15 +84,24 @@ def main(argv: list[str]) -> int:
             flush=True,
         )
         fcntl.flock(fd, fcntl.LOCK_EX)
-    child = subprocess.Popen(command, process_group=0)
+    # Block the passed-on signals from before the child starts until the handlers are in place, so
+    # one that arrives in between is passed on instead of ending this process and releasing the
+    # lock while the child runs on. The child gets the original mask back before it executes.
+    original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, PASSED_SIGNALS)
+    child = subprocess.Popen(
+        command,
+        process_group=0,
+        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, original_mask),
+    )
 
     def pass_on(number: int, _frame: object) -> None:
         # The group may have ended between the signal and this call; then there is no one to tell.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, number)
 
-    for passed in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for passed in PASSED_SIGNALS:
         signal.signal(passed, pass_on)
+    signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
     code = child.wait()
     end_group(child.pid)
     return code if code >= 0 else 128 - code
