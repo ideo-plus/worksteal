@@ -20,8 +20,12 @@ fn main() {
     }
   }
   // 別のリポジトリの中に展開したソースでは、見つかった HEAD がこのパッケージのものとは限らない。
-  let Some(tracked) = git(&["ls-files", "--full-name", "--error-unmatch", "build.rs"]) else { return };
-  if git(&["cat-file", "-t", &format!("HEAD:{tracked}")]).is_none() {
+  if git(&["ls-files", "--error-unmatch", "build.rs"]).is_none() {
+    return;
+  }
+  // `HEAD:./` は作業ディレクトリ（パッケージの直下）からの相対で引く。`ls-files` の出力は非 ASCII のパスを引用して返す
+  // ので、そのまま渡さない。
+  if git(&["cat-file", "-t", "HEAD:./build.rs"]).is_none() {
     return;
   }
   let Some(commit) = git(&["rev-parse", "--short=12", "HEAD"]) else { return };
