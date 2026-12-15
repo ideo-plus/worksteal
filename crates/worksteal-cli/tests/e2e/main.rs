@@ -1,6 +1,7 @@
 //! 実バイナリ `worksteal` の E2E（デーモンを子プロセスで起こす）。共通部品を共有するため 1 つの試験バイナリにまとめる。
 
 mod control_exit_codes;
+mod events_command;
 mod launchd_plist_lint;
 mod operator_commands;
 mod rev46_006_orca_run_changed;

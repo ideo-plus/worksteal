@@ -195,3 +195,20 @@ fn a_metrics_scrape_never_runs_a_due_delivery() {
   assert!(text.contains("worksteal_outbox_entries"), "{text}");
   assert_eq!(after, before, "the scrape did not run the due retry");
 }
+
+#[test]
+fn every_successful_poll_logs_the_repository_and_its_snapshot_counts() {
+  let daemon = Daemon::new();
+  let outcome = run_daemon(&daemon, |endpoints| {
+    let status = control(&endpoints, "s", ControlCommand::Status { repo: None });
+    shutdown(&endpoints);
+    status
+  });
+  assert_eq!(outcome.exit, DaemonExit::Stopped);
+  let polled: Vec<&str> = outcome.log.lines().filter(|line| line.contains("\"event\":\"poll_completed\"")).collect();
+  assert!(!polled.is_empty(), "the first tick polls once: {}", outcome.log);
+  for line in polled {
+    assert!(line.contains("\"level\":\"info\"") && line.contains("\"repo\":\"acme/alpha\""), "{line}");
+    assert!(line.contains("\"issues\":0") && line.contains("\"pull_requests\":0"), "{line}");
+  }
+}
