@@ -144,9 +144,11 @@ impl<S: CommitSink> RuntimeCore<S> {
           ControlReply::Rejected(GatewayError::Rejected(DomainError::InvalidStateTransition))
         } else {
           match self.assign_one(&repo, &worker, now, out) {
-            | Assignment::Assigned | Assignment::Parked | Assignment::Nothing | Assignment::Escalated => {
-              ControlReply::Accepted
-            },
+            | Assignment::Assigned
+            | Assignment::Parked
+            | Assignment::Nothing
+            | Assignment::Escalated
+            | Assignment::Planned => ControlReply::Accepted,
             | Assignment::Failed(error) => ControlReply::Rejected(error),
             | Assignment::Aborted => return,
           }

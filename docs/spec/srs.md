@@ -114,8 +114,8 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Property Category**: Safety
 - **Verification Method**: MBT, PBT
 - **Source Requirement**: Q1
-- **Acceptance Scenarios**: `SC-026`
-- **Requirement**: While `--dry-run` is active, the system shall only emit structured output of assignment, stealing, and escalation decisions (the `DomainEffect` list) and shall execute zero side effects on Orca worker operations, Git worktrees, GitHub updates, or persistent state.
+- **Acceptance Scenarios**: `SC-026`, `SC-047`
+- **Requirement**: While `--dry-run` is active, the system shall only emit structured output of assignment, stealing, and escalation decisions (the `DomainEffect` list) and shall execute zero side effects on Orca worker operations, Git worktrees, GitHub updates, or persistent state. Within one scheduling round, the planned assignment output covers the first assignment of each repository. When the state database file does not exist, the system shall evaluate from the empty initial state without creating the database.
 
 #### REQ-WS-003: Immediate `pause` and `resume`
 - **EARS Pattern**: Event-driven
@@ -132,6 +132,14 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Source Requirement**: Q1, Q9
 - **Acceptance Scenarios**: `SC-020`, `SC-021`
 - **Requirement**: If a task or recovery procedure involves discarding unsaved diffs, running `git push --force`, deleting branches in a way that destroys history (encompassed under `RestrictedAction::ForcePush`), or removing branch protection, then the system shall not execute that operation and shall transition the target task to `Escalated`.
+
+#### REQ-WS-038: Observe Mode Without Side Effects
+- **EARS Pattern**: State-driven
+- **Property Category**: Safety
+- **Verification Method**: Quint, MBT, PBT (property: for any sequence of observations, the issued fencing `epoch` counter does not change and no task newly becomes `Assigned`)
+- **Source Requirement**: Q1
+- **Acceptance Scenarios**: `SC-048`
+- **Requirement**: While observe mode is active, the system shall follow the same state transition rules as `--dry-run` and differ only in reading external state: it shall read GitHub state, host resources, and the status of Orca workers; shall incorporate observation results (new tasks from unowned open Issues, and pull request, label, and close observations) into its in-memory state; shall answer `status` on the control socket and serve `/metrics`; and shall emit structured output of the planned assignment and stealing decisions. Decisions that issue a fencing `epoch`, and escalations that accompany such decisions, shall not change the in-memory state: no task newly becomes `Assigned` and no lease is newly issued while observe mode is active. The system shall execute zero Orca worker starts, stops, or messages, zero Git worktree changes, zero GitHub updates, and zero changes to the contents of the state database (its main file and WAL frames); when the database file does not exist, it shall start from the empty initial state without creating it.
 
 ### 4.2 Multi-Repository Isolation and Global Resource Limits (Q2)
 
@@ -494,7 +502,7 @@ Formal verification is not a silver bullet that eliminates every possible defect
 
 | Confirmed Requirement | Summary | SRS Requirement IDs | Gherkin Scenario IDs | Verification Layer | Design / Schema References |
 | --- | --- | --- | --- | --- | --- |
-| Q1 | `launchd` daemon + CLI, `--dry-run`, immediate `pause`/`resume`, non-destructive operations | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035` | Lean 4, Quint, MBT, PBT, AST Linter | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| Q1 | `launchd` daemon + CLI, `--dry-run`, observe mode, immediate `pause`/`resume`, non-destructive operations | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033`, `REQ-WS-038` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035`, `SC-047`, `SC-048` | Lean 4, Quint, MBT, PBT, AST Linter | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q2 | Multi-repository pool isolation + global host resource limits | `REQ-WS-005`, `REQ-WS-006`, `REQ-WS-007` | `SC-002`, `SC-028`, `SC-029`, `SC-036` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q3 | GitHub primary source-of-truth sync (DAG `blocked by`) + explicit local operations hybrid | `REQ-WS-008`, `REQ-WS-009`, `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036` | `SC-001`, `SC-003`, `SC-030`, `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q4 | Local Webhook + periodic GraphQL polling unified into one idempotent transition function + post-merge verification | `REQ-WS-010`, `REQ-WS-037` | `SC-031`, `SC-032`, `SC-042`, `SC-043` | Quint, MBT, PBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |

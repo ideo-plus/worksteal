@@ -93,7 +93,7 @@ fn reload(refuse: bool, rewrite: impl Fn(String) -> String) -> Reloaded {
   });
   let driver = SyncDriver::new(daemon.config_path(), env);
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut runner = DaemonRunner::new(core, driver, inbox, log, false);
+  let mut runner = DaemonRunner::new(core, driver, inbox, log);
   let mut owner = Marked::new(1, refuse, WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root"));
   assert_eq!(runner.run(Some(&mut owner), &FakeClock::new(NOW)), DaemonExit::Stopped);
   let config = runner.core().view().config();
@@ -175,7 +175,7 @@ fn a_sighup_storm_starves_neither_due_ticks_nor_queued_messages() {
   };
   let driver = SyncDriver::new(daemon.config_path(), env);
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut runner = DaemonRunner::new(core, driver, inbox, log, false).with_shutdown_signal(signal.clone());
+  let mut runner = DaemonRunner::new(core, driver, inbox, log).with_shutdown_signal(signal.clone());
   let mut owner = Marked::new(1, false, WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root"));
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("p"),

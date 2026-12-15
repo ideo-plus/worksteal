@@ -108,6 +108,7 @@
   - `SC-022`, `SC-023`, `SC-024`（`REQ-WS-031`）：起動時 YAML 構文・未知キー・型・`forbidden_models` グロブ照合の境界検証（PBT 対象）。
   - `SC-033`（`REQ-WS-027`, `REQ-WS-029`）：Rust Functional Core の Lean 4 7 定理および `worksteal-lint`（`syn` AST リンタ）・ITF 1:1 MBT リプレイ。
   - `SC-034`（`REQ-WS-030`）：HTTP `GET /metrics` 公開およびトークン非露出ログ検査。
+  - `SC-047`（`REQ-WS-002`）：状態 DB のファイルが無いときの `--dry-run` の起動（モデルには DB のファイルの概念が無く、`init` が空の初期状態に当たる。空の初期状態が新規に作った DB と一致すること、ファイルを作らないことは Rust の試験で確かめる）。
 
 ---
 

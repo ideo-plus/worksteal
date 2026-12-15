@@ -1,7 +1,9 @@
-//! `--dry-run` で確定せずに計画した 1 ステップ。
+//! 計画の核（dry-run・観測モード）が確定せずに計画した 1 ステップ。
 
+use serde_json::{Value, json};
 use worksteal_domain::DomainEvent;
 
+use crate::storage::domain_event_type;
 use crate::{AuditRecord, OutboxRecord, RepoId};
 
 /// 書かなかったステップの中身（構造化出力の 1 行）。
@@ -17,4 +19,25 @@ pub struct PlannedOperation {
   pub outbox: Vec<OutboxRecord>,
   /// 書くはずだった監査行（D3 の作業ツリー検査待ち `WorktreeInspectionRequested` など）。
   pub audits: Vec<AuditRecord>,
+}
+
+impl PlannedOperation {
+  /// 構造化ログに載せる要約：イベント名・Outbox の効果名とタスク・監査名だけ（本文や外部の文字列を載せない）。
+  pub fn summary(&self) -> Value {
+    let outbox: Vec<Value> = self
+      .outbox
+      .iter()
+      .map(|row| json!({ "effect": row.payload.effect_type(), "task": row.task.as_ref().map(|t| t.as_str()) }))
+      .collect();
+    json!({
+      "events": self.events.iter().map(domain_event_type).collect::<Vec<_>>(),
+      "outbox": outbox,
+      "audits": self.audits.iter().map(|audit| audit.event_type).collect::<Vec<_>>(),
+    })
+  }
+
+  /// 割当などの判定（ドメインのイベントか Outbox 行）を含むか。監査行だけの計画は含まない。
+  pub fn has_decisions(&self) -> bool {
+    !self.events.is_empty() || !self.outbox.is_empty()
+  }
 }

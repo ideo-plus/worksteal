@@ -24,6 +24,6 @@ pub use github::{
 pub use host::HostBudgetMonitor;
 pub use lieutenant_notifier::LieutenantNotifier;
 pub use local_webhook_server::LocalWebhookServer;
-pub use orca::{OrcaCaller, OrcaCliAdapter, RepoDisplayNames, StartGateClient};
+pub use orca::{OrcaCaller, OrcaCliAdapter, OrcaStatusReader, RepoDisplayNames, StartGateClient};
 pub use webhook_payload::classify_webhook;
 pub use webhook_signature::verify_github_signature;

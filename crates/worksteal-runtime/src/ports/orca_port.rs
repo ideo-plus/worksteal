@@ -1,10 +1,12 @@
 //! Orca（ワーカーの起動・状態・停止と起動前ゲート）の操作口。
 
-use super::{DispatchId, OrcaStatusSample, PortError, StartGateVerdict, StartReceipt, WorkerLaunch, WorkerLookup};
+use super::{
+  DispatchId, OrcaStatusPort, OrcaStatusSample, PortError, StartGateVerdict, StartReceipt, WorkerLaunch, WorkerLookup,
+};
 use crate::RepoId;
 
-/// Orca のワーカー操作。
-pub trait OrcaPort {
+/// Orca のワーカー操作（状態の読み取りは `OrcaStatusPort`）。
+pub trait OrcaPort: OrcaStatusPort {
   /// `claude-start-gate` の起動前判定。失敗・タイムアウトを含め、許可以外はすべて `Denied` にする（`Err` を返さない）。
   /// 核はエポック発行の前に呼び、`Allowed` のときだけそのプールで割当を 1 回行う。
   fn check_start_gate(&mut self, repo: &RepoId) -> StartGateVerdict;
@@ -63,9 +65,6 @@ pub trait OrcaPort {
     run: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
   ) -> Result<WorkerLookup, PortError>;
-
-  /// 状態を読む。語彙に当てはまらない値は `OrcaStatusSample::Unknown` にする。
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError>;
 
   /// `stop_unknown` 発生後の監視用：`worker-show --full` でプロセス終了（`exited`）が証明できたか。
   fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {

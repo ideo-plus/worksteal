@@ -88,17 +88,19 @@ impl worksteal_runtime::OrcaPort for CountingOrca {
     self.inner.lookup_worker(key, run, stop)
   }
 
+  fn stop_worker(&mut self, dispatch: &worksteal_runtime::DispatchId) -> Result<(), worksteal_runtime::PortError> {
+    self.count();
+    self.inner.stop_worker(dispatch)
+  }
+}
+
+impl worksteal_runtime::OrcaStatusPort for CountingOrca {
   fn worker_status(
     &mut self,
     dispatch: &worksteal_runtime::DispatchId,
   ) -> Result<worksteal_runtime::OrcaStatusSample, worksteal_runtime::PortError> {
     self.count();
     self.inner.worker_status(dispatch)
-  }
-
-  fn stop_worker(&mut self, dispatch: &worksteal_runtime::DispatchId) -> Result<(), worksteal_runtime::PortError> {
-    self.count();
-    self.inner.stop_worker(dispatch)
   }
 }
 
@@ -138,7 +140,7 @@ fn a_metrics_scrape_never_runs_a_due_delivery() {
   let (sender, inbox) = std::sync::mpsc::sync_channel(16);
   let driver = SyncDriver::new(daemon.config_path(), env);
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut runner = DaemonRunner::new(core, driver, inbox, log, false);
+  let mut runner = DaemonRunner::new(core, driver, inbox, log);
   let clock = SharedClock(Arc::new(AtomicU64::new(NOW.get() * 1000)));
   let calls = Arc::new(AtomicUsize::new(0));
   let (called, first_call) = mpsc::channel();

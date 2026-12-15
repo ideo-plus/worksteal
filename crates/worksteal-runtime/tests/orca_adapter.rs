@@ -10,8 +10,8 @@ use worksteal_domain::{EscalationReason, FencingEpoch, OrcaWorkerStatus};
 use worksteal_runtime::{
   AbsoluteProgram, ChildWorktreeLayout, ChildWorktreePlan, DispatchId, EnvVarName, EscalationChannel, GateDenial,
   IdempotencyKey, LieutenantMessage, LieutenantNotice, LieutenantNotifier, LieutenantNotifierPort, ModelName,
-  OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortErrorKind, RepoDisplayNames, RepoId, StartGateClient,
-  StartGateVerdict, StartReceipt, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase,
+  OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortErrorKind, RepoDisplayNames, RepoId,
+  StartGateClient, StartGateVerdict, StartReceipt, TaskUlid, WorkerId, WorkerLaunch, WorktreeAssignment, WorktreeBase,
   WorktreeDisclosure, WorktreePath,
 };
 

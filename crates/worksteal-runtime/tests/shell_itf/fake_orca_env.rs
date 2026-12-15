@@ -20,8 +20,8 @@ use worksteal_domain::{GlobalHostBudget, OrcaWorkerStatus, Permille, TimestampSe
 use worksteal_runtime::{
   AbsoluteProgram, AcknowledgedLaunch, ChildWorktreeLayout, DispatchId, EnvSnapshot, FakeClock, FakeGitHub,
   FakeGitWorktree, FakeHostBudget, FakeNotifier, HostBudgetSample, IdempotencyKey, LaunchReconciliation,
-  LieutenantNotice, OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind,
-  ReadOnlySnapshot, RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient,
+  LieutenantNotice, OrcaCaller, OrcaCliAdapter, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle, PortError,
+  PortErrorKind, ReadOnlySnapshot, RepoDisplayNames, RepoId, RuntimeCore, RuntimeInput, SqliteStore, StartGateClient,
   StartGateVerdict, StartReceipt, StartupOutcome, StoreError, SyncDriver, TaskUlid, WorkerLaunch, WorkerLookup,
   WorktreePath,
 };
@@ -151,16 +151,18 @@ impl OrcaPort for SyncPointOrcaPort {
     self.inner.lookup_worker(key, run, stop)
   }
 
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    self.inner.worker_status(dispatch)
-  }
-
   fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {
     self.inner.is_worker_exited(dispatch)
   }
 
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.inner.stop_worker(dispatch)
+  }
+}
+
+impl OrcaStatusPort for SyncPointOrcaPort {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.inner.worker_status(dispatch)
   }
 }
 

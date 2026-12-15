@@ -76,7 +76,7 @@ mod tests {
   use std::path::PathBuf;
 
   use worksteal_domain::{IssueNumber, PrNumber, PriorityTier, RestrictedAction};
-  use worksteal_runtime::{ControlCommand, RepoId, TaskUlid};
+  use worksteal_runtime::{ControlCommand, DaemonEffects, RepoId, TaskUlid};
 
   use super::{SUBCOMMANDS, parse_command};
   use crate::{CliCommand, ControlTarget};
@@ -104,7 +104,7 @@ mod tests {
 
   #[test]
   fn socket_commands_parse_into_typed_requests() {
-    let socket = ControlTarget { socket: Some(PathBuf::from("/s.sock")), config: None };
+    let socket = ControlTarget { socket: Some(PathBuf::from("/s.sock")), config: None, effects: None };
     let (target, command) = control(&[
       "enqueue",
       "--socket",
@@ -214,12 +214,19 @@ mod tests {
     }
     assert_eq!(
       parse(&["daemon", "--config", "/c.yaml", "--dry-run"]),
-      Ok(CliCommand::Daemon { config: PathBuf::from("/c.yaml"), dry_run: true })
+      Ok(CliCommand::Daemon { config: PathBuf::from("/c.yaml"), effects: DaemonEffects::DryRun })
     );
+    assert_eq!(
+      parse(&["daemon", "--config", "/c.yaml", "--observe"]),
+      Ok(CliCommand::Daemon { config: PathBuf::from("/c.yaml"), effects: DaemonEffects::Observe })
+    );
+    assert!(parse(&["daemon", "--config", "/c.yaml", "--observe", "--dry-run"]).is_err());
+    assert!(parse(&["status", "--observe"]).is_err(), "--observe needs --config");
+    assert!(parse(&["status", "--config", "/c.yaml", "--offline", "--dry-run"]).is_err());
     assert_eq!(
       parse(&["status", "--offline", "--config", "/c.yaml", "--repo", "o/r", "--json"]),
       Ok(CliCommand::Status {
-        target: ControlTarget { socket: None, config: Some(PathBuf::from("/c.yaml")) },
+        target: ControlTarget { socket: None, config: Some(PathBuf::from("/c.yaml")), effects: None },
         repo: Some(repo()),
         json: true,
         offline: true,

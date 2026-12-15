@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 
 use worksteal_domain::{DomainError, GlobalHostBudget, Permille, TimestampSecs};
 use worksteal_runtime::{
-  ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, ControlSocketServer, DaemonExit,
-  DaemonMode, DaemonProcess, DaemonRunner, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget,
-  FakeNotifier, FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, InstanceLock, ListenerSet, LogLevel, LogSink,
-  PortBundle, PortError, RepoId, RepoSnapshot, ShutdownPlan, ShutdownSignal, SignalThread, SocketPath, StartupOutcome,
-  SyncDriver, TaskSnapshot, TaskSnapshotRequest, TaskUlid, WorktreeActivity, WorktreePath,
+  ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlRequest, ControlSocketServer,
+  DaemonEffects, DaemonExit, DaemonMode, DaemonProcess, DaemonRunner, EnvSnapshot, FakeClock, FakeGitHub,
+  FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, InstanceLock,
+  ListenerSet, LogLevel, LogSink, PortBundle, PortError, RepoId, RepoSnapshot, ShutdownPlan, ShutdownSignal,
+  SignalThread, SocketPath, StartupOutcome, SyncDriver, TaskSnapshot, TaskSnapshotRequest, TaskUlid, WorktreeActivity,
+  WorktreePath,
 };
 
 fn config(dir: &std::path::Path, caller_handle: bool) -> String {
@@ -126,16 +127,18 @@ fn stop_with_sigterm(running: thread::JoinHandle<u8>) -> u8 {
   finished.recv_timeout(Duration::from_secs(30)).expect("stopped within the shutdown plan")
 }
 
-/// REV46-001：設定の `daemon.dry_run: true` だけで dry-run として起動する（`caller_handle` は要らない）。
+/// REV46-001：設定の `daemon.effects: dry_run` だけで dry-run として起動する（`caller_handle` は要らない）。
 fn dry_run_from_the_configuration_alone_needs_no_caller_handle() {
   let dir = tempfile::Builder::new().prefix("wsd").tempdir_in("/tmp").expect("tempdir");
   let path = dir.path().join("worksteal.yaml");
-  let yaml = config(dir.path(), false).replace("  tick_interval_sec: 1\n", "  tick_interval_sec: 1\n  dry_run: true\n");
+  let yaml =
+    config(dir.path(), false).replace("  tick_interval_sec: 1\n", "  tick_interval_sec: 1\n  effects: dry_run\n");
   std::fs::write(&path, yaml).expect("config");
   let validated = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
   drop(StartupOutcome::open(validated, budget()).expect("create the database"));
-  let socket = SocketPath::dry_run_for_work_dir(&dir.path().join("w").display().to_string()).expect("socket");
-  let daemon = DaemonProcess::new(&path, false);
+  let socket =
+    SocketPath::for_effects(&dir.path().join("w").display().to_string(), DaemonEffects::DryRun).expect("socket");
+  let daemon = DaemonProcess::new(&path, DaemonEffects::Production);
   let running = thread::spawn(move || daemon.run());
   wait_until_answered(&socket);
   let pause = send(&socket, ControlCommand::Pause { repo: None }).expect("answered");
@@ -192,9 +195,8 @@ fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
   thread::spawn(move || {
     let (mut github, mut host) = (SlowGitHub(FakeGitHub::new(), slow), SlowHost(FakeHostBudget::new(sample), slow));
     let (mut orca, mut git, mut notifier) = (FakeOrca::new(), FakeGitWorktree::new(root), FakeNotifier::new());
-    let mut runner =
-      DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false)
-        .with_shutdown_signal(signal);
+    let mut runner = DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info))
+      .with_shutdown_signal(signal);
     let mut ports =
       PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
     let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));
@@ -226,10 +228,10 @@ fn dry_run_process_survives_sighup_and_stops_cleanly_on_sigterm() {
   let production = SocketPath::for_work_dir(&work_dir).expect("socket");
   let production_lock = InstanceLock::acquire(&production).expect("the production daemon holds its lock");
   let production_socket = ControlSocketServer::bind(&production).expect("the production socket");
-  let socket = SocketPath::dry_run_for_work_dir(&work_dir).expect("socket");
+  let socket = SocketPath::for_effects(&work_dir, DaemonEffects::DryRun).expect("socket");
   assert_ne!(socket.as_path(), production.as_path());
 
-  let daemon = DaemonProcess::new(&path, true);
+  let daemon = DaemonProcess::new(&path, DaemonEffects::DryRun);
   let running = thread::spawn(move || daemon.run());
   let mut status = Err(ControlClientError::Unreachable);
   for _ in 0..100 {
@@ -240,7 +242,7 @@ fn dry_run_process_survives_sighup_and_stops_cleanly_on_sigterm() {
     thread::sleep(Duration::from_millis(50));
   }
   assert!(status.expect("status").outcome.is_ok());
-  let second = DaemonProcess::new(&path, true).run();
+  let second = DaemonProcess::new(&path, DaemonEffects::DryRun).run();
   assert_eq!(second, 3, "a second daemon is refused by the instance lock");
   let pause = send(&socket, ControlCommand::Pause { repo: None }).expect("answered");
   assert_eq!(pause.outcome, Err(ControlErrorCode::DryRun));
@@ -272,7 +274,7 @@ fn a_production_daemon_without_caller_handle_stops_with_exit_code_2_before_the_d
   let dir = tempfile::Builder::new().prefix("wsc").tempdir_in("/tmp").expect("tempdir");
   let path = dir.path().join("worksteal.yaml");
   std::fs::write(&path, config(dir.path(), false)).expect("config");
-  assert_eq!(DaemonProcess::new(&path, false).run(), 2);
+  assert_eq!(DaemonProcess::new(&path, DaemonEffects::Production).run(), 2);
   assert!(!dir.path().join("s").exists(), "no database directory is created");
   assert!(!dir.path().join("w").exists(), "no socket directory is created");
 }
@@ -331,9 +333,8 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());
-  let mut runner =
-    DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info), false)
-      .with_shutdown_signal(signal);
+  let mut runner = DaemonRunner::new(core, driver, inbox, LogSink::new(Box::new(std::io::sink()), LogLevel::Info))
+    .with_shutdown_signal(signal);
   let mut ports =
     PortBundle { github: &mut github, orca: &mut orca, git: &mut git, host: &mut host, notifier: &mut notifier };
   let exit = runner.run(Some(&mut ports), &FakeClock::new(TimestampSecs::new(1_800_000_000)));

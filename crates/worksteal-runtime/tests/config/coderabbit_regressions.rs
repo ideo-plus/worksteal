@@ -7,7 +7,7 @@ use crate::fixtures::{ConfigDoc, load, rejected};
 #[test]
 fn messages_never_echo_the_rejected_value() {
   let cases = [
-    ConfigDoc::valid(1).top("daemon.dry_run", "maybe7341"),
+    ConfigDoc::valid(1).top("daemon.effects", "maybe7341"),
     ConfigDoc::valid(1).top("webhook.port", "port7341x"),
     ConfigDoc::valid(1).top("webhook.port", "99997341"),
     ConfigDoc::valid(1).top("daemon.log_level", "level7341"),

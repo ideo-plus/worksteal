@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 use super::super::git::ChildWorktreeLayout;
 use super::{OrcaCaller, OrcaVerb, StartGateClient, map_worker_show};
 use crate::{
-  DispatchId, IdempotencyKey, LookupCause, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, SocketPath,
-  StartGateVerdict, StartReceipt, StopReconciliation, WorkerLaunch, WorkerLookup, WorktreeAssignment, WorktreePath,
+  DispatchId, IdempotencyKey, LookupCause, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortError, PortErrorKind,
+  RepoId, SocketPath, StartGateVerdict, StartReceipt, StopReconciliation, WorkerLaunch, WorkerLookup,
+  WorktreeAssignment, WorktreePath,
 };
 
 const MARKER_PREFIX: &str = "ws-idem:";
@@ -467,12 +468,6 @@ impl OrcaPort for OrcaCliAdapter {
     find_marked_dispatch(caller, &Self::idempotency_marker(key), stop).map_err(as_held)
   }
 
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    let args = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
-    let result = self.caller.orchestration(OrcaVerb::WorkerShow, args, None)?;
-    Ok(map_worker_show(&result))
-  }
-
   fn is_worker_exited(&mut self, dispatch: &DispatchId) -> Result<bool, PortError> {
     exited(&self.caller, dispatch)
   }
@@ -495,5 +490,13 @@ impl OrcaPort for OrcaCliAdapter {
         }
       },
     }
+  }
+}
+
+impl OrcaStatusPort for OrcaCliAdapter {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    let args = vec![OsString::from(format!("--dispatch={dispatch}")), OsString::from("--full")];
+    let result = self.caller.orchestration(OrcaVerb::WorkerShow, args, None)?;
+    Ok(map_worker_show(&result))
   }
 }

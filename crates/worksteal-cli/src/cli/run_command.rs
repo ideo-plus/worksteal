@@ -37,8 +37,8 @@ fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, e
   match command {
     | CliCommand::Help => CliExit::Success.after_write(out.write_all(USAGE.as_bytes())),
     | CliCommand::Version => CliExit::Success.after_write(writeln!(out, "{}", version_line())),
-    | CliCommand::Daemon { config, dry_run } => {
-      CliExit::from_code(DaemonProcess::new(&config, dry_run).run_with_writer(err))
+    | CliCommand::Daemon { config, effects } => {
+      CliExit::from_code(DaemonProcess::new(&config, effects).run_with_writer(err))
     },
     | CliCommand::Control { target, command } => run_control(&target, command, context, out, err),
     | CliCommand::Status { target, repo, json, offline } => {

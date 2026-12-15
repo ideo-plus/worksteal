@@ -41,7 +41,7 @@ mod webhook_key;
 pub use acknowledged_launch::AcknowledgedLaunch;
 pub use audit_event_row::AuditEventRow;
 pub use audit_record::AuditRecord;
-pub(crate) use audit_row::reason_code;
+pub(crate) use audit_row::{domain_event_type, reason_code};
 pub use commit_batch::CommitBatch;
 pub use commit_receipt::CommitReceipt;
 pub use confirm_not_started::{ConfirmNotStartedOutcome, OPERATOR_CONFIRMED_NOT_STARTED};

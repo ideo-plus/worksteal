@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use worksteal_domain::{IssueNumber, PrNumber, PriorityTier, RestrictedAction};
-use worksteal_runtime::{ControlRequest, RepoId, TaskUlid};
+use worksteal_runtime::{ControlRequest, DaemonEffects, RepoId, TaskUlid};
 
 use super::{ControlTarget, OptionSet, UsageError};
 
@@ -102,7 +102,17 @@ pub(crate) fn optional_path(set: &OptionSet, name: &str) -> Result<Option<PathBu
 
 /// `--socket`・`--config` から制御ソケットの指定を作る（場所は実行時に決める）。
 pub(crate) fn target(set: &OptionSet) -> Result<ControlTarget, UsageError> {
-  Ok(ControlTarget { socket: optional_path(set, "socket")?, config: optional_path(set, "config")? })
+  Ok(ControlTarget { socket: optional_path(set, "socket")?, config: optional_path(set, "config")?, effects: None })
+}
+
+/// `--observe`・`--dry-run`（同時指定は使い方の誤り）。どちらも無ければ `Production`。
+pub(crate) fn effects(set: &OptionSet) -> Result<DaemonEffects, UsageError> {
+  match (set.flag("observe"), set.flag("dry-run")) {
+    | (true, true) => Err(UsageError::new("--observe and --dry-run cannot be combined")),
+    | (true, false) => Ok(DaemonEffects::Observe),
+    | (false, true) => Ok(DaemonEffects::DryRun),
+    | (false, false) => Ok(DaemonEffects::Production),
+  }
 }
 
 #[cfg(test)]

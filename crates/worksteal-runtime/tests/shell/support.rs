@@ -296,6 +296,6 @@ pub fn restart_daemon(
   let (sender, inbox) = std::sync::mpsc::sync_channel(1);
   drop(sender);
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut daemon = DaemonRunner::new(core, driver.clone(), inbox, log, false);
+  let mut daemon = DaemonRunner::new(core, driver.clone(), inbox, log);
   assert_eq!(daemon.run(Some(ports), &FakeClock::new(TimestampSecs::new(now))), DaemonExit::Stopped);
 }

@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use worksteal_domain::{TaskState, TimestampSecs};
 
 use super::control_route::{response, status, to_inputs};
-use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ShutdownPlan, ShutdownSignal};
+use super::{DaemonExit, DaemonPorts, ListenerCloser, LoopMessage, ObserveAdapters, ShutdownPlan, ShutdownSignal};
 use crate::sync_driver::DriveCheck;
 use crate::{
   ActivityProbe, ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlReply, ControlRequest, ControlResponse,
   DispatchRecord, DriveReport, HeartbeatInput, LogEvent, LogRecord, LogSink, MetricsSnapshot, ObservationInput,
-  OrcaStatusSample, PortBundle, PortError, PortErrorKind, PortFailure, PortRequest, RepoId, RuntimeCore,
-  RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, render_prometheus,
+  ObservationPorts, OrcaStatusSample, PlannedOperation, PortBundle, PortError, PortErrorKind, PortFailure, PortRequest,
+  RepoId, RuntimeCore, RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig,
+  render_prometheus,
 };
 
 /// 保持期限の刈り込みの間隔。
@@ -47,6 +48,33 @@ impl ShellTally {
 fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
   let slot = map.entry(key).or_insert(0);
   *slot = slot.saturating_add(1);
+}
+
+/// ループに貸すポート。観測モードは読み取りのアダプタだけを持ち、要求を配送する口（`PortBundle`）を持たない。
+enum LoopPorts<'p, P> {
+  /// dry-run：ポートなし。
+  None,
+  /// 観測モード：GitHub・ホスト資源・Orca ワーカーの状態の読み手だけ。
+  Observe(&'p mut ObserveAdapters),
+  /// 本番：5 ポート。
+  Production(&'p mut P),
+}
+
+/// 1 回のティックで使うポート。
+enum Stage<'s, 'b> {
+  Production(&'s mut PortBundle<'b>),
+  Observe(&'s mut ObservationPorts<'b>),
+}
+
+impl Stage<'_, '_> {
+  fn observation(&mut self) -> ObservationPorts<'_> {
+    match self {
+      | Self::Production(bundle) => bundle.observation(),
+      | Self::Observe(ports) => {
+        ObservationPorts { github: &mut *ports.github, host: &mut *ports.host, orca: &mut *ports.orca }
+      },
+    }
+  }
 }
 
 /// ループの続け方。
@@ -130,14 +158,16 @@ impl Inbox {
   }
 }
 
-/// 単一イベントループ。`ports` が `None`（`--dry-run`）なら、核はポート要求を出さず、標本採りとポーリングもしない。
+/// 単一イベントループ。計画の核（`S::EMITS_REQUESTS` が偽）は状態を変える制御要求に `DryRun` を返す。dry-run（ポート
+/// なし）は標本採りとポーリングをせず、観測モードは読み取りのポートだけで標本採りとポーリングをする。
 pub struct DaemonRunner<S: CommitSink, W = Box<dyn std::io::Write + Send>> {
   core: RuntimeCore<S>,
   driver: SyncDriver,
   inbox: Inbox,
   log: LogSink<W>,
-  dry_run: bool,
   tally: ShellTally,
+  /// リポジトリごとに直前に info で出した計画の要約（同じ計画の繰り返しは debug に落とす）。
+  last_plans: BTreeMap<Option<RepoId>, serde_json::Value>,
   next_poll: TimestampSecs,
   next_maintenance: TimestampSecs,
   /// 前の回りで `SIGHUP` の再読込をしたか（次の回りは受け口へ譲る）。
@@ -145,14 +175,8 @@ pub struct DaemonRunner<S: CommitSink, W = Box<dyn std::io::Write + Send>> {
 }
 
 impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
-  /// ループを組む。`dry_run` なら状態を変える制御要求に `DryRun` を返す。
-  pub fn new(
-    core: RuntimeCore<S>,
-    driver: SyncDriver,
-    inbox: Receiver<LoopMessage>,
-    log: LogSink<W>,
-    dry_run: bool,
-  ) -> Self {
+  /// ループを組む。
+  pub fn new(core: RuntimeCore<S>, driver: SyncDriver, inbox: Receiver<LoopMessage>, log: LogSink<W>) -> Self {
     Self {
       core,
       driver,
@@ -164,8 +188,8 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
         closer: None,
       },
       log,
-      dry_run,
       tally: ShellTally::default(),
+      last_plans: BTreeMap::new(),
       next_poll: TimestampSecs::new(0),
       next_maintenance: TimestampSecs::new(0),
       reloaded_last_turn: false,
@@ -198,7 +222,19 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
 
   /// `Restarted` を流してから、停止の要求か核の失敗までループする。周期処理は `daemon.tick_interval_sec` ごと。
   pub fn run<P: DaemonPorts>(&mut self, ports: Option<&mut P>, clock: &dyn ClockPort) -> DaemonExit {
-    let mut ports = ports;
+    let ports = match ports {
+      | Some(owner) => LoopPorts::Production(owner),
+      | None => LoopPorts::None,
+    };
+    self.run_loop(ports, clock)
+  }
+
+  /// 観測モードで回す：読み取りのポートだけで標本採りとポーリングをする（要求を配送する口を持たない）。
+  pub fn run_observing(&mut self, adapters: &mut ObserveAdapters, clock: &dyn ClockPort) -> DaemonExit {
+    self.run_loop::<PortBundle<'_>>(LoopPorts::Observe(adapters), clock)
+  }
+
+  fn run_loop<P: DaemonPorts>(&mut self, mut ports: LoopPorts<'_, P>, clock: &dyn ClockPort) -> DaemonExit {
     if let Flow::Stop(exit) = self.input(&mut ports, clock, RuntimeInput::Restarted).1 {
       return exit;
     }
@@ -217,7 +253,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// 再読込の次の回りは受け口へ譲る（待たずに 1 件だけ読む）ので、積まれた入力は飢えない。
   fn turn<P: DaemonPorts>(
     &mut self,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
     clock: &dyn ClockPort,
     next_tick: &mut Instant,
   ) -> Flow {
@@ -235,6 +271,10 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     let yielding = std::mem::take(&mut self.reloaded_last_turn);
     if !yielding && self.inbox.signal.take_reload() {
       self.reloaded_last_turn = true;
+      if matches!(ports, LoopPorts::Observe(_)) {
+        self.emit(clock, LogEvent::ObserveReloadRejected);
+        return Flow::Continue;
+      }
       let handled = self.reload(ports, clock);
       return self.deliver(ports, clock, handled.requests, handled.flow);
     }
@@ -257,7 +297,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// 1 入力を要求がなくなるまで処理する。確定の失敗はログに残して止める。
   fn input<P: DaemonPorts>(
     &mut self,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
     clock: &dyn ClockPort,
     input: RuntimeInput,
   ) -> (Vec<ControlReply>, Flow) {
@@ -270,6 +310,9 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   fn handle(&mut self, clock: &dyn ClockPort, input: RuntimeInput) -> Handled {
     let now = clock.now_secs();
     let outputs = self.core.handle(RuntimeEnvelope { now, input });
+    for planned in self.core.drain_planned() {
+      self.log_planned(clock, &planned);
+    }
     if outputs.fatal.is_some() {
       self.emit(clock, LogEvent::FatalStop);
       return Handled { replies: outputs.replies, requests: Vec::new(), flow: Flow::Stop(DaemonExit::Fatal) };
@@ -280,15 +323,15 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// `handle` が出した要求を、停止の要求を確かめながら実行する（`flow` が止める流れなら実行しない）。
   fn deliver<P: DaemonPorts>(
     &mut self,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
     clock: &dyn ClockPort,
     requests: Vec<PortRequest>,
     flow: Flow,
   ) -> Flow {
-    let (Flow::Continue, Some(owner)) = (&flow, ports.as_deref_mut()) else { return flow };
-    if requests.is_empty() {
+    if matches!(flow, Flow::Stop(_)) || requests.is_empty() {
       return flow;
     }
+    let LoopPorts::Production(owner) = ports else { return self.fatal_without_ports(clock) };
     let inbox = &mut self.inbox;
     let report = self.driver.run_requests(
       &mut self.core,
@@ -301,12 +344,39 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     self.settle(clock, &report)
   }
 
-  /// 要求を実行する前ごとに停止の要求を確かめながら駆動し、配送の失敗をログに出す。
-  fn drive_one(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
+  /// 計画の核は要求を出さないので、配送する口の無いループに要求が来たら核の不整合として止める。
+  fn fatal_without_ports(&mut self, clock: &dyn ClockPort) -> Flow {
+    self.emit(clock, LogEvent::FatalStop);
+    Flow::Stop(DaemonExit::Fatal)
+  }
+
+  /// 計画を構造化ログに出す。判定を含み、そのリポジトリで直前に出した計画と違うものだけ info、ほかは debug。
+  fn log_planned(&mut self, clock: &dyn ClockPort, planned: &PlannedOperation) {
+    let summary = planned.summary();
+    let repeated = self.last_plans.get(&planned.repo) == Some(&summary);
+    let event = if planned.has_decisions() && !repeated {
+      self.last_plans.insert(planned.repo.clone(), summary.clone());
+      LogEvent::PlannedOperation
+    } else {
+      LogEvent::PlannedOperationQuiet
+    };
+    let mut record = LogRecord::new(clock.now_millis(), event);
+    record.repo = planned.repo.clone();
+    record.commit = Some(planned.commit);
+    record.plan = Some(summary);
+    self.log.emit(&record);
+  }
+
+  /// 要求を実行する前ごとに停止の要求を確かめながら駆動し、配送の失敗をログに出す。観測モードは要求を配送する口を
+  /// 持たない（計画の核は要求を出さない）。
+  fn drive_one(&mut self, stage: &mut Stage<'_, '_>, clock: &dyn ClockPort, input: RuntimeInput) -> Flow {
     let handled = self.handle(clock, input);
     if let Flow::Stop(exit) = handled.flow {
       return Flow::Stop(exit);
     }
+    let Stage::Production(ports) = stage else {
+      return if handled.requests.is_empty() { Flow::Continue } else { self.fatal_without_ports(clock) };
+    };
     let inbox = &mut self.inbox;
     let report = self.driver.run_requests(
       &mut self.core,
@@ -342,7 +412,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   fn on_message<P: DaemonPorts>(
     &mut self,
     message: LoopMessage,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
     clock: &dyn ClockPort,
   ) -> Flow {
     match message {
@@ -397,14 +467,18 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// 再読込。設定ファイルを 1 回だけ読み、本番のポートをその内容から先に組み直す。組めなければ核へは
   /// `ConfigReadFailed` として渡し、設定とポートを両方とも現行のまま保つ。核が適用したときだけポートを差し替える。
   /// 核の確定で出た配送は実行せずに返す（呼び手が差し替えた後のポートで実行する。RR46-008）。
-  fn reload<P: DaemonPorts>(&mut self, ports: &mut Option<&mut P>, clock: &dyn ClockPort) -> Handled {
+  fn reload<P: DaemonPorts>(&mut self, ports: &mut LoopPorts<'_, P>, clock: &dyn ClockPort) -> Handled {
     self.emit(clock, LogEvent::ReloadRequested);
-    let (input, staged) = self.stage_reload(ports.as_deref());
+    let owner = match ports {
+      | LoopPorts::Production(owner) => Some(&**owner),
+      | LoopPorts::None | LoopPorts::Observe(_) => None,
+    };
+    let (input, staged) = self.stage_reload(owner);
     let handled = self.handle(clock, RuntimeInput::Config(input));
     match handled.replies.first() {
       | Some(ControlReply::Reloaded(..)) => {
-        if let (Some(fresh), Some(owner)) = (staged, ports.as_deref_mut()) {
-          *owner = fresh;
+        if let (Some(fresh), LoopPorts::Production(owner)) = (staged, ports) {
+          **owner = fresh;
         }
         self.emit(clock, LogEvent::ReloadApplied);
       },
@@ -434,11 +508,11 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     &mut self,
     request: ControlRequest,
     clock: &dyn ClockPort,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
   ) -> (ControlResponse, Handled) {
     let ControlRequest { id, command } = request;
     let idle = Handled { replies: Vec::new(), requests: Vec::new(), flow: Flow::Continue };
-    if self.dry_run && !command.is_read_only() {
+    if !S::EMITS_REQUESTS && !command.is_read_only() {
       return (ControlResponse::error(Some(id), ControlErrorCode::DryRun), idle);
     }
     if let crate::ControlCommand::Status { repo } = &command {
@@ -463,7 +537,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   fn control_inputs<P: DaemonPorts>(
     &mut self,
     command: &crate::ControlCommand,
-    ports: &mut Option<&mut P>,
+    ports: &mut LoopPorts<'_, P>,
     clock: &dyn ClockPort,
     mut last: Handled,
   ) -> Handled {
@@ -485,9 +559,15 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// 保持期限の刈り込み（1 時間ごと）。起動直後の最初のティックだけは、PR の head を観測してから割当と配送を
   /// 行うよう、観測をタイマーより先に回す（REV46-009）。段の間ごとに停止の要求を確かめ、受けていれば残りの段を
   /// 飛ばす（どの段も単独で確定するので飛ばしても壊れない）。`--dry-run`（ポートなし）は周期処理をしない。
-  fn tick<P: DaemonPorts>(&mut self, ports: &mut Option<&mut P>, clock: &dyn ClockPort) -> Flow {
-    let Some(owner) = ports.as_deref_mut() else { return Flow::Continue };
-    let bundle = &mut owner.bundle();
+  fn tick<P: DaemonPorts>(&mut self, ports: &mut LoopPorts<'_, P>, clock: &dyn ClockPort) -> Flow {
+    match ports {
+      | LoopPorts::None => Flow::Continue,
+      | LoopPorts::Production(owner) => self.tick_stage(&mut Stage::Production(&mut owner.bundle()), clock),
+      | LoopPorts::Observe(adapters) => self.tick_stage(&mut Stage::Observe(&mut adapters.observation()), clock),
+    }
+  }
+
+  fn tick_stage(&mut self, bundle: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let first = self.next_poll == TimestampSecs::new(0);
     let flow = self.sample(bundle, clock);
     if self.halted(&flow) {
@@ -519,7 +599,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     matches!(flow, Flow::Stop(_)) || self.inbox.stop_requested()
   }
 
-  fn poll_due(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort) -> Flow {
+  fn poll_due(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let now = clock.now_secs();
     if now < self.next_poll {
       return Flow::Continue;
@@ -533,7 +613,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     self.poll(ports, clock)
   }
 
-  fn maintain(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort) -> Flow {
+  fn maintain(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let now = clock.now_secs();
     if now < self.next_maintenance {
       return Flow::Continue;
@@ -547,8 +627,8 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// ホスト資源と、今のリースの担当・引き継ぎ判定待ちの旧担当の標本を採る。`lsof` は 1 ティックに 1 回だけ
   /// （REV31-006）。`lsof` が失敗したら数えてログに出し、プロセスなしとして続ける（REV46-016）。heavy-queue の札は
   /// `lsof` と別に読めるので、`lsof` が失敗しても捨てない。
-  fn sample(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort) -> Flow {
-    let host = ports.host.sample_budget();
+  fn sample(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
+    let host = ports.observation().host.sample_budget();
     if let Err(error) = &host {
       let source = sample_source(error);
       bump(&mut self.tally.sample_failures, source);
@@ -560,7 +640,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
     }
     let targets = self.sample_targets();
     let worktrees: Vec<_> = targets.iter().filter_map(|t| t.worktree.clone()).collect();
-    let ActivityProbe { activities, process_scan_failure } = ports.host.probe_activities(&worktrees);
+    let ActivityProbe { activities, process_scan_failure } = ports.observation().host.probe_activities(&worktrees);
     if let Some(error) = process_scan_failure {
       bump(&mut self.tally.sample_failures, "lsof");
       let record = LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port("lsof");
@@ -594,12 +674,12 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   /// 担当の Orca の状態。取れなければ `Unknown` にし、失敗をログに出す。
   fn worker_status(
     &mut self,
-    ports: &mut PortBundle<'_>,
+    ports: &mut Stage<'_, '_>,
     clock: &dyn ClockPort,
     target: &SampleTarget,
   ) -> OrcaStatusSample {
     let started = Instant::now();
-    ports.orca.worker_status(&target.dispatch).unwrap_or_else(|error| {
+    ports.observation().orca.worker_status(&target.dispatch).unwrap_or_else(|error| {
       let failure = PortFailure {
         port: "orca",
         kind: error.kind(),
@@ -632,7 +712,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
       .collect()
   }
 
-  fn poll(&mut self, ports: &mut PortBundle<'_>, clock: &dyn ClockPort) -> Flow {
+  fn poll(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let repos: Vec<RepoId> =
       self.core.view().config().repositories().iter().filter_map(|s| RepoId::parse(&s.repo).ok()).collect();
     for repo in repos {
@@ -640,7 +720,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
         return Flow::Continue;
       }
       let started = Instant::now();
-      let input = match ports.github.fetch_repo_snapshot(&repo) {
+      let input = match ports.observation().github.fetch_repo_snapshot(&repo) {
         | Ok(snapshot) => {
           let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
           let mut record = LogRecord::new(clock.now_millis(), LogEvent::PollCompleted)
@@ -664,7 +744,7 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
         return Flow::Stop(exit);
       }
     }
-    self.tally.rate_limit_remaining = ports.github.rate_limit_remaining();
+    self.tally.rate_limit_remaining = ports.observation().github.rate_limit_remaining();
     Flow::Continue
   }
 }
@@ -727,6 +807,6 @@ fn sample_source(error: &PortError) -> &'static str {
 
 impl<S: CommitSink, W> core::fmt::Debug for DaemonRunner<S, W> {
   fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.debug_struct("DaemonRunner").field("dry_run", &self.dry_run).finish_non_exhaustive()
+    f.debug_struct("DaemonRunner").field("planning", &!S::EMITS_REQUESTS).finish_non_exhaustive()
   }
 }

@@ -6,7 +6,7 @@ usage: worksteal <subcommand> [options]
        worksteal --help | -h
        worksteal --version | -V
 
-daemon          --config <path> [--dry-run]
+daemon          --config <path> [--observe | --dry-run]
 enqueue         --repo <repo> --issues <n>[,<n>...] [--parent-issue <n>] [--priority <tier>]
 exclude         --repo <repo> --task <task>
 unexclude       --repo <repo> --task <task>
@@ -17,6 +17,7 @@ pause           [--repo <repo>]
 resume          [--repo <repo>]
 reload
 status          [--repo <repo>] [--json] [--offline --config <path>]
+                [--config <path> --observe | --dry-run]
 verify-epoch    --repo <repo> --task <task> --epoch <epoch>
 report-complete --repo <repo> --task <task> --epoch <epoch>
 report-status   --repo <repo> --task <task> --epoch <epoch> [--pr <n>] [--request-action <action>]
@@ -29,9 +30,10 @@ confirm-not-started  --config <path> --key <idempotency-key> [--dry-run] [--json
 events          --config <path> [--since <id>] [--limit <n>] [--json]
 
 Commands that talk to the daemon find its control socket from --socket <path>,
-then WORKSTEAL_SOCKET, then daemon.work_dir of --config <path> (the dry-run
-socket when daemon.dry_run is true; a daemon started with the --dry-run flag
-alone needs --socket <work_dir>/worksteal.dry-run.sock).
+then WORKSTEAL_SOCKET, then daemon.work_dir of --config <path> (the socket of
+the daemon.effects stage: worksteal.sock, worksteal.observe.sock, or
+worksteal.dry-run.sock; status --observe or --dry-run picks the stage of a
+daemon started with that flag).
 <tier>: merge-queue-recovery | stale-pr-recovery | bug-first | normal
 <action>: force-push | branch-protection-change | design-approval |
           ci-workflow-change-approval | external-repo-operation

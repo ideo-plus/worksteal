@@ -197,6 +197,10 @@ impl<S: CommitSink> RuntimeCore<S> {
   pub const fn sink(&self) -> &S {
     &self.sink
   }
+  /// 計画の核が積んだ計画を取り出す（本番の核は常に空）。
+  pub fn drain_planned(&mut self) -> Vec<PlannedOperation> {
+    self.sink.drain_planned()
+  }
 
   fn on_timer(&mut self, input: TimerInput, now: TimestampSecs, out: &mut RuntimeOutputs) {
     match input {

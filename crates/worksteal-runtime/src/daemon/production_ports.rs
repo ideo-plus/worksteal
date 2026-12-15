@@ -160,7 +160,7 @@ fn shared_agent(config: &ValidatedConfig) -> Result<&str, &'static str> {
 }
 
 /// `lsof`・`sysctl`（macOS の固定の場所、なければ検索パス）と、防護スクリプトが呼ぶ自分自身の実行ファイル。
-fn fixed_programs(search: &OsStr) -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
+pub(super) fn fixed_programs(search: &OsStr) -> Result<(AbsoluteProgram, AbsoluteProgram, PathBuf), &'static str> {
   let locate = |fixed: &str, name: &str| AbsoluteProgram::fixed_or_resolve(Path::new(fixed), name, search);
   let lsof = locate(HostBudgetMonitor::LSOF_PATH, "lsof").map_err(|_| "lsof is unavailable")?;
   let sysctl = locate(HostBudgetMonitor::SYSCTL_PATH, "sysctl").map_err(|_| "sysctl is unavailable")?;
@@ -228,7 +228,7 @@ fn register_repositories(
 }
 
 /// 子プロセスへ渡す環境変数の許可リスト（`PATH` と `HOME` だけ）。
-fn child_env(search: &OsStr, home: Option<&str>) -> Vec<(EnvVarName, String)> {
+pub(super) fn child_env(search: &OsStr, home: Option<&str>) -> Vec<(EnvVarName, String)> {
   let path = search.to_str().map(str::to_string);
   [("PATH", path), ("HOME", home.map(str::to_string))]
     .into_iter()
@@ -242,7 +242,7 @@ fn start_gate(config: &ValidatedConfig, env: &[(EnvVarName, String)]) -> Result<
   Ok(StartGateClient::new(program, env.to_vec()))
 }
 
-fn token(config: &ValidatedConfig) -> Result<Option<SecretValue>, &'static str> {
+pub(super) fn token(config: &ValidatedConfig) -> Result<Option<SecretValue>, &'static str> {
   match &config.polling().auth {
     | PollingAuthSource::GhCli => Ok(None),
     | PollingAuthSource::TokenEnv(name) => {
@@ -261,7 +261,7 @@ fn layout(work_dir: &Path, clone: &str, orca_repo_id: &str, prefix: &str) -> Res
 }
 
 /// `heavy_queue.binary_path` は絶対パスならそのまま、名前だけなら検索パスから引く（既定は `heavy-queue`）。
-fn host_monitor(
+pub(super) fn host_monitor(
   config: &ValidatedConfig,
   (sysctl, lsof): (AbsoluteProgram, AbsoluteProgram),
   env: Vec<(EnvVarName, String)>,

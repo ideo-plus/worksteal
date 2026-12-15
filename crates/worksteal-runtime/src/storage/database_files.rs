@@ -19,6 +19,19 @@ pub(super) fn main_length(path: &Path) -> Result<Option<u64>, StoreError> {
   Ok(length)
 }
 
+/// 本体がまだ無い（作られていない）なら真。空でない WAL だけが残る状態は `IncompleteWal`、リンクはあるのに
+/// 先が無い（宙ぶらりんのリンク）状態は誤り。空の `-wal`・`-shm` だけが残る状態は無いものとみなす。
+pub(super) fn is_absent(path: &Path) -> Result<bool, StoreError> {
+  if main_length(path)?.is_some() {
+    return Ok(false);
+  }
+  match fs::symlink_metadata(path) {
+    | Ok(_) => Err(StoreError::Io(io::Error::new(io::ErrorKind::NotFound, "the database symlink has no target"))),
+    | Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+    | Err(error) => Err(StoreError::Io(error)),
+  }
+}
+
 /// 本体が未作成なら、残存 WAL とリンク循環を検査したうえで実体先を排他作成し `true` を返す。
 pub(super) fn create_missing(path: &Path) -> Result<bool, StoreError> {
   if file_length(path)?.is_some() {

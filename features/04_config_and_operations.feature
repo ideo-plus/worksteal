@@ -63,6 +63,24 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
       Then ワーカー割当などの予定された操作一覧が構造化出力される
       And Orca ワーカー起動・Git 作業ツリー変更・GitHub 更新・SQLite 書き込みは一切発生しない
 
+    @SC-047 @REQ-WS-002
+    Scenario: DB の無い新規導入でも --dry-run は空の状態から評価し DB を作らない
+      Given 状態 DB のファイルが存在しない
+      When worksteal を --dry-run オプション付きで実行する
+      Then デーモンは空の初期状態から起動し、status は全状態 0 件を返す
+      And 状態 DB のファイルは作られない
+
+    @SC-048 @REQ-WS-038
+    Scenario: 観測モードは GitHub を読んで取り込み、割当は予定として出すだけで書き込みを一切行わない
+      Given 状態 DB のファイルが存在しない
+      And 持ち主の無い開いた Issue #120 と、空きワーカー "worker-1" を持つリポジトリが存在する
+      When worksteal を観測モードで実行する
+      Then Issue #120 は新しいタスクとして取り込まれ、status に Queued として現れる
+      And "worker-1" への割当が予定された操作として構造化出力される
+      And タスクは新しく Assigned にならず、新しいリースも epoch の発行も状態に残らない
+      And /metrics と status が応答する
+      And Orca ワーカーの起動・停止・通知、Git 作業ツリーの変更、GitHub の更新、状態 DB の内容の変更は一切発生しない
+
     @SC-027 @REQ-WS-003
     Scenario: 即時 pause で自動割当を停止し resume で整合状態のまま再開する
       Given 実行可能な Issue #101 と空きワーカー "worker-1" が存在する

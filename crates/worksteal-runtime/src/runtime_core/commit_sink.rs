@@ -5,11 +5,17 @@ use worksteal_domain::TimestampSecs;
 use super::InterruptState;
 use crate::{CommitBatch, CommitReceipt, IdempotencyKey, PreparedStep, SqliteStore, StoreError};
 
-/// 確定の書き込み口。`EMITS_REQUESTS` が偽の核は、どの入力でもポート要求を 1 つも出さない
-/// （要求はすべて `RuntimeCore::request` を通り、そこで落とす）。
+/// 確定の書き込み口。`EMITS_REQUESTS` が偽の核（計画の核。dry-run と観測モード）は、どの入力でもポート要求を
+/// 1 つも出さず（要求はすべて `RuntimeCore::request` を通り、そこで落とす）、割当の判定（`assign_one` とその下流の
+/// 割当・引き継ぎ・エスカレーション）の確定を計画として書くだけでメモリに取り込まない。
 pub trait CommitSink {
-  /// ポート要求を出すか（dry-run は `false`）。
+  /// ポート要求を出し、割当の判定の確定を取り込むか（計画の核は `false`）。
   const EMITS_REQUESTS: bool;
+
+  /// 計画として積んだステップを取り出す（計画の核だけが積む。ループは取り出して構造化ログに出し、捨てる）。
+  fn drain_planned(&mut self) -> Vec<super::PlannedOperation> {
+    Vec::new()
+  }
 
   /// ドメインの差分と行の束を 1 トランザクションで書く。
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError>;

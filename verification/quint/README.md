@@ -106,6 +106,7 @@ Using the exact same logic as `quint-check` in `.github/workflows/ci.yml` (`quin
   - `SC-022`, `SC-023`, `SC-024` (`REQ-WS-031`): startup YAML syntax, unknown keys, types, and `forbidden_models` glob matching boundary checks (PBT scope).
   - `SC-033` (`REQ-WS-027`, `REQ-WS-029`): Lean 4 7 theorems on the Rust Functional Core, `worksteal-lint` (`syn` AST linter), and ITF 1:1 MBT replay.
   - `SC-034` (`REQ-WS-030`): HTTP `GET /metrics` exposure and token non-exposure log checks.
+  - `SC-047` (`REQ-WS-002`): starting `--dry-run` without a state database file (the model has no notion of a database file; its `init` is the empty initial state, and the Rust tests check that the empty state equals a freshly created database and that no file is created).
 
 ---
 

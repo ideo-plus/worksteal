@@ -386,8 +386,8 @@ fn sc_044_lowered_host_budget_limit_blocks_launch_before_next_sample() {
 fn absent_lookup_skips_start_gate_when_stop_signal_arrives() {
   use std::cell::Cell;
   use worksteal_runtime::{
-    DispatchId, FakeOrca, IdempotencyKey, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortRequest, RepoId,
-    RuntimeEnvelope, StartGateVerdict, SyncDriver, WorkerLaunch, WorkerLookup,
+    DispatchId, FakeOrca, IdempotencyKey, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle, PortError,
+    PortRequest, RepoId, RuntimeEnvelope, StartGateVerdict, SyncDriver, WorkerLaunch, WorkerLookup,
   };
 
   struct StopOnLookupOrca<'a> {
@@ -421,11 +421,14 @@ fn absent_lookup_skips_start_gate_when_stop_signal_arrives() {
         | None => WorkerLookup::Absent,
       })
     }
-    fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-      self.inner.worker_status(dispatch)
-    }
     fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
       self.inner.stop_worker(dispatch)
+    }
+  }
+
+  impl OrcaStatusPort for StopOnLookupOrca<'_> {
+    fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+      self.inner.worker_status(dispatch)
     }
   }
 

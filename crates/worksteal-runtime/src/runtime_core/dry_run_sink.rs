@@ -25,9 +25,13 @@ impl DryRunSink {
 impl CommitSink for DryRunSink {
   const EMITS_REQUESTS: bool = false;
 
+  fn drain_planned(&mut self) -> Vec<PlannedOperation> {
+    std::mem::take(&mut self.planned)
+  }
+
   fn persist(&mut self, step: PreparedStep, batch: &CommitBatch) -> Result<CommitReceipt, StoreError> {
     let repo = step.outcome_repo().and_then(|key| step.interns().repo_id(key).cloned());
-    self.last_commit = step.base_seq().saturating_add(1);
+    self.last_commit = self.last_commit.max(step.base_seq()).saturating_add(1);
     self.planned.push(PlannedOperation {
       commit: self.last_commit,
       repo,

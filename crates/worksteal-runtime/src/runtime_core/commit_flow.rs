@@ -47,6 +47,42 @@ impl<S: CommitSink> RuntimeCore<S> {
     }
   }
 
+  /// `apply_command_with` と同じ準備をして、確定を計画として書くだけでメモリに取り込まない（計画の核の割当の判定）。
+  /// 書けたら真。拒否は監査して偽。
+  pub(super) fn plan_command_with(
+    &mut self,
+    command: GatewayCommand,
+    extra: CommitBatch,
+    unsafe_tree: Option<WorktreePath>,
+    now: TimestampSecs,
+    out: &mut RuntimeOutputs,
+  ) -> bool {
+    match self.gateway.prepare(command, now) {
+      | Ok(step) => {
+        let hints = RenderHints { unsafe_tree, ..RenderHints::default() };
+        let Some(rows) = self.render_effects(&step, hints, out) else { return false };
+        let mut batch = extra;
+        batch.outbox.splice(0..0, rows);
+        self.plan_step(step, &batch, out)
+      },
+      | Err(error) => {
+        self.reject_command(extra, error, now, out);
+        false
+      },
+    }
+  }
+
+  /// 準備済みのステップを計画として書くだけで、ゲートウェイにもメモリの写しにも取り込まない。失敗は `fatal`。
+  pub(super) fn plan_step(&mut self, step: PreparedStep, batch: &CommitBatch, out: &mut RuntimeOutputs) -> bool {
+    match self.sink.persist(step, batch) {
+      | Ok(_) => true,
+      | Err(error) => {
+        out.fatal = Some(FatalError::Store(error));
+        false
+      },
+    }
+  }
+
   /// 拒否を監査行に残して `Rejected` で応答する。添えた行も書く。
   pub(super) fn reject_command(
     &mut self,
@@ -67,6 +103,10 @@ impl<S: CommitSink> RuntimeCore<S> {
     mut batch: CommitBatch,
     out: &mut RuntimeOutputs,
   ) -> Option<TransitionOutcome> {
+    if !S::EMITS_REQUESTS && step.next_epoch() != self.gateway.scheduler().next_epoch {
+      out.fatal = Some(FatalError::Inconsistent("a planning core adopted an epoch outside the assignment path".into()));
+      return None;
+    }
     for row in self.removed_launches(&step) {
       batch.transitions.push(OutboxTransition {
         located_dispatch: None,

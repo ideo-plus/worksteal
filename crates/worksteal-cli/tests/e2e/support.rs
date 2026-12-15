@@ -167,19 +167,25 @@ pub struct Daemon {
 impl Daemon {
   /// `worksteal daemon --config <config> [--dry-run]` を起こし、ソケットが `status` に答えるまで待つ。
   pub fn start(dir: &Scratch, command: Command, dry_run: bool) -> Self {
+    if dry_run {
+      Self::start_with(dir, command, Some("--dry-run"), "worksteal.dry-run.sock")
+    } else {
+      Self::start_with(dir, command, None, "worksteal.sock")
+    }
+  }
+
+  /// `worksteal daemon --config <config> [<flag>]` を起こし、`<work_dir>/<socket>` が `status` に答えるまで待つ。
+  pub fn start_with(dir: &Scratch, command: Command, flag: Option<&str>, socket: &str) -> Self {
     let mut command = command;
     let (stdout_path, stderr_path) = (dir.join("daemon.out"), dir.join("daemon.err"));
     command.arg("daemon").arg("--config").arg(dir.join("worksteal.yaml"));
-    if dry_run {
-      command.arg("--dry-run");
-    }
+    command.args(flag);
     command
       .stdin(Stdio::null())
       .stdout(fs::File::create(&stdout_path).expect("stdout file"))
       .stderr(fs::File::create(&stderr_path).expect("stderr file"));
     let child = command.spawn().expect("spawn daemon");
-    let file = if dry_run { "worksteal.dry-run.sock" } else { "worksteal.sock" };
-    let daemon = Self { child: Some(child), socket: dir.join("w").join(file), stdout_path, stderr_path };
+    let daemon = Self { child: Some(child), socket: dir.join("w").join(socket), stdout_path, stderr_path };
     let socket = daemon.socket.display().to_string();
     let ready = wait_for(Duration::from_secs(30), || code(&run(dir, &["status", "--socket", &socket])) == 0);
     assert!(
@@ -188,6 +194,13 @@ impl Daemon {
       fs::read_to_string(&daemon.stderr_path).unwrap_or_default()
     );
     daemon
+  }
+
+  /// `kill -<signal>` を送る。
+  pub fn signal(&self, signal: &str) {
+    let pid = self.child.as_ref().expect("running").id().to_string();
+    let status = Command::new("/bin/kill").arg(format!("-{signal}")).arg(pid).status().expect("kill");
+    assert!(status.success());
   }
 
   pub fn socket_arg(&self) -> String {

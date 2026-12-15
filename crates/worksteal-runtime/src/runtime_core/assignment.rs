@@ -29,6 +29,8 @@ pub(super) enum Assignment {
   Parked,
   /// 引き継げないのでタスクを `Escalated` にした（世代は進めない）。
   Escalated,
+  /// 計画の核：割当かエスカレーションを計画として書いただけで、状態は変わらない。
+  Planned,
   /// 準備を拒否した（監査行を書いた。状態は変わらない）。
   Failed(GatewayError),
   /// 確定できなかった（`fatal`、またはエスカレーションの拒否の応答を出力済み）。
@@ -242,6 +244,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       }
     }
     let batch = CommitBatch { outbox: rows, ..CommitBatch::default() };
+    if !S::EMITS_REQUESTS {
+      return if self.plan_step(step, &batch, out) { Assignment::Planned } else { Assignment::Aborted };
+    }
     if self.commit_step(step, batch, out).is_some() { Assignment::Assigned } else { Assignment::Aborted }
   }
 
@@ -296,6 +301,10 @@ impl<S: CommitSink> RuntimeCore<S> {
       summary: json!({ "reason": reason }),
     };
     let batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
+    if !S::EMITS_REQUESTS {
+      let planned = self.plan_command_with(command, batch, prior.worktree.clone(), now, out);
+      return if planned { Assignment::Planned } else { Assignment::Aborted };
+    }
     match self.apply_command_with(command, batch, prior.worktree.clone(), now, out) {
       | Some(_) => Assignment::Escalated,
       | None => Assignment::Aborted,
