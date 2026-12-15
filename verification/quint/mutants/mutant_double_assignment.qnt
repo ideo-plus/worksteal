@@ -39,6 +39,7 @@ module mutant_double_assignment {
         W::repo_configs' = W::repo_configs,
         W::global_paused' = W::global_paused,
         W::dry_run' = W::dry_run,
+        W::observe_mode' = W::observe_mode,
         W::host_res' = W::host_res,
         W::github' = W::github,
         W::now' = W::now,

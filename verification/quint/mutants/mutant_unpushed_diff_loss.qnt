@@ -37,6 +37,7 @@ module mutant_unpushed_diff_loss {
         W::repo_configs' = W::repo_configs,
         W::global_paused' = W::global_paused,
         W::dry_run' = W::dry_run,
+        W::observe_mode' = W::observe_mode,
         W::host_res' = W::host_res,
         W::github' = W::github,
         W::next_epoch' = W::next_epoch,

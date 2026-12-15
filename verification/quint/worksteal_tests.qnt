@@ -1,5 +1,5 @@
 // -*- mode: Quint; -*-
-// Deterministic Gherkin acceptance scenario tests (SC-001..SC-043) and
+// Deterministic Gherkin acceptance scenario tests (SC-001..SC-048, except SC-047) and
 // exhaustive action reachability verification for `verification/quint/worksteal.qnt`.
 // Note: Identifier `invariant` is intentionally avoided throughout for Veil compatibility.
 
@@ -807,5 +807,150 @@ module worksteal_tests {
         next_epoch == 2,
         tasks.get(1).state == Assigned,
         metrics.stale_epoch_rejections == 1,
+      })
+
+  // ---------------------------------------------------------------------------
+  // Observe mode (REQ-WS-038, SC-048) and plan-only evaluation (REQ-WS-002)
+  // ---------------------------------------------------------------------------
+
+  // SC-048: from an empty state, observe mode ingests an unowned open issue as a Queued
+  // task and only plans its assignment: no Assigned task, no lease, no epoch.
+  run sc048ObserveIngestAndPlanOnlyTest =
+    init
+      .then(setObserveMode(true))
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(beginPlanRound)
+      .then(dryRunEvaluate(1, 1))
+      .expect(and {
+        inv,
+        observe_mode,
+        tasks.get(1).state == Queued,
+        tasks.get(1).active_lease == None,
+        workers.get(1).status == WorkerIdle,
+        next_epoch == 0,
+        ghost.plans == Set({ round: 1, repo: 1, worker: 1, key: 1, kind: PlanAssign, from_worker: 0 }),
+      })
+      .then(setObserveMode(false))
+      .then(assignTask(1, 1))
+      .expect(and {
+        inv,
+        ghost.plans == Set(),
+        tasks.get(1).state == Assigned,
+        next_epoch == 1,
+      })
+
+  // SC-048 negative guard: assignTask MUST fail in observe mode (.fail())
+  run sc048ObserveAssignFailTest =
+    init
+      .then(setObserveMode(true))
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1).fail())
+
+  // Observe mode plans the escalating steal branch without escalating or notifying
+  run observeStealEscalatePlanOnlyTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(updateWorktreeState(1, WtNoPrUnpushedDiff, false))
+      .then(heartbeatFastFail(1, OrcaErrored))
+      .then(advanceTime(30))
+      .then(cooldownExpire(1))
+      .then(setObserveMode(true))
+      .then(beginPlanRound)
+      .then(dryRunEvaluateSteal(2, 1, 1))
+      .expect(and {
+        inv,
+        tasks.get(1).state == Queued,
+        tasks.get(1).escalated_reason == EscNone,
+        tasks.get(1).worktree_state == WtNoPrUnpushedDiff,
+        metrics.lieutenant_notifications == 0,
+        next_epoch == 1,
+        ghost.plans == Set({ round: 1, repo: 1, worker: 2, key: 1, kind: PlanStealEscalate, from_worker: 1 }),
+      })
+
+  // Negative guard: the escalating stealTask MUST fail in observe mode (.fail())
+  run observeStealEscalateFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(updateWorktreeState(1, WtNoPrUnpushedDiff, false))
+      .then(heartbeatFastFail(1, OrcaErrored))
+      .then(advanceTime(30))
+      .then(cooldownExpire(1))
+      .then(setObserveMode(true))
+      .then(stealTask(2, 1, 1).fail())
+
+  // Observe mode plans the handover steal branch without a new lease or epoch
+  run observeStealHandoverPlanOnlyTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(updateWorktreeState(1, WtNoPrUnpushedDiff, true))
+      .then(heartbeatFastFail(1, OrcaErrored))
+      .then(advanceTime(30))
+      .then(cooldownExpire(1))
+      .then(setObserveMode(true))
+      .then(beginPlanRound)
+      .then(dryRunEvaluateSteal(2, 1, 1))
+      .expect(and {
+        inv,
+        tasks.get(1).state == Queued,
+        tasks.get(1).last_worker == Some(1),
+        tasks.get(1).last_worktree_action == WtNone,
+        workers.get(2).status == WorkerIdle,
+        next_epoch == 1,
+        ghost.plans == Set({ round: 1, repo: 1, worker: 2, key: 1, kind: PlanStealHandover, from_worker: 1 }),
+      })
+
+  // REQ-WS-002: one plan per repo per round; a new round may plan again
+  run planHeadPerRepoPerRoundTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(2, 1, Set(6), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(3, 2, Set(5), None, Normal, WtNoPrClean, true))
+      .then(setDryRun(true))
+      .then(beginPlanRound)
+      .then(dryRunEvaluate(1, 1))
+      .then(beginPlanRound)
+      .then(dryRunEvaluate(2, 2))
+      .then(dryRunEvaluate(3, 3))
+      .expect(and {
+        inv,
+        ghost.plan_round == 2,
+        ghost.plans == Set(
+          { round: 2, repo: 1, worker: 2, key: 2, kind: PlanAssign, from_worker: 0 },
+          { round: 2, repo: 2, worker: 3, key: 3, kind: PlanAssign, from_worker: 0 }
+        ),
+        next_epoch == 0,
+      })
+
+  // Negative guard: a second plan for the same repo in the same round MUST fail (.fail())
+  run planHeadSecondPlanSameRepoFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(enqueueTask(2, 1, Set(6), None, Normal, WtNoPrClean, true))
+      .then(setObserveMode(true))
+      .then(beginPlanRound)
+      .then(dryRunEvaluate(1, 1))
+      .then(dryRunEvaluate(2, 2).fail())
+
+  // Observe mode reflects heartbeat, issue close, and lease expiry of a lease held at entry
+  run observeIngestsHeartbeatAndExpiryTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(setObserveMode(true))
+      .then(heartbeatExtend(1, true, false))
+      .then(syncGitHubCloseIssue(1))
+      .then(advanceTime(1021))
+      .then(heartbeatExpireLease(1))
+      .expect(and {
+        inv,
+        observe_mode,
+        github.closed_issues.contains(1),
+        tasks.get(1).state == Cooldown,
+        tasks.get(1).active_lease == None,
+        workers.get(1).status == WorkerFaulted,
+        next_epoch == 1,
       })
 }
