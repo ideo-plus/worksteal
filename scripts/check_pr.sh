@@ -93,10 +93,11 @@ lean_relevant_changes() {
 }
 
 if lean_relevant_changes; then
-  echo "==> [11/11] lean-aeneas zero gates (drift, lake build, transitive axioms, sorry/admit)"
-  bash verification/lean-aeneas/scripts/verify.sh
+  # lake build の全体と証明の検査は CI だけで流す。手元では抽出のドリフト検査だけを流す（Issue #107）。
+  echo "==> [11/11] lean-aeneas extraction drift check (lake build and proof checks run in CI)"
+  bash verification/lean-aeneas/scripts/extract.sh --check
 else
-  echo "==> [11/11] lean-aeneas zero gates: skipped (no Lean-relevant changes against origin/main)"
+  echo "==> [11/11] lean-aeneas extraction drift check: skipped (no Lean-relevant changes against origin/main)"
 fi
 
 echo "check_pr.sh: ALL CHECKS PASSED."

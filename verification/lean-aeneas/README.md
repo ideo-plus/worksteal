@@ -21,7 +21,8 @@ This directory is an independent Lean 4 project that automatically extracts `cra
 | `SynCheckJudgeProofs/` | Proofs for judge threshold boundaries, monotonicity, decision tables, layer boundaries, and lock-sequence scans |
 | `AxiomAudit.lean` | Transitive axiom audit (verifies full import coverage of proof files, traverses all constants in extracted models and proof modules, and checks existence and `collectAxioms` of required theorems) |
 | `scripts/extract.sh` | Re-extraction of both crates (`--check` verifies zero drift) |
-| `scripts/verify.sh` | Unified verification of all five zero-gate conditions |
+| `scripts/verify.sh` | Unified verification of all five zero-gate conditions (CI only) |
+| `scripts/lean_lock.py` | Machine-wide lock that lets one local extraction run at a time |
 
 ## Proof Progress (As of Stage 2 Addendum #26)
 
@@ -61,17 +62,19 @@ All four proof modules for the `tools/syn-check/judge` judge (`SynCheckJudgeProo
 
 ## How to Run
 
-Run the scripts directly. The CI `Lean 4 Aeneas Zero Gates` job runs the same `verify.sh` on every pull request that touches Lean-relevant inputs, so a local run is optional. Never run `lake` inside `.aeneas/backends/lean` (doing so unpacks dependency packages into the shared installation).
+Locally, run only the extraction (Charon and Aeneas). The full `lake build` and the proof checks (`verify.sh`) run only in CI: the `Lean 4 Aeneas Zero Gates` job runs `verify.sh` on every pull request that touches Lean-relevant inputs, and `verify.sh` refuses to run outside GitHub Actions.
+
+`extract.sh` takes one machine-wide lock (`$HOME/.cache/worksteal/lean.lock`, overridable with `WORKSTEAL_LEAN_LOCK_FILE`) before it runs anything, so at most one extraction runs on the machine at a time and a second run waits for the first. The kernel releases the lock when the holder exits, however it exits. A run started under the lock does not wait for itself, and GitHub Actions takes no lock. Never run `.aeneas/charon` or `.aeneas/aeneas` directly, since that bypasses the lock. Never run `lake` inside `.aeneas/backends/lean` (doing so unpacks dependency packages into the shared installation).
 
 ```sh
 # Re-extract (updates WorkstealDomain.lean and SynCheckJudge.lean)
 bash verification/lean-aeneas/scripts/extract.sh
 
-# Run all five zero-gate conditions
-bash verification/lean-aeneas/scripts/verify.sh
+# Check that the committed models match a fresh extraction (zero drift)
+bash verification/lean-aeneas/scripts/extract.sh --check
 ```
 
-Step `[11/11]` of `scripts/check_pr.sh` runs `verify.sh` (requiring Lean tools such as Aeneas, Charon, and `elan`) whenever any of the following holds, and skips it only when none hold:
+Step `[11/11]` of `scripts/check_pr.sh` runs the drift check `extract.sh --check` (requiring Aeneas, Charon, and the Rust nightly that Charon needs) whenever any of the following holds, and skips it only when none hold:
 
 - The merge base with `origin/main` cannot be determined (fail-safe execution).
 - The diff from the merge base (committed or uncommitted) touches any monitored path.

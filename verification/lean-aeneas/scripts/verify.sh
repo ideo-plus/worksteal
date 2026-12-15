@@ -4,6 +4,13 @@ unset CDPATH
 
 LEAN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
+# lake build の全体と証明の検査は CI（Lean 4 Aeneas Zero Gates）だけで流す（Issue #107）。
+# 手元では抽出のドリフト検査（extract.sh --check）だけを流す。
+if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  echo "ERROR: verify.sh (full lake build and proof checks) runs only in CI. Locally, run 'bash verification/lean-aeneas/scripts/extract.sh --check' and let the PR's Lean 4 Aeneas Zero Gates job run the rest." >&2
+  exit 2
+fi
+
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
 
 echo "==> [1/5] Drift check (Charon + Aeneas re-extraction of worksteal-domain and syn-check judge)"
