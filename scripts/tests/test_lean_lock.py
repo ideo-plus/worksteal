@@ -7,7 +7,9 @@ without running Charon or Aeneas.
 
 from __future__ import annotations
 
+import fcntl
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -103,6 +105,60 @@ class LeanLockTest(unittest.TestCase):
         _, err = second.communicate(timeout=10)
         self.assertEqual(second.returncode, 7)
         self.assertIn("waiting for it to finish", err)
+
+    def wait_for_file(self, path: Path) -> str:
+        deadline = time.monotonic() + 10
+        while not path.exists() or not path.read_text().strip():
+            self.assertLess(time.monotonic(), deadline, f"{path} was not written")
+            time.sleep(0.05)
+        return path.read_text().strip()
+
+    def assert_gone(self, pid: int) -> None:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            self.assertLess(
+                time.monotonic(), deadline, f"process {pid} outlived the lock"
+            )
+            time.sleep(0.05)
+
+    def assert_lock_free(self) -> None:
+        fd = os.open(self.lock, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_sigterm_reaches_the_commands_children_before_the_lock_is_released(
+        self,
+    ) -> None:
+        pid_file = self.tmp / "grandchild.pid"
+        script = f"sleep 60 & echo $! > {pid_file}; wait"
+        run = self.start(
+            [sys.executable, "-I", str(LEAN_LOCK), str(self.lock), "bash", "-c", script]
+        )
+        grandchild = int(self.wait_for_file(pid_file))
+        run.send_signal(signal.SIGTERM)
+        run.communicate(timeout=20)
+        self.assertEqual(run.returncode, 128 + signal.SIGTERM)
+        self.assert_gone(grandchild)
+        self.assert_lock_free()
+
+    def test_leftovers_of_a_finished_command_end_before_the_lock_is_released(
+        self,
+    ) -> None:
+        pid_file = self.tmp / "leftover.pid"
+        script = f"sleep 60 & echo $! > {pid_file}"
+        run = self.start(
+            [sys.executable, "-I", str(LEAN_LOCK), str(self.lock), "bash", "-c", script]
+        )
+        run.communicate(timeout=20)
+        self.assertEqual(run.returncode, 0)
+        self.assert_gone(int(self.wait_for_file(pid_file)))
+        self.assert_lock_free()
 
     def test_extract_waits_for_the_lock_before_doing_anything(self) -> None:
         self.hold_lock()
