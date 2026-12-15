@@ -98,18 +98,14 @@ Feature: YAML 設定検証・運用安全網・マルチリポジトリ・二段
       Then "j5ik2o/fraktor-rs" の Idle ワーカーは "ideo-plus/worksteal" の Issue #110 をスティールしない
       And 各リポジトリは自身の max_workers と許可モデル制約を独立して適用する
 
+    # 2026-12-15 の heavy-queue の引退に合わせ、ホスト資源上限を kern.num_files だけにした（Q2 の改訂）。
+    # 同時 Lean ビルド数と同時 Apalache 実行数の例は、数える元が無くなったので外した。
     @SC-029 @REQ-WS-007
-    Scenario Outline: グローバルホスト資源上限到達時は全リポジトリ横断で新規割当を抑止する
+    Scenario: グローバルホスト資源上限到達時は全リポジトリ横断で新規割当を抑止する
       Given リポジトリ "ideo-plus/worksteal" と "j5ik2o/fraktor-rs" の双方に実行可能タスクと Idle ワーカーが存在する
-      When ホスト資源監視が "<resource_pressure>" を報告する
+      When ホスト資源監視が kern.num_files 使用率が 0.50 上限に到達（500 permille 以上）したことを報告する
       Then 全リポジトリ横断で新規タスク割当および新規ワーカー起動が抑止される
       And 資源使用率が上限未満へ回復した後に割当が再開される
-
-      Examples:
-        | resource_pressure                                              |
-        | kern.num_files 使用率が 0.50 上限に到達（500 permille 以上）   |
-        | 同時 Lean ビルド数が max_concurrent_lean_builds 上限に到達     |
-        | 同時 Apalache 実行数が max_concurrent_apalache_runs 上限に到達 |
 
   Rule: ハイブリッド投入・二段観測冪等収束・検証ゲート・可観測性・再起動復元を満たす
 
