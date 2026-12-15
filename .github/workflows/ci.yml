@@ -189,6 +189,61 @@ jobs:
             esac
           done
 
+  quint-apalache:
+    name: Quint Apalache (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: bounded
+            spec: verification/quint/worksteal_bounded.qnt
+            max_steps: "4"
+          - name: main
+            spec: verification/quint/worksteal.qnt
+            max_steps: "3"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      # Apalache 0.62.4 はクラスファイル版 65（Java 21）でビルドされている。
+      - name: Set up Java (Apalache runtime)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Quint は package.json の devDependencies で版を固定し、package-lock.json どおりに導入する。
+      - name: Install pinned Quint CLI
+        run: npm ci
+
+      # quint verify は初回に Apalache（固定版 Quint の既定 0.62.4）を releases/download から取得して ~/.quint に置く。
+      - name: Cache Apalache distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint/apalache-dist-*
+          key: quint-apalache-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Run quint verify --backend=apalache
+        env:
+          SPEC: ${{ matrix.spec }}
+          MAX_STEPS: ${{ matrix.max_steps }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          node_modules/.bin/quint verify --backend=apalache --max-steps="${MAX_STEPS}" --invariant=inv "${SPEC}" 2>&1 | tee "${log}"
+          if ! grep -Fq 'No violation found' "${log}"; then
+            echo "::error::quint verify did not report 'No violation found' for ${SPEC}."
+            exit 1
+          fi
+
   rust-check:
     name: Rust Format, Clippy & Tests
     runs-on: ubuntu-latest
@@ -533,6 +588,7 @@ jobs:
     needs:
       - docs-and-spec-check
       - quint-check
+      - quint-apalache
       - rust-check
       - syn-check
       - aislop-check
@@ -542,6 +598,7 @@ jobs:
         env:
           DOCS_RESULT: ${{ needs.docs-and-spec-check.result }}
           QUINT_RESULT: ${{ needs.quint-check.result }}
+          APALACHE_RESULT: ${{ needs.quint-apalache.result }}
           RUST_RESULT: ${{ needs.rust-check.result }}
           SYN_RESULT: ${{ needs.syn-check.result }}
           AISLOP_RESULT: ${{ needs.aislop-check.result }}
@@ -549,12 +606,14 @@ jobs:
         run: |
           echo "docs-and-spec-check: ${DOCS_RESULT}"
           echo "quint-check: ${QUINT_RESULT}"
+          echo "quint-apalache: ${APALACHE_RESULT}"
           echo "rust-check: ${RUST_RESULT}"
           echo "syn-check: ${SYN_RESULT}"
           echo "aislop-check: ${AISLOP_RESULT}"
           echo "lean-verify-gate: ${LEAN_GATE_RESULT}"
           if [ "${DOCS_RESULT}" != "success" ] || \
              [ "${QUINT_RESULT}" != "success" ] || \
+             [ "${APALACHE_RESULT}" != "success" ] || \
              [ "${RUST_RESULT}" != "success" ] || \
              [ "${SYN_RESULT}" != "success" ] || \
              [ "${AISLOP_RESULT}" != "success" ] || \
