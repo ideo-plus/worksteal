@@ -268,6 +268,25 @@ fn audit_rows_resolve_external_ids_and_record_gateway_operations() {
 }
 
 #[test]
+fn host_budget_samples_are_audited_only_when_dispatch_permission_changes() {
+  let mut fixture = Fixture::new();
+  for (now, healthy) in [(1, true), (2, true), (3, false), (4, false), (5, false), (6, true), (7, true)] {
+    assert!(fixture.apply(GatewayCommand::Pool(PoolCommand::SetHostBudget { budget: budget(healthy) }), now));
+  }
+  let db = fixture.raw();
+  let mut statement = db
+    .prepare("SELECT summary FROM audit_events WHERE event_type = 'GatewayHostBudgetChanged' ORDER BY id")
+    .expect("query");
+  let summaries: Vec<String> =
+    statement.query_map([], |row| row.get(0)).expect("rows").collect::<Result<_, _>>().expect("collect");
+  assert_eq!(
+    summaries,
+    vec![r#"{"allows_dispatch":false}"#.to_string(), r#"{"allows_dispatch":true}"#.to_string()],
+    "one row per change of allows_dispatch, none for repeated samples"
+  );
+}
+
+#[test]
 fn outbox_and_dispatch_tables_follow_the_stage_3c_contract() {
   let mut fixture = seeded();
   assert!(fixture.apply(schedule(), 100));
