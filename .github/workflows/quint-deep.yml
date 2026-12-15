@@ -76,6 +76,12 @@ jobs:
               outcome="exhausted the state space, no violation"
               ;;
             124)
+              # 違反を出力している途中で枠が切れた場合も、ログに残った違反は失敗にする。
+              # TLC は "Invariant <名前> is violated" を、Quint は "[violation]" を出す。
+              if grep -Eq 'is violated|\[violation\]' "${log}"; then
+                echo "::error::TLC reported a violation before the ${TLC_BUDGET_SECONDS}s budget ran out."
+                exit 1
+              fi
               outcome="no violation within the ${TLC_BUDGET_SECONDS}s budget (stopped at the budget)"
               ;;
             *)
