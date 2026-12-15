@@ -1,0 +1,129 @@
+name: Quint Deep Checks
+
+# 週 1 回の深い検査（Issue #101）。必須チェックには入れない。
+# Apalache の有界版と本体は ci.yml の quint-apalache ジョブ（CI Gate の下）で PR と merge_group ごとに流す。
+# TLC の時相の検査は、Quint が生成する TLC 設定に弱公平性（WF）が入らず Stuttering の反例が出るため入れない。
+on:
+  schedule:
+    # 毎週月曜 03:00（JST）
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/101-measure-apalache
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tlc-safety:
+    name: TLC safety (bounded, time-boxed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # TLC の探索に与える時間（秒）。Quint の CLI には TLC の深さや状態数の上限が無いため、時間で区切る。
+      TLC_BUDGET_SECONDS: "1200"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      # TLC は Apalache の配布物（apalache.jar）に入っているものを Quint が使う。Java 21 が要る。
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install pinned Quint CLI
+        run: npm ci
+
+      - name: Restore Apalache distribution
+        id: apalache-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint/apalache-dist-*
+          key: quint-apalache-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      # キャッシュが無いときは、初期状態だけを調べる Apalache の実行で Quint に配布物を取得させる。
+      - name: Fetch Apalache distribution through Quint
+        if: steps.apalache-cache.outputs.cache-hit != 'true'
+        run: node_modules/.bin/quint verify --backend=apalache --max-steps=0 --invariant=inv verification/quint/worksteal_bounded.qnt
+
+      - name: Run TLC safety check on worksteal_bounded.qnt
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          started=$(date +%s)
+          status=0
+          timeout --kill-after=30 "${TLC_BUDGET_SECONDS}" \
+            node_modules/.bin/quint verify --backend=tlc --invariant=inv verification/quint/worksteal_bounded.qnt 2>&1 | tee "${log}" || status=$?
+          elapsed=$(( $(date +%s) - started ))
+          progress="$(grep -E 'distinct states' "${log}" | tail -n 1 || true)"
+          case "${status}" in
+            0)
+              if ! grep -Fq 'No violation found' "${log}"; then
+                echo "::error::TLC exited 0 without reporting 'No violation found'."
+                exit 1
+              fi
+              outcome="exhausted the state space, no violation"
+              ;;
+            124)
+              outcome="no violation within the ${TLC_BUDGET_SECONDS}s budget (stopped at the budget)"
+              ;;
+            *)
+              echo "::error::TLC reported a violation or failed (exit ${status})."
+              exit 1
+              ;;
+          esac
+          {
+            echo "TLC safety (worksteal_bounded.qnt, inv): ${outcome}, ${elapsed}s"
+            echo "Last progress: ${progress:-none reported}"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  veil:
+    name: Veil exhaustive check (bounded)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install pinned Quint CLI
+        run: npm ci
+
+      # Quint は初回に elan・Lean・Veil を ~/.quint/veil に入れてビルドする。
+      - name: Cache Quint Veil workspace
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint/veil
+          key: quint-veil-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Run Veil exhaustive check on worksteal_bounded.qnt
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          started=$(date +%s)
+          node_modules/.bin/quint verify --backend=veil --invariant=inv verification/quint/worksteal_bounded.qnt 2>&1 | tee "${log}"
+          elapsed=$(( $(date +%s) - started ))
+          if ! grep -Fq 'No violation found' "${log}"; then
+            echo "::error::Veil did not report 'No violation found'."
+            exit 1
+          fi
+          explored="$(grep -E 'Explored [0-9]+ states' "${log}" | tail -n 1 || true)"
+          echo "Veil (worksteal_bounded.qnt, inv): ${explored:-state count not reported}, ${elapsed}s" | tee -a "${GITHUB_STEP_SUMMARY}"
