@@ -8,9 +8,6 @@ on:
     # 毎週月曜 03:00（JST）
     - cron: "0 18 * * 0"
   workflow_dispatch:
-  push:
-    branches:
-      - ci/101-measure-apalache
 
 permissions:
   contents: read
@@ -23,10 +20,11 @@ jobs:
   tlc-safety:
     name: TLC safety (bounded, time-boxed)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       # TLC の探索に与える時間（秒）。Quint の CLI には TLC の深さや状態数の上限が無いため、時間で区切る。
-      TLC_BUDGET_SECONDS: "1200"
+      # 2026-12-15 の GitHub ホストの実行では、58,260,880 状態の全探索に 1135 秒かかった。
+      TLC_BUDGET_SECONDS: "1500"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
