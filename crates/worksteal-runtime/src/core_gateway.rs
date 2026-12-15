@@ -206,7 +206,11 @@ impl CoreGateway {
         scratch.set_host_budget(budget);
         let mut step = self.base_step(now);
         step.host_budget = scratch.host_budget;
-        Ok(step.with_audit(GatewayAudit::HostBudgetChanged { allows_dispatch: budget.allows_dispatch() }))
+        let allows_dispatch = budget.allows_dispatch();
+        if allows_dispatch == self.scheduler.host_budget.allows_dispatch() {
+          return Ok(step);
+        }
+        Ok(step.with_audit(GatewayAudit::HostBudgetChanged { allows_dispatch }))
       },
       | PoolCommand::SetPaused { repo, paused } => {
         self.prepare_on_pool(&repo, now, |pool, _| Ok(set_pool_paused(pool, paused)))
