@@ -57,7 +57,7 @@ fn execute(command: CliCommand, context: &CliContext<'_>, out: &mut dyn Write, e
   }
 }
 
-/// `worksteal <version>`。git の中でビルドしたときは ` (<commit>)` を添える（`-dirty` は未コミットの変更あり）。
+/// `worksteal <version>`。git の中でビルドしたときは ` (<commit>)` を添える。
 fn version_line() -> String {
   match option_env!("WORKSTEAL_BUILD_COMMIT") {
     | Some(commit) => format!("worksteal {} ({commit})", env!("CARGO_PKG_VERSION")),
@@ -93,8 +93,10 @@ mod tests {
   #[test]
   fn version_flags_print_package_version_and_report_closed_output() {
     let context = CliContext::from_process();
-    let expected = format!("{}\n", version_line());
-    assert!(expected.starts_with(&format!("worksteal {} (", env!("CARGO_PKG_VERSION"))), "{expected}");
+    let expected = match option_env!("WORKSTEAL_BUILD_COMMIT") {
+      | Some(commit) => format!("worksteal {} ({commit})\n", env!("CARGO_PKG_VERSION")),
+      | None => format!("worksteal {}\n", env!("CARGO_PKG_VERSION")),
+    };
     for flag in ["--version", "-V"] {
       let mut out = Vec::new();
       let mut err = Vec::new();
