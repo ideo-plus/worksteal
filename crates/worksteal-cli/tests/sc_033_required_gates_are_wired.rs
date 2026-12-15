@@ -1,6 +1,7 @@
 //! SC-033（REQ-WS-027・REQ-WS-029）：必須の関門がローカルの `scripts/check_pr.sh` と CI の両方に配線されている。
 //! Lean 4 の検証・Quint の検査（型・試験・ミュータント）・MBT のコーパスとリプレイ・PBT・`syn-check`（WS-LINT）・
 //! `check_docs_consistency.py`（SC と試験の機械照合を含む）のどの段を外しても、この試験が落ちる。
+//! Lean 4 の `lake build` の全体と証明の検査は CI だけで流し、ローカルでは抽出のドリフト検査を流す（Issue #107）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ fn sc_033_check_pr_runs_every_required_gate() {
       "cargo test --workspace --locked",
       "cargo test --quiet --locked --workspace --manifest-path tools/syn-check/Cargo.toml",
       "--manifest-path tools/syn-check/Cargo.toml -- --format json crates",
-      "bash verification/lean-aeneas/scripts/verify.sh",
+      "bash verification/lean-aeneas/scripts/extract.sh --check",
     ],
   );
 }

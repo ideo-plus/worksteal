@@ -31,7 +31,11 @@ class LeanLockTest(unittest.TestCase):
         self.lock = self.tmp / "lean.lock"
         self.release = self.tmp / "release"
         self.started = self.tmp / "started"
-        self.env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "WORKSTEAL_LEAN_LOCK_HELD")}
+        self.env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GITHUB_ACTIONS", "WORKSTEAL_LEAN_LOCK_HELD")
+        }
         self.env["WORKSTEAL_LEAN_LOCK_FILE"] = str(self.lock)
         self.env["AENEAS_DIR"] = str(self.tmp / "no-aeneas")
         (self.tmp / "no-aeneas").mkdir()
@@ -50,14 +54,32 @@ class LeanLockTest(unittest.TestCase):
             f"pathlib.Path({str(self.started)!r}).touch()\n"
             f"while not pathlib.Path({str(self.release)!r}).exists(): time.sleep(0.05)\n"
         )
-        self.holder = subprocess.Popen([sys.executable, "-I", str(LEAN_LOCK), str(self.lock), sys.executable, "-c", waiter])
+        self.holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                str(LEAN_LOCK),
+                str(self.lock),
+                sys.executable,
+                "-c",
+                waiter,
+            ]
+        )
         deadline = time.monotonic() + 10
         while not self.started.exists():
             self.assertLess(time.monotonic(), deadline, "the lock holder did not start")
             time.sleep(0.05)
 
-    def start(self, argv: list[str], env: dict[str, str] | None = None) -> subprocess.Popen[str]:
-        return subprocess.Popen(argv, env=env or self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def start(
+        self, argv: list[str], env: dict[str, str] | None = None
+    ) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            argv,
+            env=env or self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
     def assert_still_waiting(self, proc: subprocess.Popen[str]) -> None:
         time.sleep(1.0)
@@ -65,7 +87,17 @@ class LeanLockTest(unittest.TestCase):
 
     def test_second_run_waits_for_the_first_and_keeps_its_exit_status(self) -> None:
         self.hold_lock()
-        second = self.start([sys.executable, "-I", str(LEAN_LOCK), str(self.lock), sys.executable, "-c", "raise SystemExit(7)"])
+        second = self.start(
+            [
+                sys.executable,
+                "-I",
+                str(LEAN_LOCK),
+                str(self.lock),
+                sys.executable,
+                "-c",
+                "raise SystemExit(7)",
+            ]
+        )
         self.assert_still_waiting(second)
         self.release.touch()
         _, err = second.communicate(timeout=10)
@@ -101,7 +133,13 @@ class LeanLockTest(unittest.TestCase):
         self.assertIn("AENEAS_DIR=", err)
 
     def test_verify_refuses_to_run_outside_ci(self) -> None:
-        verify = subprocess.run(["bash", str(VERIFY)], env=self.env, capture_output=True, text=True, timeout=30)
+        verify = subprocess.run(
+            ["bash", str(VERIFY)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
         self.assertEqual(verify.returncode, 2)
         self.assertIn("runs only in CI", verify.stderr)
 

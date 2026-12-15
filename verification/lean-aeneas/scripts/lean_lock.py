@@ -28,7 +28,11 @@ def main(argv: list[str]) -> int:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print(f"lean_lock: another Lean run holds {path}; waiting for it to finish", file=sys.stderr, flush=True)
+        print(
+            f"lean_lock: another Lean run holds {path}; waiting for it to finish",
+            file=sys.stderr,
+            flush=True,
+        )
         fcntl.flock(fd, fcntl.LOCK_EX)
     child = subprocess.Popen(command)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
