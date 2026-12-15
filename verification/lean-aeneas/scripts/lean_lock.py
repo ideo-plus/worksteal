@@ -15,6 +15,7 @@ status is the command's (128 + N when it is killed by signal N).
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import os
 import signal
@@ -80,10 +81,9 @@ def main(argv: list[str]) -> int:
     child = subprocess.Popen(command, process_group=0)
 
     def pass_on(number: int, _frame: object) -> None:
-        try:
+        # The group may have ended between the signal and this call; then there is no one to tell.
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(child.pid, number)
-        except ProcessLookupError:
-            pass
 
     for passed in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(passed, pass_on)
