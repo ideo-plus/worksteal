@@ -98,6 +98,9 @@ impl StepArgs {
       | "recoverWorker" => ActionCall::RecoverWorker(a.int(0)?),
       | "daemonRestart" => ActionCall::DaemonRestart,
       | "advanceTime" => ActionCall::AdvanceTime(a.int(0)?),
+      | "dryRunEvaluateSteal" => ActionCall::DryRunEvaluateSteal(a.int(0)?, a.int(1)?, a.int(2)?),
+      | "beginPlanRound" => ActionCall::BeginPlanRound,
+      | "setObserveMode" => ActionCall::SetObserveMode(a.bool(0)?),
       | other => return Err(format!("unknown action {other}")),
     };
     a.arity(expected_arity(&call))?;
@@ -111,6 +114,7 @@ const fn expected_arity(call: &ActionCall) -> usize {
     | ActionCall::ObserveGitHub { .. } => 6,
     | ActionCall::AttachPr(..) => 4,
     | ActionCall::StealTask(..)
+    | ActionCall::DryRunEvaluateSteal(..)
     | ActionCall::SetTaskExcluded(..)
     | ActionCall::UpdateWorktreeState(..)
     | ActionCall::HeartbeatExtend(..)
@@ -127,7 +131,7 @@ const fn expected_arity(call: &ActionCall) -> usize {
     | ActionCall::RequestRestrictedAction(..)
     | ActionCall::ManualResolveEscalated(..)
     | ActionCall::SetRepoPause(..) => 2,
-    | ActionCall::DaemonRestart => 0,
+    | ActionCall::DaemonRestart | ActionCall::BeginPlanRound => 0,
     | _ => 1,
   }
 }

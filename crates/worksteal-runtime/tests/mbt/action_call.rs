@@ -1,4 +1,4 @@
-//! Quint の 31 action（引数つき）。
+//! Quint の 34 action（引数つき）。
 
 use worksteal_domain::{OrcaWorkerStatus, PriorityTier, RestrictedAction, WorktreePolicy};
 
@@ -41,6 +41,10 @@ pub enum ActionCall {
   AssignTask(u64, u64),
   /// `dryRunEvaluate(worker, key)`。
   DryRunEvaluate(u64, u64),
+  /// `dryRunEvaluateSteal(new, key, old)`（計画専用のスティールの評価）。
+  DryRunEvaluateSteal(u64, u64, u64),
+  /// `beginPlanRound`（計画の巡の区切り。状態は変えない）。
+  BeginPlanRound,
   /// `stealTask(new, key, old)`。
   StealTask(u64, u64, u64),
   /// `attachPr(worker, key, pr, epoch)`。
@@ -88,6 +92,8 @@ pub enum ActionCall {
   SetRepoPause(u64, bool),
   /// `setDryRun`。
   SetDryRun(bool),
+  /// `setObserveMode`（観測モード。計画専用の `dry_run` も一緒に立てる）。
+  SetObserveMode(bool),
   /// `reloadRepoConfig(repo, max_workers, policy, schema_valid)`。
   ReloadRepoConfig(u64, u64, WorktreePolicy, bool),
   /// `updateHostResources(kern, lean, apalache)`。
@@ -101,8 +107,8 @@ pub enum ActionCall {
 }
 
 impl ActionCall {
-  /// 全 31 action の名前（Quint の表記）。
-  pub const NAMES: [&'static str; 31] = [
+  /// 全 34 action の名前（Quint の表記）。
+  pub const NAMES: [&'static str; 34] = [
     "enqueueTask",
     "syncGitHubCloseIssue",
     "syncGitHubAddBlocker",
@@ -134,6 +140,9 @@ impl ActionCall {
     "recoverWorker",
     "daemonRestart",
     "advanceTime",
+    "dryRunEvaluateSteal",
+    "beginPlanRound",
+    "setObserveMode",
   ];
 
   /// Quint の action 名。
@@ -170,6 +179,9 @@ impl ActionCall {
       | Self::RecoverWorker(..) => 28,
       | Self::DaemonRestart => 29,
       | Self::AdvanceTime(..) => 30,
+      | Self::DryRunEvaluateSteal(..) => 31,
+      | Self::BeginPlanRound => 32,
+      | Self::SetObserveMode(..) => 33,
     };
     Self::NAMES[index]
   }

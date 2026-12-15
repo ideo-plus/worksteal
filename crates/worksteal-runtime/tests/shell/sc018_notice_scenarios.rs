@@ -457,7 +457,7 @@ fn sc_018_the_path_never_reaches_logs_metrics_or_status() {
   let log = LogSink::new(Box::new(captured.clone()), LogLevel::Debug);
   let core = world.core.take().expect("core");
   let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
-  let mut daemon = DaemonRunner::new(core, driver, inbox, log, false);
+  let mut daemon = DaemonRunner::new(core, driver, inbox, log);
   let mut ports = PortBundle {
     github: &mut world.github,
     git: &mut world.git,
@@ -729,7 +729,7 @@ fn sc_018_logs_from_before_escalation_through_failures_never_carry_the_path() {
     let log = LogSink::new(Box::new(captured.clone()), LogLevel::Debug);
     let core = world.core.take().expect("core");
     let driver = worksteal_runtime::SyncDriver::new(world.config_path(), crate::support::env());
-    let mut daemon = DaemonRunner::new(core, driver, inbox, log, false);
+    let mut daemon = DaemonRunner::new(core, driver, inbox, log);
     let mut ports = PortBundle {
       github: &mut world.github,
       git: &mut world.git,

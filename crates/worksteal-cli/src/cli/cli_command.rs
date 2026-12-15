@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use worksteal_runtime::{ControlCommand, IdempotencyKey, RepoId};
+use worksteal_runtime::{ControlCommand, DaemonEffects, IdempotencyKey, RepoId};
 
 use super::ControlTarget;
 
@@ -13,12 +13,12 @@ pub enum CliCommand {
   Help,
   /// `--version` / `-V`：バージョンを標準出力へ書いて 0。
   Version,
-  /// `daemon --config <path> [--dry-run]`。
+  /// `daemon --config <path> [--observe | --dry-run]`。
   Daemon {
     /// 設定ファイル。
     config: PathBuf,
-    /// `--dry-run`。
-    dry_run: bool,
+    /// CLI で指定した副作用の段階（`--observe`・`--dry-run`。無ければ `Production`）。
+    effects: DaemonEffects,
   },
   /// 制御ソケットへ 1 要求を送るサブコマンド（`enqueue` … `report-status`、`status` を除く）。
   Control {
@@ -27,7 +27,7 @@ pub enum CliCommand {
     /// 送る要求。
     command: ControlCommand,
   },
-  /// `status [--repo] [--json] [--offline --config <path>]`。
+  /// `status [--repo] [--json] [--offline --config <path>] [--observe | --dry-run]`。
   Status {
     /// ソケットの指定（`--offline` のときは `config` だけを使う）。
     target: ControlTarget,

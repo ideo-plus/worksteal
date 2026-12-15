@@ -33,7 +33,7 @@ fn runner(
   let (sender, inbox) = mpsc::sync_channel(capacity);
   let driver = SyncDriver::new(daemon.config_path(), env);
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  (DaemonRunner::new(core, driver, inbox, log, false), sender)
+  (DaemonRunner::new(core, driver, inbox, log), sender)
 }
 
 struct SlowHost(FakeHostBudget, Duration);

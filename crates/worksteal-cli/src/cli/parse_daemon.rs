@@ -5,10 +5,10 @@ use lexopt::Parser;
 use super::value_parsers;
 use super::{CliCommand, OptionSet, UsageError};
 
-/// `--config <path> [--dry-run]`。
+/// `--config <path> [--observe | --dry-run]`。
 pub(crate) fn parse_daemon(parser: &mut Parser) -> Result<CliCommand, UsageError> {
-  let Some(set) = OptionSet::collect(parser, &["config"], &["dry-run"])? else {
+  let Some(set) = OptionSet::collect(parser, &["config"], &["dry-run", "observe"])? else {
     return Ok(CliCommand::Help);
   };
-  Ok(CliCommand::Daemon { config: value_parsers::path(&set, "config")?, dry_run: set.flag("dry-run") })
+  Ok(CliCommand::Daemon { config: value_parsers::path(&set, "config")?, effects: value_parsers::effects(&set)? })
 }

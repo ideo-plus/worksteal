@@ -14,6 +14,11 @@ pub(crate) struct AuditRow {
   pub(crate) summary: Value,
 }
 
+/// ドメインのイベントの監査上の名前（`audit_events.event_type`）。
+pub(crate) fn domain_event_type(event: &DomainEvent) -> &'static str {
+  domain_audit(event, &KeyInternTable::default()).event_type
+}
+
 /// ドメインのイベントを監査行にする。`event_type` は `Debug` 表現に頼らず明示する。
 pub(crate) fn domain_audit(event: &DomainEvent, interns: &KeyInternTable) -> AuditRow {
   let worker = |key: WorkerKey| worker_text(interns, key);

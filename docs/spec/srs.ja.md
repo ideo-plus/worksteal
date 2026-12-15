@@ -114,8 +114,8 @@ flowchart LR
 - **性質区分**：安全性
 - **検証手段**：MBT, PBT
 - **根拠要件**：Q1
-- **受け入れシナリオ**：`SC-026`
-- **要求文**：`--dry-run` が有効な状態にある間、システムは割当・スティーリング・エスカレーションの判定結果（`DomainEffect` 一覧）を構造化出力するのみとし、Orca ワーカー操作、Git 作業ツリー変更、GitHub 更新、および永続状態変更の副作用を一切実行してはならない。
+- **受け入れシナリオ**：`SC-026`, `SC-047`
+- **要求文**：`--dry-run` が有効な状態にある間、システムは割当・スティーリング・エスカレーションの判定結果（`DomainEffect` 一覧）を構造化出力するのみとし、Orca ワーカー操作、Git 作業ツリー変更、GitHub 更新、および永続状態変更の副作用を一切実行してはならない。`--dry-run` は外部の状態（GitHub・ホスト資源・Orca）を読まない。1 回のスケジューリングの巡回で出力する予定は、割当とスティーリングを合わせて、リポジトリごとに高々 1 件とする。状態 DB のファイルが存在しないとき、システムは DB を作らずに空の初期状態から評価しなければならない。
 
 #### REQ-WS-003：即時 `pause` および `resume`
 - **EARS 区分**：Event-driven
@@ -132,6 +132,14 @@ flowchart LR
 - **根拠要件**：Q1, Q9
 - **受け入れシナリオ**：`SC-020`, `SC-021`
 - **要求文**：もしタスクまたはリカバリ手順が未保存差分の破棄、`git push --force`、ブランチ削除による履歴破壊（`RestrictedAction::ForcePush` 領域に包含）、またはブランチ保護の解除を伴う場合、システムはその操作を一切実行してはならず、対象タスクを `Escalated` へ遷移させなければならない。
+
+#### REQ-WS-038：副作用の無い観測モード
+- **EARS 区分**：State-driven
+- **性質区分**：安全性
+- **検証手段**：Quint, MBT, PBT（性質：任意の観測の列に対して、発行済みのフェンシング `epoch` の計数が変わらず、新しく `Assigned` になるタスクが無い）
+- **根拠要件**：Q1
+- **受け入れシナリオ**：`SC-048`
+- **要求文**：観測モードが有効な状態にある間、システムは `--dry-run` と同じ状態遷移の規則に従い、外部の状態を読むことだけを違いとしなければならない。システムは GitHub の状態・ホスト資源・Orca ワーカーの状態を読み、観測の結果（持ち主の無い開いた Issue からの新しいタスク、PR・ラベル・クローズの観測）をメモリ上の状態に取り込み、制御ソケットの `status` と `/metrics` に応答し、割当とスティーリングの予定された判定を構造化出力しなければならない。フェンシングの `epoch` を発行する判定と、それに付随するエスカレーションは、メモリ上の状態を変えてはならない（観測モードの間に新しく `Assigned` になるタスクも、新しく発行されるリースも無い）。取り込んだ遷移（試行上限での失効・即時失敗、制限付き操作の要求）による `Escalated` への遷移はメモリ上の状態に反映する。Issue クローズの猶予の超過は、`REQ-WS-037` のとおりタスクを `AwaitingIssueClose` のまま保つ。取り込んだ遷移が生む担当の Orca Bot への通知（閉じ漏れの警告を含む）は、予定された操作として出力するだけとし、送ってはならない。システムは Orca ワーカーの起動・停止・通知、Git 作業ツリーの変更、GitHub の更新、状態 DB の内容（主ファイルと WAL のフレーム）の変更を一切行ってはならず、DB のファイルが存在しないときは DB を作らずに空の初期状態から始めなければならない。
 
 ### 4.2 マルチリポジトリ分離とグローバル資源上限（Q2）
 
@@ -196,7 +204,7 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q5
 - **受け入れシナリオ**：`SC-001`, `SC-004`, `SC-039`
-- **要求文**：システムは各ワーカーに固有の `LocalDeque`（自身が作成した PR がマージキューに入るまでの追撃修正・レビュー対応・派生子タスクを保持）と、リポジトリ内で共有する `GlobalPriorityQueue` を備え、滞留時間が `stale_pr_threshold_sec`（既定 3600 秒）を超過した未解決 PR を `StalePrRecovery` へ昇格させつつ、空きワーカーに対しては `GlobalPriorityQueue` の最高優先度 `MergeQueueRecovery` を最優先し、それ以外の通常選択では自身の `LocalDeque`、次いで `GlobalPriorityQueue` の「① マージキュー脱落リカバリ（`MergeQueueRecovery`）→ ② 1 時間超滞留 PR・CI/レビュー回収（`StalePrRecovery`）→ ③ バグ修正（`BugFirst`）→ ④ 通常タスク（`Normal`）」の厳格な優先順でタスクを選択しなければならない。
+- **要求文**：システムは各ワーカーに固有の `LocalDeque`（自身が作成した PR がマージキューに入るまでの追撃修正・レビュー対応・派生子タスクを保持）と、リポジトリ内で共有する `GlobalPriorityQueue` を備え、滞留時間が `stale_pr_threshold_sec`（既定 3600 秒）を超過した未解決 PR を `StalePrRecovery` へ昇格させつつ、空きワーカーに対しては `GlobalPriorityQueue` の最高優先度 `MergeQueueRecovery` を最優先し、それ以外の通常選択では自身の `LocalDeque`、次いで `GlobalPriorityQueue` の「① マージキュー脱落リカバリ（`MergeQueueRecovery`）→ ② 1 時間超滞留 PR・CI/レビュー回収（`StalePrRecovery`）→ ③ バグ修正（`BugFirst`）→ ④ 通常タスク（`Normal`）」の厳格な優先順でタスクを選択しなければならない。同じ選択の層の中では、キューの順で決める。`MergeQueueRecovery` と `GlobalPriorityQueue` の同じ段階は最も早く投入したタスク（FIFO）、`LocalDeque` は先頭の項目から選ぶ。
 
 #### REQ-WS-012：マージキュー投入時点での担当ワーカー解放
 - **EARS 区分**：Event-driven
@@ -494,7 +502,7 @@ Quint 仕様が「前提条件が厳しすぎて遷移できないため違反 0
 
 | 確定要件 | 要件要約 | SRS 要求 ID | Gherkin シナリオ ID | 検証層 | 設計・スキーマ参照先 |
 | --- | --- | --- | --- | --- | --- |
-| Q1 | `launchd` 常駐＋CLI、`--dry-run`、即時 `pause`/`resume`、非破壊操作 | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
+| Q1 | `launchd` 常駐＋CLI、`--dry-run`、観測モード、即時 `pause`/`resume`、非破壊操作 | `REQ-WS-001`, `REQ-WS-002`, `REQ-WS-003`, `REQ-WS-004`, `REQ-WS-033`, `REQ-WS-038` | `SC-001`, `SC-020`, `SC-021`, `SC-026`, `SC-027`, `SC-035`, `SC-047`, `SC-048` | Lean 4, Quint, MBT, PBT, AST リンタ | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q2 | 複数リポジトリプール分離＋グローバルホスト資源上限 | `REQ-WS-005`, `REQ-WS-006`, `REQ-WS-007` | `SC-002`, `SC-028`, `SC-029`, `SC-036` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |
 | Q3 | GitHub 一次真実同期（DAG `blocked by`）＋ローカル明示操作ハイブリッド | `REQ-WS-008`, `REQ-WS-009`, `REQ-WS-034`, `REQ-WS-035`, `REQ-WS-036` | `SC-001`, `SC-003`, `SC-030`, `SC-037`, `SC-038`, `SC-039`, `SC-040`, `SC-041` | Lean 4, Quint, MBT | [domain-and-crates.md](../design/domain-and-crates.md) |
 | Q4 | ローカル Webhook＋定期 GraphQL ポーリングの同一冪等遷移関数集約＋マージ後照合 | `REQ-WS-010`, `REQ-WS-037` | `SC-031`, `SC-032`, `SC-042`, `SC-043` | Quint, MBT, PBT | [domain-and-crates.md](../design/domain-and-crates.md), [config-schema.md](../design/config-schema.md) |

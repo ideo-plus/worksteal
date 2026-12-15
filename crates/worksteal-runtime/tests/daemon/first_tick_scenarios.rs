@@ -11,8 +11,8 @@ use worksteal_domain::{IssueNumber, Permille, PriorityTier};
 use worksteal_runtime::{
   ControlInput, ControlReply, DaemonExit, DaemonRunner, DispatchId, EnvSnapshot, FakeClock, FakeGitHub,
   FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitHubPort, HostBudgetSample, IssueSnapshot, LogLevel,
-  LogSink, OrcaPort, OrcaStatusSample, PortBundle, PortError, RepoId, RepoSnapshot, RuntimeEnvelope, RuntimeInput,
-  ShutdownPlan, ShutdownSignal, StartGateVerdict, StartupOutcome, SyncDriver, TaskControl, TaskSnapshot,
+  LogSink, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle, PortError, RepoId, RepoSnapshot, RuntimeEnvelope,
+  RuntimeInput, ShutdownPlan, ShutdownSignal, StartGateVerdict, StartupOutcome, SyncDriver, TaskControl, TaskSnapshot,
   TaskSnapshotRequest, WorkerLaunch, WorktreePath,
 };
 
@@ -67,12 +67,14 @@ impl OrcaPort for TracedOrca {
     }
     self.0.lookup_worker(key, run, stop)
   }
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    self.0.worker_status(dispatch)
-  }
-
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.0.stop_worker(dispatch)
+  }
+}
+
+impl OrcaStatusPort for TracedOrca {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.0.worker_status(dispatch)
   }
 }
 
@@ -106,7 +108,7 @@ fn first_tick(pause: bool) -> Vec<&'static str> {
   let (sender, inbox) = mpsc::sync_channel(8);
   let signal = ShutdownSignal::new();
   let log = LogSink::new(Box::new(std::io::sink()), LogLevel::Info);
-  let mut runner = DaemonRunner::new(core, SyncDriver::new(daemon.config_path(), env), inbox, log, false)
+  let mut runner = DaemonRunner::new(core, SyncDriver::new(daemon.config_path(), env), inbox, log)
     .with_shutdown_signal(signal.clone());
   let trace = Trace::default();
   let sample = HostBudgetSample {

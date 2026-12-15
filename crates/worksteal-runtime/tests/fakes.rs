@@ -10,9 +10,9 @@ use worksteal_runtime::{
   ChildWorktreePlan, ClockPort, DispatchId, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier,
   FakeOrca, GateDenial, GitCall, GitHubCall, GitHubPort, GitWorktreePort, HostBudgetPort, HostBudgetSample, HostCall,
   IdempotencyKey, IssueSnapshot, LieutenantMessage, LieutenantNotice, LieutenantNotifierPort, ModelName, OrcaCall,
-  OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoId, RepoSnapshot,
-  StartGateVerdict, TaskSnapshotRequest, TaskUlid, WorkerId, WorkerLaunch, WorktreeActivity, WorktreeAssignment,
-  WorktreeBase, WorktreeInspection, WorktreePath,
+  OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, PullRequestSnapshot, RepoId,
+  RepoSnapshot, StartGateVerdict, TaskSnapshotRequest, TaskUlid, WorkerId, WorkerLaunch, WorktreeActivity,
+  WorktreeAssignment, WorktreeBase, WorktreeInspection, WorktreePath,
 };
 
 const ULID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";

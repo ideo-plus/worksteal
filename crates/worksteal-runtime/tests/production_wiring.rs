@@ -11,9 +11,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 use worksteal_domain::FencingEpoch;
 use worksteal_runtime::{
-  ChildWorktreePlan, ConfigErrorCode, DaemonPorts, DaemonProcess, EnvSnapshot, IdempotencyKey, LieutenantMessage,
-  LieutenantNotice, PortErrorKind, ProductionPorts, RepoId, SecretValue, ShutdownPlan, SocketPath, StartupOutcome,
-  StartupSequence, TaskUlid, ValidatedConfig, WorktreeBase,
+  ChildWorktreePlan, ConfigErrorCode, DaemonEffects, DaemonPorts, DaemonProcess, EnvSnapshot, IdempotencyKey,
+  LieutenantMessage, LieutenantNotice, PortErrorKind, ProductionPorts, RepoId, SecretValue, ShutdownPlan, SocketPath,
+  StartupOutcome, StartupSequence, TaskUlid, ValidatedConfig, WorktreeBase,
 };
 
 const SECRET_ENV: &str = "WS_TEST_WEBHOOK_SECRET";
@@ -92,13 +92,20 @@ fn production_bind_starts_control_webhook_and_metrics_listeners() {
   let config = config(dir.path(), "", "claude");
   let (inbox, _keep) = mpsc::sync_channel(8);
   let secret = SecretValue::from_string("test-only-secret".into());
-  let listeners = StartupSequence::bind(&config, &socket(dir.path()), &inbox, false, secret).expect("bound");
+  let listeners =
+    StartupSequence::bind(&config, &socket(dir.path()), &inbox, DaemonEffects::Production, secret).expect("bound");
   assert_eq!(listeners.len(), 3, "control, webhook and metrics");
   assert!(listeners.stop(&ShutdownPlan::within(std::time::Duration::from_secs(10))));
-  let missing = StartupSequence::bind(&config, &socket(dir.path()), &inbox, false, None);
+  let missing = StartupSequence::bind(&config, &socket(dir.path()), &inbox, DaemonEffects::Production, None);
   assert_eq!(missing.err().map(|outcome| outcome.exit_code()), Some(3), "no secret, no webhook listener");
   assert!(!socket(dir.path()).as_path().exists(), "REV46-008: the control socket bound before the failure is removed");
-  let again = StartupSequence::bind(&config, &socket(dir.path()), &inbox, false, SecretValue::from_string("s".into()));
+  let again = StartupSequence::bind(
+    &config,
+    &socket(dir.path()),
+    &inbox,
+    DaemonEffects::Production,
+    SecretValue::from_string("s".into()),
+  );
   assert!(again.expect("the control socket can be bound again").stop(&ShutdownPlan::within(Duration::from_secs(10))));
 }
 
@@ -115,7 +122,7 @@ fn a_non_loopback_metrics_address_is_still_refused_by_the_listener_with_exit_cod
   drop(config);
   let (inbox, _keep) = mpsc::sync_channel(8);
   let secret = SecretValue::from_string("test-only-secret".into());
-  let refused = StartupSequence::bind(&config_exposed, &socket(dir.path()), &inbox, false, secret);
+  let refused = StartupSequence::bind(&config_exposed, &socket(dir.path()), &inbox, DaemonEffects::Production, secret);
   assert_eq!(refused.err().map(|outcome| outcome.exit_code()), Some(3));
 }
 
@@ -170,9 +177,22 @@ fn production_preconditions_from_the_configuration_stop_startup_with_exit_code_2
     let config = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("a valid configuration");
     let violations = StartupSequence::production_violations(&config);
     assert!(violations.iter().any(|v| v.path().to_string() == field), "{field}: {violations:?}");
-    assert_eq!(StartupSequence::admit(config.clone(), false).err().map(|o| o.exit_code()), Some(2), "{field}");
-    assert!(StartupSequence::admit(config, true).is_ok(), "{field}: dry-run does not need production ports");
-    assert_eq!(DaemonProcess::new(&path, false).run(), 2, "{field}");
+    assert_eq!(
+      StartupSequence::admit(config.clone(), DaemonEffects::Production).err().map(|o| o.exit_code()),
+      Some(2),
+      "{field}"
+    );
+    assert!(
+      StartupSequence::admit(config.clone(), DaemonEffects::DryRun).is_ok(),
+      "{field}: dry-run does not need production ports"
+    );
+    let listener = matches!(field, "metrics.bind_addr" | "daemon.work_dir");
+    assert_eq!(
+      StartupSequence::admit(config, DaemonEffects::Observe).is_err(),
+      listener,
+      "{field}: observe mode checks the listener prerequisites only"
+    );
+    assert_eq!(DaemonProcess::new(&path, DaemonEffects::Production).run(), 2, "{field}");
     assert!(!dir.path().join("s").exists() && !dir.path().join("w").exists(), "{field}: no database, no work_dir");
   }
   let relative = tempfile::Builder::new().prefix("wsv").tempdir_in("/tmp").expect("tempdir");
@@ -404,7 +424,7 @@ fn every_startup_violation_is_logged_with_its_code_and_path() {
   let yaml = production_yaml(dir.path(), "", &format!("  start_gate_command: bin/{sentinel}\n"), &repos);
   let config =
     StartupOutcome::validate_config(&write_config(dir.path(), &yaml), &EnvSnapshot::default()).expect("valid");
-  let outcome = StartupSequence::admit(config, false).expect_err("refused");
+  let outcome = StartupSequence::admit(config, DaemonEffects::Production).expect_err("refused");
   let lines: Vec<serde_json::Value> = outcome
     .log_records(1)
     .iter()
@@ -694,5 +714,27 @@ fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload
       "restart={restart_after_reload}: gate.log must record gamma start: {}",
       &gate_log_after_gamma[before_recovery..]
     );
+  }
+}
+
+/// 段階は CLI と設定の厳しい方（`dry_run` ＞ `observe` ＞ `production`）。観測モードは `orca.caller_handle` を求めない。
+#[test]
+fn the_effect_stage_is_the_stricter_of_the_flag_and_the_configuration() {
+  let dir = tempfile::Builder::new().prefix("wsv").tempdir_in("/tmp").expect("tempdir");
+  let repos = repo_yaml("acme/alpha", 0, "/srv/r0", "claude", "");
+  for (configured, flag, expected) in [
+    ("production", DaemonEffects::Observe, DaemonEffects::Observe),
+    ("observe", DaemonEffects::Production, DaemonEffects::Observe),
+    ("dry_run", DaemonEffects::Observe, DaemonEffects::DryRun),
+    ("observe", DaemonEffects::DryRun, DaemonEffects::DryRun),
+  ] {
+    let yaml = production_yaml(dir.path(), "", "", &repos)
+      .replace("daemon:\n", &format!("daemon:\n  effects: {configured}\n"))
+      .replace("orca:\n  caller_handle: orca_session_id:test\n", "");
+    let path = write_config(dir.path(), &yaml);
+    let config = StartupOutcome::validate_config(&path, &EnvSnapshot::default()).expect("valid");
+    assert_eq!(config.orca().caller_handle, None);
+    let admitted = StartupSequence::admit(config, flag).map(|(_, effects)| effects).map_err(|o| o.stderr().to_string());
+    assert_eq!(admitted, Ok(expected), "{configured} + {flag:?}");
   }
 }

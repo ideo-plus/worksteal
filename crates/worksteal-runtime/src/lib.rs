@@ -28,14 +28,14 @@ mod sync_driver;
 
 pub use adapters::{
   ChildWorktreeLayout, ExitedOutput, GitHubGraphQlAdapter, GitWorktreeAdapter, HostBudgetMonitor, LabelPolicy,
-  LieutenantNotifier, LocalWebhookServer, OrcaCaller, OrcaCliAdapter, PaginationLedger, Q_ISSUES, Q_MORE, Q_PRS,
-  RateLimitWindow, RepoDisplayNames, StartGateClient, TASK_QUERY_MAX_ISSUES, classify_webhook, delivery_id_hash,
-  map_ejection_reason, parse_github_timestamp, task_query, verify_github_signature,
+  LieutenantNotifier, LocalWebhookServer, OrcaCaller, OrcaCliAdapter, OrcaStatusReader, PaginationLedger, Q_ISSUES,
+  Q_MORE, Q_PRS, RateLimitWindow, RepoDisplayNames, StartGateClient, TASK_QUERY_MAX_ISSUES, classify_webhook,
+  delivery_id_hash, map_ejection_reason, parse_github_timestamp, task_query, verify_github_signature,
 };
 pub use config::{
-  ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonMode, DaemonSettings, EnvLookup,
-  EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings, LogFormat,
-  LogLevel, MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings,
+  ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonEffects, DaemonMode, DaemonSettings,
+  EnvLookup, EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings,
+  LogFormat, LogLevel, MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings,
   PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
   WorktreeSettings, read_config_bounded,
 };
@@ -48,9 +48,9 @@ pub use core_gateway::{
   TaskCommand, TickCommand, WorkerCommand,
 };
 pub use daemon::{
-  ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
-  LoopMessage, OfflineEvents, OfflineStatus, ProductionPorts, SecretsNotRead, ShutdownPlan, ShutdownSignal,
-  SignalThread, StartupSequence, SystemClock, status_text,
+  ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, DatabasePresence, InstanceLock, ListenerCloser,
+  ListenerSet, LoopMessage, ObserveAdapters, OfflineEvents, OfflineStatus, ProductionPorts, SecretsNotRead,
+  ShutdownPlan, ShutdownSignal, SignalThread, StartupSequence, SystemClock, status_text,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -70,10 +70,10 @@ pub use outbox::{
 pub use ports::{
   ActivityProbe, BoundaryValueError, ChildWorktreePlan, ClockPort, ClosedPullRequest, DispatchId, GateDenial,
   GitHubPort, GitWorktreePort, HostBudgetPort, HostBudgetSample, IssueSnapshot, LieutenantMessage, LieutenantNotice,
-  LieutenantNotifierPort, LookupCause, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind,
-  PullRequestSnapshot, RepoSnapshot, ReportedViolation, StartGateVerdict, StartReceipt, TaskSnapshot,
-  TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch, WorkerLookup, WorktreeActivity, WorktreeAssignment,
-  WorktreeBase, WorktreeDisclosure, WorktreeInspection, WorktreePath,
+  LieutenantNotifierPort, LookupCause, ObservationPorts, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle,
+  PortError, PortErrorKind, PullRequestSnapshot, RepoSnapshot, ReportedViolation, StartGateVerdict, StartReceipt,
+  TaskSnapshot, TaskSnapshotRequest, WebhookDelivery, WebhookEvent, WorkerLaunch, WorkerLookup, WorktreeActivity,
+  WorktreeAssignment, WorktreeBase, WorktreeDisclosure, WorktreeInspection, WorktreePath,
 };
 pub use process::{AbsoluteProgram, BoundedProcessRunner, EnvValue, ProcessOutcome, ProcessSpec, ProgramError};
 pub use runtime_bootstrap::RuntimeBootstrap;

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use worksteal_domain::TimestampSecs;
 use worksteal_runtime::{
-  DispatchId, OrcaPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, RepoId, RuntimeInput, StartGateVerdict,
-  SyncDriver, TimerInput, WorkerLaunch,
+  DispatchId, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortBundle, PortError, PortErrorKind, RepoId, RuntimeInput,
+  StartGateVerdict, SyncDriver, TimerInput, WorkerLaunch,
 };
 
 use crate::support::{RepoSpec, World, env};
@@ -41,12 +41,14 @@ impl OrcaPort for CountingOrca<'_> {
   ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
     self.inner.lookup_worker(key, run, stop)
   }
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    self.inner.worker_status(dispatch)
-  }
-
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.inner.stop_worker(dispatch)
+  }
+}
+
+impl OrcaStatusPort for CountingOrca<'_> {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.inner.worker_status(dispatch)
   }
 }
 

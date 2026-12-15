@@ -101,7 +101,7 @@ impl<S: CommitSink> RuntimeCore<S> {
       }
       if matches!(
         self.assign_one(repo, &worker, now, out),
-        Assignment::Parked | Assignment::Failed(_) | Assignment::Aborted
+        Assignment::Parked | Assignment::Planned | Assignment::Failed(_) | Assignment::Aborted
       ) {
         return;
       }

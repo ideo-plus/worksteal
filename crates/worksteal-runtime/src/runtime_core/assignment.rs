@@ -29,6 +29,8 @@ pub(super) enum Assignment {
   Parked,
   /// 引き継げないのでタスクを `Escalated` にした（世代は進めない）。
   Escalated,
+  /// 計画の核：割当かエスカレーションを計画として書いただけで、状態は変わらない。
+  Planned,
   /// 準備を拒否した（監査行を書いた。状態は変わらない）。
   Failed(GatewayError),
   /// 確定できなかった（`fatal`、またはエスカレーションの拒否の応答を出力済み）。
@@ -80,7 +82,14 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
-      | None | Some(InspectionSlot::Done { .. }) => self.request_inspection(repo, &task, &prior, now, out),
+      | None | Some(InspectionSlot::Done { .. }) => {
+        let requested = self.request_inspection(repo, &task, &prior, now, out);
+        if S::EMITS_REQUESTS || requested != Assignment::Parked {
+          return requested;
+        }
+        // 計画の核は検査を要求できないので、検査を待たずにスティールを計画として出す（取り込まない）。
+        self.commit_assignment(step, None, out)
+      },
     }
   }
 
@@ -242,6 +251,9 @@ impl<S: CommitSink> RuntimeCore<S> {
       }
     }
     let batch = CommitBatch { outbox: rows, ..CommitBatch::default() };
+    if !S::EMITS_REQUESTS {
+      return if self.plan_step(step, &batch, out) { Assignment::Planned } else { Assignment::Aborted };
+    }
     if self.commit_step(step, batch, out).is_some() { Assignment::Assigned } else { Assignment::Aborted }
   }
 
@@ -296,6 +308,10 @@ impl<S: CommitSink> RuntimeCore<S> {
       summary: json!({ "reason": reason }),
     };
     let batch = CommitBatch { audits: vec![audit], ..CommitBatch::default() };
+    if !S::EMITS_REQUESTS {
+      let planned = self.plan_command_with(command, batch, prior.worktree.clone(), now, out);
+      return if planned { Assignment::Planned } else { Assignment::Aborted };
+    }
     match self.apply_command_with(command, batch, prior.worktree.clone(), now, out) {
       | Some(_) => Assignment::Escalated,
       | None => Assignment::Aborted,

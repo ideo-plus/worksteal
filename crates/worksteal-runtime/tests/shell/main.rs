@@ -7,6 +7,7 @@ mod dry_run_scenarios;
 mod issue43_itf;
 mod observation_scenarios;
 mod outbox_scenarios;
+mod planning_core_scenarios;
 mod review_r2_scenarios;
 mod sc018_notice_scenarios;
 mod simultaneous_launches;

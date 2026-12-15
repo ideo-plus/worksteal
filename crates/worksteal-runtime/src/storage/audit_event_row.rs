@@ -7,17 +7,17 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEventRow {
   /// 行番号（単調増加。`--since` に渡す）。
-  pub id: i64,
+  pub id: u64,
   /// 書いた確定の通し番号。
-  pub commit_seq: i64,
+  pub commit_seq: u64,
   /// 起きた時刻（UNIX 秒）。
-  pub occurred_at: i64,
+  pub occurred_at: u64,
   /// 対象リポジトリ。
   pub repo: Option<String>,
   /// 対象タスク（ULID）。
   pub task: Option<String>,
   /// 世代。
-  pub epoch: Option<i64>,
+  pub epoch: Option<u64>,
   /// 出来事の名前（`TaskAssigned`・`GatewayHostBudgetChanged` など）。
   pub event_type: String,
   /// 要約（JSON の文字列）。
@@ -40,7 +40,7 @@ impl AuditEventRow {
     })
   }
 
-  /// `id` の昇順で読む。`since` があればそれより後の先頭から、無ければ末尾から `limit` 行まで。
+  /// `id` の昇順で読む。整数の列は符号なしで読むので、負の値（壊れた行）は読み取りの誤りになる。`since` があればそれより後の先頭から、無ければ末尾から `limit` 行まで。
   pub(super) fn read_all(connection: &Connection, since: Option<i64>, limit: u32) -> rusqlite::Result<Vec<Self>> {
     let columns = "id, commit_seq, occurred_at, repo_id, task_key, epoch, event_type, summary";
     let sql = match since {
@@ -55,13 +55,20 @@ impl AuditEventRow {
   }
 
   fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    let unsigned = |index: usize| -> rusqlite::Result<u64> {
+      let value: i64 = row.get(index)?;
+      u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+    };
+    let epoch: Option<i64> = row.get(5)?;
     Ok(Self {
-      id: row.get(0)?,
-      commit_seq: row.get(1)?,
-      occurred_at: row.get(2)?,
+      id: unsigned(0)?,
+      commit_seq: unsigned(1)?,
+      occurred_at: unsigned(2)?,
       repo: row.get(3)?,
       task: row.get(4)?,
-      epoch: row.get(5)?,
+      epoch: epoch
+        .map(|value| u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, value)))
+        .transpose()?,
       event_type: row.get(6)?,
       summary: row.get(7)?,
     })

@@ -35,8 +35,7 @@ const REPO_INT_FIELDS: &[(&str, u64, u64)] = &[
   ("stale_pr_threshold_sec", 300, 86_400),
   ("issue_close_verify_grace_sec", 0, 3600),
 ];
-const BOOL_FIELDS: &[&str] =
-  &["daemon.dry_run", "webhook.enabled", "metrics.enabled", "global_limits.heavy_queue.enabled"];
+const BOOL_FIELDS: &[&str] = &["webhook.enabled", "metrics.enabled", "global_limits.heavy_queue.enabled"];
 const SECTIONS: &[&str] = &[
   "",
   "daemon.",

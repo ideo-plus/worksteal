@@ -37,6 +37,14 @@ impl ReadOnlySnapshot {
     Ok((input, shell))
   }
 
+  /// `load` と同じだが、DB の主ファイルがまだ無いときは接続を開かずに `None` を返す（何も作らない）。
+  pub fn load_if_present(path: &Path) -> Result<Option<(HydrationInput, ShellRecords)>, StoreError> {
+    if super::database_files::is_absent(path)? {
+      return Ok(None);
+    }
+    Self::load(path).map(Some)
+  }
+
   /// `doctor` 用：`worksteal` の DB であること・スキーマ指紋が一致することを確かめ、Run の記録と未完了の起動命令の
   /// 数を読む（書き込まない）。
   pub fn inspect(path: &Path) -> Result<StoredMeta, StoreError> {
@@ -50,7 +58,7 @@ impl ReadOnlySnapshot {
   /// `events` 用：監査行を `id` の昇順で読む。`since` があればそれより後の行の先頭から、無ければ末尾から
   /// `limit` 行まで。DB の主ファイルがまだ無いときは `None`（作らない。空でない `-wal` だけが残る状態は誤り）。
   pub fn audit_events(path: &Path, since: Option<i64>, limit: u32) -> Result<Option<Vec<AuditEventRow>>, StoreError> {
-    if super::database_files::main_length(path)?.is_none() {
+    if super::database_files::is_absent(path)? {
       return Ok(None);
     }
     let connection = open_read_only(path)?;

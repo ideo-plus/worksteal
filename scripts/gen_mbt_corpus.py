@@ -3,7 +3,7 @@
 
 生成物（すべて `verification/quint/traces/` 配下）:
 
-- `main/<test>.itf.json`：`quint test` の 47 本（`worksteal_tests.qnt` の 46 本＋取り込みの `initInvTest`）。
+- `main/<test>.itf.json`：`quint test` の 55 本（`worksteal_tests.qnt` の 54 本＋取り込みの `initInvTest`）。
 - `main/<test>.steps.json`：`.then(...)` 列を字句のまま抜き出した静的ステップ表。
   ITF の状態数が `len(steps) + 1` であること、`.fail()` の位置と ITF の空状態（`#meta` だけ）の位置が
   一致することを検査する。引数の意味は Rust 側（`tests/mbt/step_args.rs`）が解釈する。
@@ -34,7 +34,7 @@ QUINT_VERSION = "0.35.0"
 SEED = "0x2a"
 RANDOM_TRACES = 20
 RANDOM_MAX_STEPS = 25
-MAIN_COUNT = 47
+MAIN_COUNT = 55
 TRACES_REL = Path("verification/quint/traces")
 SPEC_REL = Path("verification/quint/worksteal.qnt")
 TESTS_REL = Path("verification/quint/worksteal_tests.qnt")

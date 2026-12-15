@@ -7,6 +7,9 @@ use serde_json::Value;
 /// `status` の要約を行の並びにする：全体の 1 行と、リポジトリごとの 1 行。
 pub fn status_text(summary: &Value) -> String {
   let mut out = String::new();
+  if summary.get("database").and_then(Value::as_str) == Some("absent") {
+    out.push_str("database: absent (not created yet)\n");
+  }
   let _ = writeln!(
     out,
     "global_paused={} commit_seq={} outbox_open={}",
@@ -48,6 +51,11 @@ mod tests {
     assert_eq!(
       status_text(&summary),
       "global_paused=false commit_seq=3 outbox_open=0\no/r paused=true busy=1/2 slots=2 Queued=4\n"
+    );
+    let absent = json!({"database": "absent", "global_paused": false, "commit_seq": 0, "outbox_open": 0, "pools": []});
+    assert_eq!(
+      status_text(&absent),
+      "database: absent (not created yet)\nglobal_paused=false commit_seq=0 outbox_open=0\n"
     );
   }
 }

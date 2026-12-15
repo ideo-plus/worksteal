@@ -6,8 +6,8 @@ use worksteal_domain::OrcaWorkerStatus;
 
 use super::OrcaCall;
 use crate::{
-  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusSample, PortError, PortErrorKind, RepoId, StartGateVerdict,
-  WorkerLaunch,
+  DispatchId, IdempotencyKey, OrcaPort, OrcaStatusPort, OrcaStatusSample, PortError, PortErrorKind, RepoId,
+  StartGateVerdict, WorkerLaunch,
 };
 
 /// `start_worker` の台本 1 件。
@@ -172,14 +172,6 @@ impl OrcaPort for FakeOrca {
     Ok(self.issued.get(key).cloned().map_or(crate::WorkerLookup::Absent, crate::WorkerLookup::Found))
   }
 
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    self.calls.push(OrcaCall::Status(dispatch.clone()));
-    if let Some(error) = self.status_failures.pop_front() {
-      return Err(error);
-    }
-    self.statuses.get(dispatch).copied().ok_or_else(|| unknown_dispatch(dispatch))
-  }
-
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.calls.push(OrcaCall::Stop(dispatch.clone()));
     if let Some(error) = self.stop_failures.pop_front() {
@@ -190,5 +182,15 @@ impl OrcaPort for FakeOrca {
     }
     self.stopped.insert(dispatch.clone());
     Ok(())
+  }
+}
+
+impl OrcaStatusPort for FakeOrca {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.calls.push(OrcaCall::Status(dispatch.clone()));
+    if let Some(error) = self.status_failures.pop_front() {
+      return Err(error);
+    }
+    self.statuses.get(dispatch).copied().ok_or_else(|| unknown_dispatch(dispatch))
   }
 }

@@ -18,8 +18,8 @@ use worksteal_runtime::{
   ActivityProbe, ControlClient, ControlCommand, ControlRequest, ControlResponse, ControlSocketServer, DaemonExit,
   DaemonRunner, DispatchId, EnvSnapshot, FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier,
   FakeOrca, GitHubPort, HostBudgetPort, HostBudgetSample, LieutenantMessage, LieutenantNotifierPort, ListenerSet,
-  LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer, OrcaPort, OrcaStatusSample, PortBundle,
-  PortError, RepoId, RepoSnapshot, SecretValue, ShutdownPlan, ShutdownSignal, SocketPath, StartGateVerdict,
+  LocalWebhookServer, LogLevel, LogSink, LoopMessage, MetricsHttpServer, OrcaPort, OrcaStatusPort, OrcaStatusSample,
+  PortBundle, PortError, RepoId, RepoSnapshot, SecretValue, ShutdownPlan, ShutdownSignal, SocketPath, StartGateVerdict,
   StartupOutcome, SyncDriver, TaskSnapshot, TaskSnapshotRequest, WorkerLaunch, WorktreeActivity, WorktreePath,
 };
 
@@ -119,13 +119,15 @@ impl OrcaPort for SlowOrca<'_> {
   ) -> Result<worksteal_runtime::WorkerLookup, PortError> {
     self.inner.lookup_worker(key, run, stop)
   }
-  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
-    self.inner.worker_status(dispatch)
-  }
-
   fn stop_worker(&mut self, dispatch: &DispatchId) -> Result<(), PortError> {
     self.slowdown.pause();
     self.inner.stop_worker(dispatch)
+  }
+}
+
+impl OrcaStatusPort for SlowOrca<'_> {
+  fn worker_status(&mut self, dispatch: &DispatchId) -> Result<OrcaStatusSample, PortError> {
+    self.inner.worker_status(dispatch)
   }
 }
 
@@ -300,7 +302,7 @@ pub fn run_daemon_with<T: Send + 'static>(
   let log = LogSink::new(Box::new(Captured(log_sender)), LogLevel::Debug);
   let driver = SyncDriver::new(daemon.config_path(), env);
   let mut runner =
-    DaemonRunner::new(core, driver, inbox, log, false).with_closer(listeners.closer()).with_shutdown_signal(signal);
+    DaemonRunner::new(core, driver, inbox, log).with_closer(listeners.closer()).with_shutdown_signal(signal);
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
   let sample = HostBudgetSample {
     kern_num_files_ratio: Permille::new(100).expect("permille"),

@@ -1,6 +1,6 @@
 // -*- mode: Quint; -*-
 // Clean-room formal specification for `worksteal`
-// Derived strictly from `docs/spec/srs.md` (REQ-WS-001..037) and `features/*.feature` (SC-001..043).
+// Derived strictly from `docs/spec/srs.md` (REQ-WS-001..038) and `features/*.feature` (SC-001..048, SC-047 out of model).
 // Note: Identifier `invariant` is intentionally avoided throughout for Veil compatibility.
 
 module worksteal {
@@ -171,12 +171,41 @@ module worksteal {
     policy: UnpushedDiffPolicy,
   }
 
+  // Plan-only output of --dry-run / observe mode (REQ-WS-002, REQ-WS-038): what an
+  // epoch-issuing decision would do, emitted as structured output instead of applied.
+  type PlanKind =
+    | PlanAssign
+    | PlanStealHandover
+    | PlanStealEscalate
+
+  type PlannedOp = {
+    round: int,
+    repo: RepoId,
+    worker: WorkerId,
+    key: TaskKey,
+    kind: PlanKind,
+    from_worker: WorkerId,
+  }
+
+  type LeaseAtEntry = {
+    key: TaskKey,
+    epoch: Epoch,
+  }
+
   type GhostObs = {
     accepted_epoch_ops: Set[AcceptedEpochOp],
     restricted_requested: Set[TaskKey],
     dispatch_snapshots: Set[DispatchSnapshot],
     handover_snapshots: Set[HandoverSnapshot],
     stale_poll_dropped: bool,
+    // Snapshot taken when plan-only mode (dry_run) is entered
+    plan_entry_epoch: Epoch,
+    plan_entry_tasks: Set[TaskKey],
+    plan_entry_leases: Set[LeaseAtEntry],
+    plan_entry_unsafe_escalated: Set[TaskKey],
+    // Structured plan output of the current scheduling round
+    plan_round: int,
+    plans: Set[PlannedOp],
   }
 
   type MetricsAndSafety = {
@@ -369,6 +398,46 @@ module worksteal {
       | Some(l) => l
     }
 
+  pure def activeLeases(ts: TaskKey -> Task): Set[LeaseAtEntry] =
+    ts.keys().filter(k => ts.get(k).active_lease != None).map(k => {
+      key: k,
+      epoch: unwrapLease(ts.get(k).active_lease).epoch,
+    })
+
+  pure def unsafeEscalatedKeys(ts: TaskKey -> Task): Set[TaskKey] =
+    ts.keys().filter(k =>
+      ts.get(k).state == Escalated and ts.get(k).escalated_reason == EscUnpushedDiffUnsafe
+    )
+
+  // Snapshot the epoch-bearing state when plan-only mode starts; plans start empty
+  pure def enterPlanOnly(g: GhostObs, ts: TaskKey -> Task, ep: Epoch): GhostObs = {
+    ...g,
+    plan_entry_epoch: ep,
+    plan_entry_tasks: ts.keys(),
+    plan_entry_leases: activeLeases(ts),
+    plan_entry_unsafe_escalated: unsafeEscalatedKeys(ts),
+    plan_round: 0,
+    plans: Set(),
+  }
+
+  pure def leavePlanOnly(g: GhostObs): GhostObs = { ...g, plans: Set() }
+
+  // At most one plan per repo per round: the head of that repo's queue
+  pure def repoAlreadyPlanned(g: GhostObs, r: RepoId): bool =
+    g.plans.exists(p => p.repo == r)
+
+  pure def recordPlan(g: GhostObs, r: RepoId, w: WorkerId, k: TaskKey, kind: PlanKind, from: WorkerId): GhostObs = {
+    ...g,
+    plans: g.plans.union(Set({
+      round: g.plan_round,
+      repo: r,
+      worker: w,
+      key: k,
+      kind: kind,
+      from_worker: from,
+    })),
+  }
+
   // ---------------------------------------------------------------------------
   // 3. State Variables
   // ---------------------------------------------------------------------------
@@ -377,6 +446,9 @@ module worksteal {
   var repo_configs: RepoId -> RepoConfig
   var global_paused: bool
   var dry_run: bool
+  // Observe mode (REQ-WS-038) = plan-only mode (dry_run) that also ingests external reads.
+  // It shares every transition rule with dry_run; it never holds without dry_run.
+  var observe_mode: bool
   var host_res: HostResources
   var github: GitHubState
   var next_epoch: Epoch
@@ -400,6 +472,7 @@ module worksteal {
     repo_configs' = REPOS.mapBy(r => defaultRepoConfig(r)),
     global_paused' = false,
     dry_run' = false,
+    observe_mode' = false,
     host_res' = {
       kern_num_files_permille: 200,
       concurrent_lean_builds: 0,
@@ -432,6 +505,12 @@ module worksteal {
       dispatch_snapshots: Set(),
       handover_snapshots: Set(),
       stale_poll_dropped: false,
+      plan_entry_epoch: 0,
+      plan_entry_tasks: Set(),
+      plan_entry_leases: Set(),
+      plan_entry_unsafe_escalated: Set(),
+      plan_round: 0,
+      plans: Set(),
     },
   }
 
@@ -498,6 +577,7 @@ module worksteal {
       repo_configs' = repo_configs,
       global_paused' = global_paused,
       dry_run' = dry_run,
+      observe_mode' = observe_mode,
       host_res' = host_res,
       github' = github,
       next_epoch' = next_epoch,
@@ -527,6 +607,7 @@ module worksteal {
       repo_configs' = repo_configs,
       global_paused' = global_paused,
       dry_run' = dry_run,
+      observe_mode' = observe_mode,
       host_res' = host_res,
       next_epoch' = next_epoch,
       now' = now,
@@ -566,6 +647,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         next_epoch' = next_epoch,
         now' = now,
@@ -589,6 +671,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -610,6 +693,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -640,6 +724,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -667,6 +752,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -731,6 +817,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         now' = now,
@@ -739,34 +826,101 @@ module worksteal {
     }
   }
 
-  // 9. Dry-run scheduling evaluation: zero persistent mutation or side effects
+  // 9. Dry-run / observe-mode assignment evaluation (REQ-WS-002, REQ-WS-038):
+  // same guard as assignTask except dry_run; emits the plan, mutates no domain state.
+  // At most one plan (assignment or steal) per repo per scheduling round.
   action dryRunEvaluate(wId: WorkerId, key: TaskKey): bool = all {
     dry_run,
     WORKERS.contains(wId),
     tasks.keys().contains(key),
     {
       val w = workers.get(wId)
+      val t = tasks.get(key)
       val cfg = repo_configs.get(w.repo)
       all {
         not(global_paused),
         not(cfg.paused),
         hostResourcesWithinLimits(host_res),
         w.status == WorkerIdle,
+        t.repo == w.repo,
+        t.last_epoch == 0,
         repoBusyCount(workers, w.repo) < cfg.max_workers,
         isSelectedByPriority(w, key, tasks, github, cfg),
+        not(repoAlreadyPlanned(ghost, w.repo)),
         tasks' = tasks,
         workers' = workers,
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
         now' = now,
         metrics' = metrics,
-        ghost' = ghost,
+        ghost' = recordPlan(ghost, w.repo, wId, key, PlanAssign, 0),
       }
     }
+  }
+
+  // 9a. Dry-run / observe-mode steal evaluation: same guard as stealTask except dry_run.
+  // Both outcomes (handover with a new epoch, or EscUnpushedDiffUnsafe escalation) are
+  // emitted as a plan only; the task is neither re-leased nor escalated.
+  action dryRunEvaluateSteal(newWId: WorkerId, key: TaskKey, oldWId: WorkerId): bool = all {
+    dry_run,
+    WORKERS.contains(newWId),
+    WORKERS.contains(oldWId),
+    tasks.keys().contains(key),
+    {
+      val newW = workers.get(newWId)
+      val t = tasks.get(key)
+      val cfg = repo_configs.get(newW.repo)
+      val kind = match decideWorktreeAction(t, cfg) {
+        | None => PlanStealEscalate
+        | Some(_) => PlanStealHandover
+      }
+      all {
+        not(global_paused),
+        not(cfg.paused),
+        hostResourcesWithinLimits(host_res),
+        newW.status == WorkerIdle,
+        t.repo == newW.repo,
+        t.last_epoch > 0,
+        t.last_worker == Some(oldWId),
+        repoBusyCount(workers, newW.repo) < cfg.max_workers,
+        isSelectedByPriority(newW, key, tasks, github, cfg),
+        not(repoAlreadyPlanned(ghost, newW.repo)),
+        tasks' = tasks,
+        workers' = workers,
+        repo_configs' = repo_configs,
+        global_paused' = global_paused,
+        dry_run' = dry_run,
+        observe_mode' = observe_mode,
+        host_res' = host_res,
+        github' = github,
+        next_epoch' = next_epoch,
+        now' = now,
+        metrics' = metrics,
+        ghost' = recordPlan(ghost, newW.repo, newWId, key, kind, oldWId),
+      }
+    }
+  }
+
+  // 9b. A new scheduling round while plan-only: the previous round's plans are flushed
+  action beginPlanRound: bool = all {
+    dry_run,
+    tasks' = tasks,
+    workers' = workers,
+    repo_configs' = repo_configs,
+    global_paused' = global_paused,
+    dry_run' = dry_run,
+    observe_mode' = observe_mode,
+    host_res' = host_res,
+    github' = github,
+    next_epoch' = next_epoch,
+    now' = now,
+    metrics' = metrics,
+    ghost' = { ...ghost, plan_round: ghost.plan_round + 1, plans: Set() },
   }
 
   // 10. Steal a previously assigned / faulted / MQ-dropped task with 4-branch worktree handover + InterruptWorker
@@ -866,6 +1020,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         now' = now,
@@ -913,6 +1068,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -938,6 +1094,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -977,6 +1134,7 @@ module worksteal {
             repo_configs' = repo_configs,
             global_paused' = global_paused,
             dry_run' = dry_run,
+            observe_mode' = observe_mode,
             host_res' = host_res,
             github' = github,
             next_epoch' = next_epoch,
@@ -1013,6 +1171,7 @@ module worksteal {
             repo_configs' = repo_configs,
             global_paused' = global_paused,
             dry_run' = dry_run,
+            observe_mode' = observe_mode,
             host_res' = host_res,
             github' = github,
             next_epoch' = next_epoch,
@@ -1064,6 +1223,7 @@ module worksteal {
             repo_configs' = repo_configs,
             global_paused' = global_paused,
             dry_run' = dry_run,
+            observe_mode' = observe_mode,
             host_res' = host_res,
             github' = github,
             next_epoch' = next_epoch,
@@ -1121,6 +1281,7 @@ module worksteal {
             repo_configs' = repo_configs,
             global_paused' = global_paused,
             dry_run' = dry_run,
+            observe_mode' = observe_mode,
             host_res' = host_res,
             github' = github,
             next_epoch' = next_epoch,
@@ -1147,6 +1308,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1202,6 +1364,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1237,6 +1400,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1359,6 +1523,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1392,6 +1557,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1431,6 +1597,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1464,6 +1631,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1481,6 +1649,7 @@ module worksteal {
     workers' = workers,
     repo_configs' = repo_configs,
     dry_run' = dry_run,
+    observe_mode' = observe_mode,
     host_res' = host_res,
     github' = github,
     next_epoch' = next_epoch,
@@ -1501,6 +1670,7 @@ module worksteal {
         workers' = workers,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1511,10 +1681,12 @@ module worksteal {
     }
   }
 
-  // 26. Dry-run mode toggle
+  // 26. Dry-run mode toggle (not while observe mode owns the plan-only flag)
   action setDryRun(d: bool): bool = all {
     dry_run != d,
+    not(observe_mode),
     dry_run' = d,
+    observe_mode' = observe_mode,
     tasks' = tasks,
     workers' = workers,
     repo_configs' = repo_configs,
@@ -1524,7 +1696,27 @@ module worksteal {
     next_epoch' = next_epoch,
     now' = now,
     metrics' = metrics,
-    ghost' = ghost,
+    ghost' = if (d) enterPlanOnly(ghost, tasks, next_epoch) else leavePlanOnly(ghost),
+  }
+
+  // 26a. Observe mode toggle (REQ-WS-038): entering sets the same plan-only flag as
+  // --dry-run, so assignTask / stealTask are disabled by the very same guard.
+  action setObserveMode(o: bool): bool = all {
+    observe_mode != o,
+    // enter only from live mode; leave back to live mode
+    dry_run == observe_mode,
+    observe_mode' = o,
+    dry_run' = o,
+    tasks' = tasks,
+    workers' = workers,
+    repo_configs' = repo_configs,
+    global_paused' = global_paused,
+    host_res' = host_res,
+    github' = github,
+    next_epoch' = next_epoch,
+    now' = now,
+    metrics' = metrics,
+    ghost' = if (o) enterPlanOnly(ghost, tasks, next_epoch) else leavePlanOnly(ghost),
   }
 
   // 27. Atomic reload: rejects invalid schema or max_workers < current busy count
@@ -1555,6 +1747,7 @@ module worksteal {
         workers' = workers,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1576,6 +1769,7 @@ module worksteal {
     repo_configs' = repo_configs,
     global_paused' = global_paused,
     dry_run' = dry_run,
+    observe_mode' = observe_mode,
     github' = github,
     next_epoch' = next_epoch,
     now' = now,
@@ -1595,6 +1789,7 @@ module worksteal {
         repo_configs' = repo_configs,
         global_paused' = global_paused,
         dry_run' = dry_run,
+        observe_mode' = observe_mode,
         host_res' = host_res,
         github' = github,
         next_epoch' = next_epoch,
@@ -1612,6 +1807,7 @@ module worksteal {
     repo_configs' = repo_configs,
     global_paused' = global_paused,
     dry_run' = dry_run,
+    observe_mode' = observe_mode,
     host_res' = host_res,
     github' = github,
     next_epoch' = next_epoch,
@@ -1629,6 +1825,7 @@ module worksteal {
     repo_configs' = repo_configs,
     global_paused' = global_paused,
     dry_run' = dry_run,
+    observe_mode' = observe_mode,
     host_res' = host_res,
     github' = github,
     next_epoch' = next_epoch,
@@ -1707,6 +1904,16 @@ module worksteal {
         stealTask(newW, k, unwrapWorker(tasks.get(k).last_worker)),
       }
     },
+    {
+      nondet newW = WORKERS.oneOf()
+      nondet k = TASK_KEYS.oneOf()
+      all {
+        tasks.keys().contains(k),
+        tasks.get(k).last_worker != None,
+        dryRunEvaluateSteal(newW, k, unwrapWorker(tasks.get(k).last_worker)),
+      }
+    },
+    beginPlanRound,
     {
       nondet k = TASK_KEYS.oneOf()
       nondet pr = PRS.oneOf()
@@ -1838,6 +2045,10 @@ module worksteal {
       setDryRun(d)
     },
     {
+      nondet o = Set(true, false).oneOf()
+      setObserveMode(o)
+    },
+    {
       nondet r = REPOS.oneOf()
       nondet newMax = Set(0, 1, 2).oneOf()
       nondet pol = Set(HandoverOrEscalate, EscalateOnly).oneOf()
@@ -1862,7 +2073,7 @@ module worksteal {
   }
 
   // ---------------------------------------------------------------------------
-  // 7. Safety Properties (12 Required Non-Vacuous Invariants + Composite `inv`)
+  // 7. Safety Properties (17 Non-Vacuous Invariants + Composite `inv`)
   // ---------------------------------------------------------------------------
 
   // 1. No double assignment & bijection between Assigned tasks and Busy workers + repo isolation
@@ -2041,6 +2252,47 @@ module worksteal {
       snap.host_ok,
     })
 
+  // 13. Plan-only mode (--dry-run / observe mode) issues no fencing epoch
+  val planOnlyNoEpochIssuedInv: bool =
+    dry_run implies next_epoch == ghost.plan_entry_epoch
+
+  // 14. Plan-only mode creates no new Assigned task and no new lease
+  //     (leases held at entry may stay, be extended, or be released)
+  val planOnlyNoNewLeaseInv: bool =
+    dry_run implies tasks.keys().forall(k => {
+      val t = tasks.get(k)
+      and {
+        match t.active_lease {
+          | None => true
+          | Some(l) => ghost.plan_entry_leases.contains({ key: k, epoch: l.epoch })
+        },
+        (t.state == Assigned) implies ghost.plan_entry_leases.exists(e => e.key == k),
+      }
+    })
+
+  // 15. The escalation that belongs to an epoch-issuing steal decision is planned, not applied
+  val planOnlyNoStealEscalationInv: bool =
+    dry_run implies unsafeEscalatedKeys(tasks).subseteq(ghost.plan_entry_unsafe_escalated)
+
+  // 16. Plans exist only in plan-only mode, at most one per repo per round, and each is
+  //     a same-repo (worker, task) pair of the current round
+  val planHeadPerRepoInv: bool = and {
+    not(dry_run) implies ghost.plans == Set(),
+    ghost.plans.forall(p1 => ghost.plans.forall(p2 =>
+      (p1.round == p2.round and p1.repo == p2.repo) implies p1 == p2
+    )),
+    ghost.plans.forall(p => and {
+      p.round == ghost.plan_round,
+      tasks.keys().contains(p.key),
+      tasks.get(p.key).repo == p.repo,
+      workers.get(p.worker).repo == p.repo,
+    }),
+  }
+
+  // 17. Observe mode always runs under the plan-only flag
+  val observeImpliesPlanOnlyInv: bool =
+    observe_mode implies dry_run
+
   // Composite safety property
   val inv: bool = and {
     noDoubleAssignmentInv,
@@ -2055,6 +2307,11 @@ module worksteal {
     taskKeyUniqueInv,
     mergeQueueAndTerminalReleaseInv,
     safetyRailInv,
+    planOnlyNoEpochIssuedInv,
+    planOnlyNoNewLeaseInv,
+    planOnlyNoStealEscalationInv,
+    planHeadPerRepoInv,
+    observeImpliesPlanOnlyInv,
   }
 
   // ---------------------------------------------------------------------------
@@ -2076,6 +2333,28 @@ module worksteal {
 
   val stalePollDroppedWitness: bool =
     ghost.stale_poll_dropped
+
+  // Observe mode ingested a task that did not exist when the mode started (SC-048)
+  val observeIngestWitness: bool =
+    observe_mode and not(tasks.keys().subseteq(ghost.plan_entry_tasks))
+
+  // Observe mode released a lease it inherited (expiry / fast-fail / merge reflected in state)
+  val observeLeaseReleasedWitness: bool =
+    observe_mode and ghost.plan_entry_leases.exists(e =>
+      match tasks.get(e.key).active_lease {
+        | None => true
+        | Some(l) => l.epoch != e.epoch
+      }
+    )
+
+  val observePlanAssignWitness: bool =
+    observe_mode and ghost.plans.exists(p => p.kind == PlanAssign)
+
+  val observePlanStealHandoverWitness: bool =
+    observe_mode and ghost.plans.exists(p => p.kind == PlanStealHandover)
+
+  val observePlanStealEscalateWitness: bool =
+    observe_mode and ghost.plans.exists(p => p.kind == PlanStealEscalate)
 
   // ---------------------------------------------------------------------------
   // 9. Liveness / Temporal Properties (Eventual Consistency under Weak Fairness)

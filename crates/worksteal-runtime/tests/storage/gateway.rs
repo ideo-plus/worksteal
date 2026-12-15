@@ -287,6 +287,21 @@ fn host_budget_samples_are_audited_only_when_dispatch_permission_changes() {
 }
 
 #[test]
+fn audit_rows_read_back_in_order_and_negative_values_are_corrupt() {
+  let fixture = seeded();
+  let rows =
+    worksteal_runtime::ReadOnlySnapshot::audit_events(&fixture.path(), None, 100).expect("read").expect("present");
+  assert!(rows.windows(2).all(|pair| pair[0].id < pair[1].id), "ascending ids");
+  fixture.raw().execute("UPDATE audit_events SET epoch = -1 WHERE id = 1", []).expect("corrupt epoch");
+  assert!(worksteal_runtime::ReadOnlySnapshot::audit_events(&fixture.path(), None, 100).is_err());
+  fixture
+    .raw()
+    .execute("UPDATE audit_events SET epoch = NULL, occurred_at = -1 WHERE id = 1", [])
+    .expect("corrupt time");
+  assert!(worksteal_runtime::ReadOnlySnapshot::audit_events(&fixture.path(), None, 100).is_err());
+}
+
+#[test]
 fn outbox_and_dispatch_tables_follow_the_stage_3c_contract() {
   let mut fixture = seeded();
   assert!(fixture.apply(schedule(), 100));
