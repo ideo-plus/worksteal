@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 use tempfile::TempDir;
 use worksteal_domain::{FencingEpoch, WorktreeState};
@@ -46,10 +47,10 @@ impl Sandbox {
     fs::write(&fake_worksteal, script).expect("fake worksteal");
     fs::set_permissions(&fake_worksteal, fs::Permissions::from_mode(0o755)).expect("chmod");
     fs::write(root.join("verify-exit"), "0").expect("verify exit");
+    let lsof = mock_lsof(&root);
 
     let path_env = std::env::var_os("PATH").expect("PATH");
     let git = AbsoluteProgram::resolve("git", &path_env).expect("git on PATH");
-    let lsof = lsof_program();
     let env = vec![
       (EnvVarName::parse("PATH").expect("name"), path_env.to_string_lossy().into_owned()),
       (EnvVarName::parse("HOME").expect("name"), root.join("home").display().to_string()),
@@ -79,6 +80,33 @@ impl Sandbox {
     self.adapter.inspect_worktree(&wt(path)).expect("inspection")
   }
 
+  /// モックの `lsof` に、cwd が `path` の配下にあるプロセスを 1 つ報告させる。
+  fn hold_cwd(&self, path: &Path) {
+    let cwd = fs::canonicalize(path).expect("canonical cwd");
+    fs::write(self.root.join(MOCK_LSOF_CWDS), format!("p1\nfcwd\nn{}\n", cwd.display())).expect("mock lsof cwd");
+  }
+
+  /// `unpushed_safe` を確かめ、外れたら S1(a) を決めたモックの `lsof` の様子と検査の所要時間を添える。
+  #[track_caller]
+  fn assert_unpushed_safe(&mut self, path: &Path, expected: bool, condition: &str) {
+    let started = Instant::now();
+    let actual = self.inspect(path).unpushed_safe;
+    let elapsed = started.elapsed();
+    assert_eq!(actual, expected, "{condition}: unpushed_safe; {}; inspection took {elapsed:?}", self.lsof_report());
+  }
+
+  fn lsof_report(&self) -> String {
+    let log = fs::read_to_string(self.root.join(MOCK_LSOF_LOG)).unwrap_or_default();
+    let count = |event: &str| log.lines().filter(|line| *line == event).count();
+    let (started, finished) = (count("start"), count("finish"));
+    let verdict = if started > finished {
+      "a mock lsof run failed or hit the adapter's lsof deadline, so S1(a) fell to the safe-side false"
+    } else {
+      "every mock lsof run finished"
+    };
+    format!("{verdict} (mock lsof started {started} / finished {finished})")
+  }
+
   fn state(&mut self, path: &Path) -> WorktreeState {
     self.inspect(path).state
   }
@@ -106,11 +134,22 @@ impl Sandbox {
   }
 }
 
-/// macOS は `/usr/sbin`、CI の Linux は `/usr/bin` に置かれるので、検索パスから引く。
-fn lsof_program() -> AbsoluteProgram {
-  let mut search = std::env::var_os("PATH").unwrap_or_default();
-  search.push(":/usr/sbin:/usr/bin:/sbin");
-  AbsoluteProgram::resolve("lsof", &search).expect("lsof is required for the S1(a) checks")
+const MOCK_LSOF_CWDS: &str = "mock-lsof-cwds";
+const MOCK_LSOF_LOG: &str = "mock-lsof-log";
+
+/// S1(a) の判定に使うモックの `lsof`。実 `lsof` はホスト全体を走査し、負荷時に期限（10 秒）を超えて
+/// S1(a) が安全側の偽に倒れる（#96）。`hold_cwd` で書いた `-F pn` 形式の行だけを返す。
+/// 実 `lsof` と実プロセスでの照合は `host_budget.rs` が確かめる。
+fn mock_lsof(root: &Path) -> AbsoluteProgram {
+  let path = root.join("bin/lsof");
+  fs::write(root.join(MOCK_LSOF_CWDS), "").expect("mock lsof cwds");
+  let script = format!(
+    "#!/bin/sh\necho start >> '{0}/{MOCK_LSOF_LOG}'\ncat '{0}/{MOCK_LSOF_CWDS}' || exit 2\necho finish >> '{0}/{MOCK_LSOF_LOG}'\n",
+    root.display()
+  );
+  fs::write(&path, script).expect("mock lsof");
+  fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+  AbsoluteProgram::new(&path).expect("absolute")
 }
 
 fn git_command(root: &Path, dir: &Path, args: &[&str]) -> Command {
@@ -158,8 +197,9 @@ fn plan(epoch: u64, base: WorktreeBase) -> ChildWorktreePlan {
 #[test]
 fn relative_or_tilde_work_dir_and_worksteal_bin_are_rejected() {
   let git = AbsoluteProgram::resolve("git", &std::env::var_os("PATH").expect("PATH")).expect("git on PATH");
+  let lsof = AbsoluteProgram::new(Path::new("/nonexistent/lsof")).expect("absolute");
   let new = |work_dir: &str, bin: &str| {
-    GitWorktreeAdapter::new(git.clone(), lsof_program(), Vec::new(), PathBuf::from(work_dir), PathBuf::from(bin))
+    GitWorktreeAdapter::new(git.clone(), lsof.clone(), Vec::new(), PathBuf::from(work_dir), PathBuf::from(bin))
   };
   assert!(new("/var/worksteal", "/usr/local/bin/worksteal").is_ok());
   for (work_dir, bin) in [
@@ -295,27 +335,25 @@ fn a_stash_made_in_another_worktree_does_not_change_the_classification() {
 fn handover_is_safe_only_when_all_four_conditions_hold() {
   let mut sandbox = Sandbox::new();
   let all = sandbox.child(1);
-  assert!(sandbox.inspect(&all).unpushed_safe, "S1(a)・S2・S3・S4 all hold");
-
-  let s1 = sandbox.child(2);
-  let mut sleeper = Command::new("/bin/sleep").arg("60").current_dir(&s1).spawn().expect("sleep");
-  let with_process = sandbox.inspect(&s1).unpushed_safe;
-  sleeper.kill().expect("kill");
-  sleeper.wait().expect("reap");
-  assert!(!with_process, "S1(a): a process with its cwd inside the worktree");
+  sandbox.assert_unpushed_safe(&all, true, "S1(a)・S2・S3・S4 all hold");
 
   let s2 = sandbox.child(3);
   fs::write(sandbox.git_path(&s2, "index.lock"), "").expect("lock");
-  assert!(!sandbox.inspect(&s2).unpushed_safe, "S2: index.lock");
+  sandbox.assert_unpushed_safe(&s2, false, "S2: index.lock");
 
   let s3 = sandbox.child(4);
   let head = sandbox.git(&s3, &["rev-parse", "HEAD"]);
   fs::write(sandbox.git_path(&s3, "MERGE_HEAD"), head).expect("merge head");
-  assert!(!sandbox.inspect(&s3).unpushed_safe, "S3: merge in progress");
+  sandbox.assert_unpushed_safe(&s3, false, "S3: merge in progress");
 
   let s4 = sandbox.child(5);
   sandbox.git(&s4, &["checkout", "--detach"]);
-  assert!(!sandbox.inspect(&s4).unpushed_safe, "S4: detached HEAD");
+  sandbox.assert_unpushed_safe(&s4, false, "S4: detached HEAD");
+
+  let s1 = sandbox.child(2);
+  sandbox.hold_cwd(&s1);
+  sandbox.assert_unpushed_safe(&s1, false, "S1(a): a process with its cwd inside the worktree");
+  sandbox.assert_unpushed_safe(&all, true, "S1(a): a process in another worktree does not count");
 }
 
 #[test]
@@ -623,9 +661,8 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
   fs::write(child.join("README.md"), "modified").unwrap();
   fs::write(child.join("untracked"), "unsaved").unwrap();
   let head = sandbox.git(&child, &["rev-parse", "HEAD"]);
-  let initial = sandbox.inspect(&child);
-  assert_eq!(initial.state, WorktreeState::NoPrWithUnpushedLocalDiff);
-  assert!(initial.unpushed_safe);
+  assert_eq!(sandbox.state(&child), WorktreeState::NoPrWithUnpushedLocalDiff);
+  sandbox.assert_unpushed_safe(&child, true, "S1(a)・S2・S3・S4 all hold before the lock");
   let lock = sandbox.git_path(&child, "index.lock");
   fs::write(&lock, "held").unwrap();
   let order = LaunchOrder {
@@ -672,7 +709,7 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
   assert_eq!(fs::read_to_string(&lock).unwrap(), "held");
   fs::remove_file(lock).unwrap();
   let DeliveryOutcome::Prepared { worktree, permitted: true } = attempt(&mut sandbox, &mut orca) else {
-    panic!("safe existing worktree must be prepared")
+    panic!("safe existing worktree must be prepared; {}", sandbox.lsof_report())
   };
   assert_eq!(orca.distinct_starts(), 0);
   let result = worksteal_runtime::SyncDriver::new(sandbox.root.join("config.yaml"), crate::support::env()).execute(
