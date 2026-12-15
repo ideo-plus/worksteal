@@ -170,6 +170,20 @@ class LeanLockTest(unittest.TestCase):
         self.assertIn("waiting for it to finish", err)
         self.assertIn("AENEAS_DIR=", err)
 
+    def test_extract_waits_on_the_lock_shared_across_repositories_by_default(
+        self,
+    ) -> None:
+        self.lock = self.tmp / "home" / ".cache" / "lean" / "lean.lock"
+        self.lock.parent.mkdir(parents=True)
+        self.hold_lock()
+        env = dict(self.env, HOME=str(self.tmp / "home"))
+        del env["WORKSTEAL_LEAN_LOCK_FILE"]
+        extract = self.start(["bash", str(EXTRACT), "--check"], env)
+        self.assert_still_waiting(extract)
+        self.release.touch()
+        _, err = extract.communicate(timeout=30)
+        self.assertIn(f"{self.lock}; waiting for it to finish", err)
+
     def test_extract_under_the_lock_does_not_wait_for_itself(self) -> None:
         self.hold_lock()
         env = dict(self.env, WORKSTEAL_LEAN_LOCK_HELD=str(self.lock))

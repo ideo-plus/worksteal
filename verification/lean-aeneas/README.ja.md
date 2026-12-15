@@ -66,7 +66,7 @@
 
 手元で流すのは、Charon と Aeneas による抽出だけにする。`lake build` の全体と証明の検査（`verify.sh`）は CI だけで流す。Lean に関わる入力を変えた PR では、CI の `Lean 4 Aeneas Zero Gates` が `verify.sh` を流す。`verify.sh` は GitHub Actions の外では動かずに止まる。
 
-`extract.sh` は、何かを流す前に Mac 全体で 1 つのロック（`$HOME/.cache/worksteal/lean.lock`、`WORKSTEAL_LEAN_LOCK_FILE` で変えられる）を取る。抽出は同時に 1 本までになり、2 本目は 1 本目が終わるまで待つ。ロックは、持っているプロセスがどう終わってもカーネルが外す。中断や停止のシグナルは抽出のすべてのプロセス（Charon・cargo・Aeneas）に届き、残ったプロセスはロックを外す前に終わらせる。ロックの中から呼ばれた場合は自分を待たず、GitHub Actions ではロックを取らない。`.aeneas/charon` や `.aeneas/aeneas` を直接呼ぶとロックを通らないので、必ず `extract.sh` を通す。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
+`extract.sh` は、何かを流す前に Mac 全体で 1 つのロック（`$HOME/.cache/lean/lean.lock`、`WORKSTEAL_LEAN_LOCK_FILE` で変えられる）を取る。既定の置き場はほかのリポジトリ（fraktor-rs・fraktory）の Lean の抽出と共通なので、リポジトリをまたいでも抽出は同時に 1 本までになり、2 本目は 1 本目が終わるまで待つ。ロックは、持っているプロセスがどう終わってもカーネルが外す。中断や停止のシグナルは抽出のすべてのプロセス（Charon・cargo・Aeneas）に届き、残ったプロセスはロックを外す前に終わらせる。ロックの中から呼ばれた場合は自分を待たず、GitHub Actions ではロックを取らない。`.aeneas/charon` や `.aeneas/aeneas` を直接呼ぶとロックを通らないので、必ず `extract.sh` を通す。`.aeneas/backends/lean` の中では `lake` を実行しない（共有インストールへ依存パッケージが展開されるため）。
 
 ```sh
 # 再抽出（WorkstealDomain.lean と SynCheckJudge.lean を更新）
