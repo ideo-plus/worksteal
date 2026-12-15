@@ -55,29 +55,7 @@ impl ReadOnlySnapshot {
     }
     let connection = open_read_only(path)?;
     verify_schema(&connection)?;
-    let columns = "id, commit_seq, occurred_at, repo_id, task_key, epoch, event_type, summary";
-    let sql = match since {
-      | Some(_) => format!("SELECT {columns} FROM audit_events WHERE id > ?1 ORDER BY id LIMIT ?2"),
-      | None => format!(
-        "SELECT * FROM (SELECT {columns} FROM audit_events WHERE ?1 IS NULL ORDER BY id DESC LIMIT ?2) ORDER BY id"
-      ),
-    };
-    let rows = {
-      let mut statement = connection.prepare(&sql)?;
-      let mapped = statement.query_map(rusqlite::params![since, limit], |row| {
-        Ok(AuditEventRow {
-          id: row.get(0)?,
-          commit_seq: row.get(1)?,
-          occurred_at: row.get(2)?,
-          repo: row.get(3)?,
-          task: row.get(4)?,
-          epoch: row.get(5)?,
-          event_type: row.get(6)?,
-          summary: row.get(7)?,
-        })
-      })?;
-      mapped.collect::<Result<Vec<_>, _>>()?
-    };
+    let rows = AuditEventRow::read_all(&connection, since, limit)?;
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok(Some(rows))
   }
