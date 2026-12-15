@@ -82,7 +82,7 @@ flowchart LR
     Runtime -->|Read / Write Single Writer| SQLite["SQLite WAL Store"]
     Runtime -->|Worker Control & Status| Orca["Orca CLI"]
     Runtime -->|Worktree Diff & Checkout| Git["Git Worktree"]
-    Runtime -->|Host Budget Check| Host["macOS sysctl / heavy-queue"]
+    Runtime -->|Host Budget Check| Host["macOS sysctl / lsof"]
     Runtime -->|Escalated Summary| Bot["Orca Bot"]
     Runtime -->|/metrics| Prom["Prometheus / vega-nas"]
 ```
@@ -165,7 +165,8 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Verification Method**: Lean 4, Quint, MBT
 - **Source Requirement**: Q2
 - **Acceptance Scenarios**: `SC-029`
-- **Requirement**: While host-wide `kern.num_files` usage is at or above `global_limits.max_kern_num_files_ratio`, concurrent Lean builds are at or above `global_limits.max_concurrent_lean_builds`, or concurrent Apalache runs are at or above `global_limits.max_concurrent_apalache_runs`, the system shall suppress new task assignments and new worker launches across all repositories.
+- **Requirement**: While host-wide `kern.num_files` usage is at or above `global_limits.max_kern_num_files_ratio`, the system shall suppress new task assignments and new worker launches across all repositories.
+- **Revision Note**: heavy-queue was retired on 2026-12-15 and heavy checks moved to the CI on GitHub-hosted runners. Only heavy-queue counted concurrent Lean builds and Apalache runs, so the host resource limit is now `kern.num_files` only (Q2 revised by owner decision).
 
 ### 4.3 Task Source of Truth and Hybrid Operations (Q3)
 
@@ -239,6 +240,7 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Source Requirement**: Q6
 - **Acceptance Scenarios**: `SC-008`, `SC-009`
 - **Requirement**: While an assigned worker's Orca status is `Working` and a process inside the worktree is observed, the system shall not require self-reported heartbeats from the worker and shall automatically renew the worker's lease by advancing `Lease.effective_activity_at` to the current time on each activity observation tick.
+- **Revision Note**: With the retirement of heavy-queue on 2026-12-15, `heavy-queue` execution was removed from the renewal signals, leaving only the observation of worktree processes (Q6 revised by owner decision). Without an observed worktree process, the lease is not renewed even while `Working` (`SC-009`).
 
 #### REQ-WS-016: Immediate Fault Detection on Quota Exhaustion and Process Crash (fast-fail)
 - **EARS Pattern**: Unwanted behavior
@@ -254,7 +256,8 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Verification Method**: Quint, MBT
 - **Source Requirement**: Q6
 - **Acceptance Scenarios**: `SC-010`, `SC-011`
-- **Requirement**: While no worktree process exists, when the elapsed time since `effective_activity_at` exceeds the sum of that repository's `heartbeat.inactivity_timeout_sec` (default 900 seconds) and `heartbeat.grace_period_sec` (default 120 seconds), or when `OrcaWorkerStatus::Idle` or `Completed` with no external process is observed while `Busy` and the task remains incomplete after `grace_period_sec` or immediate reconciliation, the system shall expire the lease, mark the assigned worker as `Faulted`, and make the task eligible for stealing.
+- **Requirement**: While no worktree process exists, when the elapsed time since `effective_activity_at` exceeds the sum of that repository's `heartbeat.inactivity_timeout_sec` (default 900 seconds) and `heartbeat.grace_period_sec` (default 120 seconds), or when `OrcaWorkerStatus::Idle` or `Completed` with no worktree process is observed while `Busy` and the task remains incomplete after `grace_period_sec` or immediate reconciliation, the system shall expire the lease, mark the assigned worker as `Faulted`, and make the task eligible for stealing.
+- **Revision Note**: With the retirement of heavy-queue on 2026-12-15, the precondition for expiration changed from "no worktree process and no `heavy-queue` execution" / "no external process" to "no worktree process" (Q6 revised by owner decision).
 
 ### 4.7 Split-Brain Prevention (Q7)
 
@@ -399,7 +402,7 @@ Every individual requirement is written using one of the 5 EARS patterns:
 | Local Webhook Receiver | In | HTTP over `127.0.0.1` (loopback-only by default) | MVP receives local forwards from the existing Orca GitHub event integration. Enforces shared-secret signature verification, maximum body size limits, and default prohibition of non-loopback exposure. |
 | Orca CLI | Out -> In | Local process execution (`orca`) | Worker status inspection, launch, resume, and interruption notices. Timeouts and exit-code checks are mandatory. |
 | Git / Worktree | Out -> In | Local process execution (`git`) | Remote PR branch fetch, child worktree creation, and unpushed/uncommitted diff inspection. Prohibits destructive edits to original worktrees and force pushes. |
-| Host Resource Monitor | In | macOS `sysctl kern.num_files`, `heavy-queue status` | Read-only. Fails safe (suppresses new assignments) if readings cannot be obtained. |
+| Host Resource Monitor | In | macOS `sysctl kern.num_files`, `lsof` (worktree processes) | Read-only. Fails safe (suppresses new assignments) if readings cannot be obtained. |
 | Responsible Orca Bot Notification | Out | Orca mail / Orca Bot notification channel | Sends cause summaries on `Escalated` transitions and lists of unclosed Issues after PR merge. Must not include secrets. |
 | Prometheus Metrics | Out | HTTP `GET /metrics` (default `127.0.0.1`, any valid IP configurable) | Read-only. Supports direct scraping from `vega-nas` or similar collectors. Must not expose credentials or working diff contents. |
 | Persistent Store | In / Out | Local SQLite (WAL mode) | Single-writer invariant, monotonic `epoch` persistence, normalized 26-character ULID primary keys, active Issue/PR uniqueness constraints, and crash recovery. |

@@ -82,7 +82,7 @@ flowchart LR
     Runtime -->|Read / Write Single Writer| SQLite["SQLite WAL Store"]
     Runtime -->|Worker Control & Status| Orca["Orca CLI"]
     Runtime -->|Worktree Diff & Checkout| Git["Git Worktree"]
-    Runtime -->|Host Budget Check| Host["macOS sysctl / heavy-queue"]
+    Runtime -->|Host Budget Check| Host["macOS sysctl / lsof"]
     Runtime -->|Escalated Summary| Bot["Orca Bot"]
     Runtime -->|/metrics| Prom["Prometheus / vega-nas"]
 ```
@@ -165,7 +165,8 @@ flowchart LR
 - **検証手段**：Lean 4, Quint, MBT
 - **根拠要件**：Q2
 - **受け入れシナリオ**：`SC-029`
-- **要求文**：ホスト全体の `kern.num_files` 使用率が `global_limits.max_kern_num_files_ratio` 以上、同時 Lean ビルド数が `global_limits.max_concurrent_lean_builds` 以上、または同時 Apalache 実行数が `global_limits.max_concurrent_apalache_runs` 以上である状態にある間、システムは全リポジトリ横断で新規タスク割当および新規ワーカー起動を抑止しなければならない。
+- **要求文**：ホスト全体の `kern.num_files` 使用率が `global_limits.max_kern_num_files_ratio` 以上である状態にある間、システムは全リポジトリ横断で新規タスク割当および新規ワーカー起動を抑止しなければならない。
+- **改訂の理由**：2026-12-15 に heavy-queue を引退し、重い検査を GitHub ホストの CI へ移した。同時 Lean ビルド数と同時 Apalache 実行数は heavy-queue だけが数えていたので、ホスト資源上限を `kern.num_files` だけにした（オーナー決定による Q2 の改訂）。
 
 ### 4.3 タスク正本とハイブリッド操作（Q3）
 
@@ -239,6 +240,7 @@ flowchart LR
 - **根拠要件**：Q6
 - **受け入れシナリオ**：`SC-008`, `SC-009`
 - **要求文**：割当済みワーカーの Orca 状態が `Working` であり、かつ作業ツリー内プロセスの実行が観測されている間、システムはワーカーからの自己ハートビート送信を要求せず、活動観測ティックごとに `Lease.effective_activity_at` を現在時刻へ前進更新して当該ワーカーのリースを自動的に延長しなければならない。
+- **改訂の理由**：2026-12-15 の heavy-queue の引退に合わせ、延長の信号から heavy-queue の実行を外して、作業ツリー内プロセスの観測だけにした（オーナー決定による Q6 の改訂）。作業ツリー内プロセスが観測されなければ、`Working` でも延長しない（`SC-009`）。
 
 #### REQ-WS-016：クォータ上限およびプロセス異常終了の即時停止判定（fast-fail）
 - **EARS 区分**：Unwanted behavior
@@ -254,7 +256,8 @@ flowchart LR
 - **検証手段**：Quint, MBT
 - **根拠要件**：Q6
 - **受け入れシナリオ**：`SC-010`, `SC-011`
-- **要求文**：作業ツリー内プロセスが存在せず、最終活動時刻（`effective_activity_at`）からの経過時間が当該リポジトリの `heartbeat.inactivity_timeout_sec`（既定 900 秒）と `heartbeat.grace_period_sec`（既定 120 秒）の合計を超過したとき、または `Busy` 中に `OrcaWorkerStatus::Idle` もしくは `Completed` かつ外部プロセスなしを観測し猶予期間（`grace_period_sec`）経過または即時リコンシリエーション確認後も未完了であるとき、システムは当該リースを失効させ、担当ワーカーを `Faulted` としてタスクをスティーリング可能にしなければならない。
+- **要求文**：作業ツリー内プロセスが存在せず、最終活動時刻（`effective_activity_at`）からの経過時間が当該リポジトリの `heartbeat.inactivity_timeout_sec`（既定 900 秒）と `heartbeat.grace_period_sec`（既定 120 秒）の合計を超過したとき、または `Busy` 中に `OrcaWorkerStatus::Idle` もしくは `Completed` かつ作業ツリー内プロセスなしを観測し猶予期間（`grace_period_sec`）経過または即時リコンシリエーション確認後も未完了であるとき、システムは当該リースを失効させ、担当ワーカーを `Faulted` としてタスクをスティーリング可能にしなければならない。
+- **改訂の理由**：2026-12-15 の heavy-queue の引退に合わせ、失効の前提を「作業ツリー内プロセスおよび heavy-queue 実行なし」「外部プロセスなし」から「作業ツリー内プロセスなし」に改めた（オーナー決定による Q6 の改訂）。
 
 ### 4.7 スプリットブレイン防止（Q7）
 
@@ -399,7 +402,7 @@ flowchart LR
 | ローカル Webhook 受信口 | 入力 | HTTP over `127.0.0.1`（既定ループバック限定） | MVP は既存 Orca GitHub イベント連携からのローカル転送を受信。共有シークレット署名検証、最大ボディサイズ制限、非ループバック公開の既定禁止。 |
 | Orca CLI | 出力→入力 | ローカルプロセス実行（`orca`） | ワーカー状態照会、起動・再開・中断通知。タイムアウトおよび終了コード検証を必須とする。 |
 | Git / Worktree | 出力→入力 | ローカルプロセス実行（`git`） | リモート PR ブランチ取得、child worktree 作成、未 push / 未コミット差分検査。元 worktree 破壊や force push を禁止。 |
-| ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`heavy-queue status` | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
+| ホスト資源監視 | 入力 | macOS `sysctl kern.num_files`、`lsof`（作業ツリー内プロセス） | 読み取り専用。取得失敗時は安全側（新規割当抑止）へ倒す。 |
 | 担当 Orca Bot 通知 | 出力 | Orca メール／Orca Bot 通知経路 | `Escalated` 遷移時および PR マージ後の Issue 閉じ漏れ検知時に原因サマリまたは未クローズ Issue 一覧を送信。秘密情報を含めない。 |
 | Prometheus メトリクス | 出力 | HTTP `GET /metrics`（既定 `127.0.0.1`、任意の有効 IP 指定可） | 読み取り専用。`vega-nas` 等からの直接収集に対応。資格情報や作業差分本文を露出しない。 |
 | 永続ストア | 入出力 | ローカル SQLite（WAL モード） | 単一ライター原則、`epoch` 単調永続化、正規化 26 文字 ULID 主キー、アクティブ Issue / PR 一意制約、クラッシュ復元。 |
