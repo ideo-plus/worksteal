@@ -735,8 +735,6 @@ impl<S: CommitSink> RuntimeCore<S> {
     let limits = self.config.current().global_limits();
     let current_budget = worksteal_domain::GlobalHostBudget {
       max_kern_num_files_permille: limits.max_kern_num_files_ratio,
-      max_lean_builds: u16::from(limits.max_concurrent_lean_builds),
-      max_apalache_runs: u16::from(limits.max_concurrent_apalache_runs),
       ..scheduler.host_budget
     };
     !scheduler.global_paused

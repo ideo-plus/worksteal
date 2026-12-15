@@ -49,7 +49,7 @@ fn bin_dir(run_id: &str) -> TempDir {
   let bin = tempfile::tempdir().expect("bin");
   let run = format!("printf '{{\"id\":\"r\",\"ok\":true,\"result\":{{\"runId\":{run_id}}}}}\\n'");
   script(bin.path(), "orca", &run);
-  for name in ["gh", "git", "lsof", "sysctl", "heavy-queue"] {
+  for name in ["gh", "git", "lsof", "sysctl"] {
     script(bin.path(), name, "exit 0");
   }
   bin
@@ -242,7 +242,7 @@ fn a_hot_reload_rebuilds_the_production_ports_from_the_new_configuration() {
   let bin = tempfile::tempdir().expect("bin");
   script(bin.path(), "orca", FAKE_ORCA);
   script(bin.path(), "gh", FAKE_GH);
-  for name in ["git", "lsof", "sysctl", "heavy-queue"] {
+  for name in ["git", "lsof", "sysctl"] {
     script(bin.path(), name, "exit 0");
   }
   let search = OsString::from(bin.path());
@@ -527,16 +527,8 @@ fn removed_repo_retains_gate_display_name_for_pending_record_start_across_reload
     let healthy = GlobalHostBudget {
       kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
       max_kern_num_files_permille: Permille::new(900).expect("permille"),
-      active_lean_builds: 0,
-      max_lean_builds: 1,
-      active_apalache_runs: 0,
-      max_apalache_runs: 1,
     };
-    let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).expect("permille"),
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("permille") };
     let mut core = StartupOutcome::boot(&config_path, &env, healthy).expect("boot");
     let driver = SyncDriver::new(config_path.clone(), env.clone());
     let mut github = FakeGitHub::new();

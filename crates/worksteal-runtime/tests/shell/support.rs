@@ -62,10 +62,6 @@ pub fn healthy_budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 
@@ -96,11 +92,7 @@ impl World {
     let db = dir.path().join("state").join("worksteal.db");
     std::fs::write(dir.path().join("worksteal.yaml"), config_yaml(&db, repos, gate)).expect("write config");
     let root = WorktreePath::parse(&dir.path().join("worktrees")).expect("worktree root");
-    let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).expect("permille"),
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("permille") };
     let mut world = Self {
       dir,
       core: None,

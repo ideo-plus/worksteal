@@ -685,11 +685,8 @@ fn sc_017_018_recheck_before_launch_preserves_unpushed_work() {
   let payload = OutboxPayload::Launch(order.clone());
   let mut orca = FakeOrca::new();
   let mut github = FakeGitHub::new();
-  let mut host = FakeHostBudget::new(HostBudgetSample {
-    kern_num_files_ratio: worksteal_domain::Permille::new(100).unwrap(),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  });
+  let mut host =
+    FakeHostBudget::new(HostBudgetSample { kern_num_files_ratio: worksteal_domain::Permille::new(100).unwrap() });
   let mut notifier = FakeNotifier::new();
   let mut attempt = |sandbox: &mut Sandbox, orca: &mut FakeOrca| {
     deliver(

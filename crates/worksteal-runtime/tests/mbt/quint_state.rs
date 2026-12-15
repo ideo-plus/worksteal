@@ -10,8 +10,8 @@ use crate::quint_repo::QuintRepo;
 use crate::quint_task::QuintTask;
 use crate::quint_worker::QuintWorker;
 
-/// ホスト資源（`kern_num_files_permille`・Lean・Apalache の同時数）。
-pub type HostResources = (u64, u64, u64);
+/// ホスト資源（`kern_num_files_permille`）。
+pub type HostResources = u64;
 
 /// 1 つの Quint 状態。`ghost` は比べないので持たない。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +66,7 @@ impl QuintState {
       repos,
       global_paused: var("global_paused")?.bool()?,
       dry_run: var("dry_run")?.bool()?,
-      host: (
-        host.field("kern_num_files_permille")?.uint()?,
-        host.field("concurrent_lean_builds")?.uint()?,
-        host.field("concurrent_apalache_runs")?.uint()?,
-      ),
+      host: host.field("kern_num_files_permille")?.uint()?,
       github: QuintGitHub::parse(var("github")?)?,
       next_epoch: var("next_epoch")?.uint()?,
       now: var("now")?.uint()?,
@@ -102,7 +98,7 @@ impl QuintState {
 
   /// Quint の `hostResourcesWithinLimits`。
   pub const fn host_within_limits(&self) -> bool {
-    self.host.0 < 500 && self.host.1 < 1 && self.host.2 < 1
+    self.host < 500
   }
 }
 

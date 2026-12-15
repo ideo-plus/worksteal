@@ -20,7 +20,7 @@ fn metrics_serve_every_series_and_never_expose_the_secret() {
   let (metrics, not_found, post, status) = outcome.client;
   assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
   assert!(metrics.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
-  assert_eq!(metrics.matches("# TYPE worksteal_").count(), 15, "{metrics}");
+  assert_eq!(metrics.matches("# TYPE worksteal_").count(), 13, "{metrics}");
   assert!(metrics.contains("worksteal_active_workers{repo=\"acme/alpha\"} 0\n"), "{metrics}");
   assert!(metrics.contains("worksteal_host_kern_num_files_permille 100\n"), "the tick sampled the host");
   assert!(not_found.starts_with("HTTP/1.1 404 "), "{not_found}");
@@ -176,11 +176,7 @@ fn a_metrics_scrape_never_runs_a_due_delivery() {
     })
   };
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: worksteal_domain::Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: worksteal_domain::Permille::new(100).expect("p") };
   let mut fake_orca = FakeOrca::new();
   fake_orca.fail_next_start(PortError::new(PortErrorKind::Unavailable, "orca is down"));
   let mut orca = CountingOrca { inner: fake_orca, calls, called };

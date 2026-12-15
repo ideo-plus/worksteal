@@ -15,7 +15,7 @@
 | --- | --- |
 | [worksteal.qnt](worksteal.qnt) | 本体形式仕様（型・有限定数・純粋判定関数・状態変数・全 34 ドメイン action［`init`/`step` 含め 36］・17 非空虚不変条件＋合成 `inv`・10 witness・2 時相性質） |
 | [worksteal_bounded.qnt](worksteal_bounded.qnt) | TLC / Veil / 深深度 Apalache 向けの有界有限状態検証モジュール（`MAX_EPOCH=3`, `MAX_TIME=3`, `max_attempts=2`, 2 タスク・2 ワーカー・12 不変条件・5 witness・2 時相性質） |
-| [worksteal_tests.qnt](worksteal_tests.qnt) | Gherkin シナリオ（`SC-001`〜`SC-048`、`SC-047` を除く）由来の決定論的 `run *Test` 55 本（うちガード遮断の否定 `.fail()` テスト 14 本）および全 34 ドメイン action 到達性検証 |
+| [worksteal_tests.qnt](worksteal_tests.qnt) | Gherkin シナリオ（`SC-001`〜`SC-048`、`SC-047` を除く）由来の決定論的 `run *Test` 54 本（うちガード遮断の否定 `.fail()` テスト 14 本）および全 34 ドメイン action 到達性検証 |
 | [worksteal_observe_traces.qnt](worksteal_observe_traces.qnt) | 観測モードの ITF トレース（[traces_observe/](traces_observe/)、5 章）を `quint run --mbt --out-itf` で出すための、シナリオを絞った step（`worksteal` の実 action のみ） |
 | [mutants/](mutants/) | 16 の不変条件を 1 件ずつ意図的に破るミュータント仕様 16 本（自己申告カウンタ依存 0） |
 | [../lean-veil/README.md](../lean-veil/README.md) | 仕様側 Lean 4（Veil）の隔離環境構成・Veil 表記規則・実測結果 |
@@ -52,7 +52,7 @@
 - `quint test`（`quint 0.35.0`）：
   - `worksteal.qnt`：1 / 1 通過（40ms）
   - `worksteal_bounded.qnt`：1 / 1 通過（19ms）
-  - `worksteal_tests.qnt`：**55 / 55 通過（6876ms）**（ガード遮断 `.fail()` テスト 14 本を含む）
+  - `worksteal_tests.qnt`：**54 / 54 通過（6723ms）**（ガード遮断 `.fail()` テスト 14 本を含む）
 - 以下の全 34 ドメイン action（`init`・`step` 除く）がテストシナリオ上で到達・発火することを確認済み：
   - タスク登録・同期・依存追加・優先度・除外（7 本）：`enqueueTask`, `syncGitHubCloseIssue`, `syncGitHubAddBlocker`, `setTaskExcluded`, `reprioritizeTask`, `promoteStalePr`, `pushToLocalDeque`
   - 割当・スティーリング・ドライランと観測モードの計画・PR 紐付け・作業ツリー（7 本）：`assignTask`, `dryRunEvaluate`, `dryRunEvaluateSteal`（引き継ぎとエスカレーションの計画）, `beginPlanRound`, `stealTask`, `attachPr`, `updateWorktreeState`
@@ -80,7 +80,7 @@
 | `repo_configs: RepoId -> RepoConfig` | リポジトリ別設定（`max_workers`, `paused`, `unpushed_diff_policy`, ハートビート／猶予／リトライ上限） | `worksteal.yaml` 検証済み設定値および原子的 `reload` 管理 |
 | `global_paused`, `dry_run` | デーモン全体一時停止フラグ、および `--dry-run` と観測モードが共有する計画専用（副作用ゼロ）評価モード | CLI / デーモン運用安全網フラグ |
 | `observe_mode` | 観測モード（`REQ-WS-038`）：`dry_run` に外部の状態の読み取りを加えたもの。`dry_run` なしには成り立たない | 観測モードの CLI / デーモンフラグ |
-| `host_res: HostResources` | `kern.num_files`（permille）・同時 Lean ビルド数・同時 Apalache 実行数 | macOS `sysctl` / `heavy-queue status` ホスト資源監視境界 |
+| `host_res: HostResources` | `kern.num_files`（permille）だけ（2026-12-15 の heavy-queue の引退で `REQ-WS-007` を改訂し、同時 Lean ビルド数と同時 Apalache 実行数を外した） | macOS `sysctl kern.num_files` ホスト資源監視境界 |
 | `github: GitHubState` | GitHub 一次真実（`closed_issues`, `bug_issues`, `issue_blocked_by` DAG） | GitHub GraphQL ポーリングおよびローカル Webhook 正規化層 |
 | `next_epoch: Epoch` | 単調増加フェンシング世代カウンタ | SQLite WAL 原子永続化される世代トークン発行器 |
 | `now: Time` | 抽象秒カウンタ | 決定論的クロック注入 |
@@ -154,7 +154,7 @@
 | 検証手段 | 実行コマンド（抜粋） | 実測結果 | 対象・探索範囲・位置付け |
 | --- | --- | --- | --- |
 | Quint 型検査 | `quint typecheck verification/quint/**/*.qnt` | 全 20 ファイル通過（エラー・警告 0） | 本体 1＋有界 1＋テスト 1＋観測トレース用 1＋ミュータント 16 |
-| Quint 決定論テスト | `quint test`（非ミュータント 4 ファイル） | `worksteal`: 1/1（47ms）、`worksteal_bounded`: 1/1（19ms）、`worksteal_tests`: 55/55（6876ms）、`worksteal_observe_traces`: 1/1（48ms） | Gherkin シナリオ再生＋ガード否定 `.fail()` 14 本＋全 34 action 到達 |
+| Quint 決定論テスト | `quint test`（非ミュータント 4 ファイル） | `worksteal`: 1/1（47ms）、`worksteal_bounded`: 1/1（19ms）、`worksteal_tests`: 54/54（6723ms）、`worksteal_observe_traces`: 1/1（48ms） | Gherkin シナリオ再生＋ガード否定 `.fail()` 14 本＋全 34 action 到達 |
 | ミュータント検査 | `quint run --max-samples=200 --invariant=targetInv <mutant>` | 16 / 16 `[violation]` 検出（52〜78ms） | 17 不変条件のうち 16 件の負対照（自己申告カウンタ 0） |
 | Witness ランダム探索 | `quint run --max-samples=2000 --max-steps=25 --invariant=inv --witnesses ... worksteal_bounded.qnt` | `[ok] No violation found`（146ms, 13699 traces/s）、5/5 witness 到達（1.05〜6.35%） | `worksteal_bounded.qnt` 全 12 不変条件＋主要 5 遷移 |
 | 本体ランダム探索 | `quint run --max-samples=5000 --max-steps=120 --invariant=inv --witnesses ... worksteal.qnt` | `[ok] No violation found`（3800ms, 1316 traces/s）、4/5 witness 到達 | `worksteal.qnt` 全 12 不変条件（観測モード追加前の実測。17 不変条件での実測は 5.3 節） |
@@ -166,7 +166,7 @@
 
 ### 3.4 探索範囲外の限界
 
-1. **Apalache 有界ステップ深度の限界**：Apalache `--max-steps=3`（本体）および `--max-steps=4`（有界版）では、5〜12 ステップを要する長大なマルチステップ鎖（マージキュー投入→脱落→スティーリング［6 ステップ］、fast-fail→Cooldown→スティーリング［6 ステップ］、ポイズンピル 3 回上限 `Escalated`［11〜12 ステップ］、`AwaitingIssueClose` 猶予超過警告［5 ステップ］、滞留 PR 昇格［9 ステップ以上］）は単一 Apalache 実行では到達しない。これらの長鎖は、Veil 全状態検査（`worksteal_bounded.qnt` の 58,260,880 状態全探索）、ランダムシミュレーション（120 ステップ × 5000 サンプル）、および決定論的受け入れテスト 55 本で補完し、無界ステップに対する完全証明は後続段の Lean 4（Veil `--proofs`/`#updr` および Aeneas 7 定理）で担う。
+1. **Apalache 有界ステップ深度の限界**：Apalache `--max-steps=3`（本体）および `--max-steps=4`（有界版）では、5〜12 ステップを要する長大なマルチステップ鎖（マージキュー投入→脱落→スティーリング［6 ステップ］、fast-fail→Cooldown→スティーリング［6 ステップ］、ポイズンピル 3 回上限 `Escalated`［11〜12 ステップ］、`AwaitingIssueClose` 猶予超過警告［5 ステップ］、滞留 PR 昇格［9 ステップ以上］）は単一 Apalache 実行では到達しない。これらの長鎖は、Veil 全状態検査（`worksteal_bounded.qnt` の 58,260,880 状態全探索）、ランダムシミュレーション（120 ステップ × 5000 サンプル）、および決定論的受け入れテスト 54 本で補完し、無界ステップに対する完全証明は後続段の Lean 4（Veil `--proofs`/`#updr` および Aeneas 7 定理）で担う。
 2. **時相性質（Liveness）の公正性制約**：Quint CLI から TLC へ渡す設定には `WF`（弱公正性）を直接埋め込めないため、時相性質の完全検査には弱公正性付き TLA+ `SPECIFICATION` の明示構成が必要である。
 3. **外部境界・TCB**：ネットワーク I/O、GitHub API 実仕様、Orca CLI 実プロセス、ファイルシステム障害、および `git push --no-verify` によるローカル `pre-push` フック迂回はモデル境界外である。
 
@@ -224,7 +224,7 @@
 
 ### 5.2 MBT 用の ITF トレース
 
-- **`quint test` によるシナリオのトレース**（[../../scripts/gen_mbt_corpus.py](../../scripts/gen_mbt_corpus.py) で `traces/main/` へ再生成、`MAIN_COUNT = 55`）：`sc048ObserveIngestAndPlanOnlyTest`、`sc048ObserveAssignFailTest`、`observeStealEscalatePlanOnlyTest`、`observeStealEscalateFailTest`、`observeStealHandoverPlanOnlyTest`、`planHeadPerRepoPerRoundTest`、`planHeadSecondPlanSameRepoFailTest`、`observeIngestsHeartbeatAndExpiryTest`。ランダムの副コーパス（`traces/random/seed-2a/`）も新しい action を含むようになった。
+- **`quint test` によるシナリオのトレース**（[../../scripts/gen_mbt_corpus.py](../../scripts/gen_mbt_corpus.py) で `traces/main/` へ再生成、`MAIN_COUNT = 54`）：`sc048ObserveIngestAndPlanOnlyTest`、`sc048ObserveAssignFailTest`、`observeStealEscalatePlanOnlyTest`、`observeStealEscalateFailTest`、`observeStealHandoverPlanOnlyTest`、`planHeadPerRepoPerRoundTest`、`planHeadSecondPlanSameRepoFailTest`、`observeIngestsHeartbeatAndExpiryTest`。ランダムの副コーパス（`traces/random/seed-2a/`）も新しい action を含むようになった。
 - **`quint run --mbt --out-itf` によるランダムのトレース**は [traces_observe/](traces_observe/) にあり、[../../scripts/gen_observe_itf.sh](../../scripts/gen_observe_itf.sh) で再生成する（seed `0x2a`、2000 サンプル × 20 ステップ）。どの実行も目標に届いた最初の状態で止まり、その状態で `inv` が成り立つ。action の引数はすべて `worksteal::step` と同じ名前の `nondet` で選ぶので `mbt::nondetPicks` に載る。`#meta.timestamp` と `#meta.description` は除くので、再実行してもバイト単位で同じになる。
 
 | トレース | step と停止条件 | action の列（`mbt::actionTaken`） |
@@ -237,9 +237,9 @@
 
 | 検査 | コマンド（抜粋） | 結果 |
 | --- | --- | --- |
-| 決定論テスト | `quint test worksteal_tests.qnt` | 55 / 55 通過（6876ms）。5.2 節の観測モードと計画の試験 8 本を含む |
+| 決定論テスト | `quint test worksteal_tests.qnt` | 54 / 54 通過（6723ms）。5.2 節の観測モードと計画の試験 8 本を含む |
 | 負対照 | `quint run --max-samples=200 --invariant=targetInv mutants/mutant_plan_*.qnt` | 4 / 4 `[violation]`（52〜56ms）。割当のガード、スティールの引き継ぎのガード、スティールのエスカレーションのガード、リポジトリごとに 1 件のガードに 1 本ずつ |
-| ランダム探索（17 不変条件） | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（547054ms）。witness：`observeIngestWitness` 51866 / 100000、`observeLeaseReleasedWitness` 1837、`observePlanAssignWitness` 5820、`observePlanStealHandoverWitness` 37、`observePlanStealEscalateWitness` 1、`stealWitness` 74 |
+| ランダム探索（17 不変条件） | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found`（431797ms。2026-12-15 の heavy-queue の引退の後に測り直した値）。witness：`observeIngestWitness` 51962 / 100000、`observeLeaseReleasedWitness` 2687、`observePlanAssignWitness` 10470、`observePlanStealHandoverWitness` 121、`observePlanStealEscalateWitness` 3、`stealWitness` 178 |
 | ランダム探索（17 不変条件） | 同じコマンドで `--seed=0x2a --max-samples=20000 --max-steps=60`（`poisonPillEscalatedWitness` も加える） | `[warning] No violation found, but no trace reached observePlanStealEscalateWitness, poisonPillEscalatedWitness`（59861ms）。不変条件の違反は無い。エスカレーションの計画は `observeStealEscalatePlanOnlyTest` と `traces_observe/` のトレースでも確かめている |
 | Apalache 記号検査（本体、17 不変条件） | `quint verify --backend=apalache --invariant=inv --max-steps=3 verification/quint/worksteal.qnt`（Spark のホストで実行） | `The outcome is: NoError` / `[ok] No violation found`（140734ms）。3 ステップでは観測モードへの移行・取り込み・割当の計画までは届くが、スティールの計画には届かない |
 | 観測モードの ITF トレース | `scripts/gen_observe_itf.sh` | 3 / 3 の目標に到達（3・15・16 ステップ）。2 回続けて実行してもバイト単位で同じ |

@@ -17,8 +17,6 @@ const BROKEN_TAILS: &[&str] = &[
 /// `(パス, 最小値, 最大値)`。ルート節とリポジトリ内の整数フィールド。
 const INT_FIELDS: &[(&str, u64, u64)] = &[
   ("daemon.tick_interval_sec", 1, 300),
-  ("global_limits.max_concurrent_lean_builds", 1, 16),
-  ("global_limits.heavy_queue.status_timeout_sec", 1, 60),
   ("storage.busy_timeout_ms", 100, 60_000),
   ("storage.retention_days", 1, 365),
   ("storage.webhook_dedup_ttl_sec", 300, 2_592_000),
@@ -35,18 +33,8 @@ const REPO_INT_FIELDS: &[(&str, u64, u64)] = &[
   ("stale_pr_threshold_sec", 300, 86_400),
   ("issue_close_verify_grace_sec", 0, 3600),
 ];
-const BOOL_FIELDS: &[&str] = &["webhook.enabled", "metrics.enabled", "global_limits.heavy_queue.enabled"];
-const SECTIONS: &[&str] = &[
-  "",
-  "daemon.",
-  "global_limits.",
-  "global_limits.heavy_queue.",
-  "storage.",
-  "webhook.",
-  "polling.",
-  "metrics.",
-  "orca.",
-];
+const BOOL_FIELDS: &[&str] = &["webhook.enabled", "metrics.enabled"];
+const SECTIONS: &[&str] = &["", "daemon.", "global_limits.", "storage.", "webhook.", "polling.", "metrics.", "orca."];
 const REPO_SECTIONS: &[&str] = &["", "heartbeat.", "retry.", "worktree.", "priority.", "escalation."];
 
 const STRING_FIELDS: &[&str] =

@@ -488,12 +488,11 @@ inductive orca_worker_status.OrcaWorkerStatus where
 | QuotaPaused : orca_worker_status.OrcaWorkerStatus
 
 /-- [worksteal_domain::composite_heartbeat_signal::CompositeHeartbeatSignal]
-    Source: 'crates/worksteal-domain/src/composite_heartbeat_signal.rs', lines 7:0-14:1
+    Source: 'crates/worksteal-domain/src/composite_heartbeat_signal.rs', lines 7:0-12:1
     Visibility: public -/
 structure composite_heartbeat_signal.CompositeHeartbeatSignal where
   orca_status : orca_worker_status.OrcaWorkerStatus
   has_worktree_process : Bool
-  has_heavy_queue_job : Bool
 
 /-- [worksteal_domain::orca_worker_status::{impl core::fmt::Debug for worksteal_domain::orca_worker_status::OrcaWorkerStatus}::fmt]:
     Source: 'crates/worksteal-domain/src/orca_worker_status.rs', lines 4:9-4:14
@@ -538,12 +537,11 @@ def composite_heartbeat_signal.CompositeHeartbeatSignal.Insts.CoreFmtDebug.fmt
   let dyn :=
     Dyn.mk _ orca_worker_status.OrcaWorkerStatus.Insts.CoreFmtDebug
       self.orca_status
-  let dyn1 := Dyn.mk _ core.fmt.DebugBool self.has_worktree_process
-  let dyn2 :=
-    Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) self.has_heavy_queue_job
-  core.fmt.Formatter.debug_struct_field3_finish f (toStr
-    "CompositeHeartbeatSignal orca_status has_worktree_process has_heavy_queue_job")
-    dyn dyn1 dyn2
+  let dyn1 :=
+    Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool)
+      self.has_worktree_process
+  core.fmt.Formatter.debug_struct_field2_finish f (toStr
+    "CompositeHeartbeatSignal orca_status has_worktree_process") dyn dyn1
 
 /-- Trait implementation: [worksteal_domain::composite_heartbeat_signal::{impl core::fmt::Debug for worksteal_domain::composite_heartbeat_signal::CompositeHeartbeatSignal}]
     Source: 'crates/worksteal-domain/src/composite_heartbeat_signal.rs', lines 6:9-6:14 -/
@@ -606,11 +604,8 @@ def
   := do
   if self.has_worktree_process = other.has_worktree_process
   then
-    if self.has_heavy_queue_job = other.has_heavy_queue_job
-    then
-      orca_worker_status.OrcaWorkerStatus.Insts.CoreCmpPartialEqOrcaWorkerStatus.eq
-        self.orca_status other.orca_status
-    else ok false
+    orca_worker_status.OrcaWorkerStatus.Insts.CoreCmpPartialEqOrcaWorkerStatus.eq
+      self.orca_status other.orca_status
   else ok false
 
 /-- Trait implementation: [worksteal_domain::composite_heartbeat_signal::{impl core::cmp::PartialEq<worksteal_domain::composite_heartbeat_signal::CompositeHeartbeatSignal> for worksteal_domain::composite_heartbeat_signal::CompositeHeartbeatSignal}]
@@ -4346,15 +4341,11 @@ def github_observation.GitHubObservation.Insts.CoreCmpEq : core.cmp.Eq
 def permille.Permille := Std.U16
 
 /-- [worksteal_domain::global_host_budget::GlobalHostBudget]
-    Source: 'crates/worksteal-domain/src/global_host_budget.rs', lines 7:0-20:1
+    Source: 'crates/worksteal-domain/src/global_host_budget.rs', lines 7:0-12:1
     Visibility: public -/
 structure global_host_budget.GlobalHostBudget where
   kern_num_files_ratio_permille : permille.Permille
   max_kern_num_files_permille : permille.Permille
-  active_lean_builds : Std.U16
-  max_lean_builds : Std.U16
-  active_apalache_runs : Std.U16
-  max_apalache_runs : Std.U16
 
 /-- [worksteal_domain::permille::{impl core::fmt::Debug for worksteal_domain::permille::Permille}::fmt]:
     Source: 'crates/worksteal-domain/src/permille.rs', lines 6:9-6:14
@@ -4385,18 +4376,11 @@ def global_host_budget.GlobalHostBudget.Insts.CoreFmtDebug.fmt
     Dyn.mk _ permille.Permille.Insts.CoreFmtDebug
       self.kern_num_files_ratio_permille
   let dyn1 :=
-    Dyn.mk _ permille.Permille.Insts.CoreFmtDebug
+    Dyn.mk _ (core.fmt.DebugShared permille.Permille.Insts.CoreFmtDebug)
       self.max_kern_num_files_permille
-  let dyn2 := Dyn.mk _ core.fmt.DebugU16 self.active_lean_builds
-  let dyn3 := Dyn.mk _ core.fmt.DebugU16 self.max_lean_builds
-  let dyn4 := Dyn.mk _ core.fmt.DebugU16 self.active_apalache_runs
-  let dyn5 :=
-    Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugU16) self.max_apalache_runs
-  let s :=
-    Array.to_slice (Array.make 6#usize [ dyn, dyn1, dyn2, dyn3, dyn4, dyn5 ])
-  core.fmt.Formatter.debug_struct_fields_finish f (toStr
-    "GlobalHostBudget kern_num_files_ratio_permille max_kern_num_files_permille active_lean_builds max_lean_builds active_apalache_runs max_apalache_runs")
-    s
+  core.fmt.Formatter.debug_struct_field2_finish f (toStr
+    "GlobalHostBudget kern_num_files_ratio_permille max_kern_num_files_permille")
+    dyn dyn1
 
 /-- Trait implementation: [worksteal_domain::global_host_budget::{impl core::fmt::Debug for worksteal_domain::global_host_budget::GlobalHostBudget}]
     Source: 'crates/worksteal-domain/src/global_host_budget.rs', lines 6:9-6:14 -/
@@ -4447,27 +4431,13 @@ def
   (other : global_host_budget.GlobalHostBudget) :
   Result Bool
   := do
-  if self.active_lean_builds = other.active_lean_builds
+  let b ←
+    permille.Permille.Insts.CoreCmpPartialEqPermille.eq
+      self.kern_num_files_ratio_permille other.kern_num_files_ratio_permille
+  if b
   then
-    if self.max_lean_builds = other.max_lean_builds
-    then
-      if self.active_apalache_runs = other.active_apalache_runs
-      then
-        if self.max_apalache_runs = other.max_apalache_runs
-        then
-          let b ←
-            permille.Permille.Insts.CoreCmpPartialEqPermille.eq
-              self.kern_num_files_ratio_permille
-              other.kern_num_files_ratio_permille
-          if b
-          then
-            permille.Permille.Insts.CoreCmpPartialEqPermille.eq
-              self.max_kern_num_files_permille
-              other.max_kern_num_files_permille
-          else ok false
-        else ok false
-      else ok false
-    else ok false
+    permille.Permille.Insts.CoreCmpPartialEqPermille.eq
+      self.max_kern_num_files_permille other.max_kern_num_files_permille
   else ok false
 
 /-- Trait implementation: [worksteal_domain::global_host_budget::{impl core::cmp::PartialEq<worksteal_domain::global_host_budget::GlobalHostBudget> for worksteal_domain::global_host_budget::GlobalHostBudget}]
@@ -4515,18 +4485,13 @@ def permille.Permille.get (self : permille.Permille) : Result Std.U16 := do
   ok self
 
 /-- [worksteal_domain::global_host_budget::{worksteal_domain::global_host_budget::GlobalHostBudget}::allows_dispatch]:
-    Source: 'crates/worksteal-domain/src/global_host_budget.rs', lines 24:2-28:3
+    Source: 'crates/worksteal-domain/src/global_host_budget.rs', lines 16:2-18:3
     Visibility: public -/
 def global_host_budget.GlobalHostBudget.allows_dispatch
   (self : global_host_budget.GlobalHostBudget) : Result Bool := do
   let i ← permille.Permille.get self.kern_num_files_ratio_permille
   let i1 ← permille.Permille.get self.max_kern_num_files_permille
-  if i < i1
-  then
-    if self.active_lean_builds < self.max_lean_builds
-    then ok (self.active_apalache_runs < self.max_apalache_runs)
-    else ok false
-  else ok false
+  ok (i < i1)
 
 /-- [worksteal_domain::global_priority_queue::{impl core::fmt::Debug for worksteal_domain::global_priority_queue::GlobalPriorityQueue}::fmt]:
     Source: 'crates/worksteal-domain/src/global_priority_queue.rs', lines 8:9-8:14
@@ -4659,7 +4624,7 @@ def global_priority_queue.GlobalPriorityQueue.Insts.CoreDefaultDefault :
 }
 
 /-- [worksteal_domain::heartbeat_policy::HeartbeatPolicy]
-    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 7:0-20:1
+    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 7:0-18:1
     Visibility: public -/
 structure heartbeat_policy.HeartbeatPolicy where
   inactivity_timeout_sec : duration_secs.DurationSecs
@@ -4667,7 +4632,6 @@ structure heartbeat_policy.HeartbeatPolicy where
   fast_fail_on_quota_429 : Bool
   fast_fail_on_process_exit : Bool
   extend_on_worktree_process : Bool
-  extend_on_heavy_queue : Bool
 
 /-- [worksteal_domain::heartbeat_policy::{impl core::fmt::Debug for worksteal_domain::heartbeat_policy::HeartbeatPolicy}::fmt]:
     Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 6:9-6:14
@@ -4684,15 +4648,12 @@ def heartbeat_policy.HeartbeatPolicy.Insts.CoreFmtDebug.fmt
       self.grace_period_sec
   let dyn2 := Dyn.mk _ core.fmt.DebugBool self.fast_fail_on_quota_429
   let dyn3 := Dyn.mk _ core.fmt.DebugBool self.fast_fail_on_process_exit
-  let dyn4 := Dyn.mk _ core.fmt.DebugBool self.extend_on_worktree_process
-  let dyn5 :=
+  let dyn4 :=
     Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool)
-      self.extend_on_heavy_queue
-  let s :=
-    Array.to_slice (Array.make 6#usize [ dyn, dyn1, dyn2, dyn3, dyn4, dyn5 ])
-  core.fmt.Formatter.debug_struct_fields_finish f (toStr
-    "HeartbeatPolicy inactivity_timeout_sec grace_period_sec fast_fail_on_quota_429 fast_fail_on_process_exit extend_on_worktree_process extend_on_heavy_queue")
-    s
+      self.extend_on_worktree_process
+  core.fmt.Formatter.debug_struct_field5_finish f (toStr
+    "HeartbeatPolicy inactivity_timeout_sec grace_period_sec fast_fail_on_quota_429 fast_fail_on_process_exit extend_on_worktree_process")
+    dyn dyn1 dyn2 dyn3 dyn4
 
 /-- Trait implementation: [worksteal_domain::heartbeat_policy::{impl core::fmt::Debug for worksteal_domain::heartbeat_policy::HeartbeatPolicy}]
     Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 6:9-6:14 -/
@@ -4741,16 +4702,13 @@ def heartbeat_policy.HeartbeatPolicy.Insts.CoreCmpPartialEqHeartbeatPolicy.eq
     then
       if self.extend_on_worktree_process = other.extend_on_worktree_process
       then
-        if self.extend_on_heavy_queue = other.extend_on_heavy_queue
+        let b ←
+          duration_secs.DurationSecs.Insts.CoreCmpPartialEqDurationSecs.eq
+            self.inactivity_timeout_sec other.inactivity_timeout_sec
+        if b
         then
-          let b ←
-            duration_secs.DurationSecs.Insts.CoreCmpPartialEqDurationSecs.eq
-              self.inactivity_timeout_sec other.inactivity_timeout_sec
-          if b
-          then
-            duration_secs.DurationSecs.Insts.CoreCmpPartialEqDurationSecs.eq
-              self.grace_period_sec other.grace_period_sec
-          else ok false
+          duration_secs.DurationSecs.Insts.CoreCmpPartialEqDurationSecs.eq
+            self.grace_period_sec other.grace_period_sec
         else ok false
       else ok false
     else ok false
@@ -4794,7 +4752,7 @@ def heartbeat_policy.HeartbeatPolicy.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [worksteal_domain::heartbeat_policy::{worksteal_domain::heartbeat_policy::HeartbeatPolicy}::default_policy]:
-    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 24:2-33:3
+    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 22:2-30:3
     Visibility: public -/
 def heartbeat_policy.HeartbeatPolicy.default_policy
   : Result heartbeat_policy.HeartbeatPolicy := do
@@ -4806,12 +4764,11 @@ def heartbeat_policy.HeartbeatPolicy.default_policy
       grace_period_sec := ds1,
       fast_fail_on_quota_429 := true,
       fast_fail_on_process_exit := true,
-      extend_on_worktree_process := true,
-      extend_on_heavy_queue := true
+      extend_on_worktree_process := true
     }
 
 /-- [worksteal_domain::heartbeat_policy::{worksteal_domain::heartbeat_policy::HeartbeatPolicy}::total_inactivity_limit]:
-    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 36:2-38:3
+    Source: 'crates/worksteal-domain/src/heartbeat_policy.rs', lines 33:2-35:3
     Visibility: public -/
 def heartbeat_policy.HeartbeatPolicy.total_inactivity_limit
   (self : heartbeat_policy.HeartbeatPolicy) :
@@ -10953,8 +10910,19 @@ def scheduling.is_fast_fail_signal
     then ok hb_policy.fast_fail_on_process_exit
     else ok false
 
+/-- [worksteal_domain::scheduling::has_worktree_activity]:
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 68:0-70:1 -/
+def scheduling.has_worktree_activity
+  (signal : composite_heartbeat_signal.CompositeHeartbeatSignal)
+  (hb_policy : heartbeat_policy.HeartbeatPolicy) :
+  Result Bool
+  := do
+  if signal.has_worktree_process
+  then ok hb_policy.extend_on_worktree_process
+  else ok false
+
 /-- [worksteal_domain::scheduling::should_extend_lease]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 68:0-72:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 72:0-74:1 -/
 def scheduling.should_extend_lease
   (signal : composite_heartbeat_signal.CompositeHeartbeatSignal)
   (hb_policy : heartbeat_policy.HeartbeatPolicy) :
@@ -10964,23 +10932,11 @@ def scheduling.should_extend_lease
     orca_worker_status.OrcaWorkerStatus.Insts.CoreCmpPartialEqOrcaWorkerStatus.eq
       signal.orca_status orca_worker_status.OrcaWorkerStatus.Working
   if b
-  then
-    if signal.has_worktree_process
-    then
-      if hb_policy.extend_on_worktree_process
-      then ok true
-      else
-        if signal.has_heavy_queue_job
-        then ok hb_policy.extend_on_heavy_queue
-        else ok false
-    else
-      if signal.has_heavy_queue_job
-      then ok hb_policy.extend_on_heavy_queue
-      else ok false
+  then scheduling.has_worktree_activity signal hb_policy
   else ok false
 
 /-- [worksteal_domain::scheduling::evaluate_idle_or_completed_grace]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 74:0-98:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 76:0-100:1 -/
 def scheduling.evaluate_idle_or_completed_grace
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) (task_idx : Std.Usize)
   (lease : lease.Lease) (hb_policy : heartbeat_policy.HeartbeatPolicy)
@@ -11035,7 +10991,7 @@ def timestamp_secs.TimestampSecs.saturating_elapsed_since
   duration_secs.DurationSecs.new i
 
 /-- [worksteal_domain::scheduling::evaluate_heartbeat]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 101:0-157:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 103:0-158:1
     Visibility: public -/
 def scheduling.evaluate_heartbeat
   (pool : repo_pool.RepoPool) (worker_key : worker_key.WorkerKey)
@@ -11125,28 +11081,14 @@ def scheduling.evaluate_heartbeat
                     }
                 ok (core.result.Result.Ok outcome1, { pool with tasks := v })
               else
-                let (hb_policy1, has_external_proc) ←
-                  if signal.has_worktree_process
-                  then
-                    do
-                    let b3 ←
-                      if hb_policy.extend_on_worktree_process
-                      then ok true
-                      else
-                        if signal.has_heavy_queue_job
-                        then ok hb_policy.extend_on_heavy_queue
-                        else ok false
-                    ok (hb_policy, b3)
-                  else
-                    if signal.has_heavy_queue_job
-                    then ok (hb_policy, hb_policy.extend_on_heavy_queue)
-                    else ok (hb_policy, false)
+                let has_worktree_proc ←
+                  scheduling.has_worktree_activity signal hb_policy
                 let elapsed ←
                   timestamp_secs.TimestampSecs.saturating_elapsed_since now
                     lease.effective_activity_at
-                if has_external_proc
+                if has_worktree_proc
                 then
-                  if has_external_proc
+                  if has_worktree_proc
                   then
                     let «to» ← transition_outcome.TransitionOutcome.empty
                     ok (core.result.Result.Ok «to», pool)
@@ -11164,7 +11106,7 @@ def scheduling.evaluate_heartbeat
                     then
                       let («to», pool1) ←
                         scheduling.evaluate_idle_or_completed_grace pool
-                          slot_idx task_idx lease hb_policy1 retry_policy now
+                          slot_idx task_idx lease hb_policy retry_policy now
                       ok (core.result.Result.Ok «to», pool1)
                     else
                       let «to» ← transition_outcome.TransitionOutcome.empty
@@ -11172,7 +11114,7 @@ def scheduling.evaluate_heartbeat
                 else
                   let ds ←
                     heartbeat_policy.HeartbeatPolicy.total_inactivity_limit
-                      hb_policy1
+                      hb_policy
                   let b3 ←
                     core.cmp.PartialOrd.gt.trait_default
                       duration_secs.DurationSecs.Insts.CoreCmpPartialOrdDurationSecs
@@ -11184,7 +11126,7 @@ def scheduling.evaluate_heartbeat
                         task_idx lease retry_policy now
                     ok (core.result.Result.Ok «to», pool1)
                   else
-                    if has_external_proc
+                    if has_worktree_proc
                     then
                       let «to» ← transition_outcome.TransitionOutcome.empty
                       ok (core.result.Result.Ok «to», pool)
@@ -11204,7 +11146,7 @@ def scheduling.evaluate_heartbeat
                       then
                         let («to», pool1) ←
                           scheduling.evaluate_idle_or_completed_grace pool
-                            slot_idx task_idx lease hb_policy1 retry_policy now
+                            slot_idx task_idx lease hb_policy retry_policy now
                         ok (core.result.Result.Ok «to», pool1)
                       else
                         let «to» ←
@@ -11238,7 +11180,7 @@ def task.Task.is_schedulable (self : task.Task) : Result Bool := do
   else ok false
 
 /-- [worksteal_domain::scheduling::pick_merge_queue_recovery_from_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 161:2-172:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 162:2-173:1 -/
 @[rust_loop]
 def scheduling.pick_merge_queue_recovery_from_global_loop
   (pool : repo_pool.RepoPool) (i : Std.Usize) : Result (Option Std.Usize) := do
@@ -11276,14 +11218,14 @@ def scheduling.pick_merge_queue_recovery_from_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_merge_queue_recovery_from_global]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 159:0-172:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 160:0-173:1 -/
 @[reducible]
 def scheduling.pick_merge_queue_recovery_from_global
   (pool : repo_pool.RepoPool) : Result (Option Std.Usize) := do
   scheduling.pick_merge_queue_recovery_from_global_loop pool 0#usize
 
 /-- [worksteal_domain::scheduling::pick_from_local_deque]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 176:2-186:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 177:2-187:1 -/
 @[rust_loop]
 def scheduling.pick_from_local_deque_loop
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) (i : Std.Usize) :
@@ -11317,7 +11259,7 @@ def scheduling.pick_from_local_deque_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_from_local_deque]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 174:0-186:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 175:0-187:1 -/
 @[reducible]
 def scheduling.pick_from_local_deque
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) :
@@ -11326,7 +11268,7 @@ def scheduling.pick_from_local_deque
   scheduling.pick_from_local_deque_loop pool slot_idx 0#usize
 
 /-- [worksteal_domain::scheduling::pick_best_from_global]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 192:2-204:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 193:2-205:3 -/
 @[rust_loop]
 def scheduling.pick_best_from_global_loop
   (pool : repo_pool.RepoPool) (best_idx : Option Std.Usize)
@@ -11363,14 +11305,14 @@ def scheduling.pick_best_from_global_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::pick_best_from_global]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 188:0-206:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 189:0-207:1 -/
 @[reducible]
 def scheduling.pick_best_from_global
   (pool : repo_pool.RepoPool) : Result (Option Std.Usize) := do
   scheduling.pick_best_from_global_loop pool none 255#u8 0#usize
 
 /-- [worksteal_domain::scheduling::assign_task_to_slot]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 226:2-229:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 227:2-230:3 -/
 @[rust_loop]
 def scheduling.assign_task_to_slot_loop
   (v : alloc.vec.Vec worker_slot.WorkerSlot) (task_key : task_key.TaskKey)
@@ -11391,7 +11333,7 @@ def scheduling.assign_task_to_slot_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::assign_task_to_slot]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 208:0-245:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 209:0-246:1 -/
 def scheduling.assign_task_to_slot
   (pool : repo_pool.RepoPool) (slot_idx : Std.Usize) (task_idx : Std.Usize)
   (next_epoch : fencing_epoch.FencingEpoch)
@@ -11471,7 +11413,7 @@ def scheduling.assign_task_to_slot
     ok (r1, pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::schedule_next]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 248:0-278:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 249:0-279:1
     Visibility: public -/
 def scheduling.schedule_next
   (pool : repo_pool.RepoPool) (worker_key : worker_key.WorkerKey)
@@ -11542,7 +11484,7 @@ def scheduling.schedule_next
         ok (core.result.Result.Ok «to», pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::steal_task]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 301:2-309:3
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 302:2-310:3
     Visibility: public -/
 @[rust_loop]
 def scheduling.steal_task_loop
@@ -11580,7 +11522,7 @@ def scheduling.steal_task_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::steal_task]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 281:0-315:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 282:0-316:1
     Visibility: public -/
 def scheduling.steal_task
   (pool : repo_pool.RepoPool) (thief_worker_key : worker_key.WorkerKey)
@@ -11645,7 +11587,7 @@ def scheduling.steal_task
         ok (core.result.Result.Ok «to», pool, next_epoch)
 
 /-- [worksteal_domain::scheduling::merge_outcomes]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 319:2-322:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 320:2-323:3 -/
 @[rust_loop]
 def scheduling.merge_outcomes_loop0
   (dst : transition_outcome.TransitionOutcome)
@@ -11666,7 +11608,7 @@ def scheduling.merge_outcomes_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::merge_outcomes]: loop 1:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 324:2-327:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 325:2-328:3 -/
 @[rust_loop]
 def scheduling.merge_outcomes_loop1
   (dst : transition_outcome.TransitionOutcome)
@@ -11687,7 +11629,7 @@ def scheduling.merge_outcomes_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::merge_outcomes]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 317:0-328:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 318:0-329:1 -/
 def scheduling.merge_outcomes
   (dst : transition_outcome.TransitionOutcome)
   (src : transition_outcome.TransitionOutcome) :
@@ -11697,7 +11639,7 @@ def scheduling.merge_outcomes
   scheduling.merge_outcomes_loop1 dst1 v 0#usize
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 335:2-340:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 336:2-341:3 -/
 @[rust_loop]
 def scheduling.ensure_epochs_for_batch_loop0
   (pool : repo_pool.RepoPool) (idle : Std.Usize) (i : Std.Usize) :
@@ -11725,7 +11667,7 @@ def scheduling.ensure_epochs_for_batch_loop0
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 1:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 343:2-348:3 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 344:2-349:3 -/
 @[rust_loop]
 def scheduling.ensure_epochs_for_batch_loop1
   (v : alloc.vec.Vec task.Task) (runnable : Std.Usize) (t : Std.Usize) :
@@ -11746,7 +11688,7 @@ def scheduling.ensure_epochs_for_batch_loop1
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]: loop 2:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 358:2-363:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 359:2-364:1 -/
 @[rust_loop]
 def scheduling.ensure_epochs_for_batch_loop2
   (needed : Std.Usize) (probe : fencing_epoch.FencingEpoch) (k : Std.Usize) :
@@ -11767,7 +11709,7 @@ def scheduling.ensure_epochs_for_batch_loop2
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::ensure_epochs_for_batch]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 332:0-363:1 -/
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 333:0-364:1 -/
 def scheduling.ensure_epochs_for_batch
   (pool : repo_pool.RepoPool) (next_epoch : fencing_epoch.FencingEpoch) :
   Result (core.result.Result Unit domain_error.DomainError)
@@ -11796,7 +11738,7 @@ def scheduling.ensure_epochs_for_batch
   scheduling.ensure_epochs_for_batch_loop2 needed1 next_epoch 0#usize
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]: loop 0:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 380:2-397:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 381:2-398:1
     Visibility: public -/
 @[rust_loop]
 def scheduling.schedule_and_steal_loop
@@ -11877,7 +11819,7 @@ def scheduling.schedule_and_steal_loop
 partial_fixpoint
 
 /-- [worksteal_domain::scheduling::schedule_and_steal]:
-    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 366:0-397:1
+    Source: 'crates/worksteal-domain/src/scheduling.rs', lines 367:0-398:1
     Visibility: public -/
 def scheduling.schedule_and_steal
   (pool : repo_pool.RepoPool)

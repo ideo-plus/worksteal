@@ -67,7 +67,7 @@ impl StepArgs {
       | "updateWorktreeState" => {
         ActionCall::UpdateWorktreeState(a.int(0)?, QuintWorktree::parse(a.tag(1)?)?, a.bool(2)?)
       },
-      | "heartbeatExtend" => ActionCall::HeartbeatExtend(a.int(0)?, a.bool(1)?, a.bool(2)?),
+      | "heartbeatExtend" => ActionCall::HeartbeatExtend(a.int(0)?, a.bool(1)?),
       | "heartbeatObserveIdle" => ActionCall::HeartbeatObserveIdle(a.int(0)?),
       | "heartbeatFastFail" => ActionCall::HeartbeatFastFail(a.int(0)?, QuintTags::fast_fail_signal(a.tag(1)?)?),
       | "heartbeatExpireLease" => ActionCall::HeartbeatExpireLease(a.int(0)?),
@@ -94,7 +94,7 @@ impl StepArgs {
       | "reloadRepoConfig" => {
         ActionCall::ReloadRepoConfig(a.int(0)?, a.int(1)?, QuintTags::policy(a.tag(2)?)?, a.bool(3)?)
       },
-      | "updateHostResources" => ActionCall::UpdateHostResources(a.int(0)?, a.int(1)?, a.int(2)?),
+      | "updateHostResources" => ActionCall::UpdateHostResources(a.int(0)?),
       | "recoverWorker" => ActionCall::RecoverWorker(a.int(0)?),
       | "daemonRestart" => ActionCall::DaemonRestart,
       | "advanceTime" => ActionCall::AdvanceTime(a.int(0)?),
@@ -117,9 +117,7 @@ const fn expected_arity(call: &ActionCall) -> usize {
     | ActionCall::DryRunEvaluateSteal(..)
     | ActionCall::SetTaskExcluded(..)
     | ActionCall::UpdateWorktreeState(..)
-    | ActionCall::HeartbeatExtend(..)
-    | ActionCall::ReportComplete(..)
-    | ActionCall::UpdateHostResources(..) => 3,
+    | ActionCall::ReportComplete(..) => 3,
     | ActionCall::ReloadRepoConfig(..) => 4,
     | ActionCall::SyncGitHubAddBlocker(..)
     | ActionCall::ReprioritizeTask(..)
@@ -127,6 +125,7 @@ const fn expected_arity(call: &ActionCall) -> usize {
     | ActionCall::AssignTask(..)
     | ActionCall::DryRunEvaluate(..)
     | ActionCall::HeartbeatFastFail(..)
+    | ActionCall::HeartbeatExtend(..)
     | ActionCall::VerifyPushGate(..)
     | ActionCall::RequestRestrictedAction(..)
     | ActionCall::ManualResolveEscalated(..)

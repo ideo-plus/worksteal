@@ -12,9 +12,8 @@ use crate::sync_driver::DriveCheck;
 use crate::{
   ActivityProbe, ClockPort, CommitSink, ConfigInput, ControlErrorCode, ControlReply, ControlRequest, ControlResponse,
   DispatchRecord, DriveReport, HeartbeatInput, LogEvent, LogRecord, LogSink, MetricsSnapshot, ObservationInput,
-  ObservationPorts, OrcaStatusSample, PlannedOperation, PortBundle, PortError, PortErrorKind, PortFailure, PortRequest,
-  RepoId, RuntimeCore, RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig,
-  render_prometheus,
+  ObservationPorts, OrcaStatusSample, PlannedOperation, PortBundle, PortErrorKind, PortFailure, PortRequest, RepoId,
+  RuntimeCore, RuntimeEnvelope, RuntimeInput, RuntimeView, SyncDriver, TimerInput, ValidatedConfig, render_prometheus,
 };
 
 /// 保持期限の刈り込みの間隔。
@@ -24,6 +23,8 @@ const TICK_TIMERS: [TimerInput; 4] =
   [TimerInput::CooldownSweep, TimerInput::StalePrSweep, TimerInput::OutboxDue, TimerInput::ScheduleRound];
 /// ティックの段の間で停止を確かめるときに取り置く入力の上限（受け口の容量と同じ）。
 const HELD_LIMIT: usize = 256;
+/// `sample_budget` の失敗の観測元（`MetricsSnapshot::SAMPLE_SOURCES` の 1 つ）。
+const SYSCTL_SOURCE: &str = "sysctl";
 
 /// デーモン側で数える計数（受信口・ポーラー・ホスト資源の観測。核は知らない）。
 #[derive(Debug, Default)]
@@ -625,14 +626,12 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
   }
 
   /// ホスト資源と、今のリースの担当・引き継ぎ判定待ちの旧担当の標本を採る。`lsof` は 1 ティックに 1 回だけ
-  /// （REV31-006）。`lsof` が失敗したら数えてログに出し、プロセスなしとして続ける（REV46-016）。heavy-queue の札は
-  /// `lsof` と別に読めるので、`lsof` が失敗しても捨てない。
+  /// （REV31-006）。`lsof` が失敗したら数えてログに出し、プロセスなしとして続ける（REV46-016）。
   fn sample(&mut self, ports: &mut Stage<'_, '_>, clock: &dyn ClockPort) -> Flow {
     let host = ports.observation().host.sample_budget();
-    if let Err(error) = &host {
-      let source = sample_source(error);
-      bump(&mut self.tally.sample_failures, source);
-      self.log.emit(&LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port(source));
+    if host.is_err() {
+      bump(&mut self.tally.sample_failures, SYSCTL_SOURCE);
+      self.log.emit(&LogRecord::new(clock.now_millis(), LogEvent::HostSampleFailed).with_port(SYSCTL_SOURCE));
     }
     let flow = self.drive_one(ports, clock, RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(host)));
     if self.halted(&flow) {
@@ -798,11 +797,6 @@ const fn kind_name(kind: PortErrorKind) -> &'static str {
     | PortErrorKind::Malformed => "malformed",
     | PortErrorKind::Rejected => "rejected",
   }
-}
-
-/// `sample_budget` の失敗の観測元。`heavy-queue` の失敗は文面の接頭辞で分かる（それ以外は `sysctl`）。
-fn sample_source(error: &PortError) -> &'static str {
-  if error.detail().starts_with("heavy-queue") { "heavy_queue" } else { "sysctl" }
 }
 
 impl<S: CommitSink, W> core::fmt::Debug for DaemonRunner<S, W> {

@@ -31,10 +31,6 @@ fn budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 
@@ -184,11 +180,7 @@ fn sigterm_during_a_slow_tick_stops_well_within_the_grace() {
   let signal = ShutdownSignal::new();
   let signals = SignalThread::spawn(inbox_sender, DaemonMode::Launchd, signal.clone()).expect("signals");
   let slow = Duration::from_secs(3);
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") };
   let root = WorktreePath::parse(&dir.path().join("trees")).expect("root");
   let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());
   let (finished, done) = std::sync::mpsc::channel();
@@ -325,11 +317,7 @@ fn sighup_reloads_the_configuration_of_a_running_loop() {
     (before, after)
   });
   let root = WorktreePath::parse(&dir.path().join("trees")).expect("root");
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") };
   let (mut github, mut orca, mut git) = (FakeGitHub::new(), FakeOrca::new(), FakeGitWorktree::new(root));
   let (mut host, mut notifier) = (FakeHostBudget::new(sample), FakeNotifier::new());
   let driver = SyncDriver::new(path.clone(), EnvSnapshot::default());

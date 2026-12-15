@@ -275,11 +275,7 @@ impl FakeOrcaSyncEnv {
       fs::write(dir.path().join(name), content).map_err(|e| format!("write {name}: {e}"))?;
     }
     let root = WorktreePath::parse(&dir.path().join("worktrees")).map_err(|e| format!("worktree root: {e}"))?;
-    let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))? };
     let mut env = Self {
       dir,
       core: None,
@@ -315,10 +311,6 @@ impl FakeOrcaSyncEnv {
     Ok(GlobalHostBudget {
       kern_num_files_ratio_permille: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
       max_kern_num_files_permille: Permille::new(900).map_err(|e| format!("permille: {e:?}"))?,
-      active_lean_builds: 0,
-      max_lean_builds: 1,
-      active_apalache_runs: 0,
-      max_apalache_runs: 1,
     })
   }
 
@@ -506,11 +498,8 @@ impl FakeOrcaSyncEnv {
       return Err("RuntimeCore is not booted".to_string());
     }
     let dummy_root = WorktreePath::parse(&self.dir.path().join("worktrees")).map_err(|e| format!("tree: {e}"))?;
-    let dummy_sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))?,
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let dummy_sample =
+      HostBudgetSample { kern_num_files_ratio: Permille::new(100).map_err(|e| format!("permille: {e:?}"))? };
     let in_path = self.dir.path().join("pause-in");
     let out_path = self.dir.path().join("pause-out");
     for path in [&in_path, &out_path] {

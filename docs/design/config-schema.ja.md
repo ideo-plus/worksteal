@@ -44,11 +44,6 @@
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `global_limits.max_kern_num_files_ratio` | number | 任意 | `0.50` | `0.05 <= x <= 0.80`、小数第 3 位以内（境界で厳密に `Permille = round(x * 1000)` の `50..=800` へ変換。小数第 4 位以降の桁は末尾ゼロ（`0.5000`）も含めて拒否する） | `NaN`、`Inf`、`< 0.05`、`> 0.80`、小数第 4 位以下あり、非数値 | `REQ-WS-007` |
-| `global_limits.max_concurrent_lean_builds` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
-| `global_limits.max_concurrent_apalache_runs` | integer | 任意 | `1` | `1..=16` | `0` 以下、`17` 以上 | `REQ-WS-007` |
-| `global_limits.heavy_queue.enabled` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-007`, `REQ-WS-015` |
-| `global_limits.heavy_queue.binary_path` | string | 任意 | `"heavy-queue"` | `enabled=true` のとき非空 | `enabled=true` で空文字 | `REQ-WS-015` |
-| `global_limits.heavy_queue.status_timeout_sec` | integer | 任意 | `5` | `1..=60` | `0` 以下、`61` 以上 | `REQ-WS-015` |
 
 ### 2.3 `storage`（永続ストア）
 
@@ -110,10 +105,9 @@
 - `worksteal_github_rate_limit_remaining`（Gauge。全系統の最小値。未観測の間は出さない）
 - `worksteal_start_gate_denials_total{repo,reason}`（Counter。`reason` は `GateDenial` の 6 値）
 - `worksteal_outbox_entries{status}`（Gauge。`status` は Outbox の 6 状態。DB から行数を読めないスクレイプは HTTP 503 で答え、デーモンは止まらない）
-- `worksteal_host_active_lean_builds`・`worksteal_host_active_apalache_runs`（Gauge）
-- `worksteal_host_sample_failures_total{source}`（Counter。`source` は `sysctl`・`heavy_queue`・`lsof`）
+- `worksteal_host_sample_failures_total{source}`（Counter。`source` は `sysctl`・`lsof`）
 
-値が 0 の系列の扱い：ラベル値が固定の列挙の系列（`queue_depth`・`webhook_requests_total`・`host_sample_failures_total`・`outbox_entries`）は 0 でも全ラベル値を出し、`active_workers` は設定済みの全リポジトリを出す。出来事ごとにラベルを記録するカウンタ（`steals_total`・`stale_epoch_rejections_total`・`escalations_total`・`start_gate_denials_total`・`github_poll_failures_total`）は、そのラベルの組が初めて増えるまで `# HELP` と `# TYPE` の行だけを出す（系列が無いことは 0 を意味する）。ラベルの無い系列（`config_reload_failures_total`・`host_kern_num_files_permille`・`host_active_lean_builds`・`host_active_apalache_runs`）は常に出し、`github_rate_limit_remaining` は最初に観測するまで出さない。
+値が 0 の系列の扱い：ラベル値が固定の列挙の系列（`queue_depth`・`webhook_requests_total`・`host_sample_failures_total`・`outbox_entries`）は 0 でも全ラベル値を出し、`active_workers` は設定済みの全リポジトリを出す。出来事ごとにラベルを記録するカウンタ（`steals_total`・`stale_epoch_rejections_total`・`escalations_total`・`start_gate_denials_total`・`github_poll_failures_total`）は、そのラベルの組が初めて増えるまで `# HELP` と `# TYPE` の行だけを出す（系列が無いことは 0 を意味する）。ラベルの無い系列（`config_reload_failures_total`・`host_kern_num_files_permille`）は常に出し、`github_rate_limit_remaining` は最初に観測するまで出さない。
 
 `metrics.bind_addr` にループバック以外を指定した設定は検証を通るが、段 3e の `/metrics` 受信口は Webhook と同じループバック限定の受信口を使うため、本番モードのデーモンは起動時に `CFG_FORBIDDEN_VALUE`（終了コード `2`、DB・ソケット・Orca に触れる前）で止まる（非ループバック公開は別途設計する）。受信口自身もループバック以外への bind を拒否する（二重の防御）。
 
@@ -137,8 +131,7 @@
 | `repositories[].heartbeat.grace_period_sec` | integer | 任意 | `120` | `0..=1800`（既定 2 分） | 負数、`1801` 以上 | `REQ-WS-017` |
 | `repositories[].heartbeat.fast_fail_on_quota_429` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-016` |
 | `repositories[].heartbeat.fast_fail_on_process_exit` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-016` |
-| `repositories[].heartbeat.extend_on_worktree_process` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-015` |
-| `repositories[].heartbeat.extend_on_heavy_queue` | boolean | 任意 | `true` | `true` \| `false` | 非真偽値 | `REQ-WS-015` |
+| `repositories[].heartbeat.extend_on_worktree_process` | boolean | 任意 | `true` | `true` \| `false`（`false` にすると延長の信号がなくなり、どのワーカーも無活動の閾値で失効する） | 非真偽値 | `REQ-WS-015` |
 | `repositories[].retry.max_attempts` | integer | 任意 | `3` | `1..=10`（`RetryLimit`） | `0` 以下、`11` 以上 | `REQ-WS-024` |
 | `repositories[].retry.backoff_secs` | integer[] | 任意 | `[30, 120, 300]` | 要素数 `>= max_attempts - 1`（最小 1）、各要素 `1..=86400`、非減少列。`n` 回目失敗（`n < max_attempts`）は `backoff_secs[n - 1]` を参照し、`max_attempts` 回目失敗は即 `Escalated`（既定 `max_attempts=3` では 1 回目 `30s`・2 回目 `120s`・3 回目即 `Escalated`、余剰要素 `300s` は `max_attempts` 引上げ時に利用） | 空配列、`len < max_attempts - 1`、`0` 以下、減少列 | `REQ-WS-024` |
 | `repositories[].stale_pr_threshold_sec` | integer | 任意 | `3600` | `300..=86400`（既定 1 時間） | `299` 以下、`86401` 以上 | `REQ-WS-011` |
@@ -206,7 +199,7 @@
   - **再読込拒否・デーモン再起動必須フィールド**（`CFG_RESTART_REQUIRED`）：`storage.sqlite_path`、`daemon.mode`、`daemon.work_dir`、`webhook.port`、`metrics.port` の変更。上のホット再読込可能フィールドに列挙されていないフィールド（`daemon.log_format`、`daemon.effects`、`storage.*` の残り、`webhook.*` の残り、`metrics.*` の残り、`orca.start_gate_command`、`orca.caller_handle`、既存リポジトリの `orca_repo_id`・`local_clone_path`・`lieutenant_bot`）の変更も、安全側で再起動必須として扱う。
   - **`Busy` 数との照合で拒否する変更**：`Busy` ワーカーが残存するリポジトリの削除（`CFG_REPO_REMOVAL_BUSY`）、および **`new_max_workers < current_busy_count` となる枠縮小**（`CFG_SHRINK_BELOW_BUSY`）。これらは不変条件 `Busy <= max_workers`（`REQ-WS-006`）および整合性を保護するため `reload` で必ず拒否する。
   - リポジトリは `repo`（`owner/repo`）で新旧を対応付ける。記述順の入れ替えだけでは差分にならない。
-- 本番モードでは、新しい設定から外部コマンドのアダプタ（ラベル方針・連絡の経路・子作業ツリーの置き場・GitHub の期限・`heavy_queue`・追加したリポジトリの登録）を先に組み直す。§2.1・§2.7・§2.8 の本番の前提を満たさない、または組めない設定は、核へ渡す前に拒否する（`CFG_INCONSISTENT` などの違反として扱い、設定もアダプタも現行のまま）。Orca の呼び出し元ハンドルと Run は起動時のものを引き継ぐ（`run-current` は呼び直さない）。
+- 本番モードでは、新しい設定から外部コマンドのアダプタ（ラベル方針・連絡の経路・子作業ツリーの置き場・GitHub の期限・追加したリポジトリの登録）を先に組み直す。§2.1・§2.7・§2.8 の本番の前提を満たさない、または組めない設定は、核へ渡す前に拒否する（`CFG_INCONSISTENT` などの違反として扱い、設定もアダプタも現行のまま）。Orca の呼び出し元ハンドルと Run は起動時のものを引き継ぐ（`run-current` は呼び直さない）。
 - 検証に合格した場合のみ、単一イベントループのトランザクション境界で新設定へ原子的に差し替え、組み直したアダプタも同時に差し替える（その再読込の確定で出た配送も、差し替えた後のアダプタで行う）。組み直しでは GitHub の `rateLimit` の窓と冷却期限を引き継ぎ、起動前ゲートの表示名は前に引いたものを引き継ぐ（リポジトリを足したときだけ `orca repo list` を呼ぶ）。`reload` の応答は核の確定の直後に返し、続く配送を待たない（ただし組み直しの `orca repo list` は確定の前なので、リポジトリを足した再読込の応答はその 1 呼び出しを待つ）。制御ソケットの `reload` の応答は `{"config_hash": …, "changed": [ホット再読込で変わったフィールドのパス]}`（値は含めない）。
 - 検証に失敗した場合は、新設定を破棄して現行の有効設定を完全に維持し、構造化エラーログ、`worksteal_config_reload_failures_total` メトリクス加算、および運用アラートを発行する。
 
@@ -257,7 +250,7 @@
 - 終了コード：`0` 成功、`1` ドメインの拒否（`StaleEpoch` など）、`2` 設定エラー、`3` 実行環境の異常（デーモン不在・期限切れ・`v` の不一致・`Busy`・`DryRun`・DB の異常）、`64` 使い方の誤り。`verify-epoch`・`report-complete`・`report-status` は `0`・`1` 以外をすべて拒否として扱い、pre-push 防護は非 0 で push を止める。
 - 制御ソケットの場所は `--socket <path>` → 環境変数 `WORKSTEAL_SOCKET` → `--config <path>` の `daemon.work_dir` の順で決める（`--config` は `daemon.work_dir` と `daemon.effects` だけを読み、全体は検証しない。その段階のソケット（`worksteal.sock`・`worksteal.observe.sock`・`worksteal.dry-run.sock`）を引く。`status --config <path> --observe` か `--dry-run` は段階を上書きし、CLI の旗だけで段階を変えたデーモンに届ける。読めなければ `2`、どれも無ければ `64`）。pre-push 防護は `--socket` を埋め込む。
 - `worksteal validate-config --config <path> [--json] [--production]`：§3.1 と同じ検証パイプラインを通し、全違反を `<コード> <パス>: <理由>`（`--json` は `{"valid":false,"violations":[…]}`）で出して `2`。`--production` は本番モードの前提（`orca.caller_handle` など）も確かめる。検証は 2 段階で、1 段目（基本の検証）の違反は全件出すが、1 段目に違反があると 2 段目（本番の前提）は評価しない（REV47-007）。`doctor` も同じ 2 段階である。DB・ソケット・外部コマンドには触れない。
-- `worksteal doctor --config <path> [--json]`：設定の検証、外部コマンド（`gh`・`orca`・`git`・`lsof`・`sysctl`・`heavy-queue`・`plutil`）の絶対パス解決、`orca run-current`、`orca orchestration worker-start --help` の `--from <handle>`・`--worktree path:<path>`（実機確認 U-1・U-3）、`orca repo list` の `orca_repo_id`、`orca bot list` の `lieutenant_bot`（`orca-mail` なら `escalation.target_bot` も）、`lsof` 1 回の終了コードと所要時間（U-5、5 秒超は `warn`）、ソケットのパス長、`work_dir` の 0700、DB のスキーマ指紋（読み取り専用）、`orca_run_id` の照合（REV46-006）、macOS では `launchctl list jp.ideo-plus.worksteal` を点検する（設計 §4.1 の `launchctl print gui/<uid>/…` から逸脱した。uid を引く `unsafe` や依存を避けるためで、結果は `warn` にしか使わない）。結果は項目ごとの `ok`・`warn`・`fail` で、実行環境の `fail` があれば `3`、設定の違反だけなら `2`。外部コマンドの出力・パス・環境変数の値は書かない。
+- `worksteal doctor --config <path> [--json]`：設定の検証、外部コマンド（`gh`・`orca`・`git`・`lsof`・`sysctl`・`plutil`）の絶対パス解決、`orca run-current`、`orca orchestration worker-start --help` の `--from <handle>`・`--worktree path:<path>`（実機確認 U-1・U-3）、`orca repo list` の `orca_repo_id`、`orca bot list` の `lieutenant_bot`（`orca-mail` なら `escalation.target_bot` も）、`lsof` 1 回の終了コードと所要時間（U-5、5 秒超は `warn`）、ソケットのパス長、`work_dir` の 0700、DB のスキーマ指紋（読み取り専用）、`orca_run_id` の照合（REV46-006）、macOS では `launchctl list jp.ideo-plus.worksteal` を点検する（設計 §4.1 の `launchctl print gui/<uid>/…` から逸脱した。uid を引く `unsafe` や依存を避けるためで、結果は `warn` にしか使わない）。結果は項目ごとの `ok`・`warn`・`fail` で、実行環境の `fail` があれば `3`、設定の違反だけなら `2`。外部コマンドの出力・パス・環境変数の値は書かない。
 - `worksteal launchd-plist --config <path> --binary <abs path> --path <PATH>`：設計の雛形どおりの plist（`Label` `jp.ideo-plus.worksteal`、`KeepAlive.SuccessfulExit = false`、`ThrottleInterval 30`、`ExitTimeOut 330`、`Umask 63`、`PATH` と `LANG` だけの環境変数）を XML エスケープして標準出力へ書く。生成時に `daemon.work_dir` とその下の `logs` を 0700 で準備する。生成コマンドの成功を確認してから plist を `launchctl bootstrap` に渡す。`--path` は必須で、欠落・空は `64`（既定の系統のパスでは `orca`・`gh` を解決できず本番のデーモンが起動しないため。REV47-012）。`--config`・`--binary`・`--path` が制御文字（改行・NUL・U+0001〜U+001F など）を含めば `64`、`daemon.work_dir` が含めば `2`（XML 1.0 として不正な plist を書かない。REV47-003）。`webhook.secret_env`・`polling.token_env` の値も `HOME` も書かない（秘密の渡し方は未決 N10）。
 - `worksteal acknowledge-orca-run --config <path> [--json]`：`orca_run_changed` で止まった後のオフラインの回復（§3.1 の手順、REV47-001）。成功は `0`（対象 0 件も `0`）、設定の違反は `2`、デーモンが稼働中・`orca run-current` の失敗・DB の異常は `3`、未知・重複のオプション・余った位置引数・`--config` の欠落は `64`。
 - `worksteal events --config <path> [--since <id>] [--limit <n>] [--json]`：デーモンなしで `audit_events` を読み取り専用で読む（読み取り専用の開き方とスキーマ指紋の検査は `status --offline` と同じで、デーモンの稼働中にも打てる）。`--since` が無ければ末尾の `--limit` 行（既定 `100`、上限 `10000`）を `id` の昇順で、`--since <id>` があればその `id` より後の行を `--limit` 行まで出す。文面は 1 行 1 件（`id commit_seq occurred_at event_type repo task epoch summary`、値の無い欄は `-`）、`--json` は 1 行 1 件の JSON。DB がまだ無ければ標準エラーにその旨を書き、何も出さずに `0` で終わる（DB は作らない）。設定の違反は `2`、DB を読めない・スキーマが違うときは `3`、使い方の誤りは `64`。
@@ -312,12 +305,6 @@ daemon:
 
 global_limits:
   max_kern_num_files_ratio: 0.50
-  max_concurrent_lean_builds: 1
-  max_concurrent_apalache_runs: 1
-  heavy_queue:
-    enabled: true
-    binary_path: heavy-queue
-    status_timeout_sec: 5
 
 storage:
   sqlite_path: /var/lib/worksteal/state.sqlite3
@@ -369,7 +356,6 @@ repositories:
       fast_fail_on_quota_429: true
       fast_fail_on_process_exit: true
       extend_on_worktree_process: true
-      extend_on_heavy_queue: true
     retry:
       max_attempts: 3
       backoff_secs: [30, 120, 300]
@@ -413,7 +399,6 @@ repositories:
       fast_fail_on_quota_429: true
       fast_fail_on_process_exit: true
       extend_on_worktree_process: true
-      extend_on_heavy_queue: true
     retry:
       max_attempts: 3
       backoff_secs: [30, 120, 300]

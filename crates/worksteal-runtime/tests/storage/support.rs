@@ -72,10 +72,6 @@ pub fn budget(healthy: bool) -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(if healthy { 100 } else { 900 }).expect("permille"),
     max_kern_num_files_permille: Permille::new(500).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 

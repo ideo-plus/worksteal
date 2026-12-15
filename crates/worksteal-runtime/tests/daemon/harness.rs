@@ -227,10 +227,6 @@ pub fn healthy() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 
@@ -304,11 +300,7 @@ pub fn run_daemon_with<T: Send + 'static>(
   let mut runner =
     DaemonRunner::new(core, driver, inbox, log).with_closer(listeners.closer()).with_shutdown_signal(signal);
   let root = WorktreePath::parse(&daemon.dir.path().join("trees")).expect("root");
-  let sample = HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("permille"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  };
+  let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("permille") };
   let mut ports = Ports {
     github: FakeGitHub::new(),
     orca: FakeOrca::new(),

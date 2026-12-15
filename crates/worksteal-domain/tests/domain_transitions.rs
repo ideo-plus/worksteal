@@ -52,10 +52,6 @@ fn healthy_budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(200).expect("permille"),
     max_kern_num_files_permille: Permille::new(500).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 
@@ -246,7 +242,7 @@ fn scheduling_respects_priority_tiers_blocked_tasks_budget_pause_and_stealing() 
 
   // Host budget exceeded blocks all dispatch
   let mut full_budget = healthy_budget();
-  full_budget.active_lean_builds = 1;
+  full_budget.kern_num_files_ratio_permille = Permille::new(500).expect("permille");
   let out = schedule_and_steal(&mut pool, &full_budget, false, &mut next_ep, ts(100)).expect("blocked by budget");
   assert!(out.effects.is_empty());
 
@@ -369,6 +365,36 @@ fn merge_queue_release_ejection_poison_pill_and_issue_close_verification() {
   assert_well_formed(&pool, next_ep);
 }
 
+/// SC-009：Orca 状態が `Working` でも作業ツリー内プロセスが観測されなければ延長せず、最終活動時刻から 1000 秒
+/// （900 + 120 以内）ではまだ失効しない。
+#[test]
+fn sc_009_working_without_worktree_process_neither_extends_nor_expires() {
+  let mut pool = RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"));
+  pool.register_worker(worker(1)).expect("w1");
+  let hb = HeartbeatPolicy::default_policy();
+  let retry = default_retry_policy();
+  let mut next_ep = epoch(1);
+  let k1 = TaskKey::new(3, 1);
+  enqueue_task(&mut pool, k1, vec![issue(42)], None, vec![], PriorityTier::Normal).expect("enq");
+  schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("assign");
+
+  let out = evaluate_heartbeat(
+    &mut pool,
+    worker(1),
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Working, has_worktree_process: false },
+    &hb,
+    &retry,
+    ts(2000),
+  )
+  .expect("no extension");
+  assert!(out.events.is_empty() && out.effects.is_empty());
+  let lease = pool.tasks[0].active_lease.expect("lease kept");
+  assert_eq!(lease.effective_activity_at, ts(1000), "the last activity time does not advance");
+  assert_eq!(pool.slots[0].state, WorkerSlotState::Busy);
+  assert_eq!(pool.tasks[0].state, TaskState::Assigned);
+  assert_well_formed(&pool, next_ep);
+}
+
 #[test]
 fn composite_heartbeat_and_fencing_reject_stale_epoch() {
   let mut pool = RepoPool::new(repo(1), MaxWorkers::new(2).expect("mw"));
@@ -396,11 +422,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
   let ext = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Working,
-      has_worktree_process: true,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Working, has_worktree_process: true },
     &hb,
     &retry,
     ts(1800),
@@ -411,16 +433,12 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
     vec![DomainEvent::LeaseExtended { task_key: k1, worker_key: worker(1), effective_activity_at: ts(1800) }]
   );
 
-  // Idle without external process arms grace_deadline (+120s = 1920); the lease survives exactly at 1920 (Quint
+  // Idle without a worktree process arms grace_deadline (+120s = 1920); the lease survives exactly at 1920 (Quint
   // `heartbeatExpireLease` uses a strict `>`), then faults at 1921
   let arm = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Idle,
-      has_worktree_process: false,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Idle, has_worktree_process: false },
     &hb,
     &retry,
     ts(1800),
@@ -434,11 +452,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
   let at_deadline = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Idle,
-      has_worktree_process: false,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Idle, has_worktree_process: false },
     &hb,
     &retry,
     ts(1920),
@@ -451,11 +465,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
   let fault = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Idle,
-      has_worktree_process: false,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Idle, has_worktree_process: false },
     &hb,
     &retry,
     ts(1921),
@@ -476,11 +486,7 @@ fn composite_heartbeat_and_fencing_reject_stale_epoch() {
   let fast = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::QuotaPaused,
-      has_worktree_process: true,
-      has_heavy_queue_job: true,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::QuotaPaused, has_worktree_process: true },
     &hb,
     &retry,
     ts(2001),
@@ -751,11 +757,7 @@ fn rev14_005_boundary_inactivity_errored_dynamic_block_reuse_priority_monotonic_
   let survive = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Working,
-      has_worktree_process: true,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Working, has_worktree_process: true },
     &hb,
     &retry,
     ts(2020),
@@ -767,11 +769,7 @@ fn rev14_005_boundary_inactivity_errored_dynamic_block_reuse_priority_monotonic_
   let fault = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Working,
-      has_worktree_process: true,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Working, has_worktree_process: true },
     &hb,
     &retry,
     ts(2021),
@@ -784,11 +782,7 @@ fn rev14_005_boundary_inactivity_errored_dynamic_block_reuse_priority_monotonic_
   let err_fault = evaluate_heartbeat(
     &mut pool,
     worker(2),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Errored,
-      has_worktree_process: true,
-      has_heavy_queue_job: true,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Errored, has_worktree_process: true },
     &hb,
     &retry,
     ts(1001),
@@ -1164,11 +1158,7 @@ fn coderabbit_inactivity_expiry_precedes_idle_grace() {
   enqueue_task(&mut pool, k, vec![issue(3601)], None, vec![], PriorityTier::Normal).expect("enq");
   schedule_next(&mut pool, worker(1), &healthy_budget(), false, &mut next_ep, ts(1000)).expect("assign");
 
-  let idle = CompositeHeartbeatSignal {
-    orca_status: OrcaWorkerStatus::Idle,
-    has_worktree_process: false,
-    has_heavy_queue_job: false,
-  };
+  let idle = CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Idle, has_worktree_process: false };
   let out = evaluate_heartbeat(&mut pool, worker(1), idle, &hb, &retry, ts(2021)).expect("hb");
   assert!(out.events.contains(&DomainEvent::WorkerFaulted { worker_key: worker(1), task_key: k }));
   assert_eq!(pool.slots[0].state, WorkerSlotState::Faulted);
@@ -1298,11 +1288,7 @@ fn heartbeat_fast_fail_at_retry_limit_escalates_and_notifies() {
   let out = evaluate_heartbeat(
     &mut pool,
     worker(1),
-    CompositeHeartbeatSignal {
-      orca_status: OrcaWorkerStatus::Errored,
-      has_worktree_process: false,
-      has_heavy_queue_job: false,
-    },
+    CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Errored, has_worktree_process: false },
     &HeartbeatPolicy::default_policy(),
     &retry,
     ts(20),
@@ -1681,11 +1667,8 @@ fn well_formed_is_preserved_by_random_public_transitions() {
         },
         | 5 => {
           let w = worker(1 + u32::try_from(rng.next(3)).expect("worker index"));
-          let signal = CompositeHeartbeatSignal {
-            orca_status: rng.orca_status(),
-            has_worktree_process: rng.next(2) == 0,
-            has_heavy_queue_job: rng.next(2) == 0,
-          };
+          let signal =
+            CompositeHeartbeatSignal { orca_status: rng.orca_status(), has_worktree_process: rng.next(2) == 0 };
           let _ = evaluate_heartbeat(&mut pool, w, signal, &hb, &retry, at);
         },
         | 6 => {
@@ -1837,11 +1820,7 @@ fn merge_queue_blockers_return_when_internalized_issue_becomes_external_again() 
 // ---- 段 2 追補（G1・Q3・G7・G2・G3・G4）の回帰テスト ----
 
 fn worker_idle() -> CompositeHeartbeatSignal {
-  CompositeHeartbeatSignal {
-    orca_status: OrcaWorkerStatus::Idle,
-    has_worktree_process: false,
-    has_heavy_queue_job: false,
-  }
+  CompositeHeartbeatSignal { orca_status: OrcaWorkerStatus::Idle, has_worktree_process: false }
 }
 
 /// 稼働ワーカー 2 本（各 1 タスク担当）、`Blocked` 1 件、`Queued` 1 件を持つ整合したプール。
@@ -2072,7 +2051,7 @@ fn scheduler_set_host_budget_replaces_budget_only() {
   sched.add_pool(pool_with_worker(1, 1)).expect("add");
   let before = sched.clone();
   let mut tight = healthy_budget();
-  tight.active_lean_builds = 1;
+  tight.kern_num_files_ratio_permille = Permille::new(500).expect("permille");
   sched.set_host_budget(tight);
   assert_eq!(sched.host_budget, tight);
   assert_eq!(sched.pools, before.pools);

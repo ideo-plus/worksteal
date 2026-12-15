@@ -124,12 +124,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -523,12 +517,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -922,12 +910,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -1452,12 +1434,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -1993,12 +1969,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -2523,12 +2493,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -3050,12 +3014,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -3577,12 +3535,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -4104,12 +4056,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -4631,12 +4577,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -5158,12 +5098,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -5688,12 +5622,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -6218,12 +6146,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -6745,12 +6667,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -7272,12 +7188,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -7806,12 +7716,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }
@@ -8359,12 +8263,6 @@
       },
       "global_paused": false,
       "host_res": {
-        "concurrent_apalache_runs": {
-          "#bigint": "0"
-        },
-        "concurrent_lean_builds": {
-          "#bigint": "0"
-        },
         "kern_num_files_permille": {
           "#bigint": "200"
         }

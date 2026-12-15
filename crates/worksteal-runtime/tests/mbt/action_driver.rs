@@ -96,22 +96,20 @@ impl ActionDriver<'_> {
         let (repo, worker) = self.rust_worker(*worker)?;
         pool_input(PoolControl::RecoverWorker { repo, worker })
       },
-      | ActionCall::UpdateHostResources(kern, lean, apalache) => {
-        RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(host_sample(*kern, *lean, *apalache)?)))
+      | ActionCall::UpdateHostResources(kern) => {
+        RuntimeInput::Heartbeat(HeartbeatInput::HostSampled(Ok(host_sample(*kern)?)))
       },
-      | ActionCall::HeartbeatExtend(worker, has_wt, has_hq) => {
-        self.sample(*worker, OrcaWorkerStatus::Working, *has_wt, *has_hq)?
-      },
-      | ActionCall::HeartbeatFastFail(worker, status) => self.sample(*worker, *status, false, false)?,
+      | ActionCall::HeartbeatExtend(worker, has_wt) => self.sample(*worker, OrcaWorkerStatus::Working, *has_wt)?,
+      | ActionCall::HeartbeatFastFail(worker, status) => self.sample(*worker, *status, false)?,
       | ActionCall::HeartbeatObserveIdle(worker) => {
         if self.inactive_beyond_limit(*worker)? {
           return Ok(Applied::Skipped(Undecidable::IdleAfterInactivity));
         }
-        self.sample(*worker, OrcaWorkerStatus::Idle, false, false)?
+        self.sample(*worker, OrcaWorkerStatus::Idle, false)?
       },
       | ActionCall::HeartbeatExpireLease(worker) => {
         let status = if self.idle_observed(*worker)? { OrcaWorkerStatus::Idle } else { OrcaWorkerStatus::Working };
-        self.sample(*worker, status, false, false)?
+        self.sample(*worker, status, false)?
       },
       | ActionCall::SetDryRun(flag) | ActionCall::SetObserveMode(flag) => {
         self.mirror.dry_run = *flag;
@@ -176,7 +174,7 @@ impl ActionDriver<'_> {
     Ok(RuntimeInput::Control(ControlInput::Task(build(repo, task))))
   }
 
-  fn sample(&self, worker: u64, status: OrcaWorkerStatus, has_wt: bool, has_hq: bool) -> Result<RuntimeInput, String> {
+  fn sample(&self, worker: u64, status: OrcaWorkerStatus, has_wt: bool) -> Result<RuntimeInput, String> {
     let (repo, worker) = self.rust_worker(worker)?;
     let epoch = self.sampled_epoch(&repo, &worker)?;
     Ok(RuntimeInput::Heartbeat(HeartbeatInput::WorkerSampled {
@@ -184,7 +182,7 @@ impl ActionDriver<'_> {
       worker,
       epoch,
       status: OrcaStatusSample::Known(status),
-      activity: WorktreeActivity { has_worktree_process: has_wt, has_heavy_queue_job: has_hq },
+      activity: WorktreeActivity { has_worktree_process: has_wt },
     }))
   }
 

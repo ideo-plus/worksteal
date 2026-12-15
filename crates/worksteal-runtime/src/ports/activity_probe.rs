@@ -2,8 +2,7 @@
 
 use super::{PortError, WorktreeActivity};
 
-/// 作業ツリーごとの活動と、プロセスの走査（`lsof`）の失敗。走査が失敗しても、別に読める heavy-queue の札の有無は
-/// `activities` に残す（プロセスの有無だけを「なし」に倒す）。
+/// 作業ツリーごとの活動と、プロセスの走査（`lsof`）の失敗。走査が失敗した作業ツリーはプロセスなしに倒す。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ActivityProbe {
   /// 問い合わせた作業ツリーと同じ順の活動。

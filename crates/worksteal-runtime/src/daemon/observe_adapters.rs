@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::time::Duration;
 
 use super::SystemClock;
-use super::production_ports::{child_env, fixed_programs, host_monitor, token};
+use super::production_ports::{child_env, fixed_programs, token};
 use crate::{
   AbsoluteProgram, GitHubGraphQlAdapter, HostBudgetMonitor, LabelPolicy, ObservationPorts, OrcaStatusReader, RepoId,
   ValidatedConfig,
@@ -20,7 +20,7 @@ pub struct ObserveAdapters {
 }
 
 impl ObserveAdapters {
-  /// `gh`・`orca`・`sysctl`・`lsof`（・`heavy-queue`）を `PATH` から絶対パスに固定して組む。`orca` は呼ばない
+  /// `gh`・`orca`・`sysctl`・`lsof` を `PATH` から絶対パスに固定して組む。`orca` は呼ばない
   /// （`run-current` も呼ばず、`orca.caller_handle` も読まない）。失敗は固定の理由で返す。
   pub fn assemble(config: &ValidatedConfig) -> Result<Self, &'static str> {
     let search = std::env::var_os("PATH").unwrap_or_default();
@@ -36,7 +36,7 @@ impl ObserveAdapters {
     let mut github = GitHubGraphQlAdapter::new(
       resolve("gh")?,
       token(config)?,
-      home.clone(),
+      home,
       Duration::from_secs(config.polling().timeout_sec.get()),
       config.polling().backoff_initial_sec,
       SystemClock,
@@ -46,7 +46,7 @@ impl ObserveAdapters {
       github = github.with_label_policy(repo, LabelPolicy::from_settings(&settings.priority));
     }
     let orca = OrcaStatusReader::new(resolve("orca")?, env.clone());
-    let host = host_monitor(config, (sysctl, lsof), env, home.as_deref(), search)?;
+    let host = HostBudgetMonitor::new(sysctl, lsof, env);
     Ok(Self { github, host, orca })
   }
 

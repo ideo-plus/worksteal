@@ -34,10 +34,10 @@ pub use adapters::{
 };
 pub use config::{
   ActiveConfig, ConfigErrorCode, ConfigHash, ConfigReport, ConfigViolation, DaemonEffects, DaemonMode, DaemonSettings,
-  EnvLookup, EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, HeavyQueueSettings,
-  LogFormat, LogLevel, MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings,
-  PrioritySettings, ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings,
-  WorktreeSettings, read_config_bounded,
+  EnvLookup, EnvVarName, EscalationChannel, EscalationSettings, FieldPath, GlobalLimitsSettings, LogFormat, LogLevel,
+  MaxWorkersChange, MetricsSettings, ModelGlob, OrcaSettings, PollingAuthSource, PollingSettings, PrioritySettings,
+  ProcessEnv, ReloadPlan, RepositorySettings, StorageSettings, ValidatedConfig, WebhookSettings, WorktreeSettings,
+  read_config_bounded,
 };
 pub use control::{
   ControlClient, ControlClientError, ControlCommand, ControlErrorCode, ControlFrame, ControlRequest, ControlResponse,

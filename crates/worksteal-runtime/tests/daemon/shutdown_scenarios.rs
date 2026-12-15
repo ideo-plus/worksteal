@@ -16,11 +16,7 @@ use worksteal_runtime::{
 use crate::harness::{Daemon, NOW, SECRET_ENV, healthy};
 
 fn sample() -> HostBudgetSample {
-  HostBudgetSample {
-    kern_num_files_ratio: Permille::new(100).expect("p"),
-    active_lean_builds: 0,
-    active_apalache_runs: 0,
-  }
+  HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("p") }
 }
 
 fn runner(

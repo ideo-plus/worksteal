@@ -198,10 +198,6 @@ fn budget() -> GlobalHostBudget {
   GlobalHostBudget {
     kern_num_files_ratio_permille: Permille::new(100).expect("permille"),
     max_kern_num_files_permille: Permille::new(900).expect("permille"),
-    active_lean_builds: 0,
-    max_lean_builds: 1,
-    active_apalache_runs: 0,
-    max_apalache_runs: 1,
   }
 }
 
@@ -231,11 +227,7 @@ impl Harness {
     std::fs::write(&config_path, config_yaml(&db, 2)).expect("write config");
     let config = ValidatedConfig::from_yaml(config_yaml(&db, 2).as_bytes(), &env()).expect("config");
     let root = WorktreePath::parse(&dir.path().join("worktrees")).expect("root");
-    let sample = HostBudgetSample {
-      kern_num_files_ratio: Permille::new(100).expect("permille"),
-      active_lean_builds: 0,
-      active_apalache_runs: 0,
-    };
+    let sample = HostBudgetSample { kern_num_files_ratio: Permille::new(100).expect("permille") };
     let mut harness = Self {
       dir,
       config,

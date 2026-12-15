@@ -8,9 +8,9 @@ The repository implements the forward formal-verification pipeline across the Ru
 
 ## Key Design Highlights
 
-- **Multi-repository isolation and host resource protection**: Manages independent `RepoPool` instances per repository within a single daemon while enforcing host-wide resource limits (`kern.num_files`, concurrent Lean builds, and concurrent Apalache runs).
+- **Multi-repository isolation and host resource protection**: Manages independent `RepoPool` instances per repository within a single daemon while enforcing a host-wide resource limit (`kern.num_files`).
 - **Two-tier queues and deterministic work stealing**: Combines a per-worker `LocalDeque` with a repository-shared four-tier priority queue (`MergeQueueRecovery` -> `StalePrRecovery` -> `BugFirst` -> `Normal`). Releases workers immediately upon Merge Queue admission and prioritizes recovery of ejected PRs and orphaned tasks from faulted workers.
-- **Composite heartbeat and split-brain prevention**: Determines liveness and lease renewal by combining Orca worker status, active worktree processes, and `heavy-queue` execution, backed by monotonically increasing fencing tokens (`FencingEpoch`) and stale-worker interruption notices.
+- **Composite heartbeat and split-brain prevention**: Determines liveness and lease renewal by combining Orca worker status, active worktree processes, and last activity time, backed by monotonically increasing fencing tokens (`FencingEpoch`) and stale-worker interruption notices.
 - **Non-destructive safety rails and Fail-First validation**: Supports `--dry-run`, immediate `pause`/`resume`, preservation of unpushed local diffs, unconditional escalation (`Escalated`) for five restricted-action categories, Fail-First startup validation of `worksteal.yaml`, and atomic configuration reloads.
 
 ## Forward Formal-Verification Pipeline

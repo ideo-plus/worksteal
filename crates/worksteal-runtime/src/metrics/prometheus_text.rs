@@ -73,18 +73,6 @@ fn families(s: &MetricsSnapshot) -> Vec<MetricFamily> {
       fixed(&s.outbox_entries, "status", &MetricsSnapshot::OUTBOX_STATUSES),
     ),
     family(
-      "worksteal_host_active_lean_builds",
-      "Running Lean builds in heavy-queue.",
-      "gauge",
-      vec![(Vec::new(), s.host_active_lean_builds)],
-    ),
-    family(
-      "worksteal_host_active_apalache_runs",
-      "Running Apalache runs in heavy-queue.",
-      "gauge",
-      vec![(Vec::new(), s.host_active_apalache_runs)],
-    ),
-    family(
       "worksteal_host_sample_failures_total",
       "Host resource sampling failures by source.",
       "counter",

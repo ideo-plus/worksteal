@@ -1,4 +1,4 @@
-//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`/`heavy-queue`・担当 Orca Bot への連絡）を検証済みの設定から組む。
+//! 本番の 5 ポート（`gh`・`orca`・`git`・`sysctl`/`lsof`・担当 Orca Bot への連絡）を検証済みの設定から組む。
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -93,7 +93,7 @@ impl ProductionPorts {
       github: GitHubGraphQlAdapter::new(
         resolve("gh")?,
         token(config)?,
-        home.clone(),
+        home,
         Duration::from_secs(config.polling().timeout_sec.get()),
         config.polling().backoff_initial_sec,
         SystemClock,
@@ -111,7 +111,7 @@ impl ProductionPorts {
     for (repo, layout) in parts.orca {
       orca = orca.with_repo(repo, layout);
     }
-    let host = host_monitor(config, (sysctl, lsof), env, home.as_deref(), search)?;
+    let host = HostBudgetMonitor::new(sysctl, lsof, env);
     Ok(Self { github: parts.github, orca, git: parts.git, host, notifier: parts.notifier, origin, names })
   }
 }
@@ -258,30 +258,6 @@ fn layout(work_dir: &Path, clone: &str, orca_repo_id: &str, prefix: &str) -> Res
   let root =
     WorktreePath::parse(&work_dir.join("worktrees").join(orca_repo_id)).map_err(|_| "invalid worktree root")?;
   ChildWorktreeLayout::new(clone, root, prefix).map_err(|_| "invalid child_worktree_prefix")
-}
-
-/// `heavy_queue.binary_path` は絶対パスならそのまま、名前だけなら検索パスから引く（既定は `heavy-queue`）。
-pub(super) fn host_monitor(
-  config: &ValidatedConfig,
-  (sysctl, lsof): (AbsoluteProgram, AbsoluteProgram),
-  env: Vec<(EnvVarName, String)>,
-  home: Option<&str>,
-  search: &OsStr,
-) -> Result<HostBudgetMonitor, &'static str> {
-  let monitor = HostBudgetMonitor::new(sysctl, lsof, env);
-  let heavy = &config.global_limits().heavy_queue;
-  if !heavy.enabled {
-    return Ok(monitor);
-  }
-  let program = AbsoluteProgram::new(Path::new(&heavy.binary_path))
-    .or_else(|_| AbsoluteProgram::resolve(&heavy.binary_path, search))
-    .map_err(|_| "heavy_queue.binary_path is invalid")?;
-  let queue = HostBudgetMonitor::default_queue_dir(
-    std::env::var("HEAVY_QUEUE_DIR").ok().as_deref(),
-    std::env::var("FRAKTOR_CHECK_PR_QUEUE_DIR").ok().as_deref(),
-    &PathBuf::from(home.unwrap_or("/")),
-  );
-  Ok(monitor.with_heavy_queue(program, queue, Duration::from_secs(heavy.status_timeout_sec.get())))
 }
 
 impl core::fmt::Debug for ProductionPorts {
