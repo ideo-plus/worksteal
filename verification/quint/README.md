@@ -13,7 +13,7 @@ This directory contains the clean-room Quint formal specification, bounded verif
 | --- | --- |
 | [worksteal.qnt](worksteal.qnt) | Main formal specification (types, finite constants, pure predicates, state variables, all 34 domain actions [36 including `init`/`step`], 17 non-vacuous invariants plus composite `inv`, 10 witnesses, and 2 temporal properties) |
 | [worksteal_bounded.qnt](worksteal_bounded.qnt) | Bounded finite-state verification module for TLC / Veil / deeper Apalache runs (`MAX_EPOCH=3`, `MAX_TIME=3`, `max_attempts=2`, 2 tasks, 2 workers, 12 invariants, 5 witnesses, 2 temporal properties) |
-| [worksteal_tests.qnt](worksteal_tests.qnt) | 55 deterministic `run *Test` tests derived from Gherkin scenarios (`SC-001`–`SC-048`, except `SC-047`) (including 14 guard-rejection `.fail()` tests) and reachability verification for all 34 domain actions |
+| [worksteal_tests.qnt](worksteal_tests.qnt) | 54 deterministic `run *Test` tests derived from Gherkin scenarios (`SC-001`–`SC-048`, except `SC-047`) (including 14 guard-rejection `.fail()` tests) and reachability verification for all 34 domain actions |
 | [worksteal_observe_traces.qnt](worksteal_observe_traces.qnt) | Scenario-restricted steps (real `worksteal` actions only) that `quint run --mbt --out-itf` uses to emit the observe-mode ITF traces in [traces_observe/](traces_observe/) (Section 5) |
 | [mutants/](mutants/) | 16 mutant specifications that each intentionally violate one of 16 invariants (zero reliance on self-reported violation counters) |
 | [../lean-veil/README.md](../lean-veil/README.md) | Isolated specification-side Lean 4 (Veil) environment, Veil reporting convention, and measured results |
@@ -50,7 +50,7 @@ Using the exact same logic as `quint-check` in `.github/workflows/ci.yml` (`quin
 - `quint test` (`quint 0.35.0`):
   - `worksteal.qnt`: 1 / 1 passed (40ms)
   - `worksteal_bounded.qnt`: 1 / 1 passed (19ms)
-  - `worksteal_tests.qnt`: **55 / 55 passed (6876ms)** (including 14 guard-rejection `.fail()` tests)
+  - `worksteal_tests.qnt`: **54 / 54 passed (6723ms)** (including 14 guard-rejection `.fail()` tests)
 - All 34 domain actions (excluding `init` and `step`) are confirmed reachable and exercised in test scenarios:
   - Task enqueue, sync, blocker addition, priority, exclusion (7): `enqueueTask`, `syncGitHubCloseIssue`, `syncGitHubAddBlocker`, `setTaskExcluded`, `reprioritizeTask`, `promoteStalePr`, `pushToLocalDeque`
   - Assignment, work stealing, dry-run / observe-mode planning, PR linking, worktree state (7): `assignTask`, `dryRunEvaluate`, `dryRunEvaluateSteal` (handover and escalation plans), `beginPlanRound`, `stealTask`, `attachPr`, `updateWorktreeState`
@@ -78,7 +78,7 @@ Using the exact same logic as `quint-check` in `.github/workflows/ci.yml` (`quin
 | `repo_configs: RepoId -> RepoConfig` | Per-repository settings (`max_workers`, `paused`, `unpushed_diff_policy`, heartbeat/grace/retry limits) | Validated `worksteal.yaml` configuration and atomic `reload` management |
 | `global_paused`, `dry_run` | Global daemon pause flag and plan-only (zero-side-effect) evaluation mode shared by `--dry-run` and observe mode | CLI / daemon operational safety-rail flags |
 | `observe_mode` | Observe mode (`REQ-WS-038`): `dry_run` plus reading external state; never holds without `dry_run` | Observe-mode CLI / daemon flag |
-| `host_res: HostResources` | `kern.num_files` (permille), concurrent Lean builds, concurrent Apalache runs | macOS `sysctl` / `heavy-queue status` host resource monitoring boundary |
+| `host_res: HostResources` | `kern.num_files` (permille) only (`REQ-WS-007` revised with the retirement of heavy-queue on 2026-12-15; the concurrent Lean build and Apalache run counts were removed) | macOS `sysctl kern.num_files` host resource monitoring boundary |
 | `github: GitHubState` | GitHub primary truth (`closed_issues`, `bug_issues`, `issue_blocked_by` DAG) | GitHub GraphQL polling and local Webhook normalization layer |
 | `next_epoch: Epoch` | Monotonically increasing fencing generation counter | Generation token issuer atomically persisted in SQLite WAL |
 | `now: Time` | Abstract second counter | Deterministic clock injection |
@@ -152,7 +152,7 @@ Two temporal properties are defined in [worksteal.qnt](worksteal.qnt) and [works
 | Verification Method | Command (Excerpt) | Measured Result | Target, Exploration Scope, and Status |
 | --- | --- | --- | --- |
 | Quint typecheck | `quint typecheck verification/quint/**/*.qnt` | All 20 files passed (0 errors, 0 warnings) | 1 main + 1 bounded + 1 test + 1 observe-trace module + 16 mutants |
-| Quint deterministic tests | `quint test` (4 non-mutant files) | `worksteal`: 1/1 (47ms), `worksteal_bounded`: 1/1 (19ms), `worksteal_tests`: 55/55 (6876ms), `worksteal_observe_traces`: 1/1 (48ms) | Gherkin scenario replay + 14 guard-rejection `.fail()` tests + all 34 actions reached |
+| Quint deterministic tests | `quint test` (4 non-mutant files) | `worksteal`: 1/1 (47ms), `worksteal_bounded`: 1/1 (19ms), `worksteal_tests`: 54/54 (6723ms), `worksteal_observe_traces`: 1/1 (48ms) | Gherkin scenario replay + 14 guard-rejection `.fail()` tests + all 34 actions reached |
 | Mutant checks | `quint run --max-samples=200 --invariant=targetInv <mutant>` | 16 / 16 `[violation]` detected (52–78ms) | Negative controls for 16 of the 17 invariants (0 self-reported counters) |
 | Witness random exploration | `quint run --max-samples=2000 --max-steps=25 --invariant=inv --witnesses ... worksteal_bounded.qnt` | `[ok] No violation found` (146ms, 13699 traces/s), 5/5 witnesses reached (1.05–6.35%) | `worksteal_bounded.qnt` all 12 invariants + 5 key transitions |
 | Main random exploration | `quint run --max-samples=5000 --max-steps=120 --invariant=inv --witnesses ... worksteal.qnt` | `[ok] No violation found` (3800ms, 1316 traces/s), 4/5 witnesses reached | `worksteal.qnt` all 12 invariants (measured before observe mode; Section 5.3 has the 17-invariant runs) |
@@ -222,7 +222,7 @@ Without modifying the existing assignment model ([worksteal.qnt](worksteal.qnt))
 
 ### 5.2 ITF Traces for MBT
 
-- **Scenario traces from `quint test`** (regenerated by [../../scripts/gen_mbt_corpus.py](../../scripts/gen_mbt_corpus.py) into `traces/main/`, `MAIN_COUNT = 55`): `sc048ObserveIngestAndPlanOnlyTest`, `sc048ObserveAssignFailTest`, `observeStealEscalatePlanOnlyTest`, `observeStealEscalateFailTest`, `observeStealHandoverPlanOnlyTest`, `planHeadPerRepoPerRoundTest`, `planHeadSecondPlanSameRepoFailTest`, and `observeIngestsHeartbeatAndExpiryTest`. The random sub-corpus (`traces/random/seed-2a/`) now also exercises the new actions.
+- **Scenario traces from `quint test`** (regenerated by [../../scripts/gen_mbt_corpus.py](../../scripts/gen_mbt_corpus.py) into `traces/main/`, `MAIN_COUNT = 54`): `sc048ObserveIngestAndPlanOnlyTest`, `sc048ObserveAssignFailTest`, `observeStealEscalatePlanOnlyTest`, `observeStealEscalateFailTest`, `observeStealHandoverPlanOnlyTest`, `planHeadPerRepoPerRoundTest`, `planHeadSecondPlanSameRepoFailTest`, and `observeIngestsHeartbeatAndExpiryTest`. The random sub-corpus (`traces/random/seed-2a/`) now also exercises the new actions.
 - **Random traces from `quint run --mbt --out-itf`** in [traces_observe/](traces_observe/), regenerated by [../../scripts/gen_observe_itf.sh](../../scripts/gen_observe_itf.sh) (seed `0x2a`, 2000 samples x 20 steps). Each run stops at the first state that reaches its target, with `inv` holding there. Every action argument is a `nondet` named as in `worksteal::step`, so `mbt::nondetPicks` carries it, and `#meta.timestamp` / `#meta.description` are dropped so reruns are byte-identical.
 
 | Trace | Step / stop condition | Action sequence (`mbt::actionTaken`) |
@@ -235,7 +235,7 @@ Without modifying the existing assignment model ([worksteal.qnt](worksteal.qnt))
 
 | Check | Command (excerpt) | Result |
 | --- | --- | --- |
-| Deterministic tests | `quint test worksteal_tests.qnt` | 55 / 55 passed (6876ms), including the 8 observe-mode and plan tests of Section 5.2 |
+| Deterministic tests | `quint test worksteal_tests.qnt` | 54 / 54 passed (6723ms), including the 8 observe-mode and plan tests of Section 5.2 |
 | Negative controls | `quint run --max-samples=200 --invariant=targetInv mutants/mutant_plan_*.qnt` | 4 / 4 `[violation]` (52–56ms): one each for the assignment guard, the steal-handover guard, the steal-escalation guard, and the one-plan-per-repository guard |
 | Random exploration, 17 invariants | `quint run worksteal.qnt --seed=0x2b --max-samples=100000 --max-steps=80 --invariant=inv --witnesses ...` | `[ok] No violation found` (547054ms). Witnesses: `observeIngestWitness` 51866 / 100000, `observeLeaseReleasedWitness` 1837, `observePlanAssignWitness` 5820, `observePlanStealHandoverWitness` 37, `observePlanStealEscalateWitness` 1, `stealWitness` 74 |
 | Random exploration, 17 invariants | same with `--seed=0x2a --max-samples=20000 --max-steps=60` (plus `poisonPillEscalatedWitness`) | `[warning] No violation found, but no trace reached observePlanStealEscalateWitness, poisonPillEscalatedWitness` (59861ms). No invariant was violated; the escalation plan is also covered by `observeStealEscalatePlanOnlyTest` and its `traces_observe/` trace |

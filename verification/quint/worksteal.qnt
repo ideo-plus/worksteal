@@ -139,8 +139,6 @@ module worksteal {
 
   type HostResources = {
     kern_num_files_permille: int,
-    concurrent_lean_builds: int,
-    concurrent_apalache_runs: int,
   }
 
   type GitHubState = {
@@ -226,8 +224,6 @@ module worksteal {
   pure val PRS: Set[PrId] = Set(1, 2, 3, 4)
 
   pure val MAX_KERN_NUM_FILES_PERMILLE: int = 500
-  pure val MAX_CONCURRENT_LEAN_BUILDS: int = 1
-  pure val MAX_CONCURRENT_APALACHE_RUNS: int = 1
 
   pure val DEFAULT_INACTIVITY_TIMEOUT: int = 900
   pure val DEFAULT_GRACE_PERIOD: int = 120
@@ -265,11 +261,8 @@ module worksteal {
     issue_close_verify_grace_sec: DEFAULT_ISSUE_CLOSE_GRACE,
   }
 
-  pure def hostResourcesWithinLimits(h: HostResources): bool = and {
-    h.kern_num_files_permille < MAX_KERN_NUM_FILES_PERMILLE,
-    h.concurrent_lean_builds < MAX_CONCURRENT_LEAN_BUILDS,
-    h.concurrent_apalache_runs < MAX_CONCURRENT_APALACHE_RUNS,
-  }
+  pure def hostResourcesWithinLimits(h: HostResources): bool =
+    h.kern_num_files_permille < MAX_KERN_NUM_FILES_PERMILLE
 
   pure def unresolvedExternalBlockers(linked: Set[IssueId], gh: GitHubState): Set[IssueId] = {
     val allBlockers = linked.fold(Set(), (acc, i) =>
@@ -475,8 +468,6 @@ module worksteal {
     observe_mode' = false,
     host_res' = {
       kern_num_files_permille: 200,
-      concurrent_lean_builds: 0,
-      concurrent_apalache_runs: 0,
     },
     github' = {
       closed_issues: Set(),
@@ -1105,10 +1096,10 @@ module worksteal {
     }
   }
 
-  // 13. Composite heartbeat: Working + (worktree process OR heavy-queue) extends lease
-  action heartbeatExtend(wId: WorkerId, has_wt_proc: bool, has_hq: bool): bool = all {
+  // 13. Composite heartbeat: Working + an observed worktree process extends the lease
+  action heartbeatExtend(wId: WorkerId, has_wt_proc: bool): bool = all {
     WORKERS.contains(wId),
-    has_wt_proc or has_hq,
+    has_wt_proc,
     {
       val w = workers.get(wId)
       val tk = unwrapTaskKey(w.current_task)
@@ -1758,11 +1749,9 @@ module worksteal {
   }
 
   // 28. Host resource pressure updates
-  action updateHostResources(kern: int, lean: int, apalache: int): bool = all {
+  action updateHostResources(kern: int): bool = all {
     host_res' = {
       kern_num_files_permille: kern,
-      concurrent_lean_builds: lean,
-      concurrent_apalache_runs: apalache,
     },
     tasks' = tasks,
     workers' = workers,
@@ -1941,8 +1930,7 @@ module worksteal {
     {
       nondet w = WORKERS.oneOf()
       nondet hasWt = Set(true, false).oneOf()
-      nondet hasHq = Set(true, false).oneOf()
-      heartbeatExtend(w, hasWt, hasHq)
+      heartbeatExtend(w, hasWt)
     },
     {
       nondet w = WORKERS.oneOf()
@@ -2057,9 +2045,7 @@ module worksteal {
     },
     {
       nondet kern = Set(200, 500).oneOf()
-      nondet lean = Set(0, 1).oneOf()
-      nondet apa = Set(0, 1).oneOf()
-      updateHostResources(kern, lean, apa)
+      updateHostResources(kern)
     },
     {
       nondet w = WORKERS.oneOf()

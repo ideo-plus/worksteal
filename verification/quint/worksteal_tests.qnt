@@ -348,25 +348,37 @@ module worksteal_tests {
         tasks.get(1).attempts == 3,
       })
 
-  // SC-008 & SC-009: Worktree process or heavy-queue extends lease beyond 1000s
+  // SC-008: an observed worktree process extends the lease beyond 1000s.
+  // SC-009: without an observed worktree process the lease is not extended.
   run sc008And009CompositeHeartbeatExtendTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
       .then(assignTask(1, 1))
       .then(advanceTime(1000))
-      .then(heartbeatExtend(1, true, false)) // SC-008 worktree proc
+      .then(heartbeatExtend(1, true)) // SC-008 worktree proc
       .expect(and {
         inv,
         workers.get(1).status == WorkerBusy,
         unwrapLease(tasks.get(1).active_lease).effective_activity_at == 1000,
       })
       .then(advanceTime(1000))
-      .then(heartbeatExtend(1, false, true)) // SC-009 heavy-queue
       .expect(and {
         inv,
         workers.get(1).status == WorkerBusy,
-        unwrapLease(tasks.get(1).active_lease).effective_activity_at == 2000,
+        unwrapLease(tasks.get(1).active_lease).effective_activity_at == 1000,
       })
+      .then(heartbeatExtend(1, false).fail()) // SC-009 no worktree proc
+
+  // SC-009: 1000s after the last activity with no worktree process observed,
+  // the lease is not extended yet still within 900 + 120, so expiry MUST be disabled (.fail())
+  run sc009NoWorktreeProcNotExpiredFailTest =
+    init
+      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
+      .then(assignTask(1, 1))
+      .then(advanceTime(1000))
+      .then(heartbeatExtend(1, true))
+      .then(advanceTime(1000))
+      .then(heartbeatExpireLease(1).fail())
 
   // SC-010 boundary: at 1020s (900 + 120), lease expiration MUST be disabled (.fail())
   run sc010BoundaryNotExpiredFailTest =
@@ -681,31 +693,19 @@ module worksteal_tests {
         tasks.get(3).state == Queued,
       })
 
-  // SC-029 negative guards: host resource limits MUST block assignTask (.fail())
+  // SC-029 negative guard: the kern.num_files limit MUST block assignTask (.fail())
   run sc029KernNumFilesLimitFailTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
-      .then(updateHostResources(500, 0, 0))
-      .then(assignTask(1, 1).fail())
-
-  run sc029LeanBuildLimitFailTest =
-    init
-      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
-      .then(updateHostResources(200, 1, 0))
-      .then(assignTask(1, 1).fail())
-
-  run sc029ApalacheLimitFailTest =
-    init
-      .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
-      .then(updateHostResources(200, 0, 1))
+      .then(updateHostResources(500))
       .then(assignTask(1, 1).fail())
 
   // SC-029: Assignment resumes once host resources recover
   run sc029HostResourceLimitsTest =
     init
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
-      .then(updateHostResources(500, 0, 0))
-      .then(updateHostResources(200, 0, 0))
+      .then(updateHostResources(500))
+      .then(updateHostResources(200))
       .then(assignTask(1, 1))
       .expect(and {
         inv,
@@ -940,7 +940,7 @@ module worksteal_tests {
       .then(enqueueTask(1, 1, Set(1), None, Normal, WtNoPrClean, true))
       .then(assignTask(1, 1))
       .then(setObserveMode(true))
-      .then(heartbeatExtend(1, true, false))
+      .then(heartbeatExtend(1, true))
       .then(syncGitHubCloseIssue(1))
       .then(advanceTime(1021))
       .then(heartbeatExpireLease(1))
