@@ -8,8 +8,8 @@ use super::confirm_not_started::preview_confirm;
 use super::schema_ddl::{APPLICATION_ID, USER_VERSION};
 use super::sqlite_store::{read_meta, verify_schema};
 use super::{
-  ConfirmNotStartedOutcome, HydrationInput, IdempotencyKey, ShellRecords, StoreBinding, StoreError, StoredMeta,
-  shell_reader, state_reader,
+  AuditEventRow, ConfirmNotStartedOutcome, HydrationInput, IdempotencyKey, ShellRecords, StoreBinding, StoreError,
+  StoredMeta, shell_reader, state_reader,
 };
 
 /// DB を `SQLITE_OPEN_READ_ONLY` で開いて状態を読み、すぐに閉じる。
@@ -45,6 +45,19 @@ impl ReadOnlySnapshot {
     let meta = read_meta(&connection)?;
     connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
     Ok(meta)
+  }
+
+  /// `events` 用：監査行を `id` の昇順で読む。`since` があればそれより後の行の先頭から、無ければ末尾から
+  /// `limit` 行まで。DB の主ファイルがまだ無いときは `None`（作らない。空でない `-wal` だけが残る状態は誤り）。
+  pub fn audit_events(path: &Path, since: Option<i64>, limit: u32) -> Result<Option<Vec<AuditEventRow>>, StoreError> {
+    if super::database_files::main_length(path)?.is_none() {
+      return Ok(None);
+    }
+    let connection = open_read_only(path)?;
+    verify_schema(&connection)?;
+    let rows = AuditEventRow::read_all(&connection, since, limit)?;
+    connection.close().map_err(|(_, error)| StoreError::Sqlite(error))?;
+    Ok(Some(rows))
   }
 
   /// `confirm-not-started --dry-run` 用：読み取り専用で対象を検証する（副作用 0）。

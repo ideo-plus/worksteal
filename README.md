@@ -64,6 +64,8 @@ worksteal --version
 worksteal --help
 ```
 
+`worksteal --version` prints the version and, for builds from a git checkout (including `cargo install --git` and `--path`), the 12-character commit it was built from, such as `worksteal 0.1.0 (d745c527ac2a)`. Builds outside a git checkout print the version only.
+
 ## Local Verification
 
 Run the documentation consistency checker (requires Python 3 and PyYAML):

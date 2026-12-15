@@ -28,7 +28,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `schema_version` | integer | 必須 | なし | `1` のみ許可 | 欠落、非整数、`1` 以外 | `REQ-WS-031` |
 | `daemon.mode` | string | 任意 | `"launchd"` | `"launchd"` \| `"foreground"` | 列挙外文字列 | `REQ-WS-001` |
-| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス。字句的に正規化（重複 `/`・`.`・末尾 `/` を畳む。`..` は畳まない）した値に、長い方の `/worksteal.dry-run.sock`（23 バイト）を足したパスが 103 バイト以下（macOS の `AF_UNIX` 上限。本番の `/worksteal.sock`・`--dry-run` の `/worksteal.dry-run.sock` のどちらも bind できる）。本番モードのデーモン起動時は絶対パスであること（相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。本番は `worksteal.sock`・`worksteal.lock`、dry-run は `worksteal.dry-run.sock`・`worksteal.dry-run.lock` を使い、互いに取り合わない。子作業ツリーは `<work_dir>/worktrees/<orca_repo_id>/` に置く | 空文字、NUL 文字混入、ソケットパスが 103 バイト超（`CFG_SOCKET_PATH_TOO_LONG`） | `REQ-WS-001` |
+| `daemon.work_dir` | string | 必須 | なし | 非空のディレクトリパス。字句的に正規化（重複 `/`・`.`・末尾 `/` を畳む。`..` は畳まない）した値に、長い方の `/worksteal.dry-run.sock`（23 バイト）を足したパスが 103 バイト以下（macOS の `AF_UNIX` 上限。本番の `/worksteal.sock`・`--dry-run` の `/worksteal.dry-run.sock` のどちらも bind できる）。本番モードのデーモン起動時は絶対パスであること（相対パスは `CFG_FORBIDDEN_VALUE`、終了コード `2`）。本番は `worksteal.sock`・`worksteal.lock`、dry-run は `worksteal.dry-run.sock`・`worksteal.dry-run.lock` を使い、互いに取り合わない。ロックファイルは `flock` で持ち、デーモンの停止後や起動の失敗後も消さずに残す（空のファイルはロックを持たず、次の起動で取り直す）。子作業ツリーは `<work_dir>/worktrees/<orca_repo_id>/` に置く | 空文字、NUL 文字混入、ソケットパスが 103 バイト超（`CFG_SOCKET_PATH_TOO_LONG`） | `REQ-WS-001` |
 | `daemon.log_level` | string | 任意 | `"info"` | `"error"` \| `"warn"` \| `"info"` \| `"debug"` \| `"trace"` | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.log_format` | string | 任意 | `"json"` | `"json"` \| `"pretty"`。段 3e のデーモンは JSON 1 行に固定で、`"pretty"` は検証を通るが無視する | 列挙外文字列 | `REQ-WS-030` |
 | `daemon.dry_run` | boolean | 任意 | `false` | `true` \| `false`。CLI の `--dry-run` と論理和を取り、どちらかが真なら dry-run で起動する（`orca.caller_handle` などの本番の前提を求めない） | 非真偽値 | `REQ-WS-002` |
@@ -84,6 +84,8 @@
 | `polling.auth_source` | string | 任意 | `"gh_cli"` | `"gh_cli"`（`gh` CLI 資格情報） \| `"token_env"` | 列挙外文字列 | `REQ-WS-010` |
 | `polling.token_env` | string | 条件付必須 | なし | `auth_source == "token_env"` のとき `[A-Z_][A-Z0-9_]*` 形式の環境変数名 | 環境変数名形式違反、トークン直書き、未設定環境変数 | `REQ-WS-010` |
 
+リポジトリ 1 件のポーリングに成功するたびに、`info` の構造化ログ `{"event":"poll_completed","repo":…,"issues":<件数>,"pull_requests":<件数>,"duration_ms":…}` を 1 行出す（件数は取得した開いている Issue と PR の数で、0 件でも出す）。失敗は `port: "gh"` の `port_failed` を出し、`worksteal_github_poll_failures_total` を増やす。
+
 ### 2.6 `metrics`（Prometheus メトリクス）
 
 | フィールドパス | 型 | 必須 | 既定値 | 制約条件 | 拒否条件 | 対応要求 |
@@ -110,6 +112,8 @@
 - `worksteal_outbox_entries{status}`（Gauge。`status` は Outbox の 6 状態。DB から行数を読めないスクレイプは HTTP 503 で答え、デーモンは止まらない）
 - `worksteal_host_active_lean_builds`・`worksteal_host_active_apalache_runs`（Gauge）
 - `worksteal_host_sample_failures_total{source}`（Counter。`source` は `sysctl`・`heavy_queue`・`lsof`）
+
+値が 0 の系列の扱い：ラベル値が固定の列挙の系列（`queue_depth`・`webhook_requests_total`・`host_sample_failures_total`・`outbox_entries`）は 0 でも全ラベル値を出し、`active_workers` は設定済みの全リポジトリを出す。出来事ごとにラベルを記録するカウンタ（`steals_total`・`stale_epoch_rejections_total`・`escalations_total`・`start_gate_denials_total`・`github_poll_failures_total`）は、そのラベルの組が初めて増えるまで `# HELP` と `# TYPE` の行だけを出す（系列が無いことは 0 を意味する）。ラベルの無い系列（`config_reload_failures_total`・`host_kern_num_files_permille`・`host_active_lean_builds`・`host_active_apalache_runs`）は常に出し、`github_rate_limit_remaining` は最初に観測するまで出さない。
 
 `metrics.bind_addr` にループバック以外を指定した設定は検証を通るが、段 3e の `/metrics` 受信口は Webhook と同じループバック限定の受信口を使うため、本番モードのデーモンは起動時に `CFG_FORBIDDEN_VALUE`（終了コード `2`、DB・ソケット・Orca に触れる前）で止まる（非ループバック公開は別途設計する）。受信口自身もループバック以外への bind を拒否する（二重の防御）。
 
@@ -250,12 +254,13 @@
 ### 3.4 CLI（`worksteal-cli`）の設定まわりのサブコマンドと終了コード
 
 - 終了コード：`0` 成功、`1` ドメインの拒否（`StaleEpoch` など）、`2` 設定エラー、`3` 実行環境の異常（デーモン不在・期限切れ・`v` の不一致・`Busy`・`DryRun`・DB の異常）、`64` 使い方の誤り。`verify-epoch`・`report-complete`・`report-status` は `0`・`1` 以外をすべて拒否として扱い、pre-push 防護は非 0 で push を止める。
-- 制御ソケットの場所は `--socket <path>` → 環境変数 `WORKSTEAL_SOCKET` → `--config <path>` の `daemon.work_dir` の順で決める（`--config` は `daemon.work_dir` だけを読み、全体は検証しない。読めなければ `2`、どれも無ければ `64`）。pre-push 防護は `--socket` を埋め込む。
+- 制御ソケットの場所は `--socket <path>` → 環境変数 `WORKSTEAL_SOCKET` → `--config <path>` の `daemon.work_dir` の順で決める（`--config` は `daemon.work_dir` と `daemon.dry_run` だけを読み、全体は検証しない。`daemon.dry_run: true` なら dry-run のデーモンの `worksteal.dry-run.sock`、それ以外は `worksteal.sock` を引く。CLI の `--dry-run` だけで dry-run にしたデーモンには `--socket` で届ける。読めなければ `2`、どれも無ければ `64`）。pre-push 防護は `--socket` を埋め込む。
 - `worksteal validate-config --config <path> [--json] [--production]`：§3.1 と同じ検証パイプラインを通し、全違反を `<コード> <パス>: <理由>`（`--json` は `{"valid":false,"violations":[…]}`）で出して `2`。`--production` は本番モードの前提（`orca.caller_handle` など）も確かめる。検証は 2 段階で、1 段目（基本の検証）の違反は全件出すが、1 段目に違反があると 2 段目（本番の前提）は評価しない（REV47-007）。`doctor` も同じ 2 段階である。DB・ソケット・外部コマンドには触れない。
 - `worksteal doctor --config <path> [--json]`：設定の検証、外部コマンド（`gh`・`orca`・`git`・`lsof`・`sysctl`・`heavy-queue`・`plutil`）の絶対パス解決、`orca run-current`、`orca orchestration worker-start --help` の `--from <handle>`・`--worktree path:<path>`（実機確認 U-1・U-3）、`orca repo list` の `orca_repo_id`、`orca bot list` の `lieutenant_bot`（`orca-mail` なら `escalation.target_bot` も）、`lsof` 1 回の終了コードと所要時間（U-5、5 秒超は `warn`）、ソケットのパス長、`work_dir` の 0700、DB のスキーマ指紋（読み取り専用）、`orca_run_id` の照合（REV46-006）、macOS では `launchctl list jp.ideo-plus.worksteal` を点検する（設計 §4.1 の `launchctl print gui/<uid>/…` から逸脱した。uid を引く `unsafe` や依存を避けるためで、結果は `warn` にしか使わない）。結果は項目ごとの `ok`・`warn`・`fail` で、実行環境の `fail` があれば `3`、設定の違反だけなら `2`。外部コマンドの出力・パス・環境変数の値は書かない。
 - `worksteal launchd-plist --config <path> --binary <abs path> --path <PATH>`：設計の雛形どおりの plist（`Label` `jp.ideo-plus.worksteal`、`KeepAlive.SuccessfulExit = false`、`ThrottleInterval 30`、`ExitTimeOut 330`、`Umask 63`、`PATH` と `LANG` だけの環境変数）を XML エスケープして標準出力へ書く。生成時に `daemon.work_dir` とその下の `logs` を 0700 で準備する。生成コマンドの成功を確認してから plist を `launchctl bootstrap` に渡す。`--path` は必須で、欠落・空は `64`（既定の系統のパスでは `orca`・`gh` を解決できず本番のデーモンが起動しないため。REV47-012）。`--config`・`--binary`・`--path` が制御文字（改行・NUL・U+0001〜U+001F など）を含めば `64`、`daemon.work_dir` が含めば `2`（XML 1.0 として不正な plist を書かない。REV47-003）。`webhook.secret_env`・`polling.token_env` の値も `HOME` も書かない（秘密の渡し方は未決 N10）。
 - `worksteal acknowledge-orca-run --config <path> [--json]`：`orca_run_changed` で止まった後のオフラインの回復（§3.1 の手順、REV47-001）。成功は `0`（対象 0 件も `0`）、設定の違反は `2`、デーモンが稼働中・`orca run-current` の失敗・DB の異常は `3`、未知・重複のオプション・余った位置引数・`--config` の欠落は `64`。
-- サブコマンドは 18 個（`daemon`・ソケット経由の 13 個〔`enqueue`・`exclude`・`unexclude`・`reprioritize`・`complete-task`・`recover-task`・`pause`・`resume`・`reload`・`status`・`verify-epoch`・`report-complete`・`report-status`〕・`validate-config`・`doctor`・`launchd-plist`・`acknowledge-orca-run`）。
+- `worksteal events --config <path> [--since <id>] [--limit <n>] [--json]`：デーモンなしで `audit_events` を読み取り専用で読む（読み取り専用の開き方とスキーマ指紋の検査は `status --offline` と同じで、デーモンの稼働中にも打てる）。`--since` が無ければ末尾の `--limit` 行（既定 `100`、上限 `10000`）を `id` の昇順で、`--since <id>` があればその `id` より後の行を `--limit` 行まで出す。文面は 1 行 1 件（`id commit_seq occurred_at event_type repo task epoch summary`、値の無い欄は `-`）、`--json` は 1 行 1 件の JSON。DB がまだ無ければ標準エラーにその旨を書き、何も出さずに `0` で終わる（DB は作らない）。設定の違反は `2`、DB を読めない・スキーマが違うときは `3`、使い方の誤りは `64`。
+- サブコマンドは 20 個（`daemon`・ソケット経由の 13 個〔`enqueue`・`exclude`・`unexclude`・`reprioritize`・`complete-task`・`recover-task`・`pause`・`resume`・`reload`・`status`・`verify-epoch`・`report-complete`・`report-status`〕・`validate-config`・`doctor`・`launchd-plist`・`acknowledge-orca-run`・`confirm-not-started`・`events`）。
 - 制御ソケットに届かないときのエラー文は `worksteal: daemon unreachable` で、ソケットのパスは出さない（設計 §4.3 の `(socket=<path>)` からの意図した逸脱。利用者のホームディレクトリ〔`/Users/…`〕を出力に出さないことを優先した。REV47-014）。
 - 既存 DB を開くときは、まず読み取り専用接続で残存 WAL を含めて識別情報とスキーマ指紋を調べる。書き込み接続でも同じ検査を行い、検査中は接続終了時のチェックポイントを抑止する。これにより、事前検査の後でファイルが差し替わった場合も、不一致の DB 本体とコミット済み WAL を保全して起動を拒否する。
 - 本体が空または欠落し、非空の `-wal` が残る組は、読取経路と通常起動の双方が終了コード 3 で拒否する。本体がない場合は新規作成前に WAL の有無と長さを確認する。設定名がシンボリックリンクなら、各相対リンクをその親ディレクトリからたどり、リンク先の実体名に対応する WAL も検査する。循環などでリンクを解決できない場合は検査失敗として扱う。接続は既存ファイルを開くフラグを用い、最初のページを読む前に SQLite が開いた名前で組を検査する。非空 WAL のない空ファイルは初期化できる。

@@ -641,7 +641,15 @@ impl<S: CommitSink, W: std::io::Write> DaemonRunner<S, W> {
       }
       let started = Instant::now();
       let input = match ports.github.fetch_repo_snapshot(&repo) {
-        | Ok(snapshot) => ObservationInput::RepoSnapshotFetched(snapshot),
+        | Ok(snapshot) => {
+          let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+          let mut record = LogRecord::new(clock.now_millis(), LogEvent::PollCompleted)
+            .with_snapshot_counts(count(snapshot.issues.len()), count(snapshot.pull_requests.len()));
+          record.repo = Some(repo.clone());
+          record.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+          self.log.emit(&record);
+          ObservationInput::RepoSnapshotFetched(snapshot)
+        },
         | Err(error) => {
           bump(&mut self.tally.poll_failures, (repo.as_str().to_string(), kind_name(error.kind())));
           let mut record = LogRecord::new(clock.now_millis(), LogEvent::PortFailed).with_port("gh");

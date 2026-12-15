@@ -49,8 +49,8 @@ pub use core_gateway::{
 };
 pub use daemon::{
   ControlTicket, DaemonExit, DaemonPorts, DaemonProcess, DaemonRunner, InstanceLock, ListenerCloser, ListenerSet,
-  LoopMessage, OfflineStatus, ProductionPorts, SecretsNotRead, ShutdownPlan, ShutdownSignal, SignalThread,
-  StartupSequence, SystemClock, status_text,
+  LoopMessage, OfflineEvents, OfflineStatus, ProductionPorts, SecretsNotRead, ShutdownPlan, ShutdownSignal,
+  SignalThread, StartupSequence, SystemClock, status_text,
 };
 pub use fakes::{
   FakeClock, FakeGitHub, FakeGitWorktree, FakeHostBudget, FakeNotifier, FakeOrca, GitCall, GitHubCall, HostCall,
@@ -87,9 +87,9 @@ pub use secret::SecretValue;
 pub use startup_outcome::StartupOutcome;
 pub(crate) use storage::StoreBinding;
 pub use storage::{
-  AcknowledgedLaunch, AuditRecord, CommitBatch, CommitReceipt, ConfirmNotStartedKind, ConfirmNotStartedOutcome,
-  DispatchRecord, HydrationInput, IdempotencyKey, IssueObservation, LaunchReconciliation, LeaseRecord,
-  OPERATOR_CONFIRMED_NOT_STARTED, OrcaRunBinding, PersistedStep, PoolRecord, PrCoverage, ReadOnlySnapshot,
+  AcknowledgedLaunch, AuditEventRow, AuditRecord, CommitBatch, CommitReceipt, ConfirmNotStartedKind,
+  ConfirmNotStartedOutcome, DispatchRecord, HydrationInput, IdempotencyKey, IssueObservation, LaunchReconciliation,
+  LeaseRecord, OPERATOR_CONFIRMED_NOT_STARTED, OrcaRunBinding, PersistedStep, PoolRecord, PrCoverage, ReadOnlySnapshot,
   RefetchOrder, ShellRecords, SlotRecord, SqliteStore, StopReconciler, StopReconciliation, StoreError, StoredMeta,
   TaskRecord, WebhookKey,
 };

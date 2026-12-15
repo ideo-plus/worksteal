@@ -33,6 +33,10 @@ pub struct LogRecord {
   pub pending_stops: Option<u64>,
   /// `orca_run_changed` 時に旧 Run で特定済みで新規起動を止めている未処理停止の件数。
   pub identified_stops: Option<u64>,
+  /// ポーリングで取れた Issue の件数。
+  pub issues: Option<u64>,
+  /// ポーリングで取れた PR の件数。
+  pub pull_requests: Option<u64>,
 }
 
 impl LogRecord {
@@ -51,6 +55,8 @@ impl LogRecord {
       remedy: None,
       pending_stops: None,
       identified_stops: None,
+      issues: None,
+      pull_requests: None,
     }
   }
 
@@ -83,6 +89,14 @@ impl LogRecord {
     self
   }
 
+  /// ポーリングで取れた Issue と PR の件数を付ける。
+  #[must_use]
+  pub const fn with_snapshot_counts(mut self, issues: u64, pull_requests: u64) -> Self {
+    self.issues = Some(issues);
+    self.pull_requests = Some(pull_requests);
+    self
+  }
+
   /// 設定のフィールドのパスを付ける。
   #[must_use]
   pub fn with_path(mut self, path: String) -> Self {
@@ -96,7 +110,7 @@ impl LogRecord {
     line.insert("ts".into(), json!(self.ts_ms));
     line.insert("level".into(), json!(level_name(self.event.level())));
     line.insert("event".into(), json!(self.event.name()));
-    let optional: [(&str, Option<Value>); 10] = [
+    let optional: [(&str, Option<Value>); 12] = [
       ("repo", self.repo.as_ref().map(|r| json!(r.as_str()))),
       ("task", self.task.as_ref().map(|t| json!(t.as_str()))),
       ("epoch", self.epoch.map(|e| json!(e))),
@@ -106,6 +120,8 @@ impl LogRecord {
       ("path", self.path.as_ref().map(|p| json!(p))),
       ("pending_stops", self.pending_stops.map(|n| json!(n))),
       ("identified_stops", self.identified_stops.map(|n| json!(n))),
+      ("issues", self.issues.map(|n| json!(n))),
+      ("pull_requests", self.pull_requests.map(|n| json!(n))),
       ("remedy", self.remedy.map(|r| json!(r))),
     ];
     for (key, value) in optional {

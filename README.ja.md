@@ -64,6 +64,8 @@ worksteal --version
 worksteal --help
 ```
 
+`worksteal --version` はバージョンを出し、git のチェックアウトからのビルド（`cargo install --git` と `--path` を含む）では、ビルド元のコミット 12 文字を `worksteal 0.1.0 (d745c527ac2a)` のように添える。git の外でのビルドはバージョンだけを出す。
+
 ## ローカル整合チェック
 
 Python 3 および PyYAML を導入した環境で実行します。
