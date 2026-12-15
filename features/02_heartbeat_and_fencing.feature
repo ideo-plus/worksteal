@@ -31,16 +31,16 @@ Feature: 複合ハートビート・即時異常検知・スプリットブレ�
       And "worker-1" は Faulted にならず Issue #70 はスティールされない
 
     @SC-009 @REQ-WS-015
-    Scenario: heavy-queue 実行中は複合ハートビートによりリースが延長される
+    Scenario: Orca 状態が Working でも作業ツリー内プロセスが観測されなければリースは延長されない
       Given "worker-1" の Orca 状態が Working である
-      And 最終チャット活動時刻から 1000 秒経過しているが当該作業ツリーに紐づく heavy-queue ジョブが実行中である
+      And 最終活動時刻から 1000 秒経過しており、作業ツリー内プロセスは観測されない
       When worksteal が複合ハートビート評価を実行する
-      Then "worker-1" のリースが自動延長される
-      And "worker-1" は Faulted にならず Issue #70 はスティールされない
+      Then "worker-1" のリースは延長されず、最終活動時刻は前進しない
+      And 経過時間が 900 秒＋猶予 120 秒以内なので "worker-1" はまだ Faulted にならず Issue #70 はスティールされない
 
     @SC-010 @REQ-WS-017
     Scenario: 外部プロセスなし無活動でも 15 分＋猶予 2 分以内であればリースを維持する
-      Given "worker-1" の作業ツリー内プロセスおよび heavy-queue 実行がともに存在しない
+      Given "worker-1" の作業ツリー内プロセスが存在しない
       And 最終活動時刻からの経過時間が 1020 秒（900 秒＋猶予 120 秒以内）である
       When worksteal が複合ハートビート評価を実行する
       Then "worker-1" のリースはまだ失効しない
@@ -49,7 +49,7 @@ Feature: 複合ハートビート・即時異常検知・スプリットブレ�
     @SC-011 @REQ-WS-014 @REQ-WS-017
     Scenario: 外部プロセスなし無活動が 15 分＋猶予 2 分を超過するとリース失効しローカル deque 残タスクを含めスティールされる
       Given "worker-1" の LocalDeque に派生子タスク Issue #71 が積まれている
-      And "worker-1" の作業ツリー内プロセスおよび heavy-queue 実行がともに存在しない
+      And "worker-1" の作業ツリー内プロセスが存在しない
       And 最終活動時刻からの経過時間が 1021 秒（900 秒＋猶予 120 秒超過）である
       When worksteal が複合ハートビート評価とスティーリング選択を実行する
       Then "worker-1" のリースが失効し Faulted 状態となる

@@ -47,7 +47,7 @@ Requirements decomposition, Issue creation, design approval, CI workflow change 
 | Task (`Task` / ULID / `TaskKey`) | A unit of work uniquely identified by a ULID surrogate key (external representation in Shell, SQLite, CLI, and logs is 26-character Crockford Base32; internal Functional Core representation is the pure 128-bit integer struct `TaskKey { hi: u64, lo: u64 }`). Holds deduplicated ascending `linked_issues` (0 or more), an optional `parent_issue`, and at most one `pr_number` (1 task = 0..1 PR). |
 | Local Deque (`LocalDeque`) | A per-worker task queue holding follow-up fixes, review responses, and derived child tasks for a PR the worker created until that PR enters the Merge Queue. |
 | Global Priority Queue (`GlobalPriorityQueue`) | A 4-tier priority task queue shared within a `RepoPool`. |
-| Composite Heartbeat | A liveness and lease-renewal mechanism that does not depend on worker self-reporting, combining Orca status, active processes in the worktree, `heavy-queue` execution, and last activity timestamp. |
+| Composite Heartbeat | A liveness and lease-renewal mechanism that does not depend on worker self-reporting, combining Orca status, active processes in the worktree, and last activity timestamp. |
 | fast-fail | Immediately marking a worker as stopped upon detecting quota exhaustion (HTTP 429 / `paused`) or abnormal process exit without waiting for the inactivity timeout. |
 | Fencing Token (`epoch`) | A monotonically increasing positive integer generation number (`FencingEpoch`) issued on every task assignment and steal, used to reject delayed writes or reports from stale workers. |
 | Work Stealing (Responsibility Transfer) | Reassigning a PR ejected or errored from the Merge Queue, or remaining tasks from a faulted/lease-expired worker's local deque, to an idle worker within the same `RepoPool` for recovery. |
@@ -238,7 +238,7 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Verification Method**: Quint, MBT
 - **Source Requirement**: Q6
 - **Acceptance Scenarios**: `SC-008`, `SC-009`
-- **Requirement**: While an assigned worker's Orca status is `Working` and either a process inside the worktree or a `heavy-queue` execution is observed, the system shall not require self-reported heartbeats from the worker and shall automatically renew the worker's lease by advancing `Lease.effective_activity_at` to the current time on each activity observation tick.
+- **Requirement**: While an assigned worker's Orca status is `Working` and a process inside the worktree is observed, the system shall not require self-reported heartbeats from the worker and shall automatically renew the worker's lease by advancing `Lease.effective_activity_at` to the current time on each activity observation tick.
 
 #### REQ-WS-016: Immediate Fault Detection on Quota Exhaustion and Process Crash (fast-fail)
 - **EARS Pattern**: Unwanted behavior
@@ -254,7 +254,7 @@ Every individual requirement is written using one of the 5 EARS patterns:
 - **Verification Method**: Quint, MBT
 - **Source Requirement**: Q6
 - **Acceptance Scenarios**: `SC-010`, `SC-011`
-- **Requirement**: While no worktree process and no `heavy-queue` execution exist, when the elapsed time since `effective_activity_at` exceeds the sum of that repository's `heartbeat.inactivity_timeout_sec` (default 900 seconds) and `heartbeat.grace_period_sec` (default 120 seconds), or when `OrcaWorkerStatus::Idle` or `Completed` with no external process is observed while `Busy` and the task remains incomplete after `grace_period_sec` or immediate reconciliation, the system shall expire the lease, mark the assigned worker as `Faulted`, and make the task eligible for stealing.
+- **Requirement**: While no worktree process exists, when the elapsed time since `effective_activity_at` exceeds the sum of that repository's `heartbeat.inactivity_timeout_sec` (default 900 seconds) and `heartbeat.grace_period_sec` (default 120 seconds), or when `OrcaWorkerStatus::Idle` or `Completed` with no external process is observed while `Busy` and the task remains incomplete after `grace_period_sec` or immediate reconciliation, the system shall expire the lease, mark the assigned worker as `Faulted`, and make the task eligible for stealing.
 
 ### 4.7 Split-Brain Prevention (Q7)
 
