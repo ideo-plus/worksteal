@@ -21,7 +21,7 @@ fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 }
 
 /// SC-026：ゲート対象のプールと前の担当があるタスクを持つ DB で dry-run の巡回を 1 回流す。要求は 1 つも出さず
-/// （`EMITS_REQUESTS == false` の分岐で、ゲートは許可された場合の割当を、D3 は検査待ちを計画に出す）、
+/// （`EMITS_REQUESTS == false` の分岐で、ゲートは許可された場合の割当を、D3 は検査の要求とスティールを計画に出す）、
 /// DB と WAL は 1 バイトも変わらない。
 #[test]
 fn sc_026_dry_run_has_no_side_effects() {
@@ -64,9 +64,15 @@ fn sc_026_dry_run_has_no_side_effects() {
     .flat_map(|op| op.audits.iter())
     .find(|audit| audit.event_type == "WorktreeInspectionRequested" && audit.task.as_ref() == Some(&prior));
   assert!(inspection.is_some(), "the plan shows the reassignment waiting for the D3 inspection: {planned:?}");
+  let planned_steal = planned
+    .iter()
+    .filter(|op| op.repo.as_ref() == Some(&repo(OPEN)))
+    .any(|op| op.events.iter().any(|event| matches!(event, worksteal_domain::DomainEvent::TaskAssigned { .. })));
+  assert!(planned_steal, "the steal of the task with a prior assignment is planned: {planned:?}");
+  let kept = core.view().scheduler().pools.iter().flat_map(|pool| pool.tasks.iter()).find(|t| t.key == prior.to_key());
   assert!(
-    planned.iter().all(|op| op.repo.as_ref() != Some(&repo(OPEN)) || op.events.is_empty()),
-    "the task with a prior assignment is not reassigned before the inspection: {planned:?}"
+    kept.is_some_and(|task| task.state == TaskState::Queued && task.active_lease.is_none()),
+    "the planned steal is not applied: {kept:?}"
   );
 
   assert_eq!(bytes(&db), db_before, "the database file is byte-identical");

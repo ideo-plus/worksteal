@@ -119,6 +119,7 @@ Using the exact same logic as `quint-check` in `.github/workflows/ci.yml` (`quin
   - `SC-033` (`REQ-WS-027`, `REQ-WS-029`): Lean 4 7 theorems on the Rust Functional Core, `worksteal-lint` (`syn` AST linter), and ITF 1:1 MBT replay.
   - `SC-034` (`REQ-WS-030`): HTTP `GET /metrics` exposure and token non-exposure log checks.
   - `SC-047` (`REQ-WS-002`): `--dry-run` with no state DB file starts from the empty state and creates no DB file (file-system boundary; the model's `init` is the empty state, but the DB file is not modelled).
+  - `REQ-WS-038` in-memory state versus the state DB: the model has one state, so a `daemonRestart` while plan-only keeps the incorporated tasks, whereas a real restart of `--dry-run` or observe mode loses them (nothing was written to the DB) and starts again from the DB or the empty state. Rust tests check that planning daemons leave the DB contents unchanged.
 
 ---
 

@@ -82,7 +82,14 @@ impl<S: CommitSink> RuntimeCore<S> {
         self.pending.set_inspection(repo, &task, slot);
         Assignment::Parked
       },
-      | None | Some(InspectionSlot::Done { .. }) => self.request_inspection(repo, &task, &prior, now, out),
+      | None | Some(InspectionSlot::Done { .. }) => {
+        let requested = self.request_inspection(repo, &task, &prior, now, out);
+        if S::EMITS_REQUESTS || requested != Assignment::Parked {
+          return requested;
+        }
+        // 計画の核は検査を要求できないので、検査を待たずにスティールを計画として出す（取り込まない）。
+        self.commit_assignment(step, None, out)
+      },
     }
   }
 
